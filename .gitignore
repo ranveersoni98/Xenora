@@ -37,3 +37,6 @@ __pycache__/
 *.pyc
 /diagnostics/guestpackage-candidate-*/
 /diagnostics/guestpackage-check/
+
+# Native application build output
+/app/.build/

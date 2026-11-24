@@ -35,6 +35,7 @@
 
 __pycache__/
 *.pyc
+/diagnostics/probe/
 /diagnostics/guestpackage-candidate-*/
 /diagnostics/guestpackage-check/
 

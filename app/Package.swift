@@ -4,10 +4,10 @@
 import PackageDescription
 
 let package = Package(
-    name: "Xenora",
+    name: "an earlier emulator",
     platforms: [.macOS(.v14)],
     targets: [
         .systemLibrary(name: "CXenora", path: "Sources/CXenora"),
-        .executableTarget(name: "Xenora", dependencies: ["CXenora"]),
+        .executableTarget(name: "an earlier emulator", dependencies: ["CXenora"], path: "Sources/Xenora"),
     ]
 )

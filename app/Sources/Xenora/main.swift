@@ -834,13 +834,13 @@ struct ContentView: View {
     }
 }
 
-struct XenoraApp: App {
+struct an earlier emulatorApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     let model = FrameModel()
     let loop = FrameLoopModel()
 
     var body: some Scene {
-        WindowGroup("Xenora") { ContentView(model: model, loop: loop) }
+        WindowGroup("an earlier emulator") { ContentView(model: model, loop: loop) }
     }
 }
 
@@ -1015,4 +1015,4 @@ if CommandLine.arguments.contains("--smoke") {
     print(probe.summary)
     exit(probe.connected ? 0 : 1)
 }
-XenoraApp.main()
+an earlier emulatorApp.main()

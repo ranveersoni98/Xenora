@@ -35,9 +35,8 @@
 
 __pycache__/
 *.pyc
-/diagnostics/probe/
-/diagnostics/guestpackage-candidate-*/
-/diagnostics/guestpackage-check/
+# Local probe reports and other diagnostics
+/diagnostics/
 
 # Native application build output
 /app/.build/

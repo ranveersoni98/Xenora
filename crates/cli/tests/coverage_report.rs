@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `xenora imports coverage` is deterministic and agrees with the registry.
+//! `earlier emulator imports coverage` is deterministic and agrees with the registry.
 
 use std::process::Command;
 

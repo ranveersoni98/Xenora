@@ -1,5 +1,5 @@
 [package]
-name = "earlier emulator"
+name = "xenora"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

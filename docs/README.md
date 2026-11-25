@@ -1,4 +1,4 @@
-# an earlier emulator documentation
+# Xenora documentation
 
 ## Getting started
 
@@ -63,10 +63,8 @@ either path. The [changelog](../CHANGELOG.md) records notable changes.
 - [Legal scope](legal.md), [dependency licensing](licenses.md), and [third-party notices](../THIRD_PARTY_NOTICES.md) — Input policy, attribution, and redistribution findings.
 - [Contribution guidelines](../CONTRIBUTING.md) — Original authorship, Developer Certificate of Origin sign-off, and evidence requirements.
 - [Agent task queue](coordination/agent-tasks.md) — Areas, claiming, leases, upstream sync, verification and the security model for parallel contributors and coding agents.
-- [System-runtime agent handoff](coordination/system-runtime-handoff.md) — Pick-up brief for the Win32/CRT/runtime lane: branch tip, open PRs (#263 in an earlier emulator, formerly upstream #312), review status, goals, and next actions.
-- [CPU/runtime expansion campaign ledger](coordination/cpu-campaign-ledger.md) — Progress ledger for the an earlier emulator native CPU and runtime compatibility campaign: starting/current commits, completed batches, new forms, verification evidence and the next implementation target.
+- [System-runtime agent handoff](coordination/system-runtime-handoff.md) — Pick-up brief for the Win32/CRT/runtime lane: branch tip, open PRs (#312/#316), review status, goals, and next actions.
+- [CPU/runtime expansion campaign ledger](coordination/cpu-campaign-ledger.md) — Progress ledger for the Xenora native CPU and runtime compatibility campaign: starting/current commits, completed batches, new forms, verification evidence and the next implementation target.
 - [Infrastructure QA ownership](coordination/infrastructure-qa-ownership.md) — Non-overlapping paths for infrastructure and QA tooling.
 - [Agent queue smoke evidence](coordination/agent-queue-smoke.md) — Live Actions results from the disposable smoke repository.
 - [Infrastructure QA tooling](testing/infrastructure/README.md) — Advisory orchestration, PR validation, benchmark analysis and release checks.
-
-- [Migration to an earlier emulator](migration.md): source attribution, imported history and compatibility names.

@@ -2,8 +2,8 @@
 
 //! Process termination and exit codes.
 //!
-//! The only process the guest can name is its own, through the
-//! current-process pseudo-handle. No service here reaches a host process.
+//! The guest can name its own process and synthetic children. No service
+//! here reaches a host process.
 
 const INVALID_HANDLE: u64 = u64::MAX;
 use super::{
@@ -113,7 +113,7 @@ fn narrow_string(memory: &crate::memory::GuestMemory, address: u64) -> Result<St
 /// `CreateProcessA` (processthreadsapi.h): create the deferred child object
 /// and its first thread handle, capture the execution spec, and answer the
 /// process information. Nothing runs here - the machine executes the child
-/// when the parent waits on it. x64 offsets of the startup structure are
+/// when the parent waits on it or reads a pipe it feeds. x64 offsets are
 /// the documented layout: `dwFlags` at 60, the standard handles at 80, 88
 /// and 96; `STARTF_USESTDHANDLES` is 0x100.
 fn create_process_a(
@@ -157,29 +157,36 @@ fn create_process_a(
     if argv.is_empty() {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    // The startup structure: the standard handles it wires, zero when the
-    // flag or the structure leaves them to the parent's own.
     let startup = args.get(8, memory).map_err(ExitReason::MemoryFault)?;
-    let mut std_handles = [0u64; 3];
-    if startup != 0 {
-        let flags = memory
-            .read_u32(startup + 60)
-            .map_err(ExitReason::MemoryFault)?;
-        if flags & STARTF_USESTDHANDLES != 0 {
-            for (index, offset) in [80u64, 88, 96].iter().enumerate() {
-                std_handles[index] = memory
-                    .read_u64(startup + offset)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-        }
-    }
-    // The child process object: unsignaled and still active, exactly as a
-    // running process handle is on Windows. The handle value doubles as the
-    // process id, as the spawn children already do it.
     let info = args.get(9, memory).map_err(ExitReason::MemoryFault)?;
-    if info != 0 && memory.check_write(info, 24).is_err() {
+    if startup == 0 || info == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if memory.check_write(info, 24).is_err() {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
+
+    // Without STARTF_USESTDHANDLES, the child uses the parent's defaults.
+    let Some(flags) = startup
+        .checked_add(60)
+        .and_then(|address| memory.read_u32(address).ok())
+    else {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    };
+    let mut std_handles = [0u64; 3];
+    if flags & STARTF_USESTDHANDLES != 0 {
+        for (slot, offset) in std_handles.iter_mut().zip([80, 88, 96]) {
+            let Some(handle) = startup
+                .checked_add(offset)
+                .and_then(|address| memory.read_u64(address).ok())
+            else {
+                return state.fail(teb, ERROR_NOACCESS, 0);
+            };
+            *slot = handle;
+        }
+    }
+
+    // Reserve every required handle before publishing the unsignaled child.
     let mut objects = state.objects.lock().expect("guest object state");
     let inherited_pipes = std_handles.map(|handle| match objects.handles.get(&handle) {
         Some(GuestObject::Pipe { state, write }) => Some(GuestObject::Pipe {
@@ -218,20 +225,18 @@ fn create_process_a(
         .lock()
         .expect("pending children")
         .insert(process_id, spec);
-    if info != 0 {
-        memory
-            .write_u64(info, process_handle)
-            .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u64(info + 8, thread_handle)
-            .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u32(info + 16, process_id)
-            .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u32(info + 20, thread_handle as u32)
-            .map_err(ExitReason::MemoryFault)?;
-    }
+    memory
+        .write_u64(info, process_handle)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(info + 8, thread_handle)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(info + 16, process_id)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(info + 20, thread_handle as u32)
+        .map_err(ExitReason::MemoryFault)?;
     Ok(1)
 }
 

@@ -43,7 +43,11 @@ const TABLE: &[(u32, &str)] = &[
     (0x001F, "M/d/yyyy"),                // LOCALE_SSHORTDATE
     (0x0020, "dddd, MMMM d, yyyy"),      // LOCALE_SLONGDATE
     (0x1003, "h:mm:ss tt"),              // LOCALE_STIMEFORMAT
+    (0x0059, "en"),                      // LOCALE_SISO639LANGNAME
+    (0x005A, "US"),                      // LOCALE_SISO3166CTRYNAME
     (0x005C, "en-US"),                   // LOCALE_SNAME
+    (0x0067, "eng"),                     // LOCALE_SISO639LANGNAME2
+    (0x0068, "USA"),                     // LOCALE_SISO3166CTRYNAME2
 ];
 
 /// The mask of the modifier bits a caller may add: no user override (there

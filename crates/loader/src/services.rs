@@ -338,9 +338,7 @@ impl ObjectState {
 pub(crate) struct PendingChild {
     pub argv: Vec<String>,
     signal: Arc<Mutex<events::Waitable>>,
-    pub stdin_handle: u64,
-    pub stdout_handle: u64,
-    pub stderr_handle: u64,
+    standard_handles: [u64; 3],
 }
 
 pub struct ServicesState {

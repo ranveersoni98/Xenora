@@ -976,10 +976,18 @@ impl FileStreams {
     /// The inherited pipe references count, as a spawned child's copies are
     /// references of its own: the ends they name stay alive until the child
     /// closes or exits, exactly as a Windows handle inheritance adds to the
-    /// kernel object's count.
-    pub(super) fn count_inherited_pipe_references(&self, drive: &mut ObjectState) {
-        for descriptor in self.descriptors.values() {
-            if let Descriptor::Handle(handle) = descriptor
+    /// kernel object's count. An explicit standard descriptor already has
+    /// a reference reserved by CreateProcess.
+    pub(super) fn count_inherited_pipe_references(
+        &self,
+        drive: &mut ObjectState,
+        reserved_standard_handles: &[u64],
+    ) {
+        for (&fd, descriptor) in &self.descriptors {
+            if reserved_standard_handles
+                .get(fd as usize)
+                .is_none_or(|&handle| handle == 0)
+                && let Descriptor::Handle(handle) = descriptor
                 && matches!(drive.handles.get(handle), Some(GuestObject::Pipe { .. }))
             {
                 drive.pipe_ref_add(*handle);

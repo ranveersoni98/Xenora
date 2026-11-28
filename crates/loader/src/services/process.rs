@@ -213,9 +213,7 @@ fn create_process_a(
     let spec = PendingChild {
         argv,
         signal,
-        stdin_handle: std_handles[0],
-        stdout_handle: std_handles[1],
-        stderr_handle: std_handles[2],
+        standard_handles: std_handles,
     };
     state
         .pending_children

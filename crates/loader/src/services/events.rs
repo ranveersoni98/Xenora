@@ -344,6 +344,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             if extended && args.get(2, mem).map_err(ExitReason::MemoryFault)? as u32 != 0 {
                 return single.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, WAIT_FAILED);
             }
+            run_pending_children_for_wait(&single, &[handle], mem);
             wait_for_objects(&single, cpu.gs_base, &[handle], false, timeout)
         });
     }
@@ -392,6 +393,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
                 *handle = mem.read_u64(slot).map_err(ExitReason::MemoryFault)?;
             }
+            run_pending_children_for_wait(&multiple, handles, mem);
             wait_for_objects(&multiple, cpu.gs_base, handles, all, timeout)
         });
     }
@@ -540,6 +542,50 @@ fn signal_waitable(object: &mut Waitable, access: u32, teb: u64) -> Result<bool,
             Ok(false)
         }
         Waitable::Thread { .. } => Err(ERROR_INVALID_HANDLE),
+    }
+}
+
+/// Run any deferred `CreateProcess` children the wait names before the wait
+/// resolves: the machine has no concurrent processes, so the child executes
+/// exactly here, where the synchronous world can no longer proceed without
+/// it. A parent waiting on several children runs them in handle order, as
+/// close to simultaneous as the one-processor machine comes.
+pub(super) fn run_pending_children_for_wait(
+    state: &Arc<ServicesState>,
+    handles: &[u64],
+    memory: &mut crate::memory::GuestMemory,
+) {
+    for handle in handles {
+        // The wait may name the process through any of its handles: the one
+        // CreateProcess answered, or a fresh one OpenProcess made of the same
+        // object - busybox's popen machinery waits exactly that way. The
+        // shared signal object is the identity they all share.
+        let signal = {
+            let objects = state.objects.lock().expect("guest object state");
+            match objects.handles.get(handle) {
+                Some(super::GuestObject::ChildProcess { signal, .. }) => {
+                    Some(std::sync::Arc::clone(signal))
+                }
+                _ => None,
+            }
+        };
+        let Some(signal) = signal else {
+            continue;
+        };
+        let owner = {
+            let pending = state.pending_children.lock().expect("pending children");
+            let objects = state.objects.lock().expect("guest object state");
+            pending.keys().copied().find(|candidate| {
+                matches!(
+                    objects.handles.get(candidate),
+                    Some(super::GuestObject::ChildProcess { signal: other, .. })
+                        if std::sync::Arc::ptr_eq(other, &signal)
+                )
+            })
+        };
+        if let Some(owner) = owner {
+            super::crt::run_pending_child(state, owner, memory);
+        }
     }
 }
 

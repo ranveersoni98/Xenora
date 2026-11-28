@@ -15,7 +15,7 @@ mod com;
 pub mod com_fixture;
 mod compare;
 mod console;
-mod crt;
+pub(crate) mod crt;
 mod crt_arguments;
 mod crt_callbacks;
 mod crt_clock;
@@ -333,6 +333,18 @@ impl ObjectState {
 }
 
 /// State container for runtime services.
+/// Everything a deferred `CreateProcess` child needs to run when the parent
+/// collects it: the image bytes re-executed, the argv the parsed command
+/// line gave, and the kernel handles the startup structure wired as the
+/// child standard input, output and error - zero when the wiring defaulted
+/// to the parent's own.
+pub(crate) struct PendingChild {
+    pub argv: Vec<String>,
+    pub stdin_handle: u64,
+    pub stdout_handle: u64,
+    pub stderr_handle: u64,
+}
+
 pub struct ServicesState {
     pub clock: Arc<dyn Clock>,
     clock_origin: u64,
@@ -384,6 +396,11 @@ pub struct ServicesState {
     /// ran to completion inside the spawn, so the handle only ever waits on
     /// a status already known.
     spawn_children: Mutex<BTreeMap<u64, u32>>,
+    /// `CreateProcess` children not yet run: the machine has no concurrent
+    /// processes, so the child executes when the parent waits on it - the
+    /// point where the synchronous world can no longer proceed without it.
+    /// The spec is everything the execution needs, captured at creation.
+    pub(crate) pending_children: Mutex<BTreeMap<u64, PendingChild>>,
     /// Emulated thread-local storage: the block each guest thread owns for
     /// each thread-local variable, keyed by the guest thread and then by the
     /// address of the variable's descriptor.
@@ -482,6 +499,7 @@ impl ServicesState {
             crt_environment: Mutex::default(),
             spawn_image: Mutex::new(None),
             spawn_children: Mutex::default(),
+            pending_children: Mutex::default(),
             emutls: Mutex::default(),
             cxx_guards: Mutex::default(),
             exit_status: Mutex::default(),
@@ -1587,7 +1605,20 @@ pub(crate) mod handlers {
     ) -> Outcome<bool> {
         let _ = size;
         if attributes != 0 {
-            return context.state.fail(context.teb, ERROR_NOT_SUPPORTED, false);
+            // The security attributes a pipe creator passes are almost always
+            // the inheritance-only shape - busybox's popen machinery always
+            // passes exactly that. The security descriptor is the only part
+            // the synthetic machine cannot honor: access control does not
+            // exist in a world of one machine. Inheritance itself needs no
+            // modeling - handles are machine-wide here, so every child names
+            // them either way.
+            let descriptor = context
+                .memory
+                .read_u64(attributes + 8)
+                .map_err(ExitReason::MemoryFault)?;
+            if descriptor != 0 {
+                return context.state.fail(context.teb, ERROR_NOT_SUPPORTED, false);
+            }
         }
         if read_end == 0 || write_end == 0 {
             return context

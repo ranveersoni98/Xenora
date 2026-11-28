@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Issue #1426: a hosted C program starts its child through `CreateProcessA`
+//! in the compressor shape of busybox-w32's popen machinery. The parent
+//! wires the child's standard input to the kernel handle of a file it
+//! inspected and seeked back over, and the child's standard output to a
+//! pipe it drains before it waits - so the deferred child must run as the
+//! first pipe read arrives, its input must start where the seek left the
+//! file object, and the status must reach the OpenProcess alias the wait
+//! collects through. The child copies its input to its output and exits 42.
+//!
+//! `tests/compat_fixtures/build-guest-createprocess.sh` builds
+//! `tests/compat_fixtures/guest_createprocess.c` with the mingw-w64 C
+//! runtime.
+//!
+//! The expected output is a literal written from the program's source: each
+//! line is stated in the fixture next to the printf that produces it.
+//! Nothing here is taken from a run. The test fails, and does not skip,
+//! when the toolchain is missing.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+use xenora_loader::cpu::ExitReason;
+use xenora_loader::imports::ImportRegistry;
+use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
+use xenora_loader::startup::{StartupLayout, StartupResult, run_synthetic_startup};
+
+const BUDGET: usize = 20_000_000;
+
+const EXPECTED_OUTPUT: &str = "guest cp: payload intact, status 42\r\n";
+
+fn built() -> &'static PathBuf {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    OUT.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let build = Command::new("sh")
+            .arg(root.join("tests/compat_fixtures/build-guest-createprocess.sh"))
+            .current_dir(&root)
+            .output()
+            .expect("run tests/compat_fixtures/build-guest-createprocess.sh");
+        assert!(
+            build.status.success(),
+            "the guest createprocess program did not build:\n{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        root.join("artifacts/guest-createprocess")
+    })
+}
+
+fn run() -> (StartupResult, Arc<ServicesState>) {
+    let bytes =
+        std::fs::read(built().join("guest-createprocess.exe")).expect("read the guest program");
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    state
+        .set_program_arguments(&["guest-createprocess.exe"])
+        .unwrap();
+    state.set_spawn_image("guest-createprocess.exe", &bytes);
+    let mut registry = ImportRegistry::new();
+    register_standard_services(&mut registry, Arc::clone(&state));
+    let layout = StartupLayout {
+        image_base: 0x2_5000_0000,
+        stack_top: 0x2_0001_0000,
+        tls_base: 0x3_0000_0000,
+    };
+    let result = run_synthetic_startup(&bytes, layout, registry, BUDGET)
+        .unwrap_or_else(|error| panic!("guest-createprocess: {error}"));
+    (result, state)
+}
+
+fn output(state: &ServicesState) -> String {
+    String::from_utf8(state.standard_output()).expect("ASCII output")
+}
+
+#[test]
+fn a_createprocess_child_feeds_the_pipe_before_the_wait() {
+    let (result, state) = run();
+    assert_eq!(
+        result.execution.exit_reason,
+        ExitReason::ProcessExit(0),
+        "output so far:\n{}",
+        output(&state)
+    );
+    assert_eq!(output(&state), EXPECTED_OUTPUT);
+}

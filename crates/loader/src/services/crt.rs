@@ -590,6 +590,182 @@ fn spawnve(
     }
 }
 
+/// Run a deferred `CreateProcess` child to completion, as the parent's wait
+/// reaches it: the machine has no concurrent processes, so the child
+/// executes exactly where the synchronous world can no longer proceed
+/// without it. The execution mirrors the spawn child's: same image
+/// re-execution, same hand-off ordering, same pipe-end closing at exit -
+/// except the standard descriptors come from the startup structure's
+/// handles instead of plain inheritance, and the exit lands in the process
+/// object rather than a spawn answer. The status answers whether the object
+/// updated; the caller treats a failure as the child dying abnormally.
+pub(crate) fn run_pending_child(
+    state: &Arc<ServicesState>,
+    handle: u64,
+    memory: &mut GuestMemory,
+) -> bool {
+    let spec = {
+        let mut pending = state.pending_children.lock().expect("pending children");
+        match pending.remove(&handle) {
+            Some(spec) => spec,
+            None => return false,
+        }
+    };
+    let Some(image) = state.spawn_image() else {
+        return false;
+    };
+    let child = state.child_for_spawn();
+    {
+        let mut child_streams = child.crt_streams();
+        let mut drive = child.objects.lock().expect("guest object state");
+        // The startup structure's handles replace the inherited wiring of
+        // the standard numbers, as the child's standard handles on Windows
+        // are exactly the ones the parent named.
+        for (fd, handle) in [
+            (0u32, spec.stdin_handle),
+            (1, spec.stdout_handle),
+            (2, spec.stderr_handle),
+        ] {
+            if handle != 0 {
+                child_streams.wire_handle_as_fd(fd, handle);
+            }
+        }
+        child_streams.count_inherited_pipe_references(&mut drive);
+    }
+    {
+        let refs: Vec<&str> = spec.argv.iter().map(String::as_str).collect();
+        if child.set_program_arguments(&refs).is_err() {
+            return false;
+        }
+    }
+    let mut imports = ImportRegistry::new();
+    crate::services::register_standard_services(&mut imports, Arc::clone(&child));
+    super::file_mapping::sync_views_to_backings(state, memory);
+    let parent_views = super::file_mapping::live_view_addresses(state);
+    let run = crate::startup::run_synthetic_startup_scheduled_with_budget(
+        &image,
+        crate::startup::StartupLayout {
+            image_base: 0x150000000,
+            stack_top: 0x200010000,
+            tls_base: 0x300000000,
+        },
+        imports,
+        Arc::clone(&child),
+        CHILD_STEP_BUDGET,
+        crate::scheduler::DEFAULT_QUANTUM,
+        crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
+        |_| {},
+    );
+    super::file_mapping::drop_views_except(state, &parent_views);
+    {
+        let mut child_streams = child.crt_streams();
+        let mut drive = child.objects.lock().expect("guest object state");
+        child_streams.close_pipe_ends_for_exit(&mut drive);
+    }
+    state
+        .crt_streams()
+        .absorb_child_positions(&child.crt_streams());
+    let status = match run {
+        Ok(startup) => match startup.execution.exit_reason {
+            ExitReason::ProcessExit(status) => {
+                state.forward_child_output(&child.standard_output(), &child.standard_error());
+                status
+            }
+            _ => 3,
+        },
+        Err(_) => 3,
+    };
+    // The exit lands in the object: the status final, the signal set for
+    // good, as a terminated process handle is on Windows.
+    let mut objects = state.objects.lock().expect("guest object state");
+    // Every handle naming the child learns the exit: OpenProcess hands out
+    // clones of the object that share the signal but carry their own status
+    // slot, so the completion propagates across the table, exactly as the
+    // one shared kernel object would answer on Windows.
+    let canonical = match objects.handles.get(&handle) {
+        Some(super::GuestObject::ChildProcess { signal, .. }) => Some(signal.clone()),
+        _ => None,
+    };
+    for object in objects.handles.values_mut() {
+        if let super::GuestObject::ChildProcess {
+            status: slot,
+            signal,
+        } = object
+            && canonical
+                .as_ref()
+                .is_some_and(|c| std::sync::Arc::ptr_eq(c, signal))
+        {
+            *slot = status;
+        }
+    }
+    if let Some(canonical) = canonical
+        && let Ok(mut waitable) = canonical.lock()
+        && let super::events::Waitable::Event { signaled, .. } = &mut *waitable
+    {
+        *signaled = true;
+    }
+    true
+}
+
+/// Run the deferred `CreateProcess` child feeding a pipe before the pipe's
+/// read: in the synchronous world the child has not run when the parent
+/// starts draining, so a read of the pipe the child's standard output or
+/// error writes would answer the empty end-of-file the concurrent world
+/// never sees. The child executes exactly here, where the bytes can no
+/// longer arrive any later. Matching is by the shared pipe object: the
+/// startup structure's handles and the parent's read end name the one pipe.
+pub(crate) fn run_pending_writer_for_pipe(
+    state: &Arc<ServicesState>,
+    pipe: &std::sync::Arc<std::sync::Mutex<super::files::PipeState>>,
+    memory: &mut GuestMemory,
+) {
+    let owner = {
+        let pending = state.pending_children.lock().expect("pending children");
+        let objects = state.objects.lock().expect("guest object state");
+        pending.iter().find_map(|(owner, spec)| {
+            let feeds = [spec.stdout_handle, spec.stderr_handle]
+                .iter()
+                .any(|handle| {
+                    matches!(
+                        objects.handles.get(handle),
+                        Some(super::GuestObject::Pipe { state: other, write: true })
+                            if std::sync::Arc::ptr_eq(other, pipe)
+                    )
+                });
+            feeds.then_some(*owner)
+        })
+    };
+    if let Some(owner) = owner {
+        run_pending_child(state, owner, memory);
+    }
+}
+
+/// The descriptor-facing half of the pipe trigger: resolve the descriptor
+/// to the pipe end it drains, then run the deferred child feeding it, as
+/// `run_pending_writer_for_pipe` does. Only a read end can be fed.
+pub(crate) fn run_pending_writer_for_fd(
+    state: &Arc<ServicesState>,
+    fd: u32,
+    memory: &mut GuestMemory,
+) {
+    let pipe = {
+        let streams = state.crt_streams();
+        let objects = state.objects.lock().expect("guest object state");
+        streams
+            .descriptor_kernel_handle(fd)
+            .and_then(|handle| match objects.handles.get(&handle) {
+                Some(super::GuestObject::Pipe {
+                    state: pipe,
+                    write: false,
+                }) => Some(std::sync::Arc::clone(pipe)),
+                _ => None,
+            })
+    };
+    if let Some(pipe) = pipe {
+        run_pending_writer_for_pipe(state, &pipe, memory);
+    }
+}
+
 /// `waitpid`/`_cwait`: collect a `_P_NOWAIT` child. The child finished
 /// inside its spawn, so the wait never blocks: the status is either already
 /// there or the handle is not a child, the documented EINVAL.

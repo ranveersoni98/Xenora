@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "Xenora Operation Ascension campaign tracker",
-  "updated_at": "2026-11-28",
+  "updated_at": "2026-11-29",
   "sync_command": "python3 scripts/audit/campaign_tracker.py --sync",
   "owner_null_means": "unclaimed or no confirmed owner",
   "state_vocabulary": [
@@ -568,8 +568,8 @@
       "evidence_class": "D",
       "issue": 923,
       "pr": null,
-      "test_status": "Two ARM64 runs at a1b69294 observe guest exit 21 at LoadLibraryA, including with a valid DLL provisioned. The explicit package reaches three initializer events. DllMain FALSE stops before root entry.",
-      "limitations": "The merged preparation and metadata registry require a callback and publication seam in services/modules.rs. Open PRs #312, #535, #1480 and #1495 overlap that file. The explicit initializer experiment #939 was closed after package.rs supplied explicit startup. Publish and release remain to verify through the dynamic path.",
+      "test_status": "Two ARM64 runs at a1b69294 observe guest exit 21 at LoadLibraryA, including with a valid DLL provisioned. The explicit package reaches three initializer events. DllMain FALSE stops before root entry. A separate native ARM64 attach component now executes four verified cases in the author run and two independent replays. It consumes prepared DLLs, runs TLS before DllMain and providers before consumers, and stops immediately on a rejecting BOOL.",
+      "limitations": "The CLI must pass the provisioned store into the live process, and the callback start must reach the registry used for preparation and binding. Five PRs overlap services/modules.rs: #312, #535, #1480, #1495 and #1501. Dynamic publication, recovery, release, and XTRE acceptance remain open.",
       "ownership_state": "Catminou-owned",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
@@ -2339,7 +2339,7 @@
       "issue": 1493,
       "pr": null,
       "test_status": "At O1/O2 clean a1b69294 refuses direct strtod before entry and fails the atof ERANGE control after entry. Independent rebuilds on exact ARM64 loaders #312 and #535 pass decimal strtod, endptr and range controls plus atof overflow and underflow. Both stop on a documented hexadecimal strtod form after entry.",
-      "limitations": "Both open candidates already provide the decimal converter. The branch fixtures validate scoped behavior through the standard loader, while the #312 CLI retains its PE admission policy. Hexadecimal behavior, upstream integration and wider numeric coverage remain open.",
+      "limitations": "Both open candidates already provide the decimal converter. The branch fixtures validate scoped behavior through the standard loader, while the #312 CLI retains its PE admission policy. Hexadecimal behavior, upstream integration and wider numeric coverage remain open. The request for a canonical base and targeted crt_float.rs ownership is recorded on #1493.",
       "ownership_state": "Awaiting external dependency",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
@@ -2428,6 +2428,23 @@
       "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-1299",
+      "subsystem": "Runtime",
+      "description": "Bind direct Microsoft STL atomic wait and notification services.",
+      "priority": "P2",
+      "dependencies": [],
+      "owner": "catminou4",
+      "status": "BLOCKED",
+      "evidence_class": "B",
+      "issue": 1299,
+      "pr": null,
+      "test_status": "A clean native ARM64 rebuild of signed feb3afa2 and a second independent exact-binary replay each pass six tests. They cover direct and Win32 wait/wake interoperation, guest-clock deadline behavior, and explicit refusal without a scheduler.",
+      "limitations": "The original claim holds shared inventory generation until open PR #1291. The verified implementation remains local pending that sequence.",
+      "ownership_state": "Awaiting external dependency",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
     }
   ],
   "ownership_states": {
@@ -2462,7 +2479,8 @@
         "https://github.com/ranveersoni98/Xenora/issues/1494",
         "https://github.com/ranveersoni98/Xenora/issues/1499",
         "https://github.com/ranveersoni98/Xenora/issues/1502",
-        "https://github.com/ranveersoni98/Xenora/issues/1493#issuecomment-7247040556"
+        "https://github.com/ranveersoni98/Xenora/issues/1493#issuecomment-7247040556",
+        "https://github.com/ranveersoni98/Xenora/issues/1493#issuecomment-7247152244"
       ]
     },
     {
@@ -2675,8 +2693,8 @@
       "id": "R9",
       "status": "BLOCKED",
       "goal": "Runtime integration readiness for the Xenora Title Runtime Environment",
-      "evidence": "The runtime handoff and persistent authored-session API are merged. Runtime and XTRE retain their respective ownership. Open PR #1344 supplies another explicit-package teardown witness for the existing runtime API. Draft PR #1360 and open PR #1370 add explicit-package TLS rollback and GNU unwind evidence for the current runtime boundary. Open PR #1416 verifies that CLI provisioning leaves the DLL unavailable to LoadLibraryA and GetModuleHandleA. Explicit packaging of the same provider executes process attach before the export returns 42. The dynamic-loading handoff is recorded in issue #923. The original dynamic-load consumer at exact clean a1b69294 exits 21 at LoadLibraryA with absent, provisioned, good explicit, missing-export explicit, and fresh explicit inputs. The explicit good attach reports three initializations before entry. An explicit DllMain FALSE stops at imports_bound with worker status 125, before guest entry. Two native runs were reported to #923. The existing consumer is a phase control for later owner integration. PR #930 provides the merged load-preparation layer and #954 provides the dynamic registry. Package.rs already executes explicit TLS and DLL attach, after which the separate #918 prototype was withdrawn.",
-      "remaining": "Catminou4 owns #923. Coordinate the overlapping services/modules.rs edits, wire dynamic initializer execution and publication, verify successful acquisition and failure recovery with the original guest, then independently run startup, controlled failure and shutdown through the actual XTRE caller.",
+      "evidence": "The runtime handoff and persistent authored-session API are merged. Runtime and XTRE retain their respective ownership. Open PR #1344 supplies another explicit-package teardown witness for the existing runtime API. Draft PR #1360 and open PR #1370 add explicit-package TLS rollback and GNU unwind evidence for the current runtime boundary. Open PR #1416 verifies that CLI provisioning leaves the DLL unavailable to LoadLibraryA and GetModuleHandleA. Explicit packaging of the same provider executes process attach before the export returns 42. The dynamic-loading handoff is recorded in issue #923. The original dynamic-load consumer at exact clean a1b69294 exits 21 at LoadLibraryA with absent, provisioned, good explicit, missing-export explicit, and fresh explicit inputs. The explicit good attach reports three initializations before entry. An explicit DllMain FALSE stops at imports_bound with worker status 125, before guest entry. Two native runs were reported to #923. The existing consumer is a phase control for later owner integration. PR #930 provides the merged load-preparation layer and #954 provides the dynamic registry. Package.rs already executes explicit TLS and DLL attach, after which the separate #918 prototype was withdrawn. A local attach component on a1b69294 now executes genuine TLS and DllMain calls with prepared images and native ARM64 DBT. Two independent replays reproduce the four tests, including provider-before-consumer order and immediate refusal with observed guest writes.",
+      "remaining": "The process must receive the provisioned module store and make the active service binder available to dynamic load preparation. Catminou4 owns #923. Coordinate the five open changes to services/modules.rs, then verify dynamic publication, failure recovery and release through the actual XTRE caller.",
       "sources": [
         "https://github.com/ranveersoni98/Xenora/pull/1260",
         "https://github.com/ranveersoni98/Xenora/pull/1266",
@@ -2690,7 +2708,8 @@
         "https://github.com/ranveersoni98/Xenora/issues/923#issuecomment-7241903990",
         "https://github.com/ranveersoni98/Xenora/issues/918#issuecomment-7220904125",
         "https://github.com/ranveersoni98/Xenora/pull/930",
-        "https://github.com/ranveersoni98/Xenora/pull/954"
+        "https://github.com/ranveersoni98/Xenora/pull/954",
+        "https://github.com/ranveersoni98/Xenora/issues/923#issuecomment-7247230952"
       ]
     }
   ],

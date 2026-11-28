@@ -2689,8 +2689,12 @@ impl super::ObjectState {
     }
 
     /// `_wchmod`: set or clear the read-only mark of a file the drive holds.
+    /// Directories accept the mark exactly as `SetFileAttributes` accepts it
+    /// on Windows: nothing here enforces it against directory operations,
+    /// and a path names a file or a directory but never both, so the one
+    /// mark set serves the two without confusion.
     pub(super) fn drive_chmod(&mut self, path: &str, readonly: bool) -> bool {
-        if !self.files.contains_key(path) {
+        if !self.files.contains_key(path) && !self.directories.contains(path) {
             return false;
         }
         if readonly {

@@ -23,6 +23,221 @@ const ABORT_STATUS: u32 = 3;
 /// "GetExitCodeProcess").
 const STILL_ACTIVE: u32 = 259;
 
+/// Parse a `CreateProcess` command line into argv by the rules the CRT
+/// documents for every Windows process (Microsoft Learn, "Parsing C++
+/// Command-Line Arguments"): whitespace delimits outside quotes, quotes
+/// toggle quoting without surviving, backslashes are literal except before
+/// a quote where pairs collapse to one literal backslash and a lone trailing
+/// backslash escapes the quote.
+pub(crate) fn parse_command_line(command_line: &str) -> Vec<String> {
+    let chars: Vec<char> = command_line.chars().collect();
+    let mut argv = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        while at < chars.len() && (chars[at] == ' ' || chars[at] == '\t') {
+            at += 1;
+        }
+        if at >= chars.len() {
+            break;
+        }
+        let mut argument = String::new();
+        let mut quoted = false;
+        while at < chars.len() {
+            let ch = chars[at];
+            if ch == '\\' {
+                let mut backslashes = 0;
+                while at < chars.len() && chars[at] == '\\' {
+                    backslashes += 1;
+                    at += 1;
+                }
+                if at < chars.len() && chars[at] == '"' {
+                    // Before a quote the pairs collapse, and a leftover lone
+                    // backslash escapes the quote itself.
+                    for _ in 0..backslashes / 2 {
+                        argument.push('\\');
+                    }
+                    if backslashes % 2 == 1 {
+                        argument.push('"');
+                    } else {
+                        quoted = !quoted;
+                    }
+                    at += 1;
+                } else {
+                    for _ in 0..backslashes {
+                        argument.push('\\');
+                    }
+                }
+                continue;
+            }
+            if ch == '"' {
+                // Inside quotes a doubled quote pair is one literal quote -
+                // the undocumented-but-universal third rule the CRT and the
+                // runtime both implement.
+                if quoted && chars.get(at + 1) == Some(&'"') {
+                    argument.push('"');
+                    at += 2;
+                    continue;
+                }
+                quoted = !quoted;
+                at += 1;
+                continue;
+            }
+            if !quoted && (ch == ' ' || ch == '\t') {
+                break;
+            }
+            argument.push(ch);
+            at += 1;
+        }
+        argv.push(argument);
+    }
+    argv
+}
+
+/// Read one NUL-terminated narrow string with a scan cap, empty for a null
+/// pointer as the Win32 convention treats it.
+fn narrow_string(memory: &crate::memory::GuestMemory, address: u64) -> Result<String, u32> {
+    if address == 0 {
+        return Ok(String::new());
+    }
+    let mut bytes = Vec::new();
+    for at in 0..4096u64 {
+        let byte = memory.read_u8(address + at).map_err(|_| ERROR_NOACCESS)?;
+        if byte == 0 {
+            return String::from_utf8(bytes).map_err(|_| ERROR_INVALID_PARAMETER);
+        }
+        bytes.push(byte);
+    }
+    Err(ERROR_INVALID_PARAMETER)
+}
+
+/// `CreateProcessA` (processthreadsapi.h): create the deferred child object
+/// and its first thread handle, capture the execution spec, and answer the
+/// process information. Nothing runs here - the machine executes the child
+/// when the parent waits on it. x64 offsets of the startup structure are
+/// the documented layout: `dwFlags` at 60, the standard handles at 80, 88
+/// and 96; `STARTF_USESTDHANDLES` is 0x100.
+fn create_process_a(
+    state: &Arc<ServicesState>,
+    args: &crate::imports::Win64Args,
+    teb: u64,
+    memory: &mut crate::memory::GuestMemory,
+) -> Result<u64, ExitReason> {
+    use super::PendingChild;
+    const STARTF_USESTDHANDLES: u32 = 0x100;
+    let application = match narrow_string(memory, args.rcx) {
+        Ok(text) => text,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let command_line = match narrow_string(memory, args.rdx) {
+        Ok(text) => text,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    // The image the child runs: the application name when given, the first
+    // command-line token otherwise, as CreateProcess documents. Only the
+    // program's own image can re-execute - the machine keeps no other
+    // executable, exactly as the CRT spawn surface answers it.
+    let argv = parse_command_line(if command_line.is_empty() {
+        &application
+    } else {
+        &command_line
+    });
+    let image_name = if application.is_empty() {
+        argv.first().cloned().unwrap_or_default()
+    } else {
+        application.clone()
+    };
+    let expected = state.spawn_image_name();
+    let trailing = image_name
+        .rsplit(|byte| ['\\', '/'].contains(&byte))
+        .next()
+        .unwrap_or(&image_name);
+    if image_name.is_empty() || !trailing.eq_ignore_ascii_case(&expected) {
+        return state.fail(teb, 2, 0); // ERROR_FILE_NOT_FOUND
+    }
+    if argv.is_empty() {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    // The startup structure: the standard handles it wires, zero when the
+    // flag or the structure leaves them to the parent's own.
+    let startup = args.get(8, memory).map_err(ExitReason::MemoryFault)?;
+    let mut std_handles = [0u64; 3];
+    if startup != 0 {
+        let flags = memory
+            .read_u32(startup + 60)
+            .map_err(ExitReason::MemoryFault)?;
+        if flags & STARTF_USESTDHANDLES != 0 {
+            for (index, offset) in [80u64, 88, 96].iter().enumerate() {
+                std_handles[index] = memory
+                    .read_u64(startup + offset)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+        }
+    }
+    // The child process object: unsignaled and still active, exactly as a
+    // running process handle is on Windows. The handle value doubles as the
+    // process id, as the spawn children already do it.
+    let info = args.get(9, memory).map_err(ExitReason::MemoryFault)?;
+    if info != 0 && memory.check_write(info, 24).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    let spec = PendingChild {
+        argv,
+        stdin_handle: std_handles[0],
+        stdout_handle: std_handles[1],
+        stderr_handle: std_handles[2],
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(process_handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    let signal = Arc::new(std::sync::Mutex::new(super::events::Waitable::Event {
+        manual_reset: true,
+        signaled: false,
+    }));
+    objects.insert_handle(
+        process_handle,
+        GuestObject::ChildProcess {
+            status: STILL_ACTIVE,
+            signal,
+        },
+    );
+    let Some(thread_handle) = objects.next_handle() else {
+        objects.handles.remove(&process_handle);
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    objects.insert_handle(thread_handle, GuestObject::Thread(0));
+    // The handles the startup structure wires into the child are references
+    // of its own from this moment, as Windows handle inheritance adds to the
+    // kernel object's count at creation: the parent closing its own copy
+    // after CreateProcess must not kill the end before the child even runs.
+    for handle in std_handles {
+        if handle != 0 && matches!(objects.handles.get(&handle), Some(GuestObject::Pipe { .. })) {
+            objects.pipe_ref_add(handle);
+        }
+    }
+    drop(objects);
+    state
+        .pending_children
+        .lock()
+        .expect("pending children")
+        .insert(process_handle, spec);
+    if info != 0 {
+        memory
+            .write_u64(info, process_handle)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u64(info + 8, thread_handle)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u32(info + 16, process_handle as u32)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u32(info + 20, thread_handle as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     // ExitProcess does not return (processthreadsapi.h). It stops the guest
     // with its status and never ends the host. It is partial: there are no
@@ -161,15 +376,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(1)
     });
 
-    // CreateProcess cannot exist in this world: the guest is the only
-    // process, and starting another would require a second emulated machine
-    // that does not exist. Both forms fail honestly with ERROR_NOT_SUPPORTED
-    // instead of pretending a child started, which the documentation states.
-    for symbol in ["CreateProcessA", "CreateProcessW"] {
+    // CreateProcessW stays honestly unsupported: the narrow form covers the
+    // re-execution shape the hosted workloads use, and the wide one's string
+    // conversion is untested surface.
+    {
         let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            // The output structure, when given, is zeroed like a failed call
-            // leaves it - programs that check it see no process handles.
+        registry.register(KERNEL32, "CreateProcessW", move |args, cpu, memory| {
             let info = args.get(9, memory).map_err(ExitReason::MemoryFault)?;
             if info != 0 {
                 for field in 0..4 {
@@ -180,8 +392,23 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             }
             s.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
         });
-        registry.alias(PROCESS_THREADS_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
+        registry.alias(PROCESS_THREADS_API, KERNEL32, "CreateProcessW");
+        registry.set_status(KERNEL32, "CreateProcessW", ServiceStatus::Partial);
+    }
+    // CreateProcessA creates a deferred child: the machine has no concurrent
+    // processes, so nothing runs yet - the spec waits in the state, and the
+    // child executes when the parent waits on the process handle, the point
+    // where the synchronous world can no longer proceed without it. Correct
+    // for the fire-and-collect shape every hosted consumer uses: tar's
+    // compressor family writes the archive into the pipe, closes it and only
+    // then waits, exactly like a shell pipeline stage.
+    {
+        let s = Arc::clone(state);
+        registry.register(KERNEL32, "CreateProcessA", move |args, cpu, memory| {
+            create_process_a(&s, args, cpu.gs_base, memory)
+        });
+        registry.alias(PROCESS_THREADS_API, KERNEL32, "CreateProcessA");
+        registry.set_status(KERNEL32, "CreateProcessA", ServiceStatus::Partial);
     }
 
     // The toolhelp snapshot of a machine with one process: the snapshot is
@@ -333,4 +560,39 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // The legacy CRT, as the compatibility mapping in crt_callbacks.rs.
     registry.alias("msvcrt.dll", UCRT, "_exit");
     registry.alias("msvcrt.dll", UCRT, "abort");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_command_line;
+
+    fn parsed(line: &str) -> Vec<String> {
+        parse_command_line(line)
+    }
+
+    /// The examples of the documented rules (Microsoft Learn, "Parsing C++
+    /// Command-Line Arguments") plus the compressor shape the implementation
+    /// exists for: `gzip -cf -` must arrive as three separate arguments.
+    /// Raw strings keep the backslash-heavy examples exact.
+    #[test]
+    fn command_line_parsing_follows_the_documented_rules() {
+        assert_eq!(parsed("gzip -cf -"), vec!["gzip", "-cf", "-"]);
+        assert_eq!(parsed(""), Vec::<String>::new());
+        assert_eq!(parsed("   "), Vec::<String>::new());
+        // The documented Microsoft examples, one by one.
+        assert_eq!(parsed(r#""a b c" d e"#), vec!["a b c", "d", "e"]);
+        assert_eq!(parsed(r#""ab\"c" "\\" d"#), vec!["ab\"c", "\\", "d"]);
+        assert_eq!(parsed(r#"a\\\b d"e f"g h"#), vec![r#"a\\\b"#, "de fg", "h"]);
+        assert_eq!(parsed(r#"a\\\"b c d"#), vec!["a\\\"b", "c", "d"]);
+        assert_eq!(parsed(r#"a\\\\"b c" d e"#), vec![r#"a\\b c"#, "d", "e"]);
+        // Whitespace inside quotes is literal, tabs delimit outside, and a
+        // doubled quote inside quotes is one literal quote.
+        assert_eq!(parsed(r#"x"y z""#), vec!["xy z"]);
+        assert_eq!(parsed("a\tb"), vec!["a", "b"]);
+        assert_eq!(parsed(r#""a""b""#), vec!["a\"b"]);
+        // A trailing unterminated quote still ends the argument cleanly.
+        assert_eq!(parsed(r#""abc"#), vec!["abc"]);
+        // Empty quoted strings are real empty arguments.
+        assert_eq!(parsed(r#""" x"#), vec!["", "x"]);
+    }
 }

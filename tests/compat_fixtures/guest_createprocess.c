@@ -8,6 +8,7 @@
 // builds in mingw_popen_internal. The parent drains the pipe before it
 // waits, as popen does, and collects the child's status through an
 // OpenProcess alias of the process id rather than the original handle.
+// A second mode waits on the alias first, after closing the original.
 // The child copies its standard input to its standard output and exits 42.
 //
 // Every expectation is stated next to the code that produces it: the
@@ -22,6 +23,17 @@
 
 #define PAYLOAD "0123456789abcdef"
 #define PAYLOAD_LEN 16
+
+static int wait_for_child(HANDLE alias) {
+    DWORD wait = WaitForSingleObject(alias, INFINITE);
+    if (wait != WAIT_OBJECT_0) {
+        DWORD error = GetLastError();
+        printf("guest cp: alias wait returned %lu, error %lu\n",
+               (unsigned long)wait, (unsigned long)error);
+        return 0;
+    }
+    return 1;
+}
 
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "child") == 0) {
@@ -43,6 +55,7 @@ int main(int argc, char **argv) {
         return 42;
     }
 
+    const int wait_first = argc >= 2 && strcmp(argv[1], "wait-first") == 0;
     FILE *out = fopen("cp-payload.bin", "wb");
     if (out == NULL) {
         printf("guest cp: parent could not write the payload\n");
@@ -97,8 +110,22 @@ int main(int argc, char **argv) {
     }
     CloseHandle(write_end);
 
-    /* The pipe drains before any wait, as popen's read does: the child
-     * must have run by the time the end of stream can be answered. */
+    HANDLE alias = NULL;
+    if (wait_first) {
+        alias = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION,
+                            FALSE, process.dwProcessId);
+        DWORD active = 0;
+        if (alias == NULL || !GetExitCodeProcess(alias, &active) ||
+            active != STILL_ACTIVE || !CloseHandle(process.hProcess)) {
+            printf("guest cp: could not retain a pending child alias\n");
+            return 1;
+        }
+        if (!wait_for_child(alias)) {
+            return 1;
+        }
+    }
+
+    /* In the ordinary popen mode, the pipe read itself starts the child. */
     char collected[256];
     int total = 0;
     for (;;) {
@@ -112,19 +139,21 @@ int main(int argc, char **argv) {
     }
     CloseHandle(read_end);
 
-    /* The status collects through an OpenProcess alias of the id, exactly
-     * the way mingw_pclose waits on the handle it kept. */
-    HANDLE alias = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION,
-                               FALSE, process.dwProcessId);
-    if (alias == NULL) {
-        printf("guest cp: OpenProcess failed\n");
+    if (!wait_first) {
+        alias = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION,
+                            FALSE, process.dwProcessId);
+        if (alias == NULL || !CloseHandle(process.hProcess) ||
+            !wait_for_child(alias)) {
+            printf("guest cp: could not wait on the read-first alias\n");
+            return 1;
+        }
+    }
+    DWORD code = 0;
+    if (!GetExitCodeProcess(alias, &code)) {
+        printf("guest cp: could not read the alias exit status\n");
         return 1;
     }
-    WaitForSingleObject(alias, INFINITE);
-    DWORD code = 0;
-    GetExitCodeProcess(alias, &code);
     CloseHandle(alias);
-    CloseHandle(process.hProcess);
     CloseHandle(process.hThread);
 
     if (total != PAYLOAD_LEN || memcmp(collected, PAYLOAD, PAYLOAD_LEN) != 0) {
@@ -132,6 +161,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     /* expected: "guest cp: payload intact, status 42\n" */
-    printf("guest cp: payload intact, status %u\n", (unsigned)code);
+    if (wait_first) {
+        printf("guest cp: alias waited first, payload intact, status %u\n", (unsigned)code);
+    } else {
+        printf("guest cp: payload intact, status %u\n", (unsigned)code);
+    }
     return code == 42 ? 0 : 1;
 }

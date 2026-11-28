@@ -180,12 +180,6 @@ fn create_process_a(
     if info != 0 && memory.check_write(info, 24).is_err() {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
-    let spec = PendingChild {
-        argv,
-        stdin_handle: std_handles[0],
-        stdout_handle: std_handles[1],
-        stderr_handle: std_handles[2],
-    };
     let mut objects = state.objects.lock().expect("guest object state");
     let Some(process_handle) = objects.next_handle() else {
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
@@ -198,7 +192,7 @@ fn create_process_a(
         process_handle,
         GuestObject::ChildProcess {
             status: STILL_ACTIVE,
-            signal,
+            signal: Arc::clone(&signal),
         },
     );
     let Some(thread_handle) = objects.next_handle() else {
@@ -216,6 +210,13 @@ fn create_process_a(
         }
     }
     drop(objects);
+    let spec = PendingChild {
+        argv,
+        signal,
+        stdin_handle: std_handles[0],
+        stdout_handle: std_handles[1],
+        stderr_handle: std_handles[2],
+    };
     state
         .pending_children
         .lock()

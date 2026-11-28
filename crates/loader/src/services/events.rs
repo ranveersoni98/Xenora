@@ -563,28 +563,21 @@ pub(super) fn run_pending_children_for_wait(
         let signal = {
             let objects = state.objects.lock().expect("guest object state");
             match objects.handles.get(handle) {
-                Some(super::GuestObject::ChildProcess { signal, .. }) => {
-                    Some(std::sync::Arc::clone(signal))
-                }
+                Some(GuestObject::ChildProcess { signal, .. }) => Some(Arc::clone(signal)),
                 _ => None,
             }
         };
         let Some(signal) = signal else {
             continue;
         };
-        let owner = {
+        let process_id = {
             let pending = state.pending_children.lock().expect("pending children");
-            let objects = state.objects.lock().expect("guest object state");
-            pending.keys().copied().find(|candidate| {
-                matches!(
-                    objects.handles.get(candidate),
-                    Some(super::GuestObject::ChildProcess { signal: other, .. })
-                        if std::sync::Arc::ptr_eq(other, &signal)
-                )
-            })
+            pending
+                .iter()
+                .find_map(|(&pid, child)| Arc::ptr_eq(&child.signal, &signal).then_some(pid))
         };
-        if let Some(owner) = owner {
-            super::crt::run_pending_child(state, owner, memory);
+        if let Some(process_id) = process_id {
+            super::crt::run_pending_child(state, process_id, memory);
         }
     }
 }

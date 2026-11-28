@@ -114,7 +114,15 @@ int main(int argc, char **argv) {
         printf("guest cp: CreateProcess failed\n");
         return 1;
     }
-    CloseHandle(write_end);
+    if (!CloseHandle(write_end)) {
+        printf("guest cp: closing the parent pipe handle failed, error %lu\n",
+               (unsigned long)GetLastError());
+        return 1;
+    }
+    if (CloseHandle(write_end) || GetLastError() != ERROR_INVALID_HANDLE) {
+        printf("guest cp: the original parent pipe handle survived its close\n");
+        return 1;
+    }
 
     const DWORD pid = process.dwProcessId;
     const DWORD query_wait = SYNCHRONIZE | PROCESS_QUERY_INFORMATION;

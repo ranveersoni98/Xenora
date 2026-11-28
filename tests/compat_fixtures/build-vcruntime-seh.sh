@@ -54,14 +54,20 @@ import_library() {
 import_library vcruntime140 __C_specific_handler
 import_library kernel32 ExitProcess RaiseException
 
-arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -fasync-exceptions -Wall -Wextra -Werror \
-    -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
-    -c "$here/entry.c" -o guest.obj
-link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
-    /out:vcruntime-seh.exe guest.obj kernel32.lib vcruntime140.lib
+build() {
+    output=$1
+    shift
+    arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -fasync-exceptions -Wall -Wextra -Werror \
+        -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
+        "$@" -c "$here/entry.c" -o guest.obj
+    link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+        "/out:$output" guest.obj kernel32.lib vcruntime140.lib
+    if "$check"; then
+        cmp "$output" "$here/$output"
+    else
+        install -m 0644 "$output" "$here/$output"
+    fi
+}
 
-if "$check"; then
-    cmp vcruntime-seh.exe "$here/vcruntime-seh.exe"
-else
-    install -m 0644 vcruntime-seh.exe "$here/vcruntime-seh.exe"
-fi
+build vcruntime-seh.exe
+build vcruntime-seh-resume.exe -DCONTINUE_EXECUTION

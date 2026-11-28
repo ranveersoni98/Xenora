@@ -2202,7 +2202,7 @@
       "evidence_class": "D",
       "issue": 1449,
       "pr": 1452,
-      "test_status": "The Reference session test passed in the 42-lot ARM64 integration. Two separate native Metal runs passed using the compiled test with the exact #1452 test, builder and guest source from 7c1b3946. They check three exact RGBA frames, the guest worker’s live TLS and full-width input journal, and clean Stop and join. The Reference case also covers fresh replay and stop before input.",
+      "test_status": "The Reference session test passed in the 42-lot ARM64 integration. Two separate native Metal runs passed using the compiled test with the exact #1452 test, builder and guest source from 7c1b3946. They check three exact RGBA frames, the guest worker’s live TLS and full-width input journal, and clean Stop and join. The Reference case also covers fresh replay and stop before input. Revised head 264c92b9 passes both exact Reference tests. The accepted 64-input run reaches virtual 1,024 ms with exact frame bytes, journal and worker cleanup. Reference rejects input 65 before forwarding with exit 125. Two native Metal runs pass both accepted workloads at the revised head.",
       "limitations": "Covers the authored guest worker session contract on the locally composed source. Full R7 acceptance remains pending.",
       "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": false,
@@ -2292,6 +2292,57 @@
       "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-1492",
+      "subsystem": "Runtime",
+      "description": "Verify an original hosted C report across supported CRT families",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": "catminou4",
+      "status": "PR_OPEN",
+      "evidence_class": "D",
+      "issue": 1492,
+      "pr": 1496,
+      "test_status": "Two non-author ARM64 reviews at ebf04041 pass the exact hosted report. The automated suite covers two optimization levels and valid, malformed, missing, and fresh replay. A native clean-main CLI rebuild reproduces the exact report, worker errno, ordered exit cleanup, and separate strict wide-EOF status 50.",
+      "limitations": "C-locale synthetic wide streams. The wide EOF indicator and direct strtod binding need their own repair. See #1494 and #1493.",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
+    },
+    {
+      "id": "WP-1493",
+      "subsystem": "Runtime",
+      "description": "Bind and validate the UCRT strtod API-set import",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": null,
+      "status": "BLOCKED",
+      "evidence_class": "E",
+      "issue": 1493,
+      "pr": null,
+      "test_status": "Two original hosted GNU C configurations fail after relocation and before entry on api-ms-win-crt-convert-l1-1-0.dll!strtod at exact a1b69294.",
+      "limitations": "No claim on shared registration or numeric parsing. Coordinate #1311 and #1401.",
+      "ownership_state": "Awaiting external dependency",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
+    },
+    {
+      "id": "WP-1494",
+      "subsystem": "Runtime",
+      "description": "Set the EOF indicator after an exhausted wide stream read",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": null,
+      "status": "BLOCKED",
+      "evidence_class": "D",
+      "issue": 1494,
+      "pr": null,
+      "test_status": "Both independent native O1 and O2 runs return guest status 50 for the strict wide-eof case. fgetws returns null without feof after clearerr, and the guest removes the uncommitted report.",
+      "limitations": "Core CRT stream implementation overlaps open PRs including #1480 and #1465. The defect is reproducible and implementation scope awaits coordination.",
+      "ownership_state": "Awaiting external dependency",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
     }
   ],
   "ownership_states": {
@@ -2309,8 +2360,8 @@
       "id": "R1",
       "status": "PARTIAL",
       "goal": "Original compiled C application with comprehensive supported CRT coverage",
-      "evidence": "On c8210aaf, Gate A1 and A2 passed 13 tests covering startup, allocation, strings, arithmetic, files, stdio, errors and exit. Open PR #1330 adds byte-exact narrow time formatting and six documented directives, with two independent native fixture runs. Open PR #1385 verifies that escaped percent signs count toward the narrow and wide CRT output limits, with successful sizing at the limit and refusal one unit above it. Open PR #1391 combines CRT environment variables, file scanning, exact floating arithmetic, leap-day UTC formatting and file output in one original hosted C program. It checks absent initial state, a malformed scan and fresh replay at two compiler optimization levels. Draft PR #1401 independently verifies narrow-input scanf character and string destination widths for ASCII, including secure wide buffers and terminator capacity. One shared legacy test still expects %ls to be unsupported and awaits coordination. Open PR #1432 verifies a hosted C-locale index at two compiler optimization levels. It checks exact transform capacity and byte ordering, sorts transformed keys with an ordinal tie-break, and repeats successful and missing binary searches from a fresh state with reversed input. Open PR #1448 reports a wide WinMain command-line tail through the exact UCRT runtime API-set binding. On the exact open #312 branch, two native builds reproduced an aligned allocation application with qsort and bsearch, and a non-power-of-two alignment refusal with EINVAL. A zero-size allocation returns non-null instead. The same exact aligned API-set imports prevent startup on clean a1b69294.",
-      "remaining": "Integrate the hosted workloads, consolidate positive and negative coverage by supported CRT family, and record full R1 acceptance. The wide calendar import is awaiting shared file coordination in #1440.",
+      "evidence": "On c8210aaf, Gate A1 and A2 passed 13 tests covering startup, allocation, strings, arithmetic, files, stdio, errors and exit. Open PR #1330 adds byte-exact narrow time formatting and six documented directives, with two independent native fixture runs. Open PR #1385 verifies that escaped percent signs count toward the narrow and wide CRT output limits, with successful sizing at the limit and refusal one unit above it. Open PR #1391 combines CRT environment variables, file scanning, exact floating arithmetic, leap-day UTC formatting and file output in one original hosted C program. It checks absent initial state, a malformed scan and fresh replay at two compiler optimization levels. Draft PR #1401 independently verifies narrow-input scanf character and string destination widths for ASCII, including secure wide buffers and terminator capacity. One shared legacy test still expects %ls to be unsupported and awaits coordination. Open PR #1432 verifies a hosted C-locale index at two compiler optimization levels. It checks exact transform capacity and byte ordering, sorts transformed keys with an ordinal tie-break, and repeats successful and missing binary searches from a fresh state with reversed input. Open PR #1448 reports a wide WinMain command-line tail through the exact UCRT runtime API-set binding. On the exact open #312 branch, two native builds reproduced an aligned allocation application with qsort and bsearch, and a non-power-of-two alignment refusal with EINVAL. A zero-size allocation returns non-null instead. The same exact aligned API-set imports prevent startup on clean a1b69294. Open PR #1496 combines overlapping allocation moves, numeric scan, bounded C-locale conversion, UTC and exact math, wide report I/O, worker errno and ordered exit cleanup in one original hosted program. Exact CLI runs pass valid, malformed, missing and fresh cases independently at both optimization levels. The retained wide-eof mode still returns 50, and the exact strtod probe refuses startup.",
+      "remaining": "Complete supported wide stream end-of-file reporting and coordinate direct numeric conversion coverage. Aligned allocation, floating-point environment and wide calendar bindings remain separate open CRT requirements.",
       "sources": [
         "https://github.com/ranveersoni98/Xenora/blob/main/docs/testing/gate-a.md",
         "https://github.com/ranveersoni98/Xenora/pull/1330",
@@ -2320,7 +2371,10 @@
         "https://github.com/ranveersoni98/Xenora/pull/1432",
         "https://github.com/ranveersoni98/Xenora/issues/1440",
         "https://github.com/ranveersoni98/Xenora/pull/1448",
-        "https://github.com/ranveersoni98/Xenora/pull/312#issuecomment-7246073718"
+        "https://github.com/ranveersoni98/Xenora/pull/312#issuecomment-7246073718",
+        "https://github.com/ranveersoni98/Xenora/pull/1496",
+        "https://github.com/ranveersoni98/Xenora/issues/1493",
+        "https://github.com/ranveersoni98/Xenora/issues/1494"
       ]
     },
     {
@@ -2477,7 +2531,7 @@
       "id": "R7",
       "status": "VERIFIED",
       "goal": "Repeated runtime sessions with resource and state isolation",
-      "evidence": "Two independent native ARM64 runs at 5f5dc0f8 passed the original Reference session isolation regression with unchanged a1b69294 production code. Two more local runs against exact upstream with native Metal reproduced the same frame bytes and hashes. An overlapping session using the same guest journal path fails with one retained handle and exits 125. The surviving session verifies its private journal and produces three exact frames at virtual 16, 37, and 58 milliseconds. A fresh session restarts its clock and frame index and closes successfully. The authored-package session harness checks repeated runs and handle cleanup. Merged PR #1262 records a CRT success, failure and fresh-run sequence. Open PRs #1324 and #1328 verify fresh state after exact startup refusal in two additional contracts. Open PR #1344 checks last-event retirement after deliberate failure, exact detach and fresh-success replay. Draft PR #1360 verifies allocation rollback and slot reuse after failed initial-thread TLS staging. Open PR #1370 repeats a successful package run after an exact missing-provider refusal. Open PR #1398 verifies both normal and explicit worker teardown, a missing-consumer refusal, and fresh successful package replay. Open PR #1414 verifies two interleaved CPU reference authored sessions using the same guest journal path. A peer cleanup failure leaves the surviving session’s frame output and virtual clock intact, and a fresh launch resets both counters. Open PR #1452 reports a live guest worker across authored PE frames with independent initial-thread TLS, a full-width input journal, exact frame bytes, fresh replay and early stop. The campaign also reproduced its exact three frame digests and clean shutdown twice on native Metal in the integrated tree. The independently reproduced fixture-only PR #1414 at 5f5dc0f8 runs against the unchanged a1b69294 production tree. Its regression remains open for integration.",
+      "evidence": "Two independent native ARM64 runs at 5f5dc0f8 passed the original Reference session isolation regression with unchanged a1b69294 production code. Two more local runs against exact upstream with native Metal reproduced the same frame bytes and hashes. An overlapping session using the same guest journal path fails with one retained handle and exits 125. The surviving session verifies its private journal and produces three exact frames at virtual 16, 37, and 58 milliseconds. A fresh session restarts its clock and frame index and closes successfully. The authored-package session harness checks repeated runs and handle cleanup. Merged PR #1262 records a CRT success, failure and fresh-run sequence. Open PRs #1324 and #1328 verify fresh state after exact startup refusal in two additional contracts. Open PR #1344 checks last-event retirement after deliberate failure, exact detach and fresh-success replay. Draft PR #1360 verifies allocation rollback and slot reuse after failed initial-thread TLS staging. Open PR #1370 repeats a successful package run after an exact missing-provider refusal. Open PR #1398 verifies both normal and explicit worker teardown, a missing-consumer refusal, and fresh successful package replay. Open PR #1414 verifies two interleaved CPU reference authored sessions using the same guest journal path. A peer cleanup failure leaves the surviving session’s frame output and virtual clock intact, and a fresh launch resets both counters. Open PR #1452 reports a live guest worker across authored PE frames with independent initial-thread TLS, a full-width input journal, exact frame bytes, fresh replay and early stop. The campaign also reproduced its exact three frame digests and clean shutdown twice on native Metal in the integrated tree. The independently reproduced fixture-only PR #1414 at 5f5dc0f8 runs against the unchanged a1b69294 production tree. Its regression remains open for integration. Revised #1452 at 264c92b9 passes the complete 64-input worker session on Reference and native Metal, with exact frames and clean worker shutdown. Reference refuses input 65 before forwarding it. The prior 7c1b3946 evidence remains revision-specific.",
       "remaining": "Reference regression integration remains in open PR #1414. The XTRE and expanded persistent-worker acceptance paths retain their own dependencies.",
       "sources": [
         "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246203024",
@@ -2533,8 +2587,8 @@
       "id": "R9",
       "status": "BLOCKED",
       "goal": "Runtime integration readiness for the Xenora Title Runtime Environment",
-      "evidence": "The runtime handoff and persistent authored-session API are merged. Runtime and XTRE retain their respective ownership. Open PR #1344 supplies another explicit-package teardown witness for the existing runtime API. Draft PR #1360 and open PR #1370 add explicit-package TLS rollback and GNU unwind evidence for the current runtime boundary. Open PR #1416 verifies that CLI provisioning leaves the DLL unavailable to LoadLibraryA and GetModuleHandleA. Explicit packaging of the same provider executes process attach before the export returns 42. The dynamic-loading handoff is recorded in issue #923.",
-      "remaining": "Complete the dynamic-loading handoff, agree the startup, unwind, ownership and shutdown interfaces with the XTRE owner, and run integrated acceptance.",
+      "evidence": "The runtime handoff and persistent authored-session API are merged. Runtime and XTRE retain their respective ownership. Open PR #1344 supplies another explicit-package teardown witness for the existing runtime API. Draft PR #1360 and open PR #1370 add explicit-package TLS rollback and GNU unwind evidence for the current runtime boundary. Open PR #1416 verifies that CLI provisioning leaves the DLL unavailable to LoadLibraryA and GetModuleHandleA. Explicit packaging of the same provider executes process attach before the export returns 42. The dynamic-loading handoff is recorded in issue #923. The original dynamic-load consumer at exact clean a1b69294 exits 21 at LoadLibraryA with absent, provisioned, good explicit, missing-export explicit, and fresh explicit inputs. The explicit good attach reports three initializations before entry. An explicit DllMain FALSE stops at imports_bound with worker status 125, before guest entry. Two native runs were reported to #923. The existing consumer is a phase control for later owner integration.",
+      "remaining": "Requires the owner-agreed dynamic initialization, publication and acquisition contract, a supported runtime shutdown boundary, and independent run-through with the actual XTRE caller. #923 and #918 track the shared lifecycle work.",
       "sources": [
         "https://github.com/ranveersoni98/Xenora/pull/1260",
         "https://github.com/ranveersoni98/Xenora/pull/1266",
@@ -2543,7 +2597,8 @@
         "https://github.com/ranveersoni98/Xenora/pull/1360",
         "https://github.com/ranveersoni98/Xenora/pull/1370",
         "https://github.com/ranveersoni98/Xenora/pull/1416",
-        "https://github.com/ranveersoni98/Xenora/issues/923#issuecomment-7244851300"
+        "https://github.com/ranveersoni98/Xenora/issues/923#issuecomment-7244851300",
+        "https://github.com/ranveersoni98/Xenora/issues/923#issuecomment-7246523775"
       ]
     }
   ],

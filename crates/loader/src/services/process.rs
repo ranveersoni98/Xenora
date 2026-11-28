@@ -184,17 +184,8 @@ fn create_process_a(
     let Some(process_handle) = objects.next_handle() else {
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
     };
-    let signal = Arc::new(std::sync::Mutex::new(super::events::Waitable::Event {
-        manual_reset: true,
-        signaled: false,
-    }));
-    objects.insert_handle(
-        process_handle,
-        GuestObject::ChildProcess {
-            status: STILL_ACTIVE,
-            signal: Arc::clone(&signal),
-        },
-    );
+    let process = objects.insert_child_process(process_handle, STILL_ACTIVE, false);
+    let process_id = process.id;
     let Some(thread_handle) = objects.next_handle() else {
         objects.handles.remove(&process_handle);
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
@@ -212,14 +203,14 @@ fn create_process_a(
     drop(objects);
     let spec = PendingChild {
         argv,
-        signal,
+        process,
         standard_handles: std_handles,
     };
     state
         .pending_children
         .lock()
         .expect("pending children")
-        .insert(process_handle, spec);
+        .insert(process_id, spec);
     if info != 0 {
         memory
             .write_u64(info, process_handle)
@@ -228,7 +219,7 @@ fn create_process_a(
             .write_u64(info + 8, thread_handle)
             .map_err(ExitReason::MemoryFault)?;
         memory
-            .write_u32(info + 16, process_handle as u32)
+            .write_u32(info + 16, process_id)
             .map_err(ExitReason::MemoryFault)?;
         memory
             .write_u32(info + 20, thread_handle as u32)
@@ -245,23 +236,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     registry.register(KERNEL32, "ExitProcess", move |args, _, _| {
         // The status is a UINT, the low half of the first argument.
         Err(ExitReason::ProcessExit(s.exit_process(args.rcx as u32)))
-    }); // OpenProcess answers a real handle when asked for the machine's one
-    // process, and no such process otherwise: the machine has exactly one.
+    });
     let open_process = Arc::clone(state);
-    registry.register(KERNEL32, "OpenProcess", move |args, cpu, memory| {
-        let _ = memory;
+    registry.register(KERNEL32, "OpenProcess", move |args, cpu, _| {
         let pid = args.r8 as u32;
         let mut objects = open_process.objects.lock().expect("guest object state");
-        // A spawned child's process id is the value its process handle was
-        // first created with: opening the id hands out the process anew, as
-        // a terminated child's handles keep answering on Windows.
         let child = objects
-            .handles
-            .get(&u64::from(pid))
-            .and_then(|object| match object {
-                GuestObject::ChildProcess { status, signal } => Some((*status, Arc::clone(signal))),
-                _ => None,
-            });
+            .child_processes
+            .get(&pid)
+            .and_then(|process| process.upgrade());
         let Some(handle) = objects.next_handle() else {
             return open_process.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
         };
@@ -269,8 +252,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             objects.insert_handle(handle, GuestObject::Process);
             return Ok(handle);
         }
-        if let Some((status, signal)) = child {
-            objects.insert_handle(handle, GuestObject::ChildProcess { status, signal });
+        if let Some(process) = child {
+            objects.insert_handle(handle, GuestObject::ChildProcess(process));
             return Ok(handle);
         }
         // The machine's processes are its one process and its spawned
@@ -364,7 +347,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         } else {
             let objects = s.objects.lock().expect("guest object state");
             match objects.handles.get(&args.rcx) {
-                Some(GuestObject::ChildProcess { status, .. }) => *status,
+                Some(GuestObject::ChildProcess(process)) => process.status(),
                 Some(GuestObject::Process) => STILL_ACTIVE,
                 _ => return s.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
             }

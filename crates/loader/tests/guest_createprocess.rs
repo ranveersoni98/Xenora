@@ -7,10 +7,11 @@
 //! pipe it drains before it waits - so the deferred child must run as the
 //! first pipe read arrives, its input must start where the seek left the
 //! file object, and the status must reach the OpenProcess alias the wait
-//! collects through. The second mode waits on that alias after closing the
-//! original process handle, before reading any pipe data. Both modes
-//! require EOF after the child exits with status 42. The wait-first child
-//! also writes through stderr after closing stdout on their shared pipe.
+//! collects through. The second mode closes the original handle, reopens
+//! the still-pending PID and waits before reading the pipe. Its exited PID
+//! remains queryable through reopened and duplicated handles until the last
+//! handle closes. Both modes require EOF after exit status 42. The wait-first
+//! child also writes through stderr after closing stdout on their shared pipe.
 //!
 //! `tests/compat_fixtures/build-guest-createprocess.sh` builds
 //! `tests/compat_fixtures/guest_createprocess.c` with the mingw-w64 C

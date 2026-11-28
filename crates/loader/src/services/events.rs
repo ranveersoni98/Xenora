@@ -460,9 +460,7 @@ fn waitable_for_handle(
             }
             Ok(state)
         }
-        // A spawned child is a process that already ended: its signal is set
-        // for good, so the wait treats it like any signaled object.
-        Some(GuestObject::ChildProcess { signal, .. }) => Ok(signal),
+        Some(GuestObject::ChildProcess(process)) => Ok(&process.signal),
         Some(_) => Err(ERROR_NOT_SUPPORTED),
         None if matches!(handle, super::CURRENT_THREAD | super::CURRENT_PROCESS) => {
             Err(ERROR_NOT_SUPPORTED)
@@ -556,25 +554,12 @@ pub(super) fn run_pending_children_for_wait(
     memory: &mut crate::memory::GuestMemory,
 ) {
     for handle in handles {
-        // The wait may name the process through any of its handles: the one
-        // CreateProcess answered, or a fresh one OpenProcess made of the same
-        // object - busybox's popen machinery waits exactly that way. The
-        // shared signal object is the identity they all share.
-        let signal = {
+        let process_id = {
             let objects = state.objects.lock().expect("guest object state");
             match objects.handles.get(handle) {
-                Some(GuestObject::ChildProcess { signal, .. }) => Some(Arc::clone(signal)),
+                Some(GuestObject::ChildProcess(process)) => Some(process.id),
                 _ => None,
             }
-        };
-        let Some(signal) = signal else {
-            continue;
-        };
-        let process_id = {
-            let pending = state.pending_children.lock().expect("pending children");
-            pending
-                .iter()
-                .find_map(|(&pid, child)| Arc::ptr_eq(&child.signal, &signal).then_some(pid))
         };
         if let Some(process_id) = process_id {
             super::crt::run_pending_child(state, process_id, memory);

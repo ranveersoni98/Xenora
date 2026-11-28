@@ -601,7 +601,7 @@ fn spawnve(
 /// was taken for this process.
 pub(crate) fn run_pending_child(
     state: &Arc<ServicesState>,
-    process_id: u64,
+    process_id: u32,
     memory: &mut GuestMemory,
 ) -> bool {
     let spec = {
@@ -623,24 +623,7 @@ pub(crate) fn run_pending_child(
         }
         3
     });
-    // Handles share the signal and carry separate status slots. Use the
-    // pending child's signal to find every surviving handle.
-    let mut objects = state.objects.lock().expect("guest object state");
-    for object in objects.handles.values_mut() {
-        if let super::GuestObject::ChildProcess {
-            status: slot,
-            signal,
-        } = object
-            && Arc::ptr_eq(&spec.signal, signal)
-        {
-            *slot = status;
-        }
-    }
-    if let Ok(mut waitable) = spec.signal.lock()
-        && let super::events::Waitable::Event { signaled, .. } = &mut *waitable
-    {
-        *signaled = true;
-    }
+    spec.process.complete(status);
     true
 }
 

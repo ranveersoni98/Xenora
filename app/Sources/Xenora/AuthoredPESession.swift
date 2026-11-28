@@ -21,7 +21,7 @@ enum AuthoredPESessionBackend: String, CaseIterable, Sendable {
     case metal
 }
 
-struct AuthoredPESessionConfiguration: Sendable {
+struct AuthoredPESessionConfiguration: Equatable, Sendable {
     let executable: AuthoredPESessionImage
     let companions: [AuthoredPESessionImage]
     let backend: AuthoredPESessionBackend
@@ -383,7 +383,7 @@ final class AuthoredPESessionModel: ObservableObject {
     }
 
     @Published private(set) var phase = Phase.idle
-    @Published private(set) var launchRoot: AuthoredPESessionImage?
+    @Published private(set) var launchConfiguration: AuthoredPESessionConfiguration?
     @Published private(set) var frame: AuthoredPESessionFrame?
     @Published private(set) var frames = 0
     @Published private(set) var statusText = ""
@@ -415,7 +415,7 @@ final class AuthoredPESessionModel: ObservableObject {
         frames = 0
         frame = nil
         statusText = ""
-        launchRoot = configuration.executable
+        launchConfiguration = configuration
         receivedDone = false
         cancelled = false
         failure = nil

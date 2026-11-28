@@ -309,6 +309,10 @@ impl FileStreams {
         if self.open.len() >= MAX_OPEN_STREAMS {
             return Err(EMFILE);
         }
+        // Opening follows symlinks exactly as Windows does: the stream
+        // references the resolved file, and even a creation through a
+        // dangling link creates the target the link names.
+        let path = drive.drive_follow(&path, true).unwrap_or(path);
         // The NUL device is no drive entry: it exists under every open and
         // creates nothing, exactly as the descriptor open models it.
         let device = is_nul_path(&path);
@@ -318,6 +322,9 @@ impl FileStreams {
             match drive.drive_entry(&path) {
                 DriveEntry::Directory => return Err(EACCES),
                 DriveEntry::File => false,
+                // A link still here survived resolution only by cycling
+                // past the reparse limit: nothing opens through it.
+                DriveEntry::Link => return Err(ENOENT),
                 DriveEntry::Missing { .. } if mode.existing => return Err(ENOENT),
                 DriveEntry::Missing { parent: false } => return Err(ENOENT),
                 DriveEntry::Missing { parent: true } => true,
@@ -1207,6 +1214,9 @@ impl FileStreams {
         if !writable && truncate {
             return Err(EINVAL);
         }
+        // The descriptor open follows symlinks exactly as the stream one
+        // does: the resolved file is what the descriptor names.
+        let path = drive.drive_follow(&path, true).unwrap_or(path);
         // The NUL device is no drive entry: it exists under every open,
         // creates nothing and truncates nothing.
         let device = is_nul_path(&path);
@@ -1221,6 +1231,8 @@ impl FileStreams {
                     }
                     false
                 }
+                // As above: a link here is a cyclic chain, not a file.
+                DriveEntry::Link => return Err(ENOENT),
                 DriveEntry::Missing { .. } if !create => return Err(ENOENT),
                 DriveEntry::Missing { parent: false } => return Err(ENOENT),
                 DriveEntry::Missing { parent: true } => true,

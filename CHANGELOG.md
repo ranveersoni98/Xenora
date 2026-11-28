@@ -700,6 +700,7 @@ remains unsupported.
   for genuinely unsupported DBT instructions.
 
 ### Changed
+- The Ascension tracker records scoped ARM64 evidence for classic Microsoft STL range collation, including the Win64 hidden return pointer and the pending shared-registry integration (#1482).
 - The Ascension tracker records independent original-guest evidence for two missing UCRT wide-collation imports and a passing wide comparison control (#1502).
 
 - The native GPU gate now checks that packed and aligned block-compressed texture uploads return the expected pixels with Metal validation enabled (#1238).

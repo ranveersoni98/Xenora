@@ -700,6 +700,7 @@ remains unsupported.
   for genuinely unsupported DBT instructions.
 
 ### Changed
+- Updated the Ascension tracker with verified hexadecimal conversion evidence for binary32 and binary64 (#1493) and independent native checks of the two VCOMP140 timing calls (#1313).
 - Updated the Ascension tracker with independently reproduced native DLL attachment sequencing (#923) and exact evidence for the direct Microsoft STL wait and notification candidate (#1299).
 - Updated the Ascension tracker with exact GNU TLS destructor-import evidence (#1507), separately tested decimal and hexadecimal CRT cases (#1493), and the merged preparation and registry boundaries for XTRE startup (#923).
 - The Ascension tracker records scoped ARM64 evidence for classic Microsoft STL range collation, including the Win64 hidden return pointer and the pending shared-registry integration (#1482).

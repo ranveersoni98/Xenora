@@ -2333,13 +2333,13 @@
       "description": "Bind and validate the UCRT strtod API-set import",
       "priority": "P1",
       "dependencies": [],
-      "owner": null,
+      "owner": "catminou4",
       "status": "BLOCKED",
       "evidence_class": "E",
       "issue": 1493,
       "pr": null,
-      "test_status": "At O1/O2 clean a1b69294 refuses direct strtod before entry and fails the atof ERANGE control after entry. Independent rebuilds on exact ARM64 loaders #312 and #535 pass decimal strtod, endptr and range controls plus atof overflow and underflow. Both stop on a documented hexadecimal strtod form after entry.",
-      "limitations": "Both open candidates already provide the decimal converter. The branch fixtures validate scoped behavior through the standard loader, while the #312 CLI retains its PE admission policy. Hexadecimal behavior, upstream integration and wider numeric coverage remain open. The request for a canonical base and targeted crt_float.rs ownership is recorded on #1493.",
+      "test_status": "At O1/O2 clean a1b69294 refuses direct strtod before entry and fails the atof ERANGE control after entry. Independent rebuilds on exact ARM64 loaders #312 and #535 pass decimal strtod, endptr and range controls plus atof overflow and underflow. Both stop on a documented hexadecimal strtod form after entry. The isolated nearest-even hexadecimal converter passes five ARM64 tests and independent exact-rational and native Darwin comparisons of 9,954 and 20,204 cases. Sixteen original PE controls on #535 show eight passing decimal cases and eight hex refusals across the four narrow and wide binary32/binary64 imports at O1/O2.",
+      "limitations": "The existing owners must select the base for the shared converter. The isolated component has exact scan and rounding evidence. Integration through the guest endptr, errno and XMM0 paths and the UCRT policy for nonzero subnormals remain to verify. The current #535 guest path still refuses valid hexadecimal input.",
       "ownership_state": "Awaiting external dependency",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
@@ -2445,6 +2445,23 @@
       "ownership_state": "Awaiting external dependency",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-1313",
+      "subsystem": "Runtime",
+      "description": "Bind the two VCOMP140 OpenMP timing functions to the guest monotonic clock.",
+      "priority": "P2",
+      "dependencies": [],
+      "owner": "catminou4",
+      "status": "BLOCKED",
+      "evidence_class": "B",
+      "issue": 1313,
+      "pr": null,
+      "test_status": "A clean ARM64 rebuild and second independent exact-binary replay of signed 79b2dccf each pass four tests. The original Win64 PE verifies double results in XMM0, origin on fresh instances, a 100 ns tick and an injected 0.125 second interval. A separate omp_get_num_threads image is refused before entry.",
+      "limitations": "The original claim defers the shared inventory. Open #312, #535 and #1473 touch services/threads.rs. The timing candidate remains local, and the test scope is limited to the two clock functions.",
+      "ownership_state": "Awaiting external dependency",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
     }
   ],
   "ownership_states": {
@@ -2462,8 +2479,8 @@
       "id": "R1",
       "status": "PARTIAL",
       "goal": "Original compiled C application with comprehensive supported CRT coverage",
-      "evidence": "On c8210aaf, Gate A1 and A2 passed 13 tests covering startup, allocation, strings, arithmetic, files, stdio, errors and exit. Open PR #1330 adds byte-exact narrow time formatting and six documented directives, with two independent native fixture runs. Open PR #1385 verifies that escaped percent signs count toward the narrow and wide CRT output limits, with successful sizing at the limit and refusal one unit above it. Open PR #1391 combines CRT environment variables, file scanning, exact floating arithmetic, leap-day UTC formatting and file output in one original hosted C program. It checks absent initial state, a malformed scan and fresh replay at two compiler optimization levels. Draft PR #1401 independently verifies narrow-input scanf character and string destination widths for ASCII, including secure wide buffers and terminator capacity. One shared legacy test still expects %ls to be unsupported and awaits coordination. Open PR #1432 verifies a hosted C-locale index at two compiler optimization levels. It checks exact transform capacity and byte ordering, sorts transformed keys with an ordinal tie-break, and repeats successful and missing binary searches from a fresh state with reversed input. Open PR #1448 reports a wide WinMain command-line tail through the exact UCRT runtime API-set binding. On the exact open #312 branch, two native builds reproduced an aligned allocation application with qsort and bsearch, and a non-power-of-two alignment refusal with EINVAL. A zero-size allocation returns non-null instead. The same exact aligned API-set imports prevent startup on clean a1b69294. Open PR #1496 combines overlapping allocation moves, numeric scan, bounded C-locale conversion, UTC and exact math, wide report I/O, worker errno and ordered exit cleanup in one original hosted program. Exact CLI runs pass valid, malformed, missing and fresh cases independently at both optimization levels. The retained wide-eof mode still returns 50, and the exact strtod probe refuses startup. Separate compiled #1499 controls verify the exact missing fegetround and fesetround routes and a working x64 MXCSR instruction path. Two independent original probes in #1502 confirm separate UCRT wide collation and transform import refusals at both optimization levels while the wcscmp control succeeds. The exact #312 and #535 standard loaders independently pass the scoped decimal, end-pointer and range probes at O1 and O2, including atof ERANGE. Both reach the guest and stop on the separately built hexadecimal strtod input. Clean main still refuses direct strtod and misses the atof overflow ERANGE check.",
-      "remaining": "Complete supported wide stream end-of-file reporting and coordinate direct numeric conversion coverage. Aligned allocation, floating-point environment and wide calendar bindings remain separate open CRT requirements. Direct wide collation and transformation bindings need shared CRT coordination. Keep numeric conversion with the existing candidate branches and resolve documented hexadecimal parsing and integration.",
+      "evidence": "On c8210aaf, Gate A1 and A2 passed 13 tests covering startup, allocation, strings, arithmetic, files, stdio, errors and exit. Open PR #1330 adds byte-exact narrow time formatting and six documented directives, with two independent native fixture runs. Open PR #1385 verifies that escaped percent signs count toward the narrow and wide CRT output limits, with successful sizing at the limit and refusal one unit above it. Open PR #1391 combines CRT environment variables, file scanning, exact floating arithmetic, leap-day UTC formatting and file output in one original hosted C program. It checks absent initial state, a malformed scan and fresh replay at two compiler optimization levels. Draft PR #1401 independently verifies narrow-input scanf character and string destination widths for ASCII, including secure wide buffers and terminator capacity. One shared legacy test still expects %ls to be unsupported and awaits coordination. Open PR #1432 verifies a hosted C-locale index at two compiler optimization levels. It checks exact transform capacity and byte ordering, sorts transformed keys with an ordinal tie-break, and repeats successful and missing binary searches from a fresh state with reversed input. Open PR #1448 reports a wide WinMain command-line tail through the exact UCRT runtime API-set binding. On the exact open #312 branch, two native builds reproduced an aligned allocation application with qsort and bsearch, and a non-power-of-two alignment refusal with EINVAL. A zero-size allocation returns non-null instead. The same exact aligned API-set imports prevent startup on clean a1b69294. Open PR #1496 combines overlapping allocation moves, numeric scan, bounded C-locale conversion, UTC and exact math, wide report I/O, worker errno and ordered exit cleanup in one original hosted program. Exact CLI runs pass valid, malformed, missing and fresh cases independently at both optimization levels. The retained wide-eof mode still returns 50, and the exact strtod probe refuses startup. Separate compiled #1499 controls verify the exact missing fegetround and fesetround routes and a working x64 MXCSR instruction path. Two independent original probes in #1502 confirm separate UCRT wide collation and transform import refusals at both optimization levels while the wcscmp control succeeds. The exact #312 and #535 standard loaders independently pass the scoped decimal, end-pointer and range probes at O1 and O2, including atof ERANGE. Both reach the guest and stop on the separately built hexadecimal strtod input. Clean main still refuses direct strtod and misses the atof overflow ERANGE check. The dedicated nearest-even hex converter has independent ARM64 exact-rational and Darwin evidence. Original #535 PE probes now establish the corresponding decimal and post-entry refusal boundary for all four strtod, strtof, wcstod and wcstof API-set bindings.",
+      "remaining": "Complete supported wide stream end-of-file reporting and coordinate direct numeric conversion coverage. Aligned allocation, floating-point environment and wide calendar bindings remain separate open CRT requirements. Direct wide collation and transformation bindings need shared CRT coordination. Keep numeric conversion with the existing candidate branches and resolve documented hexadecimal parsing and integration. Select the shared converter base, then run the PE regression against the integrated cursor, end-pointer, errno and XMM0 code.",
       "sources": [
         "https://github.com/ranveersoni98/Xenora/blob/main/docs/testing/gate-a.md",
         "https://github.com/ranveersoni98/Xenora/pull/1330",
@@ -2480,7 +2497,8 @@
         "https://github.com/ranveersoni98/Xenora/issues/1499",
         "https://github.com/ranveersoni98/Xenora/issues/1502",
         "https://github.com/ranveersoni98/Xenora/issues/1493#issuecomment-7247040556",
-        "https://github.com/ranveersoni98/Xenora/issues/1493#issuecomment-7247152244"
+        "https://github.com/ranveersoni98/Xenora/issues/1493#issuecomment-7247152244",
+        "https://github.com/ranveersoni98/Xenora/issues/1493#issuecomment-7247288660"
       ]
     },
     {

@@ -50,6 +50,11 @@ pub(super) struct OpenFile {
     // a directory and close it again, which is all the win32 opendir chain
     // of a real binary needs before it enumerates by path.
     pub(super) directory: bool,
+    // An open made through FILE_FLAG_OPEN_REPARSE_POINT names the link
+    // itself rather than anything it points at: the handle exists so a
+    // guest can query the reparse point and close it again, exactly as
+    // the reparse-open of Windows carries no content of its own.
+    pub(super) reparse: bool,
 }
 
 impl OpenFile {
@@ -66,6 +71,7 @@ impl OpenFile {
             access,
             share: 0,
             directory: false,
+            reparse: false,
         }
     }
 
@@ -265,6 +271,7 @@ fn create_directory(objects: &mut super::ObjectState, path: &str) -> Result<(), 
     if objects.directories.contains(path)
         || objects.files.contains_key(path)
         || objects.hardlinks.contains_key(path)
+        || objects.symlinks.contains_key(path)
     {
         return Err(ALREADY_EXISTS);
     }
@@ -282,6 +289,7 @@ fn remove_directory(objects: &mut super::ObjectState, path: &str) -> Result<(), 
     if objects.directories.iter().any(|key| parent(key) == path)
         || objects.files.keys().any(|key| parent(key) == path)
         || objects.hardlinks.keys().any(|key| parent(key) == path)
+        || objects.symlinks.keys().any(|key| parent(key) == path)
     {
         return Err(DIRECTORY_NOT_EMPTY);
     }
@@ -358,6 +366,11 @@ struct SearchEntry {
     attributes: u32,
     size: u64,
     times: [u64; 3],
+    // The reparse tag a reparse point answers in dwReserved0, exactly as
+    // the find data of Windows carries it: the whole mingw chain that
+    // tells a symlink from a file reads the tag here rather than through
+    // a control code.
+    tag: u32,
 }
 
 pub(super) struct Search {
@@ -385,6 +398,7 @@ fn write_find_data(
     }
     bytes[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
     bytes[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
+    bytes[36..40].copy_from_slice(&entry.tag.to_le_bytes());
     for (slot, unit) in bytes[44..564]
         .as_chunks_mut::<2>()
         .0
@@ -414,6 +428,7 @@ fn write_find_data_a(
     bytes[..4].copy_from_slice(&entry.attributes.to_le_bytes());
     bytes[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
     bytes[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
+    bytes[36..40].copy_from_slice(&entry.tag.to_le_bytes());
     let name = entry.name.as_bytes();
     let length = name.len().min(259);
     bytes[44..44 + length].copy_from_slice(&name[..length]);
@@ -532,7 +547,8 @@ fn find_first(
         .chain(objects.hardlinks.iter().map(|(alias, canonical)| {
             let size = objects.files.get(canonical).map_or(0, Vec::len) as u64;
             (alias, 0x80, size)
-        }));
+        }))
+        .chain(objects.symlinks.keys().map(|link| (link, 0x80 | 0x400, 0)));
     let mut entries = Vec::new();
     for (path, attributes, size) in
         candidates.filter(|(path, _, _)| parent(path) == directory.as_str())
@@ -562,6 +578,14 @@ fn find_first(
                 attributes,
                 size,
                 times,
+                // The find data carries the reparse tag of a symlink in
+                // dwReserved0 exactly as Windows reports it - the mingw
+                // chain that tells the link from the file reads it there.
+                tag: if objects.symlinks.contains_key(path.as_str()) {
+                    0xa000_000c
+                } else {
+                    0
+                },
             });
         }
     }
@@ -576,6 +600,7 @@ fn find_first(
                 attributes: 0x10,
                 size: 0,
                 times: EPOCH_FILETIME3,
+                tag: 0,
             });
         }
     }
@@ -741,13 +766,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         // FILE_FLAG_BACKUP_SEMANTICS is a flag, no attribute: it is the only
         // flag bit the machine models, and it matters only for directories.
         let backup_semantics = flags & 0x0200_0000 != 0;
+        let open_reparse = flags & 0x0020_0000 != 0;
         if args.r9 != 0
-            // BACKUP_SEMANTICS is accepted beside the zero and normal
-            // attribute flags: on a file it is a no-op on Windows itself, the
-            // machine models no backup privilege, and directories refuse on
-            // their own path below.
+            // BACKUP_SEMANTICS and OPEN_REPARSE_POINT are accepted beside
+            // the zero and normal attribute flags: on a file the first is a
+            // no-op on Windows itself, the machine models no backup
+            // privilege, and directories refuse on their own path below.
             || template != 0
-            || !matches!(flags & !0x0200_0000, 0 | 0x80)
+            || !matches!(flags & !0x0220_0000, 0 | 0x80)
             || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
             || share & !3 != 0
         {
@@ -760,6 +786,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             return open.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
         }
         let Some(path) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+            return open.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
+        };
+        // Relative names resolve against the working directory exactly as
+        // the kernel32 paths of Windows do - the raw reparse chain of a
+        // mingw guest depends on it - while the NUL device keeps its
+        // literal name because it is no file of any directory.
+        let Some(path) = (if is_nul_path(&path) {
+            Some(path)
+        } else {
+            resolve_bare_path(&open, &path)
+        }) else {
             return open.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
         };
         let mut objects = open.objects.lock().expect("guest object state");
@@ -779,6 +816,44 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     access,
                     share,
                     directory: false,
+                    reparse: false,
+                }),
+            );
+            return Ok(handle);
+        }
+        // A symlink opens as itself only through the reparse-point flag;
+        // anything else follows the chain exactly as Windows does, with a
+        // dangling link naming its missing target so the ordinary
+        // disposition logic below can still create through it.
+        let mut path = path;
+        let mut reparse_open = false;
+        if objects.symlinks.contains_key(&path) {
+            if open_reparse {
+                reparse_open = true;
+            } else {
+                match objects.drive_follow(&path, true) {
+                    Some(resolved) => path = resolved,
+                    None => return open.fail(cpu.gs_base, 1921, INVALID_HANDLE),
+                }
+            }
+        }
+        if reparse_open {
+            if disposition != 3 {
+                return open.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
+            }
+            let Some(handle) = objects.next_handle() else {
+                return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+            };
+            objects.insert_handle(
+                handle,
+                GuestObject::File(OpenFile {
+                    path,
+                    position: Arc::new(AtomicU64::new(0)),
+                    open_access: access,
+                    access,
+                    share,
+                    directory: false,
+                    reparse: true,
                 }),
             );
             return Ok(handle);
@@ -807,6 +882,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     access,
                     share,
                     directory: true,
+                    reparse: false,
                 }),
             );
             return Ok(handle);
@@ -857,6 +933,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 access,
                 share,
                 directory: false,
+                reparse: false,
             }),
         );
         Ok(handle)
@@ -872,9 +949,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         // FILE_FLAG_BACKUP_SEMANTICS is a flag, no attribute: it is the only
         // flag bit the machine models, and it matters only for directories.
         let backup_semantics = flags & 0x0200_0000 != 0;
+        let open_reparse = flags & 0x0020_0000 != 0;
         if args.r9 != 0
             || template != 0
-            || !matches!(flags & !0x0200_0000, 0 | 0x80)
+            || !matches!(flags & !0x0220_0000, 0 | 0x80)
             || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
             || share & !3 != 0
         {
@@ -887,6 +965,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             return open_a.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
         }
         let Some(path) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+            return open_a.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
+        };
+        // Relative names resolve against the working directory exactly as
+        // the kernel32 paths of Windows do, the NUL device excepted.
+        let Some(path) = (if is_nul_path(&path) {
+            Some(path)
+        } else {
+            resolve_bare_path(&open_a, &path)
+        }) else {
             return open_a.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
         };
         let mut objects = open_a.objects.lock().expect("guest object state");
@@ -906,9 +993,42 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     access,
                     share,
                     directory: false,
+                    reparse: false,
                 }),
             );
             return Ok(handle);
+        }
+        // A symlink opens as itself only through the reparse-point flag;
+        // anything else follows the chain exactly as Windows does, with a
+        // dangling link naming its missing target so the ordinary
+        // disposition logic below can still create through it.
+        let mut path = path;
+        if objects.symlinks.contains_key(&path) {
+            if open_reparse {
+                if disposition != 3 {
+                    return open_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
+                }
+                let Some(handle) = objects.next_handle() else {
+                    return open_a.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+                };
+                objects.insert_handle(
+                    handle,
+                    GuestObject::File(OpenFile {
+                        path,
+                        position: Arc::new(AtomicU64::new(0)),
+                        open_access: access,
+                        access,
+                        share,
+                        directory: false,
+                        reparse: true,
+                    }),
+                );
+                return Ok(handle);
+            }
+            match objects.drive_follow(&path, true) {
+                Some(resolved) => path = resolved,
+                None => return open_a.fail(cpu.gs_base, 1921, INVALID_HANDLE),
+            }
         }
         let parent = parent(&path);
         if !parent.is_empty() && !objects.directories.contains(parent) {
@@ -930,6 +1050,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     access,
                     share,
                     directory: true,
+                    reparse: false,
                 }),
             );
             return Ok(handle);
@@ -980,6 +1101,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 access,
                 share,
                 directory: false,
+                reparse: false,
             }),
         );
         Ok(handle)
@@ -1075,6 +1197,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if objects.directories.contains(&path) {
             return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
         }
+        if objects.symlinks.contains_key(&path) {
+            // FILE_ATTRIBUTE_REPARSE_POINT over the normal bits, exactly as
+            // the link answers on Windows - and what busybox-w32's own
+            // is_symlink reads to tell the link from the file.
+            return Ok(0x80 | 0x400);
+        }
         if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
             return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
         }
@@ -1096,6 +1224,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         let objects = attributes_a.objects.lock().expect("guest object state");
         if objects.directories.contains(&path) {
             return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
+        }
+        if objects.symlinks.contains_key(&path) {
+            // FILE_ATTRIBUTE_REPARSE_POINT over the normal bits, exactly as
+            // the link answers on Windows - and what busybox-w32's own
+            // is_symlink reads to tell the link from the file.
+            return Ok(0x80 | 0x400);
         }
         if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
             return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
@@ -1229,6 +1363,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 attributes: 0,
                 size: 0,
                 times: EPOCH_FILETIME3,
+                tag: 0,
             }];
             objects.insert_handle(handle, GuestObject::Search(Search { entries, next: 1 }));
             Ok(handle)
@@ -1462,6 +1597,55 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 Ok(1)
             } else {
                 hardlink.fail(cpu.gs_base, FILE_NOT_FOUND, 0)
+            }
+        });
+    }
+
+    // CreateSymbolicLink of either width: the link points at the target
+    // text exactly as written, needing it to exist no more than Windows
+    // does. The flags pick the directory bit, which the one drive stores
+    // only as a hint - resolution decides what the target is when the
+    // link is followed, exactly as the reparse text is re-evaluated.
+    for (symbol, narrow) in [
+        ("CreateSymbolicLinkW", false),
+        ("CreateSymbolicLinkA", true),
+    ] {
+        let symlink = Arc::clone(state);
+        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
+            let reader = if narrow {
+                read_guest_path_a
+            } else {
+                read_guest_path
+            };
+            // The link name comes first in the native order, exactly as
+            // busybox-w32's own symlink() shim passes them. Both names
+            // resolve against the working directory as the kernel32 file
+            // services resolve them on Windows - except the target text,
+            // which is stored as written because a relative one belongs
+            // beside the link rather than beside the caller.
+            let Some(raw_link) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+                return symlink.fail(cpu.gs_base, INVALID_NAME, 0);
+            };
+            let Some(raw_target) = reader(memory, args.rdx).map_err(ExitReason::MemoryFault)?
+            else {
+                return symlink.fail(cpu.gs_base, INVALID_NAME, 0);
+            };
+            let Some(link) = resolve_bare_path(&symlink, &raw_link) else {
+                return symlink.fail(cpu.gs_base, INVALID_NAME, 0);
+            };
+            if args.r8 & !3 != 0 {
+                return symlink.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+            }
+            let mut objects = symlink.objects.lock().expect("guest object state");
+            let link_parent = parent(&link);
+            if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
+                return symlink.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
+            }
+            let target = raw_target.replace('/', "\\").to_lowercase();
+            if objects.drive_symlink(&target, &link) {
+                Ok(1)
+            } else {
+                symlink.fail(cpu.gs_base, ALREADY_EXISTS, 0)
             }
         });
     }
@@ -2524,6 +2708,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let (attributes, size) = if path.is_empty() || objects.directories.contains(&path) {
                 // The empty key is the volume root, which always is a directory.
                 (0x10u32, 0u64)
+            } else if objects.symlinks.contains_key(&path) {
+                // The reparse point answers itself here, exactly as
+                // GetFileAttributesEx reports the link rather than the
+                // target on Windows.
+                (0x80u32 | 0x400, 0u64)
             } else if let Some(content) = objects.files.get(
                 objects
                     .hardlinks
@@ -2631,19 +2820,65 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         set_system_time.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
     });
 
-    // DeviceIoControl needs device drivers the machine does not have. The
-    // handle validates - a bad handle is a bad handle - and every control
-    // code is honestly unsupported rather than silently ignored.
+    // DeviceIoControl needs device drivers the machine does not have -
+    // except the one control code the file system itself answers:
+    // FSCTL_GET_REPARSE_POINT on a handle opened through the reparse-point
+    // flag serializes the symlink exactly as the IO_REPARSE_TAG_SYMLINK
+    // buffer of Windows lays it out, which is the entire readlink chain of
+    // a mingw guest.
     let device_control = Arc::clone(state);
     registry.register(KERNEL32, "DeviceIoControl", move |args, cpu, memory| {
-        let _ = memory;
-        {
-            let objects = device_control.objects.lock().expect("guest object state");
-            if !objects.handles.contains_key(&args.rcx) {
-                return device_control.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
+        let objects = device_control.objects.lock().expect("guest object state");
+        let Some(object) = objects.handles.get(&args.rcx) else {
+            return device_control.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+        };
+        if args.rdx as u32 != 0x0009_00a8 {
+            return device_control.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
-        device_control.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
+        let GuestObject::File(file) = object else {
+            return device_control.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+        };
+        if !file.reparse {
+            return device_control.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+        }
+        let Some(target) = objects.symlinks.get(&file.path) else {
+            return device_control.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
+        };
+        let out = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
+        let capacity = args.get(5, memory).map_err(ExitReason::MemoryFault)? as usize;
+        let returned = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
+        // The substitute and print names sit in the path buffer back to
+        // back, both in the target text exactly as the link was written:
+        // offset 0 for the substitute, the substitute length for the print.
+        let wide: Vec<u16> = target.encode_utf16().collect();
+        let name_bytes = wide.len() * 2;
+        let total = 20 + name_bytes * 2;
+        if out == 0 || capacity < total {
+            return device_control.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+        }
+        let mut block = vec![0u8; total];
+        block[0..4].copy_from_slice(&0xa000_000cu32.to_le_bytes()); // IO_REPARSE_TAG_SYMLINK
+        block[4..6].copy_from_slice(&((total - 8) as u16).to_le_bytes());
+        block[8..10].copy_from_slice(&0u16.to_le_bytes()); // substitute offset
+        block[10..12].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+        block[12..14].copy_from_slice(&(name_bytes as u16).to_le_bytes()); // print offset
+        block[14..16].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+        let relative = u32::from(!target.starts_with('\\'));
+        block[16..20].copy_from_slice(&relative.to_le_bytes());
+        for (index, unit) in wide.iter().enumerate() {
+            block[20 + index * 2..22 + index * 2].copy_from_slice(&unit.to_le_bytes());
+            block[20 + name_bytes + index * 2..22 + name_bytes + index * 2]
+                .copy_from_slice(&unit.to_le_bytes());
+        }
+        memory
+            .write_bytes(out, &block)
+            .map_err(ExitReason::MemoryFault)?;
+        if returned != 0 {
+            memory
+                .write_bytes(returned, &(total as u32).to_le_bytes())
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        Ok(1)
     });
 
     for symbol in [
@@ -2728,6 +2963,10 @@ pub(crate) struct PipeState {
 pub(super) enum DriveEntry {
     File,
     Directory,
+    /// A symlink holds this name, whatever its target is - even nothing,
+    /// as a dangling link still answers its own name exactly as the
+    /// reparse point of Windows does.
+    Link,
     /// Nothing has this name. `parent` says whether its directory exists.
     Missing {
         parent: bool,
@@ -2766,6 +3005,9 @@ impl super::ObjectState {
     }
 
     pub(super) fn drive_entry(&self, path: &str) -> DriveEntry {
+        if self.symlinks.contains_key(path) {
+            return DriveEntry::Link;
+        }
         if self.files.contains_key(path) || self.hardlinks.contains_key(path) {
             DriveEntry::File
         } else if path.is_empty() || self.directories.contains(path) {
@@ -2790,6 +3032,7 @@ impl super::ObjectState {
         if self.directories.contains(path)
             || self.files.contains_key(path)
             || self.hardlinks.contains_key(path)
+            || self.symlinks.contains_key(path)
         {
             return Err(EEXIST);
         }
@@ -2809,6 +3052,7 @@ impl super::ObjectState {
         if self.directories.iter().any(|key| parent(key) == path)
             || self.files.keys().any(|key| parent(key) == path)
             || self.hardlinks.keys().any(|key| parent(key) == path)
+            || self.symlinks.keys().any(|key| parent(key) == path)
         {
             return Err(EEXIST);
         }
@@ -2827,7 +3071,13 @@ impl super::ObjectState {
     }
 
     pub(super) fn drive_file(&self, path: &str) -> Option<&[u8]> {
-        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        let followed = self
+            .drive_follow(path, true)
+            .unwrap_or_else(|| path.to_owned());
+        let canonical = self
+            .hardlinks
+            .get(&followed)
+            .map_or(followed.as_str(), String::as_str);
         self.files.get(canonical).map(Vec::as_slice)
     }
 
@@ -2863,6 +3113,7 @@ impl super::ObjectState {
             || self.directories.contains(path)
             || self.files.contains_key(path)
             || self.hardlinks.contains_key(path)
+            || self.symlinks.contains_key(path)
         {
             return false;
         }
@@ -2876,9 +3127,18 @@ impl super::ObjectState {
     /// on Windows dies with its last name: when the canonical name goes
     /// while aliases survive, one of them takes over the content.
     pub(super) fn drive_remove(&mut self, path: &str) -> bool {
+        // Deleting a symlink deletes the link, exactly as unlink on Windows
+        // removes the reparse point rather than anything it names.
+        if self.symlinks.remove(path).is_some() {
+            return true;
+        }
         if self.drive_is_readonly(path) {
             return false;
         }
+        let followed = self
+            .drive_follow(path, false)
+            .unwrap_or_else(|| path.to_owned());
+        let path = followed.as_str();
         if self.hardlinks.remove(path).is_some() {
             return true;
         }
@@ -2921,6 +3181,13 @@ impl super::ObjectState {
     /// carries the aliases along, as they name the file rather than the
     /// directory entry.
     pub(super) fn drive_rename(&mut self, from: &str, to: &str) {
+        // Renaming a symlink renames the link - the target text travels
+        // unchanged, exactly as the reparse point of Windows moves rather
+        // than anything it names.
+        if let Some(target) = self.symlinks.remove(from) {
+            self.symlinks.insert(to.to_owned(), target);
+            return;
+        }
         if let Some(canonical) = self.hardlinks.remove(from) {
             self.hardlinks.insert(to.to_owned(), canonical);
             return;
@@ -2949,7 +3216,13 @@ impl super::ObjectState {
         if self.drive_is_readonly(path) {
             return false;
         }
-        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        let followed = self
+            .drive_follow(path, true)
+            .unwrap_or_else(|| path.to_owned());
+        let canonical = self
+            .hardlinks
+            .get(&followed)
+            .map_or(followed.as_str(), String::as_str);
         self.files.get_mut(canonical).map(Vec::clear).is_some()
     }
 
@@ -2960,8 +3233,14 @@ impl super::ObjectState {
         if self.drive_is_readonly(path) {
             return Some(false);
         }
+        let followed = self
+            .drive_follow(path, true)
+            .unwrap_or_else(|| path.to_owned());
         let used: usize = self.files.values().map(Vec::len).sum();
-        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        let canonical = self
+            .hardlinks
+            .get(&followed)
+            .map_or(followed.as_str(), String::as_str);
         let data = self.files.get_mut(canonical)?;
         let Some(end) = position
             .checked_add(bytes.len() as u64)
@@ -2981,6 +3260,89 @@ impl super::ObjectState {
         Some(true)
     }
 
+    /// `CreateSymbolicLink`: point the new name `link` at the target text
+    /// exactly as written. The target needs not exist - a link to a
+    /// missing target is as meaningful as it is on Windows, readable and
+    /// failing only when followed. False when the link name is taken.
+    pub(super) fn drive_symlink(&mut self, target: &str, link: &str) -> bool {
+        if self.files.contains_key(link)
+            || self.directories.contains(link)
+            || self.hardlinks.contains_key(link)
+            || self.symlinks.contains_key(link)
+        {
+            return false;
+        }
+        self.symlinks.insert(link.to_owned(), target.to_owned());
+        true
+    }
+
+    /// The target text of a symlink, exactly as written at creation.
+    pub(super) fn drive_readlink(&self, link: &str) -> Option<&str> {
+        self.symlinks.get(link).map(String::as_str)
+    }
+
+    /// Resolve `path` through the symlinks of the drive, component by
+    /// component exactly as Windows does: a link in any position
+    /// substitutes its target - absolute targets anchoring at the volume
+    /// root, relative ones inside the link's own parent directory - and
+    /// the scan continues over the substituted text, since the target may
+    /// itself pass through links. `follow_final` is the follow matrix:
+    /// content operations resolve a link at the final component too, while
+    /// the operations on the name itself - unlink, rename - resolve only
+    /// the components before it. `None` when the chain cycles past the
+    /// reparse recursion limit Windows enforces.
+    pub(super) fn drive_follow(&self, path: &str, follow_final: bool) -> Option<String> {
+        let mut resolved = path.to_owned();
+        // Each iteration performs at most one substitution; forty of them
+        // cap the cyclic chains, standing in for the reparse recursion
+        // limit whose exact count no guest observes.
+        for _ in 0..40 {
+            let parts: Vec<&str> = resolved.split('\\').collect();
+            let mut prefix = String::new();
+            let mut substitution = None;
+            for (index, part) in parts.iter().enumerate() {
+                if index != 0 {
+                    prefix.push('\\');
+                }
+                prefix.push_str(part);
+                let final_component = index + 1 == parts.len();
+                if final_component && !follow_final {
+                    break;
+                }
+                let Some(target) = self.symlinks.get(&prefix) else {
+                    continue;
+                };
+                // The target resolves its own dots lexically, anchored at
+                // the volume root when it starts with a separator and
+                // inside the link's parent otherwise - never the working
+                // directory, exactly as the stored reparse text of Windows
+                // resolves beside the link rather than beside the caller.
+                let normalized = resolve_dots(&target.replace('/', "\\").to_lowercase());
+                let parent_text = parent(&prefix);
+                let mut base = if normalized.starts_with('\\') {
+                    strip_root_anchor(&normalized).to_owned()
+                } else if parent_text.is_empty() {
+                    normalized
+                } else {
+                    format!("{parent_text}\\{normalized}")
+                };
+                for rest in &parts[index + 1..] {
+                    if !base.is_empty() {
+                        base.push('\\');
+                    }
+                    base.push_str(rest);
+                }
+                substitution = Some(base);
+                break;
+            }
+            match substitution {
+                Some(next) => resolved = next,
+                None => return Some(resolved),
+            }
+        }
+        None
+    }
+
     /// `CreateHardLink`: give the file at `target` the additional name
     /// `link`. False when the target is no file the drive holds or the
     /// link name is taken, the cases the caller maps to its errors. The
@@ -2995,6 +3357,7 @@ impl super::ObjectState {
         if self.files.contains_key(link)
             || self.directories.contains(link)
             || self.hardlinks.contains_key(link)
+            || self.symlinks.contains_key(link)
         {
             return false;
         }
@@ -3140,6 +3503,58 @@ mod tests {
         assert!(!objects.drive_remove("d\\alias"));
         assert!(objects.drive_chmod("d\\orig", false));
         assert!(!objects.drive_is_readonly("d\\alias"));
+    }
+
+    /// Symlinks resolve relatively to their own parent directory, anchor
+    /// absolute targets at the volume root, and answer their missing target
+    /// when dangling - while removal, renaming and cycles keep the shapes
+    /// Windows reparse points keep.
+    #[test]
+    fn symlinks_resolve_survive_and_terminate() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("dir".to_owned());
+        objects
+            .files
+            .insert("dir\\real.txt".to_owned(), b"content".to_vec());
+        // A link beside its target resolves relatively to its own parent.
+        assert!(objects.drive_symlink("real.txt", "dir\\link.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\link.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // An absolute target anchors at the volume root.
+        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\abs.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\abs.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // A dangling link still answers its missing target.
+        assert!(objects.drive_symlink("missing.txt", "dir\\dang.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\dang.txt", true).as_deref(),
+            Some("dir\\missing.txt")
+        );
+        // Removing the link itself leaves the target untouched.
+        assert!(objects.drive_remove("dir\\link.txt"));
+        assert!(objects.files.contains_key("dir\\real.txt"));
+        assert!(objects.symlinks.contains_key("dir\\dang.txt"));
+        // Cycles terminate at the reparse limit rather than looping.
+        assert!(objects.drive_symlink("b.txt", "dir\\a.txt"));
+        assert!(objects.drive_symlink("a.txt", "dir\\b.txt"));
+        assert_eq!(objects.drive_follow("dir\\a.txt", true), None);
+        // Renaming the link carries its target text with the name.
+        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\mv.txt"));
+        objects.drive_rename("dir\\mv.txt", "dir\\moved.txt");
+        assert_eq!(
+            objects.symlinks.get("dir\\moved.txt").map(String::as_str),
+            Some("\\dir\\real.txt")
+        );
+        // Dot segments inside the link text resolve lexically.
+        assert!(objects.drive_symlink("sub\\..\\real.txt", "dir\\dots.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\dots.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
     }
 
     /// Renaming a hard link moves only that name; renaming the canonical

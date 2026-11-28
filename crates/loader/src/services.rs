@@ -259,6 +259,13 @@ struct ObjectState {
     /// survive promotes one of them, as the file dies only with its last
     /// name.
     hardlinks: BTreeMap<String, String>,
+    /// Symbolic links as link name to target text exactly as written:
+    /// absolute targets anchor at the volume root, relative ones resolve
+    /// against the link's parent directory at follow time, never the
+    /// working directory. Content operations follow them, operations on
+    /// the names themselves do not - the matrix Windows applies between
+    /// opening a file and unlinking it.
+    symlinks: BTreeMap<String, String>,
     /// Live views of file mappings: guest base address to (length, backing
     /// store). Machine-wide because only one process executes at a time,
     /// so the running process owns every live view.

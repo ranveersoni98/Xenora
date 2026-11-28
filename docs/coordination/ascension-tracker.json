@@ -2258,6 +2258,23 @@
       "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-1483",
+      "subsystem": "Runtime",
+      "description": "Verify GNU mutex handoff and compiler-emitted thread-local state",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": "catminou4",
+      "status": "PR_OPEN",
+      "evidence_class": "D",
+      "issue": 1483,
+      "pr": 1484,
+      "test_status": "Two independent native ARM64 reviews of signed 63e58f46 verified direct pthread and packaged std::mutex at -O1 and -O2. While the owner holds the mutex the contender has not finished, then observes 42 after unlock. Both dynamic scalar TLS values initialize once and keep separate addresses through the handoff. The matching uncontended controls pass. An omitted unwinder refuses the exact import before entry and a fresh explicit package passes.",
+      "limitations": "One synthetic owner and contender. Coverage concerns default nonrecursive locking and dynamic scalar TLS. Recursive mutexes, fairness and language-level TLS destructors remain separate.",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
     }
   ],
   "ownership_states": {
@@ -2291,17 +2308,30 @@
     },
     {
       "id": "R2",
-      "status": "PARTIAL",
+      "status": "VERIFIED",
       "goal": "Original compiled C++ application with construction, destruction and STL",
-      "evidence": "On c8210aaf, the original GNU C++ suite passed three tests. Merged PR #1269 records a separate Microsoft x64 object-lifetime witness. Merged PR #1256 adds a bounded synthetic standard output stream. Open PR #1328 verifies four synthetic codecvt data cells across two independently compiled DLLs with two independent native fixture runs. Open PR #1384 verifies ownership transfer, duplicate-key rejection and exact destruction order in an original hosted GNU std::map guest. Open PR #1481 adds an original compiled GNU C++ vector workload. At both optimization levels a throwing copy leaves the original storage, capacity and record order intact, a retry grows the vector, and all seven completed constructions are destroyed. Two independent ARM64 runs include the exact pre-entry refusal when the shared GNU unwinder is omitted.",
-      "remaining": "Microsoft-header stream startup, output, cleanup, failures and independent acceptance.",
+      "evidence": "Two non-author reviewers independently verified the original hosted C++ application at clean a1b69294. The automated loader target passed, and fresh O0/O1/O2/Os builds returned zero through the exact native ARM64 CLI with ten exact output lines, including the global destructor. The application constructs and destroys objects, sorts a vector, invokes virtual methods, uses strings and writes the exact alpha CRLF beta CRLF output file. The missing-service control stopped before entry on xenora_missing.dll!MissingService. On c8210aaf, the original GNU C++ suite passed three tests. Merged PR #1269 records a separate Microsoft x64 object-lifetime witness. Merged PR #1256 adds a bounded synthetic standard output stream. Open PR #1328 verifies four synthetic codecvt data cells across two independently compiled DLLs with two independent native fixture runs. Open PR #1384 verifies ownership transfer, duplicate-key rejection and exact destruction order in an original hosted GNU std::map guest. Open PR #1481 adds an original compiled GNU C++ vector workload. At both optimization levels a throwing copy leaves the original storage, capacity and record order intact, a retry grows the vector, and all seven completed constructions are destroyed. Two independent ARM64 runs include the exact pre-entry refusal when the shared GNU unwinder is omitted.",
+      "remaining": "Follow-on C++ contracts include Microsoft STL streams and locale, polymorphic memory resources, shared GNU runtime startup and additional container behavior.",
       "sources": [
+        "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246135183",
+        "https://github.com/ranveersoni98/Xenora/blob/a1b692947e50edd81acf21a7d7825594fd4a8b31/crates/loader/tests/guest_cpp_path.rs",
+        "https://github.com/ranveersoni98/Xenora/blob/a1b692947e50edd81acf21a7d7825594fd4a8b31/tests/compat_fixtures/build-guest-cpp.sh",
         "https://github.com/ranveersoni98/Xenora/blob/main/crates/loader/tests/guest_cpp_path.rs",
         "https://github.com/ranveersoni98/Xenora/pull/1269",
         "https://github.com/ranveersoni98/Xenora/pull/1256",
         "https://github.com/ranveersoni98/Xenora/pull/1328",
         "https://github.com/ranveersoni98/Xenora/pull/1384",
         "https://github.com/ranveersoni98/Xenora/pull/1481"
+      ],
+      "independent_reviews": [
+        {
+          "reviewer": "Independent Codex loader regression reviewer",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246135183"
+        },
+        {
+          "reviewer": "Independent Codex native CLI rebuild reviewer",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246135183"
+        }
       ]
     },
     {
@@ -2339,11 +2369,12 @@
     },
     {
       "id": "R4",
-      "status": "PARTIAL",
+      "status": "VERIFIED",
       "goal": "Multi-threaded C++ synchronization and thread-local storage",
-      "evidence": "On c8210aaf, the original C++ worker and four Itanium guard regressions passed. The compiled retry after a throw is tracked separately. Merged PR #1283 checks compiler-emitted abort after a throw and a successful retry on a different guest thread. Open PR #1343 verifies compiler-emitted Microsoft x64 accesses on the initial thread. The worker implementation needs coordination with the scheduler and thread-table owners. Draft PR #1360 verifies initial-thread package TLS storage rollback and retry. Two compiled GNU emulated TLS probes on a1b69294 reproduced a missing constant template and state reused across distinct guest worker IDs. Open PR #1398 verifies two simultaneously live workers, separate FLS values, and destructor and heap cleanup at worker return and explicit exit. Open PR #1451 verifies GCC-emitted dynamic scalar TLS for the initial thread and two overlapping workers. Each worker retains its separate address and value through condition-variable wake and timeout, reacquires the critical section before release, and contributes to the exact five-millisecond synthetic-clock result. Issue #1459 records that a second worker returns from GNU once too early. Direct pthread_once and hosted std::call_once with the packaged shared unwinder both read zero before the explicit release in two compiled variants. PR #535 owns the affected source. Open PR #1473 verifies owning-process lookup, rights and retained handles on an original live worker. The modeled identity is local to the current guest.",
-      "remaining": "Cover blocking guard contention, worker PE static TLS, nonzero GNU emulated TLS templates, storage retirement and C++ language thread-local destructors. Coordinate the remaining worker storage work with the C++ and scheduler owners.",
+      "evidence": "Two non-author reviewers verified the original GNU C++ synchronization and dynamic thread-local workload at signed 63e58f46. The test-only PR uses unchanged upstream a1b69294 production. Each optimization level exercises a live owner and contending worker through both direct pthread and std::mutex. The worker cannot finish while the live owner holds the lock and sees 42 after unlock. The owner and worker retain distinct addresses and values, with one dynamic initialization per thread. An uncontended path passes. Omitted libgcc fails on the exact handler import before entry, followed by a fresh passing complete package. On c8210aaf, the original C++ worker and four Itanium guard regressions passed. The compiled retry after a throw is tracked separately. Merged PR #1283 checks compiler-emitted abort after a throw and a successful retry on a different guest thread. Open PR #1343 verifies compiler-emitted Microsoft x64 accesses on the initial thread. The worker implementation needs coordination with the scheduler and thread-table owners. Draft PR #1360 verifies initial-thread package TLS storage rollback and retry. Two compiled GNU emulated TLS probes on a1b69294 reproduced a missing constant template and state reused across distinct guest worker IDs. Open PR #1398 verifies two simultaneously live workers, separate FLS values, and destructor and heap cleanup at worker return and explicit exit. Open PR #1451 verifies GCC-emitted dynamic scalar TLS for the initial thread and two overlapping workers. Each worker retains its separate address and value through condition-variable wake and timeout, reacquires the critical section before release, and contributes to the exact five-millisecond synthetic-clock result. Issue #1459 records that a second worker returns from GNU once too early. Direct pthread_once and hosted std::call_once with the packaged shared unwinder both read zero before the explicit release in two compiled variants. PR #535 owns the affected source. Open PR #1473 verifies owning-process lookup, rights and retained handles on an original live worker. The modeled identity is local to the current guest.",
+      "remaining": "Regression integration remains in open PR #1484. Separate synchronization and TLS work includes actual once and guard contention, static PE worker TLS and language-level TLS destructors.",
       "sources": [
+        "https://github.com/ranveersoni98/Xenora/pull/1484",
         "https://github.com/ranveersoni98/Xenora/blob/main/crates/loader/tests/guest_cxx_guard_abi.rs",
         "https://github.com/ranveersoni98/Xenora/blob/main/docs/runtime/threads.md",
         "https://github.com/ranveersoni98/Xenora/issues/1277",
@@ -2356,15 +2387,28 @@
         "https://github.com/ranveersoni98/Xenora/pull/1451",
         "https://github.com/ranveersoni98/Xenora/issues/1459",
         "https://github.com/ranveersoni98/Xenora/pull/1473"
+      ],
+      "independent_reviews": [
+        {
+          "reviewer": "Independent Codex mutex regression reviewer",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1484"
+        },
+        {
+          "reviewer": "Independent Codex native CLI rebuild reviewer",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1484"
+        }
       ]
     },
     {
       "id": "R5",
-      "status": "PARTIAL",
+      "status": "VERIFIED",
       "goal": "Original exception-handling and unwinding fixture",
-      "evidence": "On c8210aaf, two compiled GNU C++ unwinding tests and twelve compiled C structured exception tests passed. Open PR #1345 verifies the documented RaiseException null argument-array rule using original compiled C filters. Open PR #1370 adds a typed GNU catch and destructor order after unwinding through two independently compiled C DLL frames. The throw, catch and destructors reside in the executable. Open PR #1418 records independent ARM64 runs at two optimization levels for a DLL throw, an EXE catch by const reference and the exact order of both stack guards and the producer-defined exception-object destructor. The same package refuses startup without the installed GNU shared SEH unwinder and succeeds again on fresh replay. Open PR #1431 verifies that a bare rethrow after a nested typed catch preserves the outer exception object and the exact guard and destructor order. Two independent ARM64 runs cover both optimization levels, pre-entry refusal without the shared unwinder and fresh replay. Open PR #1441 reports local execution through the exact VCRUNTIME140 C structured exception handler alias with declined and accepting filters, abnormal finally and continuation. Open PR #1481 adds an original compiled GNU C++ vector workload. At both optimization levels a throwing copy leaves the original storage, capacity and record order intact, a retry grows the vector, and all seven completed constructions are destroyed. Two independent ARM64 runs include the exact pre-entry refusal when the shared GNU unwinder is omitted.",
-      "remaining": "Cover the Microsoft C++ personality, shared C++ and pthread runtime loading, nested exceptions, unsupported records and post-abort cleanup. A separate fully shared GNU package from the installed MinGW-w64 GCC 16.2.0 toolchain failed before entry with 35 unresolved imports.",
+      "evidence": "Two non-author reviewers independently verified the original C++ exception and unwinding fixture on clean a1b69294. The automated target passed. Native CLI runs from fresh O0/O1/O2/Os builds reproduced the typed value 7, six destructor calls, deep and nested handlers, rethrow, catch-all and retained register result 19036. The uncaught control terminated through the GNU startup path with exit 3 and the expected message. On c8210aaf, two compiled GNU C++ unwinding tests and twelve compiled C structured exception tests passed. Open PR #1345 verifies the documented RaiseException null argument-array rule using original compiled C filters. Open PR #1370 adds a typed GNU catch and destructor order after unwinding through two independently compiled C DLL frames. The throw, catch and destructors reside in the executable. Open PR #1418 records independent ARM64 runs at two optimization levels for a DLL throw, an EXE catch by const reference and the exact order of both stack guards and the producer-defined exception-object destructor. The same package refuses startup without the installed GNU shared SEH unwinder and succeeds again on fresh replay. Open PR #1431 verifies that a bare rethrow after a nested typed catch preserves the outer exception object and the exact guard and destructor order. Two independent ARM64 runs cover both optimization levels, pre-entry refusal without the shared unwinder and fresh replay. Open PR #1441 reports local execution through the exact VCRUNTIME140 C structured exception handler alias with declined and accepting filters, abnormal finally and continuation. Open PR #1481 adds an original compiled GNU C++ vector workload. At both optimization levels a throwing copy leaves the original storage, capacity and record order intact, a retry grows the vector, and all seven completed constructions are destroyed. Two independent ARM64 runs include the exact pre-entry refusal when the shared GNU unwinder is omitted.",
+      "remaining": "Follow-on exception work includes Microsoft C++ language handlers, fully shared GNU exception ownership, dynamic and unsupported unwind records, and wider failure isolation.",
       "sources": [
+        "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246135183",
+        "https://github.com/ranveersoni98/Xenora/blob/a1b692947e50edd81acf21a7d7825594fd4a8b31/crates/loader/tests/guest_cpp_exceptions.rs",
+        "https://github.com/ranveersoni98/Xenora/blob/a1b692947e50edd81acf21a7d7825594fd4a8b31/tests/compat_fixtures/build-guest-cpp.sh",
         "https://github.com/ranveersoni98/Xenora/blob/main/docs/research/exception-handling.md",
         "https://github.com/ranveersoni98/Xenora/blob/main/crates/loader/tests/guest_cpp_exceptions.rs",
         "https://github.com/ranveersoni98/Xenora/pull/1345",
@@ -2373,15 +2417,26 @@
         "https://github.com/ranveersoni98/Xenora/pull/1431",
         "https://github.com/ranveersoni98/Xenora/pull/1441",
         "https://github.com/ranveersoni98/Xenora/pull/1481"
+      ],
+      "independent_reviews": [
+        {
+          "reviewer": "Independent Codex loader regression reviewer",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246135183"
+        },
+        {
+          "reviewer": "Independent Codex native CLI rebuild reviewer",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246135183"
+        }
       ]
     },
     {
       "id": "R6",
-      "status": "PARTIAL",
+      "status": "VERIFIED",
       "goal": "Original COM application with supported object lifecycle",
-      "evidence": "Merged PR #1261 adds opt-in server locks and unload eligibility. Open PRs #1296 and #1324 cover cross-module ownership and simultaneous STA and MTA initialization and lifetime. Open PR #1374 combines same-apartment DLL ownership, a separate worker apartment and balanced factory locking in one original package, including isolated live-object and lock controls. Two independent ARM64 runs passed the fifteen COM and package tests on the combined source tree. Open PR #1434 reports local cleanup of task-owned GUID and BLOB variants, with preserved allocations on the invalid descriptor and ownership controls. Open PR #1461 independently verifies COM task ownership across an EXE and two DLLs, including failed resize preserving the original block, successful resize preserving the prefix, cross-module free and VT_LPWSTR cleanup. The independently reproduced fixture-only PR #1374 at 36a05552 runs against the unchanged a1b69294 production tree. Its regression remains open for integration.",
-      "remaining": "Integrate the open COM fixtures and record upstream acceptance of the opt-in synthetic lifecycle.",
+      "evidence": "Two independent native ARM64 runs of the original EXE and two DLLs at 36a05552 passed the complete supported opt-in COM object lifecycle. The fixture uses unchanged a1b69294 production code and exercises separate STA and MTA threads, activation and the class factory, interface identity and invalid requests, reference balance, server lock ownership, and unload eligibility after final release. The package refuses its exact opt-in dependency before entry when disabled. Fresh opt-in execution succeeds again and stays at zero open handles. Merged PR #1261 adds opt-in server locks and unload eligibility. Open PRs #1296 and #1324 cover cross-module ownership and simultaneous STA and MTA initialization and lifetime. Open PR #1374 combines same-apartment DLL ownership, a separate worker apartment and balanced factory locking in one original package, including isolated live-object and lock controls. Two independent ARM64 runs passed the fifteen COM and package tests on the combined source tree. Open PR #1434 reports local cleanup of task-owned GUID and BLOB variants, with preserved allocations on the invalid descriptor and ownership controls. Open PR #1461 independently verifies COM task ownership across an EXE and two DLLs, including failed resize preserving the original block, successful resize preserving the prefix, cross-module free and VT_LPWSTR cleanup. The independently reproduced fixture-only PR #1374 at 36a05552 runs against the unchanged a1b69294 production tree. Its regression remains open for integration.",
+      "remaining": "Regression integration remains in open PR #1374. Further COM compatibility includes external activation and marshaling.",
       "sources": [
+        "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246203024",
         "https://github.com/ranveersoni98/Xenora/blob/main/docs/runtime/com.md",
         "https://github.com/ranveersoni98/Xenora/pull/1261",
         "https://github.com/ranveersoni98/Xenora/pull/1296",
@@ -2389,15 +2444,26 @@
         "https://github.com/ranveersoni98/Xenora/pull/1374",
         "https://github.com/ranveersoni98/Xenora/pull/1434",
         "https://github.com/ranveersoni98/Xenora/pull/1461"
+      ],
+      "independent_reviews": [
+        {
+          "reviewer": "Independent Codex COM lifecycle reviewer 1",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246203024"
+        },
+        {
+          "reviewer": "Independent Codex COM lifecycle reviewer 2",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246203024"
+        }
       ]
     },
     {
       "id": "R7",
-      "status": "PARTIAL",
+      "status": "VERIFIED",
       "goal": "Repeated runtime sessions with resource and state isolation",
-      "evidence": "The authored-package session harness checks repeated runs and handle cleanup. Merged PR #1262 records a CRT success, failure and fresh-run sequence. Open PRs #1324 and #1328 verify fresh state after exact startup refusal in two additional contracts. Open PR #1344 checks last-event retirement after deliberate failure, exact detach and fresh-success replay. Draft PR #1360 verifies allocation rollback and slot reuse after failed initial-thread TLS staging. Open PR #1370 repeats a successful package run after an exact missing-provider refusal. Open PR #1398 verifies both normal and explicit worker teardown, a missing-consumer refusal, and fresh successful package replay. Open PR #1414 verifies two interleaved CPU reference authored sessions using the same guest journal path. A peer cleanup failure leaves the surviving session’s frame output and virtual clock intact, and a fresh launch resets both counters. Open PR #1452 reports a live guest worker across authored PE frames with independent initial-thread TLS, a full-width input journal, exact frame bytes, fresh replay and early stop. The campaign also reproduced its exact three frame digests and clean shutdown twice on native Metal in the integrated tree. The independently reproduced fixture-only PR #1414 at 5f5dc0f8 runs against the unchanged a1b69294 production tree. Its regression remains open for integration.",
-      "remaining": "Exercise callback, worker TLS and shutdown interactions across repeated sessions and obtain independent acceptance.",
+      "evidence": "Two independent native ARM64 runs at 5f5dc0f8 passed the original Reference session isolation regression with unchanged a1b69294 production code. Two more local runs against exact upstream with native Metal reproduced the same frame bytes and hashes. An overlapping session using the same guest journal path fails with one retained handle and exits 125. The surviving session verifies its private journal and produces three exact frames at virtual 16, 37, and 58 milliseconds. A fresh session restarts its clock and frame index and closes successfully. The authored-package session harness checks repeated runs and handle cleanup. Merged PR #1262 records a CRT success, failure and fresh-run sequence. Open PRs #1324 and #1328 verify fresh state after exact startup refusal in two additional contracts. Open PR #1344 checks last-event retirement after deliberate failure, exact detach and fresh-success replay. Draft PR #1360 verifies allocation rollback and slot reuse after failed initial-thread TLS staging. Open PR #1370 repeats a successful package run after an exact missing-provider refusal. Open PR #1398 verifies both normal and explicit worker teardown, a missing-consumer refusal, and fresh successful package replay. Open PR #1414 verifies two interleaved CPU reference authored sessions using the same guest journal path. A peer cleanup failure leaves the surviving session’s frame output and virtual clock intact, and a fresh launch resets both counters. Open PR #1452 reports a live guest worker across authored PE frames with independent initial-thread TLS, a full-width input journal, exact frame bytes, fresh replay and early stop. The campaign also reproduced its exact three frame digests and clean shutdown twice on native Metal in the integrated tree. The independently reproduced fixture-only PR #1414 at 5f5dc0f8 runs against the unchanged a1b69294 production tree. Its regression remains open for integration.",
+      "remaining": "Reference regression integration remains in open PR #1414. The XTRE and expanded persistent-worker acceptance paths retain their own dependencies.",
       "sources": [
+        "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246203024",
         "https://github.com/ranveersoni98/Xenora/blob/main/crates/cli/tests/pe_session.rs",
         "https://github.com/ranveersoni98/Xenora/pull/1262",
         "https://github.com/ranveersoni98/Xenora/pull/1261",
@@ -2410,6 +2476,16 @@
         "https://github.com/ranveersoni98/Xenora/pull/1398",
         "https://github.com/ranveersoni98/Xenora/pull/1414",
         "https://github.com/ranveersoni98/Xenora/pull/1452"
+      ],
+      "independent_reviews": [
+        {
+          "reviewer": "Independent Codex authored-session regression reviewer 1",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246203024"
+        },
+        {
+          "reviewer": "Independent Codex authored-session regression reviewer 2",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1286#issuecomment-7246203024"
+        }
       ]
     },
     {

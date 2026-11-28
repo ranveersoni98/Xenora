@@ -8,7 +8,7 @@
 // builds in mingw_popen_internal. The parent drains the pipe before it
 // waits, as popen does, and collects the child's status through an
 // OpenProcess alias of the process id rather than the original handle.
-// A second mode waits on the alias first, after closing the original.
+// A second mode closes the original before opening a replacement by PID.
 // The child copies its standard input to its standard output and exits 42.
 //
 // Every expectation is stated next to the code that produces it: the
@@ -116,14 +116,24 @@ int main(int argc, char **argv) {
     }
     CloseHandle(write_end);
 
+    const DWORD pid = process.dwProcessId;
+    const DWORD query_wait = SYNCHRONIZE | PROCESS_QUERY_INFORMATION;
     HANDLE alias = NULL;
     if (wait_first) {
-        alias = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION,
-                            FALSE, process.dwProcessId);
+        if (!CloseHandle(process.hProcess)) {
+            printf("guest cp: could not close the original process handle\n");
+            return 1;
+        }
+        alias = OpenProcess(query_wait, FALSE, pid);
+        if (alias == NULL) {
+            printf("guest cp: could not reopen the pending PID, error %lu\n",
+                   (unsigned long)GetLastError());
+            return 1;
+        }
         DWORD active = 0;
-        if (alias == NULL || !GetExitCodeProcess(alias, &active) ||
-            active != STILL_ACTIVE || !CloseHandle(process.hProcess)) {
-            printf("guest cp: could not retain a pending child alias\n");
+        if (GetProcessId(alias) != pid || !GetExitCodeProcess(alias, &active) ||
+            active != STILL_ACTIVE) {
+            printf("guest cp: reopened pending PID did not preserve identity and status\n");
             return 1;
         }
         if (!wait_for_child(alias)) {
@@ -153,8 +163,7 @@ int main(int argc, char **argv) {
     CloseHandle(read_end);
 
     if (!wait_first) {
-        alias = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION,
-                            FALSE, process.dwProcessId);
+        alias = OpenProcess(query_wait, FALSE, pid);
         if (alias == NULL || !CloseHandle(process.hProcess) ||
             !wait_for_child(alias)) {
             printf("guest cp: could not wait on the read-first alias\n");
@@ -166,8 +175,34 @@ int main(int argc, char **argv) {
         printf("guest cp: could not read the alias exit status\n");
         return 1;
     }
-    CloseHandle(alias);
-    CloseHandle(process.hThread);
+    if (wait_first) {
+        HANDLE exited = OpenProcess(query_wait, FALSE, pid);
+        HANDLE duplicate = NULL;
+        DWORD status = 0;
+        if (exited == NULL || GetProcessId(exited) != pid ||
+            !GetExitCodeProcess(exited, &status) || status != 42 ||
+            !DuplicateHandle(GetCurrentProcess(), exited, GetCurrentProcess(),
+                             &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+            !CloseHandle(exited) || !CloseHandle(alias)) {
+            printf("guest cp: could not reopen or duplicate the exited PID\n");
+            return 1;
+        }
+        alias = duplicate;
+        status = 0;
+        if (GetProcessId(alias) != pid || !GetExitCodeProcess(alias, &status) || status != 42) {
+            printf("guest cp: duplicate did not retain the exited PID and status\n");
+            return 1;
+        }
+    }
+    if (!CloseHandle(alias) || !CloseHandle(process.hThread)) {
+        printf("guest cp: could not close the remaining child handles\n");
+        return 1;
+    }
+    if (wait_first && (OpenProcess(query_wait, FALSE, pid) != NULL ||
+                       GetLastError() != ERROR_INVALID_PARAMETER)) {
+        printf("guest cp: the exited PID survived its last handle\n");
+        return 1;
+    }
 
     if (total != PAYLOAD_LEN + wait_first || memcmp(collected, PAYLOAD, PAYLOAD_LEN) != 0 ||
         (wait_first && collected[PAYLOAD_LEN] != '!')) {

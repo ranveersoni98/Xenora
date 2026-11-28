@@ -77,8 +77,8 @@ use crate::memory::{
     ALLOCATION_GRANULARITY, GuestMemory, MemoryError, MemoryPermissions, ProtectionError,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 const CURRENT_PROCESS: u64 = u64::MAX;
@@ -220,14 +220,28 @@ enum GuestObject {
     ConsoleBuffer(Arc<Mutex<console::ScreenBuffer>>),
     /// A handle to the machine's one process, opened through OpenProcess.
     Process,
-    /// A spawned child, already exited in the synchronous spawn world: its
-    /// status is final, and its signal is set for good, as a terminated
-    /// process handle is on Windows. The handle value doubles as the
-    /// process id - both are unique machine-wide integers here.
-    ChildProcess {
-        status: u32,
-        signal: Arc<Mutex<events::Waitable>>,
-    },
+    ChildProcess(Arc<ChildProcess>),
+}
+
+/// Process identity, exit status and wait signal shared by every handle.
+struct ChildProcess {
+    id: u32,
+    status: AtomicU32,
+    signal: Arc<Mutex<events::Waitable>>,
+}
+
+impl ChildProcess {
+    fn status(&self) -> u32 {
+        self.status.load(Ordering::Acquire)
+    }
+
+    fn complete(&self, status: u32) {
+        self.status.store(status, Ordering::Release);
+        let mut signal = self.signal.lock().expect("child process signal");
+        if let events::Waitable::Event { signaled, .. } = &mut *signal {
+            *signaled = true;
+        }
+    }
 }
 
 /// The live views of file mappings machine-wide: guest base address to
@@ -240,6 +254,8 @@ struct ObjectState {
     active_screen_buffer: u64,
     last_handle: u64,
     handles: BTreeMap<u64, GuestObject>,
+    /// Pending launches and open handles own the process objects.
+    child_processes: BTreeMap<u32, Weak<ChildProcess>>,
     files: BTreeMap<String, Vec<u8>>,
     /// Per-file times as Windows FILETIMEs: creation, access, write. An
     /// entry appears when the file does and moves with it; a file without
@@ -320,6 +336,28 @@ impl ObjectState {
         self.last_handle = handle;
     }
 
+    fn insert_child_process(
+        &mut self,
+        handle: u64,
+        status: u32,
+        signaled: bool,
+    ) -> Arc<ChildProcess> {
+        let child = Arc::new(ChildProcess {
+            id: handle as u32,
+            status: AtomicU32::new(status),
+            signal: Arc::new(Mutex::new(events::Waitable::Event {
+                manual_reset: true,
+                signaled,
+            })),
+        });
+        self.child_processes
+            .retain(|_, process| process.strong_count() != 0);
+        self.child_processes
+            .insert(child.id, Arc::downgrade(&child));
+        self.insert_handle(handle, GuestObject::ChildProcess(Arc::clone(&child)));
+        child
+    }
+
     fn check_access(&self, handle: u64, required: u32) -> Result<(), u32> {
         if handle == CURRENT_THREAD {
             return Ok(());
@@ -332,12 +370,11 @@ impl ObjectState {
     }
 }
 
-/// Launch arguments and standard handles for a deferred `CreateProcess`
-/// child. The signal identifies the process even after the parent closes
-/// the original handle. A zero standard handle selects inherited wiring.
+/// Launch state that owns the process until deferred execution completes.
+/// A zero standard handle selects inherited wiring.
 pub(crate) struct PendingChild {
     pub argv: Vec<String>,
-    signal: Arc<Mutex<events::Waitable>>,
+    process: Arc<ChildProcess>,
     standard_handles: [u64; 3],
 }
 
@@ -396,7 +433,7 @@ pub struct ServicesState {
     /// processes, so the child executes when the parent waits on it - the
     /// point where the synchronous world can no longer proceed without it.
     /// The spec is everything the execution needs, captured at creation.
-    pub(crate) pending_children: Mutex<BTreeMap<u64, PendingChild>>,
+    pub(crate) pending_children: Mutex<BTreeMap<u32, PendingChild>>,
     /// Emulated thread-local storage: the block each guest thread owns for
     /// each thread-local variable, keyed by the guest thread and then by the
     /// address of the variable's descriptor.
@@ -604,15 +641,11 @@ impl ServicesState {
     pub(crate) fn finish_spawn_child(&self, status: u32) -> u64 {
         // The child becomes a real object-table handle: waitable, closeable
         // and re-openable through OpenProcess like any Windows process.
-        let signal = Arc::new(Mutex::new(events::Waitable::Event {
-            manual_reset: true,
-            signaled: true,
-        }));
         let mut objects = self.objects.lock().expect("guest object state");
         // At the object-table cap the fallback number keeps the CRT wait
         // working, one machine-limit over the documented count.
         let handle = objects.next_handle().unwrap_or(0x5100);
-        objects.insert_handle(handle, GuestObject::ChildProcess { status, signal });
+        objects.insert_child_process(handle, status, true);
         self.spawn_children
             .lock()
             .expect("spawn children")
@@ -1070,13 +1103,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                         write: *write,
                     },
                 ),
-                Some(GuestObject::ChildProcess { status, signal }) => (
-                    0,
-                    GuestObject::ChildProcess {
-                        status: *status,
-                        signal: Arc::clone(signal),
-                    },
-                ),
+                Some(GuestObject::ChildProcess(process)) => {
+                    (0, GuestObject::ChildProcess(Arc::clone(process)))
+                }
                 Some(
                     GuestObject::Search(_)
                     | GuestObject::FileMapping { .. }
@@ -1110,7 +1139,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             // what the handle can do, not the duplication rights. An exited
             // child's rights are as fixed: terminated processes stay waitable
             // and readable however the handle is duplicated.
-            GuestObject::Pipe { .. } | GuestObject::ChildProcess { .. } => {}
+            GuestObject::Pipe { .. } | GuestObject::ChildProcess(_) => {}
             GuestObject::Search(_)
             | GuestObject::FileMapping { .. }
             | GuestObject::Snapshot
@@ -1489,17 +1518,11 @@ pub(crate) mod handlers {
         if context.state.is_current_process(context.teb, process) {
             return Ok(context.state.process_id);
         }
-        // A spawned child's process id is the value its process handle was
-        // created with: both namespaces are machine-wide integers here.
-        let is_child = context
-            .state
-            .objects
-            .lock()
-            .expect("guest object state")
-            .handles
-            .get(&process)
-            .is_some_and(|object| matches!(object, GuestObject::ChildProcess { .. }));
-        Ok(if is_child { process as u32 } else { 0 })
+        let objects = context.state.objects.lock().expect("guest object state");
+        match objects.handles.get(&process) {
+            Some(GuestObject::ChildProcess(child)) => Ok(child.id),
+            _ => Ok(0),
+        }
     }
 
     pub fn get_current_thread(_: &mut ServiceContext<'_>) -> Outcome<u64> {

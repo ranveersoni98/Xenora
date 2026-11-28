@@ -2377,6 +2377,23 @@
       "ownership_state": "Awaiting external dependency",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-1482",
+      "subsystem": "Runtime",
+      "description": "Support classic Microsoft STL range collation and sort keys",
+      "priority": "P2",
+      "dependencies": [],
+      "owner": "catminou4",
+      "status": "BLOCKED",
+      "evidence_class": "D",
+      "issue": 1482,
+      "pr": null,
+      "test_status": "Original x64 guests at O1 and O2 pass with five generated adapters in an isolated ARM64 harness, including embedded NULs, sort-key capacity, the hidden result pointer in RAX, explicit refusal and fresh replay. The exact main CLI stops before guest entry on _Getcoll.",
+      "limitations": "The candidate is limited to classic-locale ranges. Standard registry wiring, inventory generation and upstream acceptance await coordination over the shared manifests and integration files.",
+      "ownership_state": "Awaiting external dependency",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
     }
   ],
   "ownership_states": {

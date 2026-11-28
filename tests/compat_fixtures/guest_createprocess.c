@@ -60,7 +60,8 @@ int main(int argc, char **argv) {
         return 42;
     }
 
-    const int wait_first = argc >= 2 && strcmp(argv[1], "wait-first") == 0;
+    const int capacity = argc >= 2 && strcmp(argv[1], "capacity") == 0;
+    const int wait_first = capacity || (argc >= 2 && strcmp(argv[1], "wait-first") == 0);
     FILE *out = fopen("cp-payload.bin", "wb");
     if (out == NULL) {
         printf("guest cp: parent could not write the payload\n");
@@ -109,10 +110,41 @@ int main(int argc, char **argv) {
     char command[520];
     snprintf(command, sizeof command, "\"%s\" child%s", argv[0],
              wait_first ? " shared-output" : "");
+    static HANDLE fillers[2048];
+    unsigned filled = 0;
+    if (capacity) {
+        while (filled < sizeof fillers / sizeof fillers[0]) {
+            HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL);
+            if (event == NULL) break;
+            fillers[filled++] = event;
+        }
+        if (filled < 4 || filled == sizeof fillers / sizeof fillers[0] ||
+            !CloseHandle(fillers[--filled]) || !CloseHandle(fillers[--filled]) ||
+            !CloseHandle(fillers[--filled])) {
+            printf("guest cp: could not leave three free handle slots\n");
+            return 1;
+        }
+        memset(&process, 0x5a, sizeof process);
+        PROCESS_INFORMATION before = process;
+        if (CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           &startup, &process) ||
+            GetLastError() != ERROR_NOT_ENOUGH_MEMORY ||
+            memcmp(&process, &before, sizeof process) != 0 ||
+            !CloseHandle(fillers[--filled])) {
+            printf("guest cp: a rejected launch changed its output or handle table\n");
+            return 1;
+        }
+    }
     if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
                         &startup, &process)) {
         printf("guest cp: CreateProcess failed\n");
         return 1;
+    }
+    while (filled != 0) {
+        if (!CloseHandle(fillers[--filled])) {
+            printf("guest cp: could not release a capacity control handle\n");
+            return 1;
+        }
     }
     if (!CloseHandle(write_end)) {
         printf("guest cp: closing the parent pipe handle failed, error %lu\n",
@@ -218,7 +250,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     /* expected: "guest cp: payload intact, status 42\n" */
-    if (wait_first) {
+    if (capacity) {
+        printf("guest cp: capacity recovered, payload intact, status %u\n", (unsigned)code);
+    } else if (wait_first) {
         printf("guest cp: alias waited first, payload intact, status %u\n", (unsigned)code);
     } else {
         printf("guest cp: payload intact, status %u\n", (unsigned)code);

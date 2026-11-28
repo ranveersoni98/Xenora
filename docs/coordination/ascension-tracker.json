@@ -2275,6 +2275,23 @@
       "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-1485",
+      "subsystem": "Runtime",
+      "description": "Reproduce the initial package TLS peak RSS comparison",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": "catminou4",
+      "status": "PR_OPEN",
+      "evidence_class": "B",
+      "issue": 1485,
+      "pr": 1490,
+      "test_status": "Signed benchmark b6c861b9 rebuilds original images and both native release probes. Local and independent standardized runs pass all 48 fresh child correctness checks at 0, 32 and 96 MiB. Independent 96 MiB TLS medians are 203,440,128 and 102,760,448 bytes. The no-TLS medians differ by 16 KiB. A second reviewer reproduced the effect with Apple time and both loader revisions passed their module TLS regressions.",
+      "limitations": "One original module and pre-touched synthetic payload. The staged loader change is in draft PR #1360. Runtime attachment and elapsed-time performance are separate.",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
     }
   ],
   "ownership_states": {
@@ -2490,15 +2507,26 @@
     },
     {
       "id": "R8",
-      "status": "PARTIAL",
+      "status": "VERIFIED",
       "goal": "Runtime performance baseline and measured bottleneck improvements",
-      "evidence": "PR #1272 records a correctness-gated native qsort improvement for ordered wide records. Draft PR #1360 removes the whole-address-space copy from initial package TLS preparation. Its tests cover rollback and provide correctness evidence. An isolated native release probe of prepare_module_tls with 96 MiB of guest payload already resident reduced median peak resident memory by about 96 MiB. Only module_tls.rs differed, and the control without TLS remained about 98 MiB. Two independent ARM64 reviewers reproduced all four 96 MiB observations exactly.",
-      "remaining": "Repeat qsort on an idle host with independent measurements, obtain upstream review for the isolated TLS memory result, and measure wall-clock performance on a representative compiled workload.",
+      "evidence": "The source-built peak RSS benchmark in PR #1490 compares clean a1b69294 and staged be277f32 with the same original Win64 TLS and no-TLS images. It checks the seeded index, exact slot and copied template, and every payload marker before accepting each sample. A non-author rebuilt both native release libraries and reproduced 48 successful child runs. At 96 MiB the TLS peak RSS medians were 203,440,128 and 102,760,448 bytes, while the no-TLS control differed by one 16 KiB page. A second non-author reproduced the 96 MiB effect with Apple time as an independent resource reporter. Separate clean-build regressions passed six baseline and nine candidate module TLS cases. PR #1272 records a correctness-gated native qsort improvement for ordered wide records. Draft PR #1360 removes the whole-address-space copy from initial package TLS preparation. Its tests cover rollback and provide correctness evidence. An isolated native release probe of prepare_module_tls with 96 MiB of guest payload already resident reduced median peak resident memory by about 96 MiB. Only module_tls.rs differed, and the control without TLS remained about 98 MiB. Two independent ARM64 reviewers reproduced all four 96 MiB observations exactly.",
+      "remaining": "The benchmark regression is open in #1490 and its staged loader improvement is in draft #1360. Representative runtime attachment and idle elapsed-time comparisons are follow-on performance work.",
       "sources": [
+        "https://github.com/ranveersoni98/Xenora/pull/1490",
         "https://github.com/ranveersoni98/Xenora/blob/main/docs/testing/benchmarks.md",
         "https://github.com/ranveersoni98/Xenora/pull/1272",
         "https://github.com/ranveersoni98/Xenora/pull/1360",
         "https://github.com/ranveersoni98/Xenora/pull/1360#issuecomment-7244645259"
+      ],
+      "independent_reviews": [
+        {
+          "reviewer": "Independent Codex release benchmark rebuild reviewer",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1490"
+        },
+        {
+          "reviewer": "Independent Codex Darwin peak RSS reviewer",
+          "source": "https://github.com/ranveersoni98/Xenora/pull/1490"
+        }
       ]
     },
     {

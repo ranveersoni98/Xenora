@@ -181,23 +181,30 @@ fn create_process_a(
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
     let mut objects = state.objects.lock().expect("guest object state");
-    let Some(process_handle) = objects.next_handle() else {
+    let inherited_pipes = std_handles.map(|handle| match objects.handles.get(&handle) {
+        Some(GuestObject::Pipe { state, write }) => Some(GuestObject::Pipe {
+            state: Arc::clone(state),
+            write: *write,
+        }),
+        _ => None,
+    });
+    let handle_count = 2 + inherited_pipes.iter().flatten().count();
+    if objects.handle_after(handle_count).is_none() {
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
-    };
+    }
+    let process_handle = objects.next_handle().expect("reserved process handle");
     let process = objects.insert_child_process(process_handle, STILL_ACTIVE, false);
     let process_id = process.id;
-    let Some(thread_handle) = objects.next_handle() else {
-        objects.handles.remove(&process_handle);
-        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
-    };
+    let thread_handle = objects.next_handle().expect("reserved thread handle");
     objects.insert_handle(thread_handle, GuestObject::Thread(0));
-    // The handles the startup structure wires into the child are references
-    // of its own from this moment, as Windows handle inheritance adds to the
-    // kernel object's count at creation: the parent closing its own copy
-    // after CreateProcess must not kill the end before the child even runs.
-    for handle in std_handles {
-        if handle != 0 && matches!(objects.handles.get(&handle), Some(GuestObject::Pipe { .. })) {
+    // The pending child owns a separate handle for each redirected pipe
+    // descriptor. Closing the parent's handle leaves that endpoint alive.
+    for (slot, pipe) in std_handles.iter_mut().zip(inherited_pipes) {
+        if let Some(pipe) = pipe {
+            let handle = objects.next_handle().expect("reserved pipe handle");
+            objects.insert_handle(handle, pipe);
             objects.pipe_ref_add(handle);
+            *slot = handle;
         }
     }
     drop(objects);

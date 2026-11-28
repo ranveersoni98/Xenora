@@ -326,9 +326,14 @@ impl ObjectState {
     }
 
     fn next_handle(&self) -> Option<u64> {
-        self.last_handle
-            .checked_add(4)
-            .filter(|_| self.handles.len() < MAX_OBJECT_HANDLES)
+        self.handle_after(1)
+    }
+
+    fn handle_after(&self, count: usize) -> Option<u64> {
+        if count > MAX_OBJECT_HANDLES.saturating_sub(self.handles.len()) {
+            return None;
+        }
+        self.last_handle.checked_add(4 * count as u64)
     }
 
     fn insert_handle(&mut self, handle: u64, object: GuestObject) {

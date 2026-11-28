@@ -107,6 +107,8 @@ def read_wanted_csv(path):
 def compare_imports(baseline, candidate, wanted):
     baseline_services, baseline_keys, baseline_hash = baseline
     candidate_services, candidate_keys, candidate_hash = candidate
+    identities = sorted(service_key(entry) for entry in wanted["entries"])
+    identity_json = json.dumps(identities, ensure_ascii=True, separators=(",", ":"))
     before = match_wanted(wanted, baseline_services, baseline_keys)
     after = match_wanted(wanted, candidate_services, candidate_keys)
     libraries = {}
@@ -141,6 +143,7 @@ def compare_imports(baseline, candidate, wanted):
     return {
         "schema": 1,
         "snapshot_sha256": {"baseline": baseline_hash, "candidate": candidate_hash},
+        "wanted_set_sha256": hashlib.sha256(identity_json.encode("utf-8")).hexdigest(),
         "distinct_imports": after["distinct_imports"],
         "changed_imports": len(changes),
         "totals": {"baseline": before["status_counts"], "candidate": after["status_counts"]},
@@ -170,6 +173,7 @@ def render_markdown(report):
         "",
         f"- Baseline snapshot SHA-256 {code(report['snapshot_sha256']['baseline'])}",
         f"- Candidate snapshot SHA-256 {code(report['snapshot_sha256']['candidate'])}",
+        f"- Wanted import set SHA-256 {code(report['wanted_set_sha256'])}",
         "",
         "Counts are ordered implemented / partial / stub / missing.",
         "",

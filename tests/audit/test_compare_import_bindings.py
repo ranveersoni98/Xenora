@@ -206,6 +206,42 @@ class CompareImportBindingsTest(unittest.TestCase):
             {"api-ms-example.dll": "api-set-alias", "compatible.dll": "module-alias"},
         )
 
+    def test_digest_identifies_normalized_wanted_set_even_without_binding_changes(self):
+        self.write_snapshot(self.baseline, snapshot())
+        self.write_snapshot(self.candidate, snapshot())
+        self.write_wanted([
+            ("X.DLL", "0007", "ordinal"),
+            ("x.dll", "Name", "name"),
+        ])
+        expected = hashlib.sha256(
+            b'[["x.dll","name","Name"],["x.dll","ordinal","Ordinal#7"]]'
+        ).hexdigest()
+        original = json.loads(self.compare().stdout)
+        self.assertEqual(original["changed_imports"], 0)
+        self.assertEqual(original["wanted_set_sha256"], expected)
+        self.assertIn(expected, self.compare("--format", "markdown").stdout)
+
+        self.wanted.write_text(
+            "module,symbol_or_ordinal,import_kind,category,import_table\n"
+            "X.dll,Name,name,custom,ordinary\n"
+            "x.DLL,Ordinal#7,ordinal,custom,ordinary\n"
+            "x.dll,Name,name,custom,delayed\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(json.loads(self.compare().stdout), original)
+
+        for changed_rows in [
+            [("x.dll", "7", "ordinal"), ("x.dll", "name", "name")],
+            [("x.dll", "Ordinal#7", "name"), ("x.dll", "Name", "name")],
+        ]:
+            with self.subTest(changed_rows=changed_rows):
+                self.write_wanted(changed_rows)
+                changed = json.loads(self.compare().stdout)
+                self.assertNotEqual(changed.pop("wanted_set_sha256"), expected)
+                self.assertEqual(changed, {
+                    key: value for key, value in original.items() if key != "wanted_set_sha256"
+                })
+
     def test_malformed_and_ambiguous_snapshots_fail_without_output(self):
         self.write_wanted([("x.dll", "Function", "name")])
         first = service("x.dll", "Function", "partial")

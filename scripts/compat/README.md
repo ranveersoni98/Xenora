@@ -59,8 +59,13 @@ ordinary probe `imports.csv` and `missing_imports.csv`, or an exact list with
 `library,symbol,kind` columns. Use `ordinal` in the `kind` column for numeric
 imports. Symbol names retain their spelling and case. The output groups
 counts by DLL and lists changed statuses, alias routes, canonical targets and
-data-versus-callable bindings. Both snapshot SHA-256 digests appear in each
-report.
+data-versus-callable bindings. Each report includes SHA-256 digests for the
+two snapshot files and the exact wanted set. The wanted digest hashes compact
+UTF-8 JSON without a trailing newline, with non-ASCII characters escaped.
+The JSON is an array of unique `[library, kind, symbol]` triples sorted by
+those fields. Library names are lowercase, and ordinals use `Ordinal#<number>`.
+Equivalent accepted CSV inputs produce the same digest regardless of row
+order, repeated imports, or category and import table metadata.
 
 ```sh
 python3 scripts/audit/compare_import_bindings.py \

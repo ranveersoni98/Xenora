@@ -7,7 +7,9 @@
 //! pipe it drains before it waits - so the deferred child must run as the
 //! first pipe read arrives, its input must start where the seek left the
 //! file object, and the status must reach the OpenProcess alias the wait
-//! collects through. The child copies its input to its output and exits 42.
+//! collects through. The second mode waits on that alias after closing the
+//! original process handle, before reading any pipe data. The child copies
+//! its input to its output and exits 42.
 //!
 //! `tests/compat_fixtures/build-guest-createprocess.sh` builds
 //! `tests/compat_fixtures/guest_createprocess.c` with the mingw-w64 C
@@ -49,13 +51,15 @@ fn built() -> &'static PathBuf {
     })
 }
 
-fn run() -> (StartupResult, Arc<ServicesState>) {
+fn run(wait_first: bool) -> (StartupResult, Arc<ServicesState>) {
     let bytes =
         std::fs::read(built().join("guest-createprocess.exe")).expect("read the guest program");
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-    state
-        .set_program_arguments(&["guest-createprocess.exe"])
-        .unwrap();
+    let mut arguments = vec!["guest-createprocess.exe"];
+    if wait_first {
+        arguments.push("wait-first");
+    }
+    state.set_program_arguments(&arguments).unwrap();
     state.set_spawn_image("guest-createprocess.exe", &bytes);
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));
@@ -75,7 +79,7 @@ fn output(state: &ServicesState) -> String {
 
 #[test]
 fn a_createprocess_child_feeds_the_pipe_before_the_wait() {
-    let (result, state) = run();
+    let (result, state) = run(false);
     assert_eq!(
         result.execution.exit_reason,
         ExitReason::ProcessExit(0),
@@ -83,4 +87,19 @@ fn a_createprocess_child_feeds_the_pipe_before_the_wait() {
         output(&state)
     );
     assert_eq!(output(&state), EXPECTED_OUTPUT);
+}
+
+#[test]
+fn a_createprocess_alias_wait_starts_the_child_after_the_original_closes() {
+    let (result, state) = run(true);
+    assert_eq!(
+        result.execution.exit_reason,
+        ExitReason::ProcessExit(0),
+        "output so far:\n{}",
+        output(&state)
+    );
+    assert_eq!(
+        output(&state),
+        "guest cp: alias waited first, payload intact, status 42\r\n"
+    );
 }

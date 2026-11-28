@@ -8818,6 +8818,14 @@ fn the_wide_file_operations_follow_the_drive() {
     assert_eq!(guest.errno(), 2);
     // Invalid modes fail with EINVAL.
     let dir_narrow = place(&mut guest, TEXT + 0x2000, b"c:\\wdir");
+    // `_chmod` accepts a directory exactly as `SetFileAttributes` accepts
+    // one on Windows, the read-only bit included: nothing the drive
+    // enforces against directories changes, but the call succeeds. Before
+    // the acceptance busybox `cp -r` complained it could not preserve the
+    // permissions of every directory it copied.
+    assert_eq!(guest.call("_wchmod", &[dir, 0x100]) & 0xFFFF_FFFF, 0);
+    assert_eq!(guest.call("_chmod", &[dir_narrow, 0x180]) & 0xFFFF_FFFF, 0);
+    assert_eq!(guest.call("_access", &[dir_narrow, 0]) & 0xFFFF_FFFF, 0);
     assert_eq!(
         guest.call("_access", &[dir_narrow, 8]) & 0xFFFF_FFFF,
         0xFFFF_FFFF

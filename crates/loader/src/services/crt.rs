@@ -601,12 +601,12 @@ fn spawnve(
 /// updated; the caller treats a failure as the child dying abnormally.
 pub(crate) fn run_pending_child(
     state: &Arc<ServicesState>,
-    handle: u64,
+    process_id: u64,
     memory: &mut GuestMemory,
 ) -> bool {
     let spec = {
         let mut pending = state.pending_children.lock().expect("pending children");
-        match pending.remove(&handle) {
+        match pending.remove(&process_id) {
             Some(spec) => spec,
             None => return false,
         }
@@ -678,28 +678,19 @@ pub(crate) fn run_pending_child(
     // The exit lands in the object: the status final, the signal set for
     // good, as a terminated process handle is on Windows.
     let mut objects = state.objects.lock().expect("guest object state");
-    // Every handle naming the child learns the exit: OpenProcess hands out
-    // clones of the object that share the signal but carry their own status
-    // slot, so the completion propagates across the table, exactly as the
-    // one shared kernel object would answer on Windows.
-    let canonical = match objects.handles.get(&handle) {
-        Some(super::GuestObject::ChildProcess { signal, .. }) => Some(signal.clone()),
-        _ => None,
-    };
+    // Handles share the signal and carry separate status slots. Use the
+    // pending child's signal to find every surviving handle.
     for object in objects.handles.values_mut() {
         if let super::GuestObject::ChildProcess {
             status: slot,
             signal,
         } = object
-            && canonical
-                .as_ref()
-                .is_some_and(|c| std::sync::Arc::ptr_eq(c, signal))
+            && Arc::ptr_eq(&spec.signal, signal)
         {
             *slot = status;
         }
     }
-    if let Some(canonical) = canonical
-        && let Ok(mut waitable) = canonical.lock()
+    if let Ok(mut waitable) = spec.signal.lock()
         && let super::events::Waitable::Event { signaled, .. } = &mut *waitable
     {
         *signaled = true;

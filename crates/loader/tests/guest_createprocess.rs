@@ -8,8 +8,9 @@
 //! first pipe read arrives, its input must start where the seek left the
 //! file object, and the status must reach the OpenProcess alias the wait
 //! collects through. The second mode waits on that alias after closing the
-//! original process handle, before reading any pipe data. The child copies
-//! its input to its output and exits 42.
+//! original process handle, before reading any pipe data. Both modes
+//! require EOF after the child exits with status 42. The wait-first child
+//! also writes through stderr after closing stdout on their shared pipe.
 //!
 //! `tests/compat_fixtures/build-guest-createprocess.sh` builds
 //! `tests/compat_fixtures/guest_createprocess.c` with the mingw-w64 C

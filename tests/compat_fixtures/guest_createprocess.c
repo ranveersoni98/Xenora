@@ -52,6 +52,11 @@ int main(int argc, char **argv) {
                 written += w;
             }
         }
+        if (argc >= 3 && strcmp(argv[2], "shared-output") == 0) {
+            if (_close(1) != 0 || _write(2, "!", 1) != 1) {
+                return 1;
+            }
+        }
         return 42;
     }
 
@@ -99,10 +104,11 @@ int main(int argc, char **argv) {
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdInput = (HANDLE)_get_osfhandle(fd);
     startup.hStdOutput = write_end;
-    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    startup.hStdError = wait_first ? write_end : GetStdHandle(STD_ERROR_HANDLE);
 
     char command[520];
-    snprintf(command, sizeof command, "\"%s\" child", argv[0]);
+    snprintf(command, sizeof command, "\"%s\" child%s", argv[0],
+             wait_first ? " shared-output" : "");
     if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
                         &startup, &process)) {
         printf("guest cp: CreateProcess failed\n");
@@ -131,8 +137,15 @@ int main(int argc, char **argv) {
     for (;;) {
         DWORD got = 0;
         if (!ReadFile(read_end, collected + total,
-                      (DWORD)(sizeof collected) - (DWORD)total, &got, NULL)
-            || got == 0) {
+                      (DWORD)(sizeof collected) - (DWORD)total, &got, NULL)) {
+            DWORD error = GetLastError();
+            if (error != ERROR_BROKEN_PIPE) {
+                printf("guest cp: pipe did not reach EOF, error %lu\n", (unsigned long)error);
+                return 1;
+            }
+            break;
+        }
+        if (got == 0) {
             break;
         }
         total += (int)got;
@@ -156,7 +169,8 @@ int main(int argc, char **argv) {
     CloseHandle(alias);
     CloseHandle(process.hThread);
 
-    if (total != PAYLOAD_LEN || memcmp(collected, PAYLOAD, PAYLOAD_LEN) != 0) {
+    if (total != PAYLOAD_LEN + wait_first || memcmp(collected, PAYLOAD, PAYLOAD_LEN) != 0 ||
+        (wait_first && collected[PAYLOAD_LEN] != '!')) {
         printf("guest cp: wrong payload, %d bytes\n", total);
         return 1;
     }

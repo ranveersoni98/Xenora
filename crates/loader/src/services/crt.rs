@@ -519,7 +519,7 @@ fn spawnve(
         // as Windows handle inheritance adds to the kernel object's count.
         let child_streams = child.crt_streams();
         let mut drive = child.objects.lock().expect("guest object state");
-        child_streams.count_inherited_pipe_references(&mut drive);
+        child_streams.count_inherited_pipe_references(&mut drive, &[]);
     }
     {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -597,8 +597,8 @@ fn spawnve(
 /// re-execution, same hand-off ordering, same pipe-end closing at exit -
 /// except the standard descriptors come from the startup structure's
 /// handles instead of plain inheritance, and the exit lands in the process
-/// object rather than a spawn answer. The status answers whether the object
-/// updated; the caller treats a failure as the child dying abnormally.
+/// object rather than a spawn answer. Returns whether a pending launch
+/// was taken for this process.
 pub(crate) fn run_pending_child(
     state: &Arc<ServicesState>,
     process_id: u64,
@@ -611,32 +611,59 @@ pub(crate) fn run_pending_child(
             None => return false,
         }
     };
-    let Some(image) = state.spawn_image() else {
-        return false;
-    };
+    let status = execute_pending_child(state, &spec, memory).unwrap_or_else(|| {
+        let mut objects = state.objects.lock().expect("guest object state");
+        for handle in spec.standard_handles {
+            if matches!(
+                objects.handles.get(&handle),
+                Some(super::GuestObject::Pipe { .. })
+            ) {
+                let _ = objects.close_pipe_handle(handle);
+            }
+        }
+        3
+    });
+    // Handles share the signal and carry separate status slots. Use the
+    // pending child's signal to find every surviving handle.
+    let mut objects = state.objects.lock().expect("guest object state");
+    for object in objects.handles.values_mut() {
+        if let super::GuestObject::ChildProcess {
+            status: slot,
+            signal,
+        } = object
+            && Arc::ptr_eq(&spec.signal, signal)
+        {
+            *slot = status;
+        }
+    }
+    if let Ok(mut waitable) = spec.signal.lock()
+        && let super::events::Waitable::Event { signaled, .. } = &mut *waitable
+    {
+        *signaled = true;
+    }
+    true
+}
+
+fn execute_pending_child(
+    state: &Arc<ServicesState>,
+    spec: &super::PendingChild,
+    memory: &mut GuestMemory,
+) -> Option<u32> {
+    let image = state.spawn_image()?;
     let child = state.child_for_spawn();
+    let arguments: Vec<&str> = spec.argv.iter().map(String::as_str).collect();
+    child.set_program_arguments(&arguments).ok()?;
     {
         let mut child_streams = child.crt_streams();
         let mut drive = child.objects.lock().expect("guest object state");
-        // The startup structure's handles replace the inherited wiring of
-        // the standard numbers, as the child's standard handles on Windows
-        // are exactly the ones the parent named.
-        for (fd, handle) in [
-            (0u32, spec.stdin_handle),
-            (1, spec.stdout_handle),
-            (2, spec.stderr_handle),
-        ] {
+        // Each explicit standard descriptor takes the reference reserved
+        // at CreateProcess. Count the remaining inherited descriptors.
+        for (fd, handle) in spec.standard_handles.into_iter().enumerate() {
             if handle != 0 {
-                child_streams.wire_handle_as_fd(fd, handle);
+                child_streams.wire_handle_as_fd(fd as u32, handle);
             }
         }
-        child_streams.count_inherited_pipe_references(&mut drive);
-    }
-    {
-        let refs: Vec<&str> = spec.argv.iter().map(String::as_str).collect();
-        if child.set_program_arguments(&refs).is_err() {
-            return false;
-        }
+        child_streams.count_inherited_pipe_references(&mut drive, &spec.standard_handles);
     }
     let mut imports = ImportRegistry::new();
     crate::services::register_standard_services(&mut imports, Arc::clone(&child));
@@ -665,7 +692,7 @@ pub(crate) fn run_pending_child(
     state
         .crt_streams()
         .absorb_child_positions(&child.crt_streams());
-    let status = match run {
+    Some(match run {
         Ok(startup) => match startup.execution.exit_reason {
             ExitReason::ProcessExit(status) => {
                 state.forward_child_output(&child.standard_output(), &child.standard_error());
@@ -674,28 +701,7 @@ pub(crate) fn run_pending_child(
             _ => 3,
         },
         Err(_) => 3,
-    };
-    // The exit lands in the object: the status final, the signal set for
-    // good, as a terminated process handle is on Windows.
-    let mut objects = state.objects.lock().expect("guest object state");
-    // Handles share the signal and carry separate status slots. Use the
-    // pending child's signal to find every surviving handle.
-    for object in objects.handles.values_mut() {
-        if let super::GuestObject::ChildProcess {
-            status: slot,
-            signal,
-        } = object
-            && Arc::ptr_eq(&spec.signal, signal)
-        {
-            *slot = status;
-        }
-    }
-    if let Ok(mut waitable) = spec.signal.lock()
-        && let super::events::Waitable::Event { signaled, .. } = &mut *waitable
-    {
-        *signaled = true;
-    }
-    true
+    })
 }
 
 /// Run the deferred `CreateProcess` child feeding a pipe before the pipe's
@@ -714,15 +720,13 @@ pub(crate) fn run_pending_writer_for_pipe(
         let pending = state.pending_children.lock().expect("pending children");
         let objects = state.objects.lock().expect("guest object state");
         pending.iter().find_map(|(owner, spec)| {
-            let feeds = [spec.stdout_handle, spec.stderr_handle]
-                .iter()
-                .any(|handle| {
-                    matches!(
-                        objects.handles.get(handle),
-                        Some(super::GuestObject::Pipe { state: other, write: true })
-                            if std::sync::Arc::ptr_eq(other, pipe)
-                    )
-                });
+            let feeds = spec.standard_handles[1..].iter().any(|handle| {
+                matches!(
+                    objects.handles.get(handle),
+                    Some(super::GuestObject::Pipe { state: other, write: true })
+                        if std::sync::Arc::ptr_eq(other, pipe)
+                )
+            });
             feeds.then_some(*owner)
         })
     };

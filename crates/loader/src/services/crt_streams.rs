@@ -597,8 +597,13 @@ impl StandardStreams {
         self.opened.wire_handle_as_fd(fd, handle);
     }
 
-    pub(super) fn count_inherited_pipe_references(&self, drive: &mut super::ObjectState) {
-        self.opened.count_inherited_pipe_references(drive);
+    pub(super) fn count_inherited_pipe_references(
+        &self,
+        drive: &mut super::ObjectState,
+        reserved_standard_handles: &[u64],
+    ) {
+        self.opened
+            .count_inherited_pipe_references(drive, reserved_standard_handles);
     }
 
     /// The dead child's pipe ends close, as process exit closes its table.

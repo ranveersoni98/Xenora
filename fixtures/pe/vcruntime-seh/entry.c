@@ -35,16 +35,26 @@ static NOINLINE void leaf(void) {
     __try {
         note(2);
         RaiseException(EXCEPTION_CODE, 0, 0, 0);
+#ifdef CONTINUE_EXECUTION
+        note(5);
+#else
         ExitProcess(FAILURE);
+#endif
     } __finally {
+#ifdef CONTINUE_EXECUTION
+        note(_abnormal_termination() ? FAILURE : 6);
+#else
         note(_abnormal_termination() ? 5 : FAILURE);
+#endif
     }
 }
 
 static NOINLINE void middle(void) {
     __try {
         leaf();
+#ifndef CONTINUE_EXECUTION
         ExitProcess(FAILURE);
+#endif
     } __except (filter(_exception_code(), 3, 0)) {
         ExitProcess(FAILURE);
     }
@@ -54,10 +64,20 @@ void entry(void) {
     note(1);
     __try {
         middle();
+#ifdef CONTINUE_EXECUTION
+        note(7);
+    } __except (filter(_exception_code(), 4, -1)) {
+        ExitProcess(FAILURE);
+#else
         ExitProcess(FAILURE);
     } __except (filter(_exception_code(), 4, 1)) {
         note(6);
+#endif
     }
+#ifdef CONTINUE_EXECUTION
+    note(8);
+#else
     note(7);
+#endif
     ExitProcess(0);
 }

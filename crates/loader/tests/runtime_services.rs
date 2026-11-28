@@ -1961,7 +1961,11 @@ fn file_positions_round_trip_and_files_are_removed_and_renamed() {
     // target in a directory that does not exist.
     let failures: [(&[u8], &[u8], u32); 4] = [
         (b"pos.bin\0", b"x.bin\0", ENOENT),
-        (b"moved.bin\0", b"gap.bin\0", EACCES),
+        // An existing file target is EEXIST, exactly as the mingw-w64 CRT
+        // answers it: busybox-w32's own mingw_rename reads that very errno
+        // to decide the MoveFileEx replace fallback is worth attempting,
+        // and sed -i depends on the chain.
+        (b"moved.bin\0", b"gap.bin\0", EEXIST),
         (b"moved.bin\0", b"nodir\\x.bin\0", EACCES),
         (b"\0", b"x.bin\0", STDIO_EINVAL),
     ];

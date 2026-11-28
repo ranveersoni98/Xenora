@@ -1148,10 +1148,24 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if args.r8 & DELAY_UNTIL_REBOOT != 0 {
             return rename_ex.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
-        let Some(source) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        // Both names resolve against the working directory, exactly as the
+        // kernel32 file services resolve them on Windows: busybox-w32's own
+        // mingw_rename falls back to MoveFileEx with what the user typed,
+        // without the CRT's own absolutizing, and sed -i depends on it.
+        let Some(raw_source) =
+            read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
         };
-        let Some(target) = guest_path_a(memory, args.rdx).map_err(ExitReason::MemoryFault)? else {
+        let Some(raw_target) =
+            read_guest_path_a(memory, args.rdx).map_err(ExitReason::MemoryFault)?
+        else {
+            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
+        };
+        let Some(source) = resolve_bare_path(&rename_ex, &raw_source) else {
+            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
+        };
+        let Some(target) = resolve_bare_path(&rename_ex, &raw_target) else {
             return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = rename_ex.objects.lock().expect("guest object state");
@@ -1173,10 +1187,20 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if args.r8 & DELAY_UNTIL_REBOOT != 0 {
             return rename_ex_w.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
-        let Some(source) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(raw_source) =
+            read_guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
         };
-        let Some(target) = guest_path(memory, args.rdx).map_err(ExitReason::MemoryFault)? else {
+        let Some(raw_target) =
+            read_guest_path(memory, args.rdx).map_err(ExitReason::MemoryFault)?
+        else {
+            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
+        };
+        let Some(source) = resolve_bare_path(&rename_ex_w, &raw_source) else {
+            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
+        };
+        let Some(target) = resolve_bare_path(&rename_ex_w, &raw_target) else {
             return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = rename_ex_w.objects.lock().expect("guest object state");

@@ -16,7 +16,8 @@ use crate::x86_exec::{
 };
 use crate::x86_float;
 use crate::x86_simd::{
-    aes, controlled, execute_legacy, insert_general, lane, lane_immediate, packed, select, shift_by,
+    aes, carryless_multiply_selected, controlled, execute_legacy, insert_general, lane,
+    lane_immediate, packed, select, shift_by,
 };
 use crate::x86_table::{FORMS, Op};
 
@@ -675,6 +676,11 @@ pub(crate) fn execute(
                 }
                 (Op::Aesimc, _) => [0, 1].map(|half| aes(op, 0, source[half], 0)),
                 (Op::Aeskeygenassist, _) => [0, 1].map(|half| aes(op, 0, source[half], imm)),
+                // The carry-less multiply selects its qwords by the immediate,
+                // with the first source in VEX.vvvv rather than the destination.
+                (Op::Pclmulqdq, _) => {
+                    [0, 1].map(|half| carryless_multiply_selected(first[half], source[half], imm))
+                }
                 (_, Encoding::XmmRmImm) => {
                     // Immediate bits for the low half only; others serve both.
                     let used = match op {

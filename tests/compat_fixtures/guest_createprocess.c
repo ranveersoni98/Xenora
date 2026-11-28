@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A hosted guest that drives the compressor shape of issue #1426 through
+// CreateProcessA: the parent writes a payload file, opens it, reads the
+// two bytes a seamless decompressor inspects and seeks back over them,
+// then starts the child with the file's kernel handle as its standard
+// input and a pipe as its standard output - exactly the wiring busybox-w32
+// builds in mingw_popen_internal. The parent drains the pipe before it
+// waits, as popen does, and collects the child's status through an
+// OpenProcess alias of the process id rather than the original handle.
+// The child copies its standard input to its standard output and exits 42.
+//
+// Every expectation is stated next to the code that produces it: the
+// payload is a literal, the status is the child's constant. Nothing is
+// taken from a run.
+
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+
+#define PAYLOAD "0123456789abcdef"
+#define PAYLOAD_LEN 16
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "child") == 0) {
+        char buffer[128];
+        for (;;) {
+            int n = _read(0, buffer, sizeof buffer);
+            if (n <= 0) {
+                break;
+            }
+            int written = 0;
+            while (written < n) {
+                int w = _write(1, buffer + written, n - written);
+                if (w <= 0) {
+                    return 1;
+                }
+                written += w;
+            }
+        }
+        return 42;
+    }
+
+    FILE *out = fopen("cp-payload.bin", "wb");
+    if (out == NULL) {
+        printf("guest cp: parent could not write the payload\n");
+        return 1;
+    }
+    fputs(PAYLOAD, out);
+    fclose(out);
+
+    /* The seamless-decompressor shape: inspect two magic bytes, then seek
+     * back over them so the transformer child starts at the beginning. */
+    int fd = _open("cp-payload.bin", _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        printf("guest cp: parent could not open the payload\n");
+        return 1;
+    }
+    char magic[2];
+    if (_read(fd, magic, 2) != 2) {
+        printf("guest cp: parent could not read the magic\n");
+        return 1;
+    }
+    if (_lseek(fd, -2, SEEK_CUR) != 0) {
+        printf("guest cp: parent could not seek back\n");
+        return 1;
+    }
+
+    HANDLE read_end, write_end;
+    SECURITY_ATTRIBUTES attributes;
+    attributes.nLength = sizeof attributes;
+    attributes.lpSecurityDescriptor = NULL;
+    attributes.bInheritHandle = TRUE;
+    if (!CreatePipe(&read_end, &write_end, &attributes, 0)) {
+        printf("guest cp: CreatePipe failed\n");
+        return 1;
+    }
+    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFO startup;
+    PROCESS_INFORMATION process;
+    ZeroMemory(&startup, sizeof startup);
+    startup.cb = sizeof startup;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = (HANDLE)_get_osfhandle(fd);
+    startup.hStdOutput = write_end;
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    char command[520];
+    snprintf(command, sizeof command, "\"%s\" child", argv[0]);
+    if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                        &startup, &process)) {
+        printf("guest cp: CreateProcess failed\n");
+        return 1;
+    }
+    CloseHandle(write_end);
+
+    /* The pipe drains before any wait, as popen's read does: the child
+     * must have run by the time the end of stream can be answered. */
+    char collected[256];
+    int total = 0;
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(read_end, collected + total,
+                      (DWORD)(sizeof collected) - (DWORD)total, &got, NULL)
+            || got == 0) {
+            break;
+        }
+        total += (int)got;
+    }
+    CloseHandle(read_end);
+
+    /* The status collects through an OpenProcess alias of the id, exactly
+     * the way mingw_pclose waits on the handle it kept. */
+    HANDLE alias = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION,
+                               FALSE, process.dwProcessId);
+    if (alias == NULL) {
+        printf("guest cp: OpenProcess failed\n");
+        return 1;
+    }
+    WaitForSingleObject(alias, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(alias, &code);
+    CloseHandle(alias);
+    CloseHandle(process.hProcess);
+    CloseHandle(process.hThread);
+
+    if (total != PAYLOAD_LEN || memcmp(collected, PAYLOAD, PAYLOAD_LEN) != 0) {
+        printf("guest cp: wrong payload, %d bytes\n", total);
+        return 1;
+    }
+    /* expected: "guest cp: payload intact, status 42\n" */
+    printf("guest cp: payload intact, status %u\n", (unsigned)code);
+    return code == 42 ? 0 : 1;
+}

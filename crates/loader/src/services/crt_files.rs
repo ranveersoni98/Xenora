@@ -744,6 +744,17 @@ impl FileStreams {
         true
     }
 
+    /// `CreateProcess` standard wiring: the exact descriptor becomes the
+    /// kernel handle the startup structure named, as an inherited standard
+    /// handle is on Windows. Pipe references count, since the child's table
+    /// now names them too.
+    pub(super) fn wire_handle_as_fd(&mut self, fd: u32, handle: u64) {
+        // The reference the child holds was already counted when the process
+        // was created - waiting until execution would let the parent's own
+        // close-after-create kill the end in between.
+        self.descriptors.insert(fd, Descriptor::Handle(handle));
+    }
+
     fn insert_descriptor(&mut self, entry: Descriptor) -> Result<u32, u32> {
         // The CRT allocates the lowest free descriptor. A standard number is
         // free exactly when the guest closed it and no table entry rewires
@@ -769,6 +780,22 @@ impl FileStreams {
     /// The descriptor a duplication chain ends at: itself for one that is
     /// no alias. The chain is short by construction — `_dup2` rewires — so
     /// the bound never acts in practice.
+    /// The kernel handle a descriptor wraps, when it wraps one: a pure
+    /// lookup for the deferred-child plumbing that must know which pipe a
+    /// read is about to drain, unlike `descriptor_handle` which synthesizes
+    /// kernel objects for plain file streams.
+    pub(super) fn descriptor_kernel_handle(&self, fd: u32) -> Option<u64> {
+        let mut at = fd;
+        for _ in 0..MAX_DESCRIPTORS {
+            match self.descriptors.get(&at)? {
+                Descriptor::Alias(next) => at = *next,
+                Descriptor::Handle(handle) => return Some(*handle),
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn descriptor_terminal(&self, fd: u32) -> Result<u32, u32> {
         let mut at = fd;
         for _ in 0..MAX_DESCRIPTORS {
@@ -1332,6 +1359,32 @@ impl FileStreams {
     /// `_lseek`. A position before the start, one that no 32-bit `long` can
     /// hold, or an unknown origin is -1 with `EINVAL`. A seek clears the
     /// end-of-file indicator of a shared stream, as `_fseeki64` does.
+    /// A CRT seek is the kernel handle's own `SetFilePointer`, as `_lseek`
+    /// on Windows moves the file object the stream is built on: propagate
+    /// the position into the synthesized kernel object when one hangs off
+    /// the stream, so a handle inherited afterwards starts where the seek
+    /// left it rather than where the object's lazily captured birth put it.
+    fn sync_osfhandle_position(&self, drive: &ObjectState, fd: u32, position: u64) {
+        use std::sync::atomic::Ordering;
+        let mut at = fd;
+        let osfhandle = loop {
+            match self.descriptors.get(&at) {
+                Some(Descriptor::Alias(next)) => at = *next,
+                Some(Descriptor::Owned(stream)) => break stream.osfhandle,
+                Some(Descriptor::Shared(file)) => {
+                    break self.open.get(file).and_then(|stream| stream.osfhandle);
+                }
+                _ => break None,
+            }
+        };
+        let Some(handle) = osfhandle else {
+            return;
+        };
+        if let Some(crate::services::GuestObject::File(file)) = drive.handles.get(&handle) {
+            file.position().store(position, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn descriptor_seek(
         &mut self,
         drive: &ObjectState,
@@ -1346,7 +1399,9 @@ impl FileStreams {
         if let Some(Descriptor::Shared(file)) = self.descriptors.get(&fd) {
             let file = *file;
             self.seek(drive, file, i64::from(offset), origin)?;
-            return self.tell(file).map(|position| position as i64);
+            let position = self.tell(file).map(|position| position as i64)?;
+            self.sync_osfhandle_position(drive, fd, position as u64);
+            return Ok(position);
         }
         if matches!(self.descriptors.get(&fd), Some(Descriptor::Handle(_))) {
             // A pipe has no position to move, as the CRT answers for one.
@@ -1366,6 +1421,7 @@ impl FileStreams {
         }
         drive.drive_file(&stream.path).ok_or(EBADF)?;
         stream.position = target as u64;
+        self.sync_osfhandle_position(drive, fd, target as u64);
         Ok(target as i64)
     }
 
@@ -1385,7 +1441,9 @@ impl FileStreams {
         if let Some(Descriptor::Shared(file)) = self.descriptors.get(&fd) {
             let file = *file;
             self.seek(drive, file, offset, origin)?;
-            return self.tell(file).map(|position| position as i64);
+            let position = self.tell(file).map(|position| position as i64)?;
+            self.sync_osfhandle_position(drive, fd, position as u64);
+            return Ok(position);
         }
         if matches!(self.descriptors.get(&fd), Some(Descriptor::Handle(_))) {
             // A pipe has no position to move, as the CRT answers for one.
@@ -1405,6 +1463,7 @@ impl FileStreams {
         }
         drive.drive_file(&stream.path).ok_or(EBADF)?;
         stream.position = target as u64;
+        self.sync_osfhandle_position(drive, fd, target as u64);
         Ok(target as i64)
     }
 

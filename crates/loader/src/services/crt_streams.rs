@@ -592,6 +592,11 @@ impl StandardStreams {
     /// rewired onto descriptor 0 already bypasses it either way.
     /// The child's inherited pipe references count, as handle inheritance
     /// adds to the kernel object's count.
+    /// `CreateProcess` standard wiring, forwarded to the descriptor table.
+    pub(super) fn wire_handle_as_fd(&mut self, fd: u32, handle: u64) {
+        self.opened.wire_handle_as_fd(fd, handle);
+    }
+
     pub(super) fn count_inherited_pipe_references(&self, drive: &mut super::ObjectState) {
         self.opened.count_inherited_pipe_references(drive);
     }
@@ -1704,6 +1709,12 @@ impl StandardStreams {
             std::result::Result::Ok(()) => Ok(i32::from(byte)),
             std::result::Result::Err(errno) => Err(Failed(-1, errno)),
         })
+    }
+
+    /// The kernel handle a descriptor wraps, when it wraps one: a pure
+    /// lookup for the deferred-child plumbing, as `descriptor_kernel_handle`.
+    pub(super) fn descriptor_kernel_handle(&self, fd: u32) -> Option<u64> {
+        self.opened.descriptor_kernel_handle(fd)
     }
 
     /// `_open_osfhandle`: the descriptor number wrapping the kernel handle,

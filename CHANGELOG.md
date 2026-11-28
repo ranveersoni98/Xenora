@@ -700,6 +700,7 @@ remains unsupported.
   for genuinely unsupported DBT instructions.
 
 ### Changed
+- The Ascension tracker records independent original-guest evidence for two missing UCRT wide-collation imports and a passing wide comparison control (#1502).
 
 - The native GPU gate now checks that packed and aligned block-compressed texture uploads return the expected pixels with Metal validation enabled (#1238).
 - The agent checks gather every open pull request's head commit date and changed files in one batched GraphQL request instead of three `gh` calls per pull request, and a focused pull request reuses the row already gathered. At 54 open pull requests the gather costs 3 calls instead of 163; a pull request whose file list the API truncates still falls back to the paginated call so the file sets stay complete.

@@ -560,16 +560,16 @@
       "description": "LoadLibrary vertical slice with guest initialization execution.",
       "priority": "P1",
       "dependencies": [
-        "WP-918",
-        "WP-921"
+        "WP-921",
+        "WP-922"
       ],
       "owner": "catminou4",
       "status": "BLOCKED",
       "evidence_class": "D",
       "issue": 923,
       "pr": null,
-      "test_status": "Claim recorded; blocked until initializer and registry dependencies land.",
-      "limitations": "No unloading, true concurrency or guest DLL dependency search yet.",
+      "test_status": "Two ARM64 runs at a1b69294 observe guest exit 21 at LoadLibraryA, including with a valid DLL provisioned. The explicit package reaches three initializer events. DllMain FALSE stops before root entry.",
+      "limitations": "The merged preparation and metadata registry require a callback and publication seam in services/modules.rs. Open PRs #312, #535, #1480 and #1495 overlap that file. The explicit initializer experiment #939 was closed after package.rs supplied explicit startup. Publish and release remain to verify through the dynamic path.",
       "ownership_state": "Catminou-owned",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
@@ -584,9 +584,26 @@
       "status": "MERGED",
       "evidence_class": "B",
       "issue": 921,
-      "pr": null,
-      "test_status": "Issue closed; local synthetic module registry tests recorded in changelog.",
-      "limitations": "No PR reference in tracker; unloading and LoadLibrary conversion remain separate.",
+      "pr": 954,
+      "test_status": "PR #954 merged at b51c9d1e. The dynamic registry stores module identities, mapped ranges and bounded export metadata.",
+      "limitations": "Dynamic entries stay process-resident. LoadLibrary conversion, callbacks and runtime acquisition belong to #923.",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "personal"
+    },
+    {
+      "id": "WP-922",
+      "subsystem": "Loader",
+      "description": "Provisioned module store and preparation for runtime loading.",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": "ranveersoni98",
+      "status": "MERGED",
+      "evidence_class": "D",
+      "issue": 922,
+      "pr": 930,
+      "test_status": "PR #930 merged at 1d502bf5 and supplies the provisioned store and runtime load-preparation boundary.",
+      "limitations": "Guest callbacks and publication on successful LoadLibrary acquire belong to #923.",
       "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": false,
       "assignment_side": "personal"
@@ -1085,7 +1102,7 @@
       "priority": "P1",
       "dependencies": [
         "WP-1163",
-        "WP-918"
+        "WP-923"
       ],
       "owner": "ranveersoni98",
       "status": "BLOCKED",
@@ -1094,8 +1111,8 @@
       "counts_toward_personal_workload": false,
       "issue": null,
       "pr": null,
-      "test_status": "Work package retained under revised ownership; no implementation evidence recorded here.",
-      "limitations": "Must integrate existing services rather than reimplement Catminou runtime components.",
+      "test_status": "The maintainer transferred the dynamic loader service in #923 and classified its XTRE integration as dependent on that runtime boundary.",
+      "limitations": "XTRE owns the application-wide caller. It must integrate the runtime-owned callback, publication, acquisition and shutdown contract.",
       "assignment_side": "personal"
     },
     {
@@ -2321,8 +2338,8 @@
       "evidence_class": "E",
       "issue": 1493,
       "pr": null,
-      "test_status": "Two original hosted GNU C configurations fail after relocation and before entry on api-ms-win-crt-convert-l1-1-0.dll!strtod at exact a1b69294.",
-      "limitations": "No claim on shared registration or numeric parsing. Coordinate #1311 and #1401.",
+      "test_status": "At O1/O2 clean a1b69294 refuses direct strtod before entry and fails the atof ERANGE control after entry. Independent rebuilds on exact ARM64 loaders #312 and #535 pass decimal strtod, endptr and range controls plus atof overflow and underflow. Both stop on a documented hexadecimal strtod form after entry.",
+      "limitations": "Both open candidates already provide the decimal converter. The branch fixtures validate scoped behavior through the standard loader, while the #312 CLI retains its PE admission policy. Hexadecimal behavior, upstream integration and wider numeric coverage remain open.",
       "ownership_state": "Awaiting external dependency",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
@@ -2394,6 +2411,23 @@
       "ownership_state": "Awaiting external dependency",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-1507",
+      "subsystem": "Runtime",
+      "description": "Verify the compiler-emitted GNU TLS destructor dependency across a guest DLL.",
+      "priority": "P2",
+      "dependencies": [],
+      "owner": "catminou4",
+      "status": "PR_OPEN",
+      "evidence_class": "B",
+      "issue": 1507,
+      "pr": 1512,
+      "test_status": "Independent native builds of exact 0d9893cc verify O1 and O2 control/refusal/replay at 0/125/0. The scalar provider passes distinct main and worker storage, join and fresh state. The nontrivial provider adds one libstdc++-6.dll!__cxa_thread_atexit import and produces one typed MissingExport before any initialization or entry.",
+      "limitations": "The PR supplies original package and startup evidence. Registration, destruction and unloading are separate runtime work.",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
     }
   ],
   "ownership_states": {
@@ -2411,8 +2445,8 @@
       "id": "R1",
       "status": "PARTIAL",
       "goal": "Original compiled C application with comprehensive supported CRT coverage",
-      "evidence": "On c8210aaf, Gate A1 and A2 passed 13 tests covering startup, allocation, strings, arithmetic, files, stdio, errors and exit. Open PR #1330 adds byte-exact narrow time formatting and six documented directives, with two independent native fixture runs. Open PR #1385 verifies that escaped percent signs count toward the narrow and wide CRT output limits, with successful sizing at the limit and refusal one unit above it. Open PR #1391 combines CRT environment variables, file scanning, exact floating arithmetic, leap-day UTC formatting and file output in one original hosted C program. It checks absent initial state, a malformed scan and fresh replay at two compiler optimization levels. Draft PR #1401 independently verifies narrow-input scanf character and string destination widths for ASCII, including secure wide buffers and terminator capacity. One shared legacy test still expects %ls to be unsupported and awaits coordination. Open PR #1432 verifies a hosted C-locale index at two compiler optimization levels. It checks exact transform capacity and byte ordering, sorts transformed keys with an ordinal tie-break, and repeats successful and missing binary searches from a fresh state with reversed input. Open PR #1448 reports a wide WinMain command-line tail through the exact UCRT runtime API-set binding. On the exact open #312 branch, two native builds reproduced an aligned allocation application with qsort and bsearch, and a non-power-of-two alignment refusal with EINVAL. A zero-size allocation returns non-null instead. The same exact aligned API-set imports prevent startup on clean a1b69294. Open PR #1496 combines overlapping allocation moves, numeric scan, bounded C-locale conversion, UTC and exact math, wide report I/O, worker errno and ordered exit cleanup in one original hosted program. Exact CLI runs pass valid, malformed, missing and fresh cases independently at both optimization levels. The retained wide-eof mode still returns 50, and the exact strtod probe refuses startup. Separate compiled #1499 controls verify the exact missing fegetround and fesetround routes and a working x64 MXCSR instruction path. Two independent original probes in #1502 confirm separate UCRT wide collation and transform import refusals at both optimization levels while the wcscmp control succeeds.",
-      "remaining": "Complete supported wide stream end-of-file reporting and coordinate direct numeric conversion coverage. Aligned allocation, floating-point environment and wide calendar bindings remain separate open CRT requirements. Direct wide collation and transformation bindings need shared CRT coordination.",
+      "evidence": "On c8210aaf, Gate A1 and A2 passed 13 tests covering startup, allocation, strings, arithmetic, files, stdio, errors and exit. Open PR #1330 adds byte-exact narrow time formatting and six documented directives, with two independent native fixture runs. Open PR #1385 verifies that escaped percent signs count toward the narrow and wide CRT output limits, with successful sizing at the limit and refusal one unit above it. Open PR #1391 combines CRT environment variables, file scanning, exact floating arithmetic, leap-day UTC formatting and file output in one original hosted C program. It checks absent initial state, a malformed scan and fresh replay at two compiler optimization levels. Draft PR #1401 independently verifies narrow-input scanf character and string destination widths for ASCII, including secure wide buffers and terminator capacity. One shared legacy test still expects %ls to be unsupported and awaits coordination. Open PR #1432 verifies a hosted C-locale index at two compiler optimization levels. It checks exact transform capacity and byte ordering, sorts transformed keys with an ordinal tie-break, and repeats successful and missing binary searches from a fresh state with reversed input. Open PR #1448 reports a wide WinMain command-line tail through the exact UCRT runtime API-set binding. On the exact open #312 branch, two native builds reproduced an aligned allocation application with qsort and bsearch, and a non-power-of-two alignment refusal with EINVAL. A zero-size allocation returns non-null instead. The same exact aligned API-set imports prevent startup on clean a1b69294. Open PR #1496 combines overlapping allocation moves, numeric scan, bounded C-locale conversion, UTC and exact math, wide report I/O, worker errno and ordered exit cleanup in one original hosted program. Exact CLI runs pass valid, malformed, missing and fresh cases independently at both optimization levels. The retained wide-eof mode still returns 50, and the exact strtod probe refuses startup. Separate compiled #1499 controls verify the exact missing fegetround and fesetround routes and a working x64 MXCSR instruction path. Two independent original probes in #1502 confirm separate UCRT wide collation and transform import refusals at both optimization levels while the wcscmp control succeeds. The exact #312 and #535 standard loaders independently pass the scoped decimal, end-pointer and range probes at O1 and O2, including atof ERANGE. Both reach the guest and stop on the separately built hexadecimal strtod input. Clean main still refuses direct strtod and misses the atof overflow ERANGE check.",
+      "remaining": "Complete supported wide stream end-of-file reporting and coordinate direct numeric conversion coverage. Aligned allocation, floating-point environment and wide calendar bindings remain separate open CRT requirements. Direct wide collation and transformation bindings need shared CRT coordination. Keep numeric conversion with the existing candidate branches and resolve documented hexadecimal parsing and integration.",
       "sources": [
         "https://github.com/ranveersoni98/Xenora/blob/main/docs/testing/gate-a.md",
         "https://github.com/ranveersoni98/Xenora/pull/1330",
@@ -2427,7 +2461,8 @@
         "https://github.com/ranveersoni98/Xenora/issues/1493",
         "https://github.com/ranveersoni98/Xenora/issues/1494",
         "https://github.com/ranveersoni98/Xenora/issues/1499",
-        "https://github.com/ranveersoni98/Xenora/issues/1502"
+        "https://github.com/ranveersoni98/Xenora/issues/1502",
+        "https://github.com/ranveersoni98/Xenora/issues/1493#issuecomment-7247040556"
       ]
     },
     {
@@ -2640,8 +2675,8 @@
       "id": "R9",
       "status": "BLOCKED",
       "goal": "Runtime integration readiness for the Xenora Title Runtime Environment",
-      "evidence": "The runtime handoff and persistent authored-session API are merged. Runtime and XTRE retain their respective ownership. Open PR #1344 supplies another explicit-package teardown witness for the existing runtime API. Draft PR #1360 and open PR #1370 add explicit-package TLS rollback and GNU unwind evidence for the current runtime boundary. Open PR #1416 verifies that CLI provisioning leaves the DLL unavailable to LoadLibraryA and GetModuleHandleA. Explicit packaging of the same provider executes process attach before the export returns 42. The dynamic-loading handoff is recorded in issue #923. The original dynamic-load consumer at exact clean a1b69294 exits 21 at LoadLibraryA with absent, provisioned, good explicit, missing-export explicit, and fresh explicit inputs. The explicit good attach reports three initializations before entry. An explicit DllMain FALSE stops at imports_bound with worker status 125, before guest entry. Two native runs were reported to #923. The existing consumer is a phase control for later owner integration.",
-      "remaining": "Requires the owner-agreed dynamic initialization, publication and acquisition contract, a supported runtime shutdown boundary, and independent run-through with the actual XTRE caller. #923 and #918 track the shared lifecycle work.",
+      "evidence": "The runtime handoff and persistent authored-session API are merged. Runtime and XTRE retain their respective ownership. Open PR #1344 supplies another explicit-package teardown witness for the existing runtime API. Draft PR #1360 and open PR #1370 add explicit-package TLS rollback and GNU unwind evidence for the current runtime boundary. Open PR #1416 verifies that CLI provisioning leaves the DLL unavailable to LoadLibraryA and GetModuleHandleA. Explicit packaging of the same provider executes process attach before the export returns 42. The dynamic-loading handoff is recorded in issue #923. The original dynamic-load consumer at exact clean a1b69294 exits 21 at LoadLibraryA with absent, provisioned, good explicit, missing-export explicit, and fresh explicit inputs. The explicit good attach reports three initializations before entry. An explicit DllMain FALSE stops at imports_bound with worker status 125, before guest entry. Two native runs were reported to #923. The existing consumer is a phase control for later owner integration. PR #930 provides the merged load-preparation layer and #954 provides the dynamic registry. Package.rs already executes explicit TLS and DLL attach, after which the separate #918 prototype was withdrawn.",
+      "remaining": "Catminou4 owns #923. Coordinate the overlapping services/modules.rs edits, wire dynamic initializer execution and publication, verify successful acquisition and failure recovery with the original guest, then independently run startup, controlled failure and shutdown through the actual XTRE caller.",
       "sources": [
         "https://github.com/ranveersoni98/Xenora/pull/1260",
         "https://github.com/ranveersoni98/Xenora/pull/1266",
@@ -2651,7 +2686,11 @@
         "https://github.com/ranveersoni98/Xenora/pull/1370",
         "https://github.com/ranveersoni98/Xenora/pull/1416",
         "https://github.com/ranveersoni98/Xenora/issues/923#issuecomment-7244851300",
-        "https://github.com/ranveersoni98/Xenora/issues/923#issuecomment-7246523775"
+        "https://github.com/ranveersoni98/Xenora/issues/923#issuecomment-7246523775",
+        "https://github.com/ranveersoni98/Xenora/issues/923#issuecomment-7241903990",
+        "https://github.com/ranveersoni98/Xenora/issues/918#issuecomment-7220904125",
+        "https://github.com/ranveersoni98/Xenora/pull/930",
+        "https://github.com/ranveersoni98/Xenora/pull/954"
       ]
     }
   ],

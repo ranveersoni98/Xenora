@@ -8,6 +8,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- The synthetic `CreateProcessA` returns a guest error before reserving child handles when required pointers are null, when a startup field it reads is inaccessible, or when the process-information output is unwritable (#1426).
 - Anonymous pipe writes fail with `ERROR_BROKEN_PIPE` in Win32 and `EPIPE` in the CRT after the last read-end handle closes. Duplicated readers and writers keep their respective ends open until their final close. Pipelines whose producer is still running when the consumer exits also require interleaved child execution, which remains pending (#1471).
 - CRT heap allocations now commit page-granular memory while reporting exact requested sizes, reproducing the Windows CRT heap's arena slack: small-object adjacent reads that the mingw CRT stdio macros rely on complete instead of faulting, which repairs `diff` end-to-end on differing files (it previously died with a guest access violation); zero-length allocations keep their zero-length marker behaviour, and same-page growth is a pure in-place size change (#1421).
 

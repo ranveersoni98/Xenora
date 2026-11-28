@@ -252,6 +252,13 @@ struct ObjectState {
     /// Files the CRT `_wchmod` made read-only. Writes, truncation and
     /// deletion of one fail; `_wstat` and `_access` report the mode.
     readonly: BTreeSet<String>,
+    /// Hard links as alias to canonical name: every alias names a key of
+    /// `files`, and content, times, attributes and locks live only under
+    /// the canonical name, exactly as the one file behind several directory
+    /// entries does on Windows. Deleting the canonical name while aliases
+    /// survive promotes one of them, as the file dies only with its last
+    /// name.
+    hardlinks: BTreeMap<String, String>,
     /// Live views of file mappings: guest base address to (length, backing
     /// store). Machine-wide because only one process executes at a time,
     /// so the running process owns every live view.

@@ -582,6 +582,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         (SYNCH_API, "CreateSemaphoreExW"),
         ("api-ms-win-core-synch-l1-2-0.dll", "CreateSemaphoreExW"),
         ("api-ms-win-core-synch-l1-2-1.dll", "CreateSemaphoreExW"),
+        ("api-ms-win-core-synch-l1-2-1.dll", "CreateSemaphoreW"),
     ] {
         registry.alias(module, KERNEL32, symbol);
     }

@@ -46,7 +46,6 @@ LIBRARY kernel32.dll
 EXPORTS
     CloseHandle
     CreateSemaphoreA
-    CreateSemaphoreW
     CreateSemaphoreExW
     DuplicateHandle
     ExitProcess
@@ -57,12 +56,18 @@ EXPORTS
     WaitForSingleObject
 DEF
 link /lib /def:kernel32.def /machine:x64 /out:kernel32.lib
+cat > synch.def <<'DEF'
+LIBRARY api-ms-win-core-synch-l1-2-1.dll
+EXPORTS
+    CreateSemaphoreW
+DEF
+link /lib /def:synch.def /machine:x64 /out:synch.lib
 
 arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
     -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
     -c "$here/entry.c" -o guest.obj
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
-    /out:named-semaphore.exe guest.obj kernel32.lib
+    /out:named-semaphore.exe guest.obj kernel32.lib synch.lib
 
 if "$check"; then
     cmp named-semaphore.exe "$here/named-semaphore.exe"

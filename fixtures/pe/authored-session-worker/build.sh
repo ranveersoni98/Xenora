@@ -33,6 +33,7 @@ EXPORTS
     CreateThread
     ExitProcess
     GetExitCodeThread
+    GetTickCount64
     ReadFile
     SetEvent
     SetFilePointerEx

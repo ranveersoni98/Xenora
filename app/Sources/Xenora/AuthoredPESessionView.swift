@@ -89,7 +89,8 @@ struct AuthoredPESessionView: View {
                     .disabled(!acceptingInput || inputValue == nil)
             }
 
-            if let root = model.launchRoot {
+            if let launch = model.launchConfiguration {
+                let root = launch.executable
                 LabeledContent("Run executable") {
                     Text(verbatim: root.url.path)
                         .lineLimit(1)
@@ -101,6 +102,23 @@ struct AuthoredPESessionView: View {
                     Text(verbatim: root.sha256)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
+                }
+                LabeledContent("Run graphics backend", value: launch.backend == .metal ? "Metal" : "Reference")
+                if !launch.companions.isEmpty {
+                    DisclosureGroup("Run companion DLLs (\(launch.companions.count))") {
+                        ForEach(launch.companions.indices, id: \.self) { index in
+                            let companion = launch.companions[index]
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: companion.url.path)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(companion.url.path)
+                                Text(verbatim: companion.sha256)
+                                    .font(.caption.monospaced())
+                            }
+                            .textSelection(.enabled)
+                        }
+                    }
                 }
                 Text(model.statusText)
                     .font(.callout)

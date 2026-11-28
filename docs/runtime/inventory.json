@@ -4114,6 +4114,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateSemaphoreW",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-1.dll",
+      "status": "partial",
+      "symbol": "CreateSemaphoreW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "WaitForMultipleObjects",
       "kind": "name",
       "library": "api-ms-win-core-synch-l1-2-1.dll",
@@ -20424,8 +20434,8 @@
     }
   ],
   "summary": {
-    "aliases": 968,
-    "api_set_aliases": 760,
+    "aliases": 969,
+    "api_set_aliases": 761,
     "canonical_services": 1018,
     "data_import_services": 13,
     "duplicate_registrations": 0,

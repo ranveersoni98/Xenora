@@ -1765,6 +1765,7 @@ handle with the requested supported access mask or fail with
 `ERROR_FILE_NOT_FOUND` when the name has no live handle. Closing the last
 handle retires the name. Narrow names use the guest UTF-8 code page, and names
 are limited to 260 UTF-16 code units.
+`CreateSemaphoreW` also resolves through `api-ms-win-core-synch-l1-2-1.dll`.
 
 A successful wait consumes one permit and requires synchronize access.
 `ReleaseSemaphore` requires modify-state access, can return the previous

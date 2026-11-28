@@ -16,6 +16,7 @@
 // taken from a run.
 
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <windows.h>
 #include <io.h>
@@ -61,7 +62,9 @@ int main(int argc, char **argv) {
     }
 
     const int capacity = argc >= 2 && strcmp(argv[1], "capacity") == 0;
-    const int wait_first = capacity || (argc >= 2 && strcmp(argv[1], "wait-first") == 0);
+    const int bad_arguments = argc >= 2 && strcmp(argv[1], "bad-arguments") == 0;
+    const int wait_first = capacity || bad_arguments ||
+                           (argc >= 2 && strcmp(argv[1], "wait-first") == 0);
     FILE *out = fopen("cp-payload.bin", "wb");
     if (out == NULL) {
         printf("guest cp: parent could not write the payload\n");
@@ -112,7 +115,7 @@ int main(int argc, char **argv) {
              wait_first ? " shared-output" : "");
     static HANDLE fillers[2048];
     unsigned filled = 0;
-    if (capacity) {
+    if (capacity || bad_arguments) {
         while (filled < sizeof fillers / sizeof fillers[0]) {
             HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL);
             if (event == NULL) break;
@@ -124,6 +127,8 @@ int main(int argc, char **argv) {
             printf("guest cp: could not leave three free handle slots\n");
             return 1;
         }
+    }
+    if (capacity) {
         memset(&process, 0x5a, sizeof process);
         PROCESS_INFORMATION before = process;
         if (CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
@@ -132,6 +137,29 @@ int main(int argc, char **argv) {
             memcmp(&process, &before, sizeof process) != 0 ||
             !CloseHandle(fillers[--filled])) {
             printf("guest cp: a rejected launch changed its output or handle table\n");
+            return 1;
+        }
+    }
+    if (bad_arguments) {
+        /* Leave exactly enough room for the valid retry. Each failed call
+         * must leave all four slots available. */
+        if (!CloseHandle(fillers[--filled])) {
+            return 1;
+        }
+        memset(&process, 0x5a, sizeof process);
+        PROCESS_INFORMATION before = process;
+        STARTUPINFOA *inaccessible = (STARTUPINFOA *)(UINTPTR_MAX - 32);
+        PROCESS_INFORMATION *unwritable = (PROCESS_INFORMATION *)(UINTPTR_MAX - 16);
+        if (CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           inaccessible, &process) || GetLastError() != ERROR_NOACCESS ||
+            CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           NULL, &process) || GetLastError() != ERROR_INVALID_PARAMETER ||
+            CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           &startup, NULL) || GetLastError() != ERROR_INVALID_PARAMETER ||
+            CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           &startup, unwritable) || GetLastError() != ERROR_NOACCESS ||
+            memcmp(&process, &before, sizeof process) != 0) {
+            printf("guest cp: invalid arguments did not fail without modifying output\n");
             return 1;
         }
     }
@@ -252,6 +280,8 @@ int main(int argc, char **argv) {
     /* expected: "guest cp: payload intact, status 42\n" */
     if (capacity) {
         printf("guest cp: capacity recovered, payload intact, status %u\n", (unsigned)code);
+    } else if (bad_arguments) {
+        printf("guest cp: invalid arguments rejected, payload intact, status %u\n", (unsigned)code);
     } else if (wait_first) {
         printf("guest cp: alias waited first, payload intact, status %u\n", (unsigned)code);
     } else {

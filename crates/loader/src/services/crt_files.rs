@@ -972,17 +972,8 @@ impl FileStreams {
         for (_, descriptor) in descriptors {
             if let Descriptor::Handle(handle) = descriptor
                 && matches!(drive.handles.get(&handle), Some(GuestObject::Pipe { .. }))
-                && drive.pipe_ref_release(handle)
             {
-                if let Some(GuestObject::Pipe { state, write }) = drive.handles.get(&handle) {
-                    let mut pipe = state.lock().expect("pipe state");
-                    if *write {
-                        pipe.write_open = false;
-                    } else {
-                        pipe.read_open = false;
-                    }
-                }
-                drive.handles.remove(&handle);
+                let _ = drive.close_pipe_handle(handle);
             }
         }
     }
@@ -1568,33 +1559,13 @@ impl FileStreams {
                 true
             }
             Some(Descriptor::Handle(handle)) => {
-                // The CRT owns the handle now: closing the descriptor closes
-                // it once no copy shares it - a duplication names the same
-                // kernel handle, as the CRT's duplication shares it - and a
-                // write end closing marks the pipe's end of stream, as
-                // CloseHandle does.
+                // The descriptor owns the kernel handle. Pipe descriptors
+                // may share its numeric reference with another descriptor.
                 if matches!(drive.handles.get(&handle), Some(GuestObject::Pipe { .. })) {
-                    // A pipe end dies when its last reference anywhere
-                    // closes - the machine-wide count stands in for the
-                    // per-process handle tables, since a spawned child names
-                    // the same handle through its own inherited descriptor.
-                    // The write end closing for good is the pipe's end of
-                    // stream, as CloseHandle makes it.
-                    if drive.pipe_ref_release(handle) {
-                        if let Some(GuestObject::Pipe { state, write }) = drive.handles.get(&handle)
-                        {
-                            let mut pipe = state.lock().expect("pipe state");
-                            if *write {
-                                pipe.write_open = false;
-                            } else {
-                                pipe.read_open = false;
-                            }
-                        }
-                        drive.handles.remove(&handle);
-                    }
-                    return true;
+                    let _ = drive.close_pipe_handle(handle);
+                } else {
+                    drive.handles.remove(&handle);
                 }
-                drive.handles.remove(&handle);
                 true
             }
             Some(Descriptor::Alias(_)) => true,

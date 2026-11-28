@@ -120,3 +120,18 @@ fn a_rejected_createprocess_preserves_its_output_and_handle_capacity() {
         "guest cp: capacity recovered, payload intact, status 42\r\n"
     );
 }
+
+#[test]
+fn invalid_createprocess_arguments_leave_enough_handles_for_a_valid_retry() {
+    let (result, state) = run(Some("bad-arguments"));
+    assert_eq!(
+        result.execution.exit_reason,
+        ExitReason::ProcessExit(0),
+        "output so far:\n{}",
+        output(&state)
+    );
+    assert_eq!(
+        output(&state),
+        "guest cp: invalid arguments rejected, payload intact, status 42\r\n"
+    );
+}

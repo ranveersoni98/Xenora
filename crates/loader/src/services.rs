@@ -332,14 +332,12 @@ impl ObjectState {
     }
 }
 
-/// State container for runtime services.
-/// Everything a deferred `CreateProcess` child needs to run when the parent
-/// collects it: the image bytes re-executed, the argv the parsed command
-/// line gave, and the kernel handles the startup structure wired as the
-/// child standard input, output and error - zero when the wiring defaulted
-/// to the parent's own.
+/// Launch arguments and standard handles for a deferred `CreateProcess`
+/// child. The signal identifies the process even after the parent closes
+/// the original handle. A zero standard handle selects inherited wiring.
 pub(crate) struct PendingChild {
     pub argv: Vec<String>,
+    signal: Arc<Mutex<events::Waitable>>,
     pub stdin_handle: u64,
     pub stdout_handle: u64,
     pub stderr_handle: u64,

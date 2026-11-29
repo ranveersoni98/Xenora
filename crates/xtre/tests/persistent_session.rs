@@ -7,11 +7,13 @@
 //! `XenoraSessionFinish` ABI that the CLI uses, but XTRE supplies inputs from
 //! memory instead of a supervisor pipe.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
+use xenora::persistent_session::MAX_FRAMES;
 use xenora_loader::graphics::GraphicsBackendId;
 use xenora_xtre::{
     ApplicationConfig, FailurePhase, GraphicsBackend, PersistentInputs, PersistentReport,
@@ -100,10 +102,8 @@ fn run_reference(
     root: &str,
     inputs: &[u32],
 ) -> (PersistentReport, Arc<xenora_loader::ServicesState>) {
-    let queue = inputs
-        .iter()
-        .copied()
-        .fold(PersistentInputs::new(), PersistentInputs::input)
+    let queue = PersistentInputs::new()
+        .inputs(inputs.iter().copied())
         .stop();
     let session = PersistentSession::new(config(root, GraphicsBackend::Reference), queue)
         .expect("create the persistent session");
@@ -203,6 +203,87 @@ fn a_missing_stop_request_is_reported_instead_of_hanging() {
         "{}",
         failure.message
     );
+}
+
+#[test]
+fn input_plans_reject_requests_after_stop_before_launch() {
+    let consumed = Cell::new(0);
+    let values = [20, 21]
+        .into_iter()
+        .inspect(|_| consumed.set(consumed.get() + 1));
+    let trailing = PersistentInputs::new().input(10).stop().inputs(values);
+    assert_eq!(consumed.get(), 1);
+    for queue in [
+        PersistentInputs::new().input(10).stop().input(20),
+        PersistentInputs::new().stop().stop(),
+        trailing,
+    ] {
+        let failure = PersistentSession::new(
+            config("authored-session-package", GraphicsBackend::Reference),
+            queue,
+        )
+        .err()
+        .expect("a request after Stop must fail during session construction");
+        assert_eq!(failure.phase, FailurePhase::Config);
+        assert_eq!(failure.code, "persistent-inputs");
+        assert!(failure.message.contains("after Stop"));
+    }
+}
+
+#[test]
+fn cloning_an_input_plan_replays_frames_and_journal_independently() {
+    let prefix = PersistentInputs::new().input(10);
+    let replay = prefix.clone().inputs([21, 10]).stop();
+    let alternate = prefix.input(10).stop().inputs([]);
+    let run = |inputs| {
+        let session = PersistentSession::new(
+            config("authored-session-package", GraphicsBackend::Reference),
+            inputs,
+        )
+        .expect("construct an independent session");
+        let state = session.state();
+        (session.launch().expect("finish the input replay"), state)
+    };
+
+    let (first, first_state) = run(replay.clone());
+    let (second, second_state) = run(replay);
+    let (third, third_state) = run(alternate);
+    assert_eq!(first.frame_count(), 3);
+    assert_eq!(first.frames, second.frames);
+    assert_eq!(third.frame_count(), 2);
+    assert_journal(&first_state, &[10, 21, 10]);
+    assert_journal(&second_state, &[10, 21, 10]);
+    assert_journal(&third_state, &[10, 10]);
+}
+
+#[test]
+fn input_iterators_stop_at_the_first_request_over_the_limit() {
+    let consumed = Cell::new(0);
+    let values = (0..MAX_FRAMES + 4).map(|value| {
+        consumed.set(consumed.get() + 1);
+        value as u32
+    });
+    let excessive = PersistentInputs::new().inputs(values).stop();
+    assert_eq!(consumed.get(), MAX_FRAMES + 1);
+    let additional = [10]
+        .into_iter()
+        .inspect(|_| consumed.set(consumed.get() + 1));
+    let excessive = excessive.inputs(additional);
+    assert_eq!(consumed.get(), MAX_FRAMES + 1);
+    let failure = PersistentSession::new(
+        config("authored-session-package", GraphicsBackend::Reference),
+        excessive,
+    )
+    .err()
+    .expect("an oversized input plan must fail during session construction");
+    assert_eq!(failure.phase, FailurePhase::Config);
+    assert_eq!(failure.code, "persistent-inputs");
+    assert!(failure.message.contains(&MAX_FRAMES.to_string()));
+
+    let limit = [10; MAX_FRAMES as usize];
+    let (accepted, state) = run_reference("authored-session-package", &limit);
+    assert_eq!(accepted.frame_count(), MAX_FRAMES);
+    assert_journal(&state, &limit);
 }
 
 #[test]

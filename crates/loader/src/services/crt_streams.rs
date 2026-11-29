@@ -129,8 +129,11 @@ struct Input {
 
 impl Input {
     /// Up to `limit` bytes, consuming them, for `_read` on descriptor 0.
-    /// Meeting the end sets the indicator.
+    /// A positive-length request that finds no bytes sets the indicator.
     fn take(&mut self, limit: usize) -> Vec<u8> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let count = limit.min(self.bytes.len() - self.position);
         let out = self.bytes[self.position..self.position + count].to_vec();
         self.position += count;

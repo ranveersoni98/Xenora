@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Extracted the authored persistent-session ABI into `xenora::persistent_session` and reused it from both the CLI worker and `xenora-xtre` instead of defining a second protocol. XTRE now offers host-owned `PersistentInputs`, `PersistentSession` and `PersistentReport`: the guest receives bounded inputs, each presentation is captured and checked against the selected backend, and shutdown fails on a missing stop request, a broken input/presentation sequence or an open runtime handle. The original `fixtures/pe/authored-session` package is reused unchanged. Three ordinary tests passed and one ignored native Metal comparison passed locally on Apple Silicon; this is a bounded host-driven loop, not a native window, general event loop, Xbox interactive contract or independent acceptance (#417).
 - Added an original Microsoft x64 C++ fixture that runs a polymorphic control and checks that dynamic type queries and casts stop at the exact unresolved runtime import before guest entry (#1380).
 - An original GNU C++ guest exercises ordered map node ownership. It checks that rejected duplicate insertion preserves the node and pointee, then verifies reinsertion, record destruction order, and clean state on replay (#1378).
 - An original PE executable and two DLLs exercise the opt-in COM factory, server locking, same-thread interface ownership and independent STA and MTA cleanup in one package. The fixture also checks unload eligibility and refusal when the opt-in service is absent (#1372).

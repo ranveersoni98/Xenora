@@ -21,6 +21,63 @@ use xenora_loader::startup::{StartupEvent, run_synthetic_startup_scheduled_with_
 use crate::config::{ApplicationConfig, GraphicsBackend, STORAGE_SCOPE_ENV};
 use crate::diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
 
+/// Optional guest-ABI behaviour layered onto one launch.
+///
+/// The ordinary startup path uses `()`, which leaves the registry and exit
+/// checks unchanged. A persistent session uses the shared
+/// `xenora::persistent_session::SessionProtocol` through this trait, so both
+/// launch paths use the same loader, scheduler and service composition.
+pub(crate) trait LaunchHook {
+    fn register(&self, _imports: &mut ImportRegistry) {}
+    fn entering(&self, _teb: Option<u64>) {}
+    fn failure(&self) -> Option<String> {
+        None
+    }
+    fn verify(&self, _state: &ServicesState) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl LaunchHook for () {}
+
+pub(crate) struct LaunchOutcome {
+    application: String,
+    modules: usize,
+    gaming_runtime: bool,
+    storage_scope: Option<String>,
+    graphics_backend: GraphicsBackend,
+    milestones: Vec<Milestone>,
+    bound_imports: usize,
+    tls_callbacks: usize,
+    instructions_executed: usize,
+    exit_reason: ExitReason,
+    exit_status: Option<u32>,
+    open_handles: usize,
+    standard_output: Vec<u8>,
+    standard_error: Vec<u8>,
+}
+
+impl LaunchOutcome {
+    pub(crate) fn into_report(self) -> StartupReport {
+        StartupReport {
+            application: self.application,
+            modules: self.modules,
+            gaming_runtime: self.gaming_runtime,
+            storage_scope: self.storage_scope,
+            graphics_backend: self.graphics_backend,
+            milestones: self.milestones,
+            bound_imports: self.bound_imports,
+            tls_callbacks: self.tls_callbacks,
+            instructions_executed: self.instructions_executed,
+            exit_reason: self.exit_reason,
+            exit_status: self.exit_status,
+            open_handles: self.open_handles,
+            standard_output: self.standard_output,
+            standard_error: self.standard_error,
+        }
+    }
+}
+
 /// An isolated set of guest services and the configuration they will run.
 ///
 /// Each session owns its own `ServicesState`. A second session cannot observe
@@ -70,6 +127,13 @@ impl RuntimeSession {
     /// Compose the registry and run one application to its first observable
     /// exit. The session is consumed, so a later attempt needs a fresh one.
     pub fn launch(self) -> Result<StartupReport, FirstFailure> {
+        Ok(self.launch_with(&())?.into_report())
+    }
+
+    pub(crate) fn launch_with<H: LaunchHook>(
+        self,
+        hook: &H,
+    ) -> Result<LaunchOutcome, FirstFailure> {
         let Self { config, state } = self;
         let storage_scope = config.storage_scope.clone();
         let mut milestones = vec![
@@ -96,6 +160,7 @@ impl RuntimeSession {
         if config.gaming_runtime {
             register_synthetic_lifecycle(&mut registry, Arc::clone(&state));
         }
+        hook.register(&mut registry);
 
         let quantum = config.scheduler_quantum.unwrap_or(64);
         let (bound_imports, tls_callbacks, execution) = if config.modules.is_empty() {
@@ -107,7 +172,12 @@ impl RuntimeSession {
                 config.step_budget,
                 quantum,
                 DEFAULT_MAPPED_IMAGE_BUDGET,
-                |event| record_loader_event(&mut milestones, event),
+                |event| {
+                    if matches!(&event, StartupEvent::Entering { .. }) {
+                        hook.entering(Some(config.layout.tls_base.saturating_add(0x10000)));
+                    }
+                    record_loader_event(&mut milestones, event);
+                },
             )
             .map_err(|error| {
                 FirstFailure::new(
@@ -149,7 +219,8 @@ impl RuntimeSession {
                 config.step_budget,
                 Some((Arc::clone(&state), quantum)),
                 |event| match event {
-                    PackageEntryEvent::Entering { .. } => {
+                    PackageEntryEvent::Entering { main_teb, .. } => {
+                        hook.entering(Some(main_teb));
                         let records = milestones
                             .iter()
                             .filter_map(|milestone| match milestone {
@@ -162,7 +233,7 @@ impl RuntimeSession {
                             milestones.push(Milestone::PackageInitialized { records: 0 });
                         }
                     }
-                    PackageEntryEvent::Leaving => {}
+                    PackageEntryEvent::Leaving => hook.entering(None),
                 },
             )
             .map_err(package_failure)?;
@@ -218,6 +289,14 @@ impl RuntimeSession {
             )
         };
 
+        if let Some(error) = hook.failure() {
+            return Err(FirstFailure::new(
+                FailurePhase::Execution,
+                "persistent-session-abi",
+                error,
+            ));
+        }
+
         milestones.push(Milestone::Exited {
             reason: execution.exit_reason.to_string(),
             instructions: execution.instructions_executed,
@@ -245,6 +324,10 @@ impl RuntimeSession {
                 ),
             ));
         }
+        hook.verify(&state).map_err(|error| {
+            FirstFailure::new(FailurePhase::Shutdown, "persistent-session", error)
+        })?;
+
         let open_handles = state.open_handle_count();
         if open_handles != 0 {
             return Err(FirstFailure::new(
@@ -254,7 +337,7 @@ impl RuntimeSession {
             ));
         }
 
-        Ok(StartupReport {
+        Ok(LaunchOutcome {
             application: config.name,
             modules: config.modules.len(),
             gaming_runtime: config.gaming_runtime,

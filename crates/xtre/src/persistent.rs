@@ -12,11 +12,11 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use xenora::persistent_session::{
-    MAX_FRAMES, SessionHost, SessionProtocol, SessionProtocolConfig, SessionRequest,
-    check_open_handles,
+    MAX_FRAMES, REPLAY_TICKS_PER_INPUT, SessionHost, SessionProtocol, SessionProtocolConfig,
+    SessionRequest, check_open_handles, new_replay_clock,
 };
 use xenora_loader::graphics::{FramePresentation, GraphicsBackendId};
-use xenora_loader::services::ServicesState;
+use xenora_loader::services::{MockClock, ServicesState};
 
 use crate::config::{ApplicationConfig, GraphicsBackend};
 use crate::diagnostics::{FailurePhase, FirstFailure, StartupReport};
@@ -141,6 +141,24 @@ impl PersistentSession {
 
     /// Validate the configuration and bind the host input queue.
     pub fn new(config: ApplicationConfig, inputs: PersistentInputs) -> Result<Self, FirstFailure> {
+        Self::prepare(config, inputs, None)
+    }
+
+    /// Use the CLI's deterministic replay clock for this session. Guest time
+    /// starts at the Unix epoch, advances by 16 ms per input, and also
+    /// advances when the guest sleeps.
+    pub fn new_with_replay_clock(
+        config: ApplicationConfig,
+        inputs: PersistentInputs,
+    ) -> Result<Self, FirstFailure> {
+        Self::prepare(config, inputs, Some(new_replay_clock()))
+    }
+
+    fn prepare(
+        config: ApplicationConfig,
+        inputs: PersistentInputs,
+        replay_clock: Option<Arc<MockClock>>,
+    ) -> Result<Self, FirstFailure> {
         if !config.graphics.is_configured() {
             return Err(FirstFailure::new(
                 FailurePhase::Config,
@@ -156,7 +174,10 @@ impl PersistentSession {
             GraphicsBackend::Metal => (GraphicsBackendId::MetalNative, "metal"),
             GraphicsBackend::None => unreachable!("validated above"),
         };
-        let inner = RuntimeSession::new(config)?;
+        let inner = match &replay_clock {
+            Some(clock) => RuntimeSession::new_with_clock(config, clock.clone())?,
+            None => RuntimeSession::new(config)?,
+        };
         let state = inner.state();
         let presentation = state
             .graphics
@@ -175,7 +196,7 @@ impl PersistentSession {
             requests: Mutex::new(inputs.requests),
             frames: Arc::clone(&frames),
         };
-        let protocol = SessionProtocol::new(
+        let mut protocol = SessionProtocol::new(
             presentation,
             Arc::clone(&state),
             host,
@@ -183,9 +204,12 @@ impl PersistentSession {
                 backend,
                 backend_name,
                 max_frames: MAX_FRAMES,
-                ticks_per_input: None,
+                ticks_per_input: replay_clock.as_ref().map(|_| REPLAY_TICKS_PER_INPUT),
             },
         );
+        if let Some(clock) = replay_clock {
+            protocol = protocol.with_replay_clock(clock);
+        }
         Ok(Self {
             inner,
             protocol,

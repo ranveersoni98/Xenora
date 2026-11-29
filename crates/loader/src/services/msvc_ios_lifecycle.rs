@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Bounded Microsoft x64 `basic_ios<char>` and narrow/wide `basic_iostream` lifecycles.
+//! Bounded Microsoft x64 `basic_ios<char>`, standalone narrow `basic_istream`
+//! and narrow/wide `basic_iostream` lifecycles.
 //!
 //! The pinned public Microsoft STL sources at commit
 //! `0cabaf3c7e0a73fe3040aabce40cd8833e80392b` define the protected default
 //! constructor, `init(streambuf*, bool)`, the virtual destructor and the
-//! `ios_base` fields. They also define `basic_iostream(streambuf*)` as
-//! `basic_istream(buffer, false)` followed by an uninitialized `basic_ostream`
-//! base; the gcount member is zeroed and the single virtual `basic_ios` base is
-//! initialized once. The element type changes the decorated symbol and the
-//! character width, not the documented x64 data-member offsets used here. The
+//! `ios_base` fields. They also define `basic_istream(streambuf*, bool)` as a
+//! zeroed `basic_istream` character count followed by one `basic_ios::init`
+//! call, and `basic_iostream(streambuf*)` as `basic_istream(buffer, false)`
+//! followed by an uninitialized `basic_ostream` base. The element type changes
+//! the decorated symbol and the character width, not the documented x64
+//! data-member offsets used here. The
 //! supported contract uses a nonstandard stream with an empty array/callback
 //! chain. Standard-stream registration, callback invocation, sparse arrays,
 //! wide stream operations and full locale semantics stay explicit refusals.
@@ -26,6 +28,8 @@ const MODULE: &str = "msvcp140.dll";
 const BASIC_IOS_CTOR: &str = "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ";
 const BASIC_IOS_DTOR: &str = "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ";
 const BASIC_IOS_INIT: &str = "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z";
+const BASIC_ISTREAM_CTOR: &str = "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z";
+const BASIC_ISTREAM_DTOR: &str = "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ";
 const BASIC_IOSTREAM_CTOR: &str = "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z";
 const BASIC_IOSTREAM_DTOR: &str = "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ";
 const WIDE_BASIC_IOSTREAM_CTOR: &str = "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z";
@@ -51,6 +55,12 @@ const BADBIT: u32 = 4;
 /// constructor is written here.
 const IOSTREAM_GCOUNT: u64 = 8;
 const IOSTREAM_IOS: u64 = 32;
+/// Standalone narrow `basic_istream` x64 layout: vbtable at 0, `_Chcount` at 8
+/// and the single virtual `basic_ios` subobject at 16. It has no second
+/// vbtable or vtordisp word. The virtual-table and vbtable words remain guest
+/// owned.
+const ISTREAM_GCOUNT: u64 = 8;
+const ISTREAM_IOS: u64 = 16;
 /// Opaque nonzero `_Locimp` token. It is not a Microsoft locale layout and no
 /// Xenora service dereferences it.
 const LOCALE_TOKEN: u64 = 1;
@@ -194,6 +204,35 @@ fn destroy_basic_ios(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitR
     destroy_base(memory, object)
 }
 
+/// The public `basic_istream(buffer, isstd)` constructor zeroes `_Chcount` and
+/// calls `basic_ios::init(buffer, isstd)` once through its one virtual base.
+/// A true `_Isstd` would claim a global standard-stream slot, which Xenora's
+/// synthesized standard streams do not own; refuse before mutating the object.
+fn construct_basic_istream(
+    memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+    standard: bool,
+) -> Result<u64, ExitReason> {
+    if standard {
+        return Err(LIMIT);
+    }
+    validate(memory, object, ISTREAM_IOS + 88)?;
+    memory
+        .write_u64(field(object, ISTREAM_GCOUNT)?, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    initialize(memory, field(object, ISTREAM_IOS)?, buffer, false, false)?;
+    Ok(object)
+}
+
+/// The public `basic_istream` destructor is empty; compiler-generated base
+/// destruction releases the locale allocated by `basic_ios::init`. Standard
+/// slots, sparse arrays and callbacks remain explicit refusals.
+fn destroy_basic_istream(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+    validate(memory, object, ISTREAM_IOS + 88)?;
+    destroy_base(memory, field(object, ISTREAM_IOS)?)
+}
+
 /// `basic_iostream(buffer)` initializes the `basic_istream` `_Chcount` member
 /// and the one shared `basic_ios` base through `basic_ios::init(buffer, false)`.
 /// The second `basic_ostream` base is explicitly uninitialized by the source
@@ -258,6 +297,18 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         BASIC_IOS_DTOR,
         ServiceStatus::Partial,
         move |args, _, memory| destroy_basic_ios(memory, args.rcx),
+    );
+    registry.register_with_status(
+        MODULE,
+        BASIC_ISTREAM_CTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| construct_basic_istream(memory, args.rcx, args.rdx, args.r8 != 0),
+    );
+    registry.register_with_status(
+        MODULE,
+        BASIC_ISTREAM_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| destroy_basic_istream(memory, args.rcx),
     );
     registry.register_with_status(
         MODULE,

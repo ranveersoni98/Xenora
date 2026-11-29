@@ -17,10 +17,22 @@ pub(crate) struct ParsedUrl {
 }
 
 pub(crate) fn parse(url: &[u16], reject_credentials: bool) -> Result<ParsedUrl, u32> {
-    if url
-        .iter()
-        .any(|&unit| matches!(unit, 0..=0x20 | 0x5c | 0x7f))
-    {
+    parse_url(url, reject_credentials, false)
+}
+
+pub(super) fn parse_for_escape(url: &[u16], reject_credentials: bool) -> Result<ParsedUrl, u32> {
+    parse_url(url, reject_credentials, true)
+}
+
+fn parse_url(
+    url: &[u16],
+    reject_credentials: bool,
+    allow_tail_spaces: bool,
+) -> Result<ParsedUrl, u32> {
+    // Scheme and authority validators below always reject spaces.
+    if url.iter().any(|&unit| {
+        matches!(unit, 0..=0x1f | 0x5c | 0x7f) || (!allow_tail_spaces && unit == u16::from(b' '))
+    }) {
         return Err(ERROR_WINHTTP_INVALID_URL);
     }
 

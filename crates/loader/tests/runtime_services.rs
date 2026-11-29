@@ -7797,6 +7797,37 @@ fn dup2_over_a_standard_descriptor_rewires_the_table() {
     assert_eq!(guest.call("_write", &[2, buf, 1]) & 0xFFFF_FFFF, 1);
 }
 
+/// `fgets` on stdin honors a redirection exactly as `fread` does: the CRT's
+/// stdin is backed by descriptor 0, so when `_dup2` rewires the descriptor
+/// onto a file the stream reads what the file holds. The regression form is
+/// busybox's `rev` answering nothing for piped input while a file argument
+/// read fine.
+#[test]
+fn fgets_reads_stdin_through_the_rewired_descriptor() {
+    let (mut guest, [stdin, _out, _err]) = stdio_guest();
+    let buf = TEXT + 0x4000;
+    guest.memory.write_bytes(NAME, b"stdinredir.bin ").unwrap();
+    let fd = guest.call("_open", &[NAME, 2 | 0x100 | 0x200 | 0x8000, 0]) & 0xFFFF_FFFF;
+    assert!((3..0x8000).contains(&fd), "{fd:x}");
+    guest.memory.write_bytes(buf, b"first\nsecond\n").unwrap();
+    assert_eq!(guest.call("_write", &[fd, buf, 13]) & 0xFFFF_FFFF, 13);
+    assert_eq!(guest.call("_dup2", &[fd, 0]) & 0xFFFF_FFFF, 0);
+    assert_eq!(guest.call("_lseeki64", &[0, 0, 0]), 0);
+    // The lines arrive in order, terminator included, exactly as fread
+    // would hand them.
+    assert_eq!(guest.call("fgets", &[buf, 16, stdin]), buf);
+    let mut line = [0u8; 7];
+    guest.memory.read_bytes(buf, &mut line).unwrap();
+    assert_eq!(&line[..6], b"first\n");
+    assert_eq!(guest.call("fgets", &[buf, 16, stdin]), buf);
+    let mut line = [0u8; 8];
+    guest.memory.read_bytes(buf, &mut line).unwrap();
+    assert_eq!(&line[..7], b"second\n");
+    // The end of the file is the end of the stream: null, and feof set.
+    assert_eq!(guest.call("fgets", &[buf, 16, stdin]), 0);
+    assert_ne!(guest.call("feof", &[stdin]), 0);
+}
+
 /// The exact sequence a shell runs for output redirection: save stdout,
 /// rewire it onto the file, close the file's own descriptor, then write
 /// through stdout. The close of the original hands the stream to the

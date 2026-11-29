@@ -27,6 +27,8 @@ use std::collections::BTreeMap;
 /// errno.h values.
 pub(super) const ENOENT: u32 = 2;
 pub(super) const EBADF: u32 = 9;
+/// The CRT's broken pipe error, the value the Windows CRT documents.
+pub(super) const EPIPE: u32 = 32;
 /// A wide character the C locale cannot write.
 pub(super) const EILSEQ: u32 = 42;
 pub(super) const ENOMEM: u32 = 12;
@@ -742,6 +744,17 @@ impl FileStreams {
         true
     }
 
+    /// `CreateProcess` standard wiring: the exact descriptor becomes the
+    /// kernel handle the startup structure named, as an inherited standard
+    /// handle is on Windows. Pipe references count, since the child's table
+    /// now names them too.
+    pub(super) fn wire_handle_as_fd(&mut self, fd: u32, handle: u64) {
+        // The reference the child holds was already counted when the process
+        // was created - waiting until execution would let the parent's own
+        // close-after-create kill the end in between.
+        self.descriptors.insert(fd, Descriptor::Handle(handle));
+    }
+
     fn insert_descriptor(&mut self, entry: Descriptor) -> Result<u32, u32> {
         // The CRT allocates the lowest free descriptor. A standard number is
         // free exactly when the guest closed it and no table entry rewires
@@ -767,6 +780,22 @@ impl FileStreams {
     /// The descriptor a duplication chain ends at: itself for one that is
     /// no alias. The chain is short by construction — `_dup2` rewires — so
     /// the bound never acts in practice.
+    /// The kernel handle a descriptor wraps, when it wraps one: a pure
+    /// lookup for the deferred-child plumbing that must know which pipe a
+    /// read is about to drain, unlike `descriptor_handle` which synthesizes
+    /// kernel objects for plain file streams.
+    pub(super) fn descriptor_kernel_handle(&self, fd: u32) -> Option<u64> {
+        let mut at = fd;
+        for _ in 0..MAX_DESCRIPTORS {
+            match self.descriptors.get(&at)? {
+                Descriptor::Alias(next) => at = *next,
+                Descriptor::Handle(handle) => return Some(*handle),
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn descriptor_terminal(&self, fd: u32) -> Result<u32, u32> {
         let mut at = fd;
         for _ in 0..MAX_DESCRIPTORS {
@@ -947,10 +976,18 @@ impl FileStreams {
     /// The inherited pipe references count, as a spawned child's copies are
     /// references of its own: the ends they name stay alive until the child
     /// closes or exits, exactly as a Windows handle inheritance adds to the
-    /// kernel object's count.
-    pub(super) fn count_inherited_pipe_references(&self, drive: &mut ObjectState) {
-        for descriptor in self.descriptors.values() {
-            if let Descriptor::Handle(handle) = descriptor
+    /// kernel object's count. An explicit standard descriptor already has
+    /// a reference reserved by CreateProcess.
+    pub(super) fn count_inherited_pipe_references(
+        &self,
+        drive: &mut ObjectState,
+        reserved_standard_handles: &[u64],
+    ) {
+        for (&fd, descriptor) in &self.descriptors {
+            if reserved_standard_handles
+                .get(fd as usize)
+                .is_none_or(|&handle| handle == 0)
+                && let Descriptor::Handle(handle) = descriptor
                 && matches!(drive.handles.get(handle), Some(GuestObject::Pipe { .. }))
             {
                 drive.pipe_ref_add(*handle);
@@ -970,14 +1007,8 @@ impl FileStreams {
         for (_, descriptor) in descriptors {
             if let Descriptor::Handle(handle) = descriptor
                 && matches!(drive.handles.get(&handle), Some(GuestObject::Pipe { .. }))
-                && drive.pipe_ref_release(handle)
             {
-                if let Some(GuestObject::Pipe { state, write }) = drive.handles.get(&handle)
-                    && *write
-                {
-                    state.lock().expect("pipe state").write_open = false;
-                }
-                drive.handles.remove(&handle);
+                let _ = drive.close_pipe_handle(handle);
             }
         }
     }
@@ -1005,6 +1036,7 @@ impl FileStreams {
         let shared =
             std::sync::Arc::new(std::sync::Mutex::new(crate::services::files::PipeState {
                 write_open: true,
+                read_open: true,
                 ..crate::services::files::PipeState::default()
             }));
         let Some(read_handle) = drive.next_handle() else {
@@ -1335,6 +1367,32 @@ impl FileStreams {
     /// `_lseek`. A position before the start, one that no 32-bit `long` can
     /// hold, or an unknown origin is -1 with `EINVAL`. A seek clears the
     /// end-of-file indicator of a shared stream, as `_fseeki64` does.
+    /// A CRT seek is the kernel handle's own `SetFilePointer`, as `_lseek`
+    /// on Windows moves the file object the stream is built on: propagate
+    /// the position into the synthesized kernel object when one hangs off
+    /// the stream, so a handle inherited afterwards starts where the seek
+    /// left it rather than where the object's lazily captured birth put it.
+    fn sync_osfhandle_position(&self, drive: &ObjectState, fd: u32, position: u64) {
+        use std::sync::atomic::Ordering;
+        let mut at = fd;
+        let osfhandle = loop {
+            match self.descriptors.get(&at) {
+                Some(Descriptor::Alias(next)) => at = *next,
+                Some(Descriptor::Owned(stream)) => break stream.osfhandle,
+                Some(Descriptor::Shared(file)) => {
+                    break self.open.get(file).and_then(|stream| stream.osfhandle);
+                }
+                _ => break None,
+            }
+        };
+        let Some(handle) = osfhandle else {
+            return;
+        };
+        if let Some(crate::services::GuestObject::File(file)) = drive.handles.get(&handle) {
+            file.position().store(position, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn descriptor_seek(
         &mut self,
         drive: &ObjectState,
@@ -1349,7 +1407,9 @@ impl FileStreams {
         if let Some(Descriptor::Shared(file)) = self.descriptors.get(&fd) {
             let file = *file;
             self.seek(drive, file, i64::from(offset), origin)?;
-            return self.tell(file).map(|position| position as i64);
+            let position = self.tell(file).map(|position| position as i64)?;
+            self.sync_osfhandle_position(drive, fd, position as u64);
+            return Ok(position);
         }
         if matches!(self.descriptors.get(&fd), Some(Descriptor::Handle(_))) {
             // A pipe has no position to move, as the CRT answers for one.
@@ -1369,6 +1429,7 @@ impl FileStreams {
         }
         drive.drive_file(&stream.path).ok_or(EBADF)?;
         stream.position = target as u64;
+        self.sync_osfhandle_position(drive, fd, target as u64);
         Ok(target as i64)
     }
 
@@ -1388,7 +1449,9 @@ impl FileStreams {
         if let Some(Descriptor::Shared(file)) = self.descriptors.get(&fd) {
             let file = *file;
             self.seek(drive, file, offset, origin)?;
-            return self.tell(file).map(|position| position as i64);
+            let position = self.tell(file).map(|position| position as i64)?;
+            self.sync_osfhandle_position(drive, fd, position as u64);
+            return Ok(position);
         }
         if matches!(self.descriptors.get(&fd), Some(Descriptor::Handle(_))) {
             // A pipe has no position to move, as the CRT answers for one.
@@ -1408,6 +1471,7 @@ impl FileStreams {
         }
         drive.drive_file(&stream.path).ok_or(EBADF)?;
         stream.position = target as u64;
+        self.sync_osfhandle_position(drive, fd, target as u64);
         Ok(target as i64)
     }
 
@@ -1562,29 +1626,13 @@ impl FileStreams {
                 true
             }
             Some(Descriptor::Handle(handle)) => {
-                // The CRT owns the handle now: closing the descriptor closes
-                // it once no copy shares it - a duplication names the same
-                // kernel handle, as the CRT's duplication shares it - and a
-                // write end closing marks the pipe's end of stream, as
-                // CloseHandle does.
+                // The descriptor owns the kernel handle. Pipe descriptors
+                // may share its numeric reference with another descriptor.
                 if matches!(drive.handles.get(&handle), Some(GuestObject::Pipe { .. })) {
-                    // A pipe end dies when its last reference anywhere
-                    // closes - the machine-wide count stands in for the
-                    // per-process handle tables, since a spawned child names
-                    // the same handle through its own inherited descriptor.
-                    // The write end closing for good is the pipe's end of
-                    // stream, as CloseHandle makes it.
-                    if drive.pipe_ref_release(handle) {
-                        if let Some(GuestObject::Pipe { state, write }) = drive.handles.get(&handle)
-                            && *write
-                        {
-                            state.lock().expect("pipe state").write_open = false;
-                        }
-                        drive.handles.remove(&handle);
-                    }
-                    return true;
+                    let _ = drive.close_pipe_handle(handle);
+                } else {
+                    drive.handles.remove(&handle);
                 }
-                drive.handles.remove(&handle);
                 true
             }
             Some(Descriptor::Alias(_)) => true,
@@ -1743,6 +1791,9 @@ fn handle_write(drive: &mut super::ObjectState, handle: u64, bytes: &[u8]) -> Re
                 return Err(EACCES);
             }
             let mut pipe = state.lock().expect("pipe state");
+            if !pipe.read_open {
+                return Err(EPIPE);
+            }
             if pipe.buffer.len() + bytes.len() > PIPE_CAP {
                 return Err(ENOSPC);
             }
@@ -1778,7 +1829,7 @@ fn handle_write(drive: &mut super::ObjectState, handle: u64, bytes: &[u8]) -> Re
 #[cfg(test)]
 mod tests {
     use super::super::ObjectState;
-    use super::{EBADF, EDEADLOCK, EINVAL, FileStreams, parse_mode};
+    use super::{EBADF, EDEADLOCK, EINVAL, EPIPE, FileStreams, parse_mode};
     use crate::memory::GuestMemory;
 
     /// The object `fopen` returns spans the legacy CRT's 48-byte `_iobuf`,
@@ -1811,6 +1862,35 @@ mod tests {
             .write_u32(file + 8, 1)
             .expect("the macro decrement must be writable");
         assert_eq!(memory.read_u32(file + 8).expect("read"), 1);
+    }
+
+    /// A write to a pipe whose read end is gone fails broken exactly as it
+    /// does on Windows: the end-of-stream direction was already tracked for
+    /// readers, and the read side now mirrors it for writers (#1471).
+    #[test]
+    fn pipe_writes_break_once_the_last_reader_closes() {
+        let mut streams = FileStreams::default();
+        let mut drive = ObjectState::default();
+        let (read_fd, write_fd) = streams.pipe_create(&mut drive).expect("pipe");
+        assert_eq!(
+            streams.descriptor_write(&mut drive, write_fd, b"abc"),
+            Ok(())
+        );
+        // The reader still holds its end: writes keep landing in the buffer.
+        assert_eq!(streams.descriptor_write(&mut drive, write_fd, b"d"), Ok(()));
+        let mut memory = GuestMemory::new();
+        assert!(streams.descriptor_close(&mut memory, &mut drive, read_fd));
+        assert_eq!(
+            streams.descriptor_write(&mut drive, write_fd, b"x"),
+            Err(EPIPE)
+        );
+        // Zero-length writes are the probe the CRT itself uses: they break
+        // against the same check rather than reporting success on a pipe no
+        // one can ever drain.
+        assert_eq!(
+            streams.descriptor_write(&mut drive, write_fd, b""),
+            Err(EPIPE)
+        );
     }
 
     /// `_locking` holds exclusive byte ranges of the stream at its position:

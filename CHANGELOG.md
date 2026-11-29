@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- The Universal CRT executable SEH filter can continue exception search, ignore mapped exceptions, or call a one-shot guest `SIGILL` or `SIGSEGV` handler (#1322). An original compiled AMD64 PE exercises the API-set import on Apple Silicon.
 - An original two-thread COM guest checks separate apartment initialization and shows that the synthetic server stays ineligible to unload until the last thread releases its object. The regression covers balanced cleanup, opt-in refusal before entry, and a fresh run (#1320).
 - An original Microsoft x64 C++ package fixture verifies that two base views share one virtual base, dispatch to the derived object, and release the complete allocation through that virtual base. A rejected handoff leaves the allocation live for a retry. Local Apple Silicon verification only (#1305).
 - Universal CRT `_c_exit()` returns to the guest with pending exit callbacks and open descriptors intact (#1292). An original AMD64 PE verifies the runtime API-set import on Apple Silicon.

@@ -253,6 +253,10 @@ budget as the arena limit. The tested package is an original no-CRT executable
 with two dependent provider DLLs built by the native ARM64 toolchain; console
 compatibility and game execution are not claimed.
 
+In both standalone and package runs, the runner checks the PE header of the
+admitted root snapshot. A DLL root fails admission before any guest startup,
+regardless of its file suffix.
+
 A separate closed-world provisioned module store admits immutable PE32+ images
 under bounded, printable logical names. Host callers populate it before
 execution; guest strings are never converted to host paths. Admission rejects
@@ -621,6 +625,15 @@ inside a retained module image span, fails with `ERROR_INVALID_ADDRESS` rather
 than inventing reserve or free-state bookkeeping the memory model does not
 record. A short output buffer receives only the requested prefix and the
 return value is the number of bytes copied.
+
+`VirtualQueryEx` uses the same committed-region result for the
+`GetCurrentProcess` pseudo-handle. The process handle is validated before
+writing the output. Invalid, closed or non-process handles return
+`ERROR_INVALID_HANDLE`. Ordinary process handles return
+`ERROR_NOT_SUPPORTED` because the runtime does not track their granted
+query rights or retain a child's address space. The canonical Win32 entry
+and the `api-ms-win-core-memory-l1-1-0.dll` binding share this implementation.
+[Microsoft VirtualQueryEx](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex)
 
 `VirtualProtect` supports the non-executable base protections Xenora already
 models: `PAGE_NOACCESS`, `PAGE_READONLY` and `PAGE_READWRITE`. The affected
@@ -1409,10 +1422,16 @@ Sending that request fails with `ERROR_NOT_SUPPORTED` before network use.
 copies a counted or null-terminated UTF-16 header block and accepts CRLF between
 fields, with an optional trailing CRLF. Add, add-if-new, replace, remove and
 comma or semicolon coalescing operate on case-insensitive field names.
-Replacement and coalescing affect the first match. Each update is atomic and
-the configured collection is bounded at 256 fields, 64 KiB serialized and
-8 KiB per field line. Indexed updates, conflicting modifiers and changes to
-transport-managed framing fields fail explicitly.
+Coalescing and unindexed replacement affect the first match. Replacement
+can select a later zero-based occurrence of that name in wire order using
+the low eight modifier bits. An empty value removes the selected
+occurrence. A missing nonzero occurrence fails with
+`ERROR_WINHTTP_HEADER_NOT_FOUND` even with ADD. The index-zero ADD
+fallback still appends a nonempty value when the field is absent.
+Each update is atomic. The configured collection is bounded at 256 fields,
+64 KiB serialized and 8 KiB per field line. Index bits on other operations,
+reserved bits, conflicting modifiers and changes to transport-managed
+framing fields fail explicitly.
 
 `WinHttpSendRequest` performs one synchronous cleartext HTTP/1.1 exchange.
 The request includes configured fields followed by the call's additional
@@ -2394,14 +2413,31 @@ ERROR_MOD_NOT_FOUND because no library is ever loaded into the address
 space as an image. This is implemented behaviour verified through the unit
 tests. Nothing here was compared with Windows or with an Xbox console.
 
-### The registry is honestly empty
+### Guest registry preferences
 
-Advapi32 provides `RegOpenKeyW`, `RegOpenKeyExA/W`, `RegQueryValueExA/W`
-and `RegCloseKey` against the synthetic guest registry. A null or empty
-subkey name reopens a predefined root and returns the same handle.
-Every named subkey and value is absent and reports `ERROR_FILE_NOT_FOUND`.
-The registry is independent of the host. A guest PE test verifies the
-three-argument `RegOpenKeyW` entry point alongside the extended forms.
+Each guest starts with an empty in-memory `HKEY_CURRENT_USER` tree.
+`RegCreateKeyExW` creates the named key and any missing parents. The
+three-argument `RegOpenKeyW` and `RegOpenKeyExA/W` open existing keys by
+case-insensitive names. `RegOpenKeyW` with a null or empty subkey returns the
+same handle. The extended forms return a new handle for an open named key.
+`RegCloseKey` releases an open handle. Keys and values last for the guest run.
+
+`RegSetValueExW` writes `REG_DWORD` values and `RegQueryValueExA/W` reads them.
+A null or empty value name addresses the default value. Named-key handles need
+the requested query or set access for that operation. Size-only queries report
+four bytes. A short data buffer returns `ERROR_MORE_DATA` and the required size.
+Missing keys and values return `ERROR_FILE_NOT_FOUND`.
+
+The store is isolated from the host and starts empty for a fresh guest.
+It supports up to 128 keys including the root, 256 DWORD values, 128 live
+handles and 32 key levels. Name reads are bounded to 1,024 UTF-8 bytes or UTF-16
+code units. Narrow calls use the guest's synthetic UTF-8 encoding. Names use
+simple Unicode uppercase matching. Both WOW64 selectors address the same
+synthetic view and specifying them together returns `ERROR_INVALID_PARAMETER`.
+Other predefined roots remain empty. Both normal and volatile creation options use
+the guest-run lifetime. Custom security descriptors and additional value types
+are unsupported. An original AMD64 PE verifies creation, reopening, queries,
+handle lifetime and fresh-session isolation locally on Apple Silicon.
 
 ### Memory mappings and process creation
 

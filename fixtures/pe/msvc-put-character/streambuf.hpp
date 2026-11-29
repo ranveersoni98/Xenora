@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original declarations for the bounded Microsoft x64 output-character guests.
+// The class shapes and member order follow only the pinned public Microsoft
+// STL sources at commit 0cabaf3c7e0a73fe3040aabce40cd8833e80392b. No vendor
+// header is included and no member function has a body, so the compiler calls
+// the runtime's exports exactly as an ordinary dllimport caller does.
+#pragma once
+
+using u8 = unsigned char;
+using u16 = unsigned short;
+using u32 = unsigned int;
+using u64 = unsigned long long;
+using i64 = long long;
+using size_t = decltype(sizeof(0));
+
+extern "C" {
+__declspec(dllimport) void ExitProcess(u32);
+}
+
+namespace std {
+
+template <class Elem>
+struct char_traits {};
+
+class locale;
+
+template <class Elem, class Traits>
+class __declspec(dllimport) basic_streambuf {
+public:
+    virtual ~basic_streambuf() noexcept;
+
+    int sputc(Elem ch);
+    i64 sputn(const Elem* text, i64 count);
+
+protected:
+    basic_streambuf();
+    void setp(Elem* first, Elem* next, Elem* end) {
+        // Inline in the public header: installs the put range through the
+        // in-object indirection fields. Written here exactly as the pinned
+        // source documents the effect.
+        _IPfirst = &_Pfirst;
+        _IPnext = &_Pnext;
+        _IGcount = &_Gcount;
+        _IPcount = &_Pcount;
+        _Pfirst = first;
+        _Pnext = next;
+        _Pcount = static_cast<int>(end - next);
+    }
+
+public:
+    virtual void _Lock();
+    virtual void _Unlock();
+
+protected:
+    virtual int overflow(int ch = -1);
+    virtual int pbackfail(int ch = -1);
+    virtual i64 showmanyc();
+    virtual int underflow();
+    virtual int uflow();
+    virtual i64 xsgetn(Elem* text, i64 count);
+    virtual i64 xsputn(const Elem* text, i64 count);
+    virtual void* seekoff(i64 offset, u32 way, u32 mode);
+    virtual void* seekpos(void* position, u32 mode);
+    virtual basic_streambuf* setbuf(Elem* first, i64 count);
+    virtual int sync();
+    virtual void imbue(const locale& loc);
+
+private:
+    Elem* _Gfirst;
+    Elem* _Pfirst;
+    Elem** _IGfirst;
+    Elem** _IPfirst;
+    Elem* _Gnext;
+    Elem* _Pnext;
+    Elem** _IGnext;
+    Elem** _IPnext;
+    int _Gcount;
+    int _Pcount;
+    int* _IGcount;
+    int* _IPcount;
+    locale* _Plocale;
+};
+
+class __declspec(dllimport) ios_base {
+public:
+    virtual ~ios_base() noexcept;
+
+protected:
+    ios_base();
+
+private:
+    u64 standard_;
+    u32 state_;
+    u32 exceptions_;
+    u32 flags_;
+    i64 precision_;
+    i64 width_;
+    void* array_;
+    void* callbacks_;
+    void* locale_;
+};
+
+template <class Elem, class Traits>
+class basic_ios : public ios_base {
+public:
+    ~basic_ios() noexcept override;
+
+protected:
+    basic_ios();
+
+private:
+    basic_streambuf<Elem, Traits>* buffer_;
+    void* tie_;
+    Elem fill_;
+};
+
+#pragma vtordisp(push, 2)
+template <class Elem, class Traits>
+class basic_ostream : virtual public basic_ios<Elem, Traits> {
+public:
+    explicit basic_ostream(basic_streambuf<Elem, Traits>* buffer, bool standard = false);
+    ~basic_ostream() noexcept override;
+    basic_ostream& put(Elem ch);
+    basic_ostream& write(const Elem* text, i64 count);
+    basic_ostream& flush();
+};
+#pragma vtordisp(pop)
+
+extern template class __declspec(dllimport) basic_ios<char, char_traits<char>>;
+extern template class __declspec(dllimport) basic_ostream<char, char_traits<char>>;
+using ostream = basic_ostream<char, char_traits<char>>;
+} // namespace std
+
+using Streambuf = std::basic_streambuf<char, std::char_traits<char>>;
+
+// Mirror of the streambuf fields the runtime answers through: the indirection
+// pointers and the in-object cursor/count storage.
+struct SbufMirror {
+    void** vtable; // 0
+    u64 gfirst; // 8
+    u64 pfirst; // 16
+    u64 igfirst; // 24
+    u64 ipfirst; // 32
+    u64 gnext; // 40
+    u64 pnext; // 48
+    u64 ignext; // 56
+    u64 ipnext; // 64
+    u32 gcount; // 72
+    u32 pcount; // 76
+    u64 igcount; // 80
+    u64 ipcount; // 88
+    u64 plocale; // 96
+};
+
+// Mirror of the complete x64 basic_ostream<char> verified against the public
+// sources in the lifecycle fixture.
+struct Mirror {
+    const int* vbtable; // 0
+    u32 padding_before_vtordisp; // 8
+    u32 vtordisp; // 12
+    void** vftable; // 16
+    u64 standard; // 24
+    u32 state; // 32
+    u32 exceptions; // 36
+    u32 flags; // 40
+    u32 reserved_flags; // 44
+    u64 precision; // 48
+    u64 width; // 56
+    u64 array; // 64
+    u64 callbacks; // 72
+    u64 locale; // 80
+    u64 streambuf; // 88
+    u64 tie; // 96
+    u8 fill; // 104
+    u8 padding[7];
+};
+
+inline void check(bool condition, u32 status) {
+    if (!condition) {
+        ExitProcess(status);
+    }
+}

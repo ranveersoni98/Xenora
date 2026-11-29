@@ -507,6 +507,14 @@ final class FrameModel: ObservableObject {
     }
 }
 
+/// One completed read-only inspection. The structured report is additive; the
+/// human report remains unchanged for existing callers.
+struct InspectionResult: Sendable {
+    let status: Int32
+    let report: String
+    let compatJSON: String?
+}
+
 /// Read-only compatibility inspection of a user-chosen file. Nothing in it is executed.
 @MainActor
 final class InspectionModel: ObservableObject {
@@ -515,6 +523,8 @@ final class InspectionModel: ObservableObject {
     /// The inspected file, which the Run action runs.
     @Published var url: URL?
     @Published var report = ""
+    @Published var compatJSON = ""
+    @Published var compat: CompatibilityReport?
     @Published var status: Int32 = Int32(XENORA_OK)
     @Published var busy = false
     @Published var importing = false
@@ -542,11 +552,11 @@ final class InspectionModel: ObservableObject {
 
     /// Reads and reports one file off the main thread. Replaceable only for the
     /// `--smoke-inspection-order` check.
-    private let reader: @Sendable (URL) -> (Int32, String)
+    private let reader: @Sendable (URL) -> InspectionResult
     /// Number of the latest `inspect` call. Only that call may publish a result.
     private var latestRequest: UInt64 = 0
 
-    init(reader: @escaping @Sendable (URL) -> (Int32, String) = InspectionModel.run) {
+    init(reader: @escaping @Sendable (URL) -> InspectionResult = InspectionModel.run) {
         self.reader = reader
     }
 
@@ -560,21 +570,25 @@ final class InspectionModel: ObservableObject {
         self.url = url
         ProgramRunModel.shared.clear()
         report = ""
+        compatJSON = ""
+        compat = nil
         status = Int32(XENORA_OK)
         busy = true
         let reader = reader
         Task {
-            let (newStatus, newReport) = await Task.detached { reader(url) }.value
+            let result = await Task.detached { reader(url) }.value
             // A newer selection owns the published state, including `busy`;
             // an older read that finishes late is discarded.
             guard request == latestRequest else { return }
-            status = newStatus
-            report = newReport
+            status = result.status
+            report = result.report
+            compatJSON = result.compatJSON ?? ""
+            compat = result.compatJSON.flatMap(CompatibilityReport.parse)
             busy = false
         }
     }
 
-    nonisolated static func run(_ url: URL) -> (Int32, String) {
+    nonisolated static func run(_ url: URL) -> InspectionResult {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let limit = Int(XENORA_MAX_INSPECT_BYTES)
@@ -582,26 +596,61 @@ final class InspectionModel: ObservableObject {
         do {
             data = try InspectionInput.read(url, limit: limit)
         } catch InspectionInputError.notRegular {
-            return (Int32(XENORA_INVALID_ARGUMENT), "Expected a regular file.")
+            return InspectionResult(status: Int32(XENORA_INVALID_ARGUMENT),
+                                     report: "Expected a regular file.", compatJSON: nil)
         } catch InspectionInputError.tooLarge {
             let (ok, report) = ProgramRunner.inspectHeaders(url)
-            return (ok ? Int32(XENORA_OK) : Int32(XENORA_PE_ERROR), report)
+            return InspectionResult(status: ok ? Int32(XENORA_OK) : Int32(XENORA_PE_ERROR),
+                                     report: report, compatJSON: nil)
         } catch InspectionInputError.cannotRead(let code) {
             let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
-            return (Int32(XENORA_INVALID_ARGUMENT), "Could not read the file: \(error.localizedDescription)")
+            return InspectionResult(status: Int32(XENORA_INVALID_ARGUMENT),
+                                     report: "Could not read the file: \(error.localizedDescription)",
+                                     compatJSON: nil)
         } catch {
-            return (Int32(XENORA_INVALID_ARGUMENT), "Could not read the file.")
+            return InspectionResult(status: Int32(XENORA_INVALID_ARGUMENT),
+                                     report: "Could not read the file.", compatJSON: nil)
         }
         return data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self).baseAddress
             var required: UInt64 = 0
             var probe: CChar = 0
             var status = xenora_inspect_executable(bytes, UInt64(data.count), &probe, 1, &required)
-            guard status == Int32(XENORA_BUFFER_TOO_SMALL) else { return (status, "Inspection failed (status \(status)).") }
+            guard status == Int32(XENORA_BUFFER_TOO_SMALL) else {
+                return InspectionResult(status: status,
+                                         report: "Inspection failed (status \(status)).", compatJSON: nil)
+            }
             var text = [CChar](repeating: 0, count: Int(required))
             status = xenora_inspect_executable(bytes, UInt64(data.count), &text, required, &required)
-            return (status, String(cString: text))
+            let compat = bytes.flatMap { compatJSON($0, count: data.count) }
+            return InspectionResult(status: status, report: String(cString: text), compatJSON: compat)
         }
+    }
+
+    private nonisolated static func compatJSON(_ bytes: UnsafePointer<UInt8>, count: Int) -> String? {
+        var required: UInt64 = 0
+        var probe: CChar = 0
+        let probeStatus = xenora_compat_report_executable(bytes, UInt64(count), &probe, 1, &required)
+        guard probeStatus == Int32(XENORA_BUFFER_TOO_SMALL) else { return nil }
+        var text = [CChar](repeating: 0, count: Int(required))
+        let status = xenora_compat_report_executable(bytes, UInt64(count), &text, required, &required)
+        guard status == Int32(XENORA_OK) || status == Int32(XENORA_INTERNAL_ERROR) else { return nil }
+        return String(cString: text)
+    }
+
+    func copyCompatibilityJSON() {
+        guard !compatJSON.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(compatJSON, forType: .string)
+    }
+
+    func exportCompatibilityJSON() {
+        guard !compatJSON.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "compatibility-report.json"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        try? compatJSON.write(to: url, atomically: true, encoding: .utf8)
     }
 }
 
@@ -638,6 +687,20 @@ struct InspectorView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(minHeight: 160, maxHeight: 320)
+                if let compat = model.compat {
+                    LabeledContent("Compatibility schema", value: String(compat.schema_version))
+                    ScrollView {
+                        Text(compat.summary())
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 120, maxHeight: 220)
+                    HStack {
+                        Button("Copy JSON") { model.copyCompatibilityJSON() }
+                        Button("Export JSON…") { model.exportCompatibilityJSON() }
+                    }
+                }
             }
             Text("Inspection is read-only; nothing in the file runs until you choose Run below.")
                 .font(.callout)
@@ -819,10 +882,10 @@ struct XenoraApp: App {
 
 // `--inspect <path>` prints the read-only report for a file and exits with its status.
 if let flag = CommandLine.arguments.firstIndex(of: "--inspect"), flag + 1 < CommandLine.arguments.count {
-    let (status, report) = InspectionModel.run(URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
-    print(report.hasSuffix("\n") ? report : report + "\n", terminator: "")
-    print("status=\(status)")
-    exit(status == Int32(XENORA_OK) ? 0 : 1)
+    let result = InspectionModel.run(URL(fileURLWithPath: CommandLine.arguments[flag + 1]))
+    print(result.report.hasSuffix("\n") ? result.report : result.report + "\n", terminator: "")
+    print("status=\(result.status)")
+    exit(result.status == Int32(XENORA_OK) ? 0 : 1)
 }
 
 // `--smoke-resources` tests persistent texture lifecycle, dynamic subregion updates, and retirement on Metal.
@@ -1013,16 +1076,45 @@ if CommandLine.arguments.contains("--smoke-frame") {
     exit(frame.status == XENORA_OK ? 0 : 1)
 }
 
+// `--smoke-compat-report <fixture>` checks the additive JSON path, its app
+// decoder and the shared presentation of counts and static findings. No GPU.
+if let smoke = CommandLine.arguments.firstIndex(of: "--smoke-compat-report") {
+    guard smoke + 1 < CommandLine.arguments.count else {
+        print("smoke-compat-report: FAILED missing fixture path")
+        exit(1)
+    }
+    let path = CommandLine.arguments[smoke + 1]
+    let result = InspectionModel.run(URL(fileURLWithPath: path))
+    let report = result.compatJSON.flatMap(CompatibilityReport.parse)
+    var failures: [String] = []
+    if result.status != Int32(XENORA_OK) { failures.append("FFI status \(result.status)") }
+    if let report {
+        let summary = report.summary()
+        if report.schema_version != Int(XENORA_COMPAT_REPORT_SCHEMA_VERSION) { failures.append("schema") }
+        if report.status != "accepted" { failures.append("status \(report.status)") }
+        if report.imports?.ordinary.total != 2 || report.imports?.delayed.total != 3 {
+            failures.append("import totals")
+        }
+        if !summary.contains("static potential blockers") { failures.append("static finding wording") }
+        if summary.contains(path) { failures.append("absolute path disclosure") }
+    } else {
+        failures.append("the app could not decode the versioned JSON")
+    }
+    for failure in failures { print("smoke-compat-report: FAILED \(failure)") }
+    print("smoke-compat-report: \(failures.isEmpty ? "ok" : "\(failures.count) failed")")
+    exit(failures.isEmpty ? 0 : 1)
+}
+
 // `--smoke-inspection-order` checks that only the latest selection publishes an
 // inspection result. Files are never read: an injected reader answers after a delay
 // named by the file. It needs no GPU.
 if CommandLine.arguments.contains("--smoke-inspection-order") {
-    let reader: @Sendable (URL) -> (Int32, String) = { url in
+    let reader: @Sendable (URL) -> InspectionResult = { url in
         // "<delay in ms>-<ok|fail>-<tag>"
         let parts = url.lastPathComponent.split(separator: "-")
         Thread.sleep(forTimeInterval: Double(parts[0])! / 1000)
         let status = parts[1] == "ok" ? Int32(XENORA_OK) : Int32(XENORA_INVALID_ARGUMENT)
-        return (status, "report \(url.lastPathComponent)")
+        return InspectionResult(status: status, report: "report \(url.lastPathComponent)", compatJSON: nil)
     }
     func file(_ name: String) -> URL { URL(fileURLWithPath: "/nonexistent/\(name)") }
     func pause(_ ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }

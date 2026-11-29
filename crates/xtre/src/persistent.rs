@@ -22,14 +22,19 @@ use crate::config::{ApplicationConfig, GraphicsBackend};
 use crate::diagnostics::{FailurePhase, FirstFailure, StartupReport};
 use crate::session::{LaunchHook, RuntimeSession};
 
-/// A bounded, host-owned input queue for one persistent session.
+/// A bounded input plan for a persistent session.
 ///
-/// Inputs are queued in order. `stop` is the orderly shutdown request: the
+/// Cloning copies the queued requests for independent replay. Append up to
+/// `MAX_FRAMES` inputs and one terminal `stop`. Session construction reports
+/// the first order or size violation recorded by the builder.
+///
+/// The stop request triggers orderly shutdown. The
 /// guest observes a zero return from `XenoraSessionNextInput`, closes its
 /// resources and calls `XenoraSessionFinish`.
 #[derive(Clone, Debug, Default)]
 pub struct PersistentInputs {
-    requests: Arc<Mutex<VecDeque<SessionRequest>>>,
+    requests: VecDeque<SessionRequest>,
+    failure: Option<FirstFailure>,
 }
 
 impl PersistentInputs {
@@ -39,34 +44,52 @@ impl PersistentInputs {
     }
 
     /// Append one guest input value.
-    pub fn input(self, value: u32) -> Self {
-        self.push(SessionRequest::Input(value))
-    }
-
-    /// Append several guest input values in order.
-    pub fn inputs(self, values: impl IntoIterator<Item = u32>) -> Self {
-        values.into_iter().fold(self, Self::input)
-    }
-
-    /// Append the orderly stop request.
-    pub fn stop(self) -> Self {
-        self.push(SessionRequest::Stop)
-    }
-
-    fn push(self, request: SessionRequest) -> Self {
-        self.requests
-            .lock()
-            .expect("persistent input queue")
-            .push_back(request);
+    pub fn input(mut self, value: u32) -> Self {
+        self.push(SessionRequest::Input(value));
         self
     }
 
-    fn next(&self) -> Result<SessionRequest, String> {
-        self.requests
-            .lock()
-            .map_err(|_| "the persistent input queue is poisoned".to_owned())?
-            .pop_front()
-            .ok_or_else(|| "the guest requested another input after the stop request".to_owned())
+    /// Append values in order, stopping at the first rejected input.
+    pub fn inputs(mut self, values: impl IntoIterator<Item = u32>) -> Self {
+        if self.failure.is_some() {
+            return self;
+        }
+        for value in values {
+            self.push(SessionRequest::Input(value));
+            if self.failure.is_some() {
+                break;
+            }
+        }
+        self
+    }
+
+    /// Append the orderly stop request.
+    pub fn stop(mut self) -> Self {
+        self.push(SessionRequest::Stop);
+        self
+    }
+
+    fn push(&mut self, request: SessionRequest) {
+        if self.failure.is_some() {
+            return;
+        }
+        let message = match (self.requests.back(), request) {
+            (Some(SessionRequest::Stop), _) => {
+                "a persistent input plan cannot contain a request after Stop".to_owned()
+            }
+            (_, SessionRequest::Input(_)) if self.requests.len() as u64 >= MAX_FRAMES => {
+                format!("session exceeds the limit of {MAX_FRAMES} inputs")
+            }
+            _ => {
+                self.requests.push_back(request);
+                return;
+            }
+        };
+        self.failure = Some(FirstFailure::new(
+            FailurePhase::Config,
+            "persistent-inputs",
+            message,
+        ));
     }
 }
 
@@ -125,6 +148,9 @@ impl PersistentSession {
                 "a persistent session requires the reference or metal graphics backend",
             ));
         }
+        if let Some(failure) = inputs.failure {
+            return Err(failure);
+        }
         let (backend, backend_name) = match config.graphics {
             GraphicsBackend::Reference => (GraphicsBackendId::SoftwareReference, "reference"),
             GraphicsBackend::Metal => (GraphicsBackendId::MetalNative, "metal"),
@@ -146,7 +172,7 @@ impl PersistentSession {
             .clone();
         let frames = Arc::new(Mutex::new(Vec::new()));
         let host = MemoryHost {
-            requests: inputs,
+            requests: Mutex::new(inputs.requests),
             frames: Arc::clone(&frames),
         };
         let protocol = SessionProtocol::new(
@@ -201,9 +227,8 @@ pub fn run(
     PersistentSession::new(config, inputs)?.launch()
 }
 
-#[derive(Clone)]
 struct MemoryHost {
-    requests: PersistentInputs,
+    requests: Mutex<VecDeque<SessionRequest>>,
     frames: Arc<Mutex<Vec<PersistentFrame>>>,
 }
 
@@ -235,7 +260,11 @@ impl SessionHost for MemoryHost {
     }
 
     fn request(&self) -> Result<SessionRequest, String> {
-        self.requests.next()
+        self.requests
+            .lock()
+            .map_err(|_| "the persistent input queue is poisoned".to_owned())?
+            .pop_front()
+            .ok_or_else(|| "the guest requested another input after the stop request".to_owned())
     }
 }
 

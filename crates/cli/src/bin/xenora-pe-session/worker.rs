@@ -27,6 +27,7 @@ use xenora_loader::{
 };
 
 use super::Options;
+use super::input;
 use super::wire::{Reply, Request, read_request, write_reply};
 
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -104,9 +105,15 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     };
     let services = Arc::new(ServicesState::new(clock));
     options.environment.install(&services)?;
+    let arguments: Vec<_> = std::iter::once(image_name)
+        .chain(options.arguments.iter().map(String::as_str))
+        .collect();
     services
-        .set_program_arguments(&[image_name])
+        .set_program_arguments(&arguments)
         .map_err(|error| format!("could not set guest program arguments: {error}"))?;
+    if let Some(path) = &options.standard_input {
+        services.set_standard_input(&input::read_startup_input(path)?);
+    }
     if matches!(options.backend, Backend::Metal) {
         install_metal(&services).map_err(|error| format!("could not start Metal: {error}"))?;
     }

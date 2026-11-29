@@ -61,6 +61,9 @@ impl WorkerProcess {
             command.arg("--deterministic-clock");
         }
         options.environment.forward(&mut command);
+        if let Some(path) = &options.standard_input {
+            command.arg("--stdin-file").arg(path);
+        }
         let export = if let Some(GuestExport::Host {
             guest_path,
             destination,
@@ -75,6 +78,9 @@ impl WorkerProcess {
         } else {
             None
         };
+        if !options.arguments.is_empty() {
+            command.arg("--").args(&options.arguments);
+        }
         let child = command.spawn();
         drop(command);
         let mut child = child?;

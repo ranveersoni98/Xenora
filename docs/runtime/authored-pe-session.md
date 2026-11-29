@@ -109,14 +109,21 @@ same 16 MiB limit and publication rules as the command-line launcher
 apply. After a successful export, the app shows the destination used by
 that launch.
 
-Send one unsigned 32-bit input when the session is ready. The app checks
-the size and SHA-256 of each RGBA frame before displaying it. **Finish session**
+For a manual run, send one unsigned 32-bit input when the session is ready.
+The app checks the size and SHA-256 of each RGBA frame before displaying it. **Finish session**
 closes the input stream and waits for the guest's final frame count and
 successful exit. **Cancel session** ends an active session without confirming
 completion. Cancel before Finish leaves the requested destination untouched.
 An export that has already been published after Finish remains available.
 The app uses the bundled ARM64 `xenora-pe-session` runner and the
 deterministic guest clock by default.
+
+For a replay, use **Choose replay file…** and **Start replay**. The file uses
+the same decimal-line format as the terminal's `--replay` option. The app
+displays the verified frames as they arrive. The launcher closes the guest
+at the end of the plan, then publishes any selected guest file before reporting
+completion. A file already published remains available if cancellation races
+completion. The result records the replay file used by that launch.
 
 Use **Save frame as PNG…** to save the verified frame at its original pixel
 size. The export keeps the frame that was displayed when you opened Save,

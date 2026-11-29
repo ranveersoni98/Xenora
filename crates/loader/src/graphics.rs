@@ -1972,8 +1972,68 @@ impl GraphicsContext {
         let mut vertex_stride = 0usize;
         let mut index_buffer: Option<(GraphicsHandle, usize, IndexFormat)> = None;
         let mut rendered_output: Option<Vec<u8>> = None;
+        let mut framebuffer: Option<Vec<u8>> = None;
+        let mut framebuffer_target: Option<GraphicsHandle> = None;
+        let mut pending_clear = false;
         let mut draw_count = 0usize;
         let mut bindings = TableBindings::default();
+
+        // A draw renders one triangle into a fresh backend image. Compose only
+        // its covered pixels into the bound target so earlier draws survive;
+        // an explicit SetRenderTargets starts a new cleared frame.
+        macro_rules! commit_draw {
+            ($pixels:expr, $coverage:expr) => {{
+                let pixels = $pixels;
+                let coverage = $coverage;
+                let total = viewport
+                    .0
+                    .checked_mul(viewport.1)
+                    .and_then(|count| count.checked_mul(4))
+                    .ok_or(GraphicsError::InvalidViewport)?;
+                if pixels.len() < total || coverage.len() != viewport.0 * viewport.1 {
+                    return Err(GraphicsError::BackendError(
+                        "backend returned a frame with the wrong extent".to_string(),
+                    ));
+                }
+                let needs_init = pending_clear
+                    || framebuffer_target != target_handle
+                    || framebuffer
+                        .as_ref()
+                        .map_or(true, |frame| frame.len() != total);
+                if needs_init {
+                    let mut fresh = if !pending_clear
+                        && let Some(th) = target_handle
+                        && let Some(target_res) = self.resources.get(&th)
+                        && target_res.data.len() >= total
+                    {
+                        target_res.data[..total].to_vec()
+                    } else {
+                        clear_color.repeat(viewport.0 * viewport.1)
+                    };
+                    if fresh.len() != total {
+                        fresh = clear_color.repeat(viewport.0 * viewport.1);
+                    }
+                    framebuffer = Some(fresh);
+                    framebuffer_target = target_handle;
+                    pending_clear = false;
+                }
+                let frame = framebuffer
+                    .as_mut()
+                    .expect("the framebuffer was initialised");
+                for (offset, covered) in (0..total).step_by(4).zip(coverage.iter()) {
+                    if *covered {
+                        frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
+                    }
+                }
+                if let Some(th) = target_handle
+                    && let Some(target_res) = self.resources.get_mut(&th)
+                    && target_res.data.len() >= total
+                {
+                    target_res.data[..total].copy_from_slice(frame);
+                }
+                rendered_output = Some(frame.clone());
+            }};
+        }
 
         for cmd in &cmd_list.commands {
             match cmd {
@@ -1997,6 +2057,7 @@ impl GraphicsContext {
                 } => {
                     target_handle = *color_target;
                     clear_color = *cc;
+                    pending_clear = true;
                 }
                 GraphicsCommand::SetViewport { width, height } => {
                     viewport = (*width, *height);
@@ -2093,7 +2154,9 @@ impl GraphicsContext {
                     let index_view = (index_resource, index_offset, format);
                     let index_range = (*start_index_location, *base_vertex_location);
                     let vertex_view = (vertex_resource, vertex_offset, vertex_stride);
-                    let pixels = if let Some((_, root_signature)) = bindings.root_signature {
+                    let (pixels, coverage) = if let Some((_, root_signature)) =
+                        bindings.root_signature
+                    {
                         let indices =
                             Self::resolve_triangle_indices(memory, index_view, index_range)?;
                         self.textured_draw(
@@ -2112,22 +2175,18 @@ impl GraphicsContext {
                             index_view,
                             index_range,
                         )?;
-                        if let Some(renderer) = backend_renderer {
+                        let coverage = Self::triangle_coverage(&vertices, viewport)?;
+                        let pixels = if let Some(renderer) = backend_renderer {
                             renderer(&vertices, viewport, clear_color)?
                         } else if backend_id == GraphicsBackendId::MetalNative {
                             return Err(GraphicsError::NativeMetalRequired);
                         } else {
                             Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
-                        }
+                        };
+                        (pixels, coverage)
                     };
                     draw_count += 1;
-                    if let Some(th) = target_handle
-                        && let Some(target_res) = self.resources.get_mut(&th)
-                        && target_res.data.len() >= pixels.len()
-                    {
-                        target_res.data[..pixels.len()].copy_from_slice(&pixels);
-                    }
-                    rendered_output = Some(pixels);
+                    commit_draw!(pixels, coverage);
                 }
                 GraphicsCommand::DrawInstanced {
                     vertex_count_per_instance,
@@ -2148,7 +2207,7 @@ impl GraphicsContext {
                             ));
                         }
                         let first = *start_vertex_location as usize;
-                        let pixels = self.textured_draw(
+                        let (pixels, coverage) = self.textured_draw(
                             memory,
                             &bindings,
                             root_signature,
@@ -2158,13 +2217,7 @@ impl GraphicsContext {
                             (textured_renderer, backend_id),
                         )?;
                         draw_count += 1;
-                        if let Some(th) = target_handle
-                            && let Some(target_res) = self.resources.get_mut(&th)
-                            && target_res.data.len() >= pixels.len()
-                        {
-                            target_res.data[..pixels.len()].copy_from_slice(&pixels);
-                        }
-                        rendered_output = Some(pixels);
+                        commit_draw!(pixels, coverage);
                         continue;
                     }
                     // Zero instances, or fewer vertices than one triangle,
@@ -2204,6 +2257,7 @@ impl GraphicsContext {
                         }
                     }
 
+                    let coverage = Self::triangle_coverage(&vertices, viewport)?;
                     let pixels = if let Some(renderer) = backend_renderer {
                         renderer(&vertices, viewport, clear_color)?
                     } else if backend_id == GraphicsBackendId::MetalNative {
@@ -2211,16 +2265,7 @@ impl GraphicsContext {
                     } else {
                         Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
                     };
-
-                    // Update target resource if present
-                    if let Some(th) = target_handle
-                        && let Some(target_res) = self.resources.get_mut(&th)
-                        && target_res.data.len() >= pixels.len()
-                    {
-                        target_res.data[..pixels.len()].copy_from_slice(&pixels);
-                    }
-
-                    rendered_output = Some(pixels);
+                    commit_draw!(pixels, coverage);
                 }
             }
         }
@@ -2319,7 +2364,7 @@ impl GraphicsContext {
         vertex_indices: [usize; 3],
         (viewport, clear_color): ((usize, usize), [u8; 4]),
         (renderer, backend_id): (Option<&TexturedBackendRenderer<'_>>, GraphicsBackendId),
-    ) -> Result<Vec<u8>, GraphicsError> {
+    ) -> Result<(Vec<u8>, Vec<bool>), GraphicsError> {
         let srv = self.resolve_table(bindings, root_signature.srv_parameter, bindings.srv_heap)?;
         let sampler = self.resolve_table(
             bindings,
@@ -2373,6 +2418,7 @@ impl GraphicsContext {
             }
         }
 
+        let coverage = Self::triangle_coverage(&positions, viewport)?;
         let draw = TexturedDraw {
             positions,
             texcoords,
@@ -2386,13 +2432,14 @@ impl GraphicsContext {
             },
             sampler,
         };
-        if let Some(renderer) = renderer {
+        let pixels = if let Some(renderer) = renderer {
             renderer(&draw)
         } else if backend_id == GraphicsBackendId::MetalNative {
-            Err(GraphicsError::NativeMetalRequired)
+            return Err(GraphicsError::NativeMetalRequired);
         } else {
             Self::execute_software_reference_textured_draw(&draw)
-        }
+        }?;
+        Ok((pixels, coverage))
     }
 
     /// The descriptor that the table at `parameter` names in the bound heap.
@@ -2509,6 +2556,42 @@ impl GraphicsContext {
             None => out.copy_from_slice(&res.data[offset..end]),
         }
         Ok(())
+    }
+
+    /// Pixel centres covered by one triangle under the software reference
+    /// rasterizer's edge rule. Draw composition uses this mask so a backend
+    /// image contributes only its triangle pixels to a persistent framebuffer.
+    fn triangle_coverage(
+        vertices: &[[f32; 4]; 3],
+        viewport: (usize, usize),
+    ) -> Result<Vec<bool>, GraphicsError> {
+        let (w, h) = viewport;
+        let count = w.checked_mul(h).ok_or(GraphicsError::InvalidViewport)?;
+        if vertices.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let window = |p: [f32; 4]| [(p[0] + 1.0) * 0.5 * w as f32, (1.0 - p[1]) * 0.5 * h as f32];
+        let [p0, p1, p2] = vertices.map(window);
+        let edge = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f32 {
+            (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
+        };
+        let area = edge(p0, p1, p2);
+        let mut coverage = vec![false; count];
+        if area.abs() < 1e-5 {
+            return Ok(coverage);
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let pt = [x as f32 + 0.5, y as f32 + 0.5];
+                let b = [edge(p1, p2, pt), edge(p2, p0, pt), edge(p0, p1, pt)];
+                coverage[y * w + x] = if area > 0.0 {
+                    b.iter().all(|&e| e >= 0.0)
+                } else {
+                    b.iter().all(|&e| e <= 0.0)
+                };
+            }
+        }
+        Ok(coverage)
     }
 
     /// Software reference rasterizer for deterministic test verification when GPU tests are off.

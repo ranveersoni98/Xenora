@@ -87,6 +87,11 @@ successful exit. **Cancel session** ends an active session without confirming
 completion. The app uses the bundled ARM64 `xenora-pe-session` runner and
 the deterministic guest clock by default.
 
+The result shows the executable path, supplied SHA-256 and graphics backend
+from its launch. Expand **Run companion DLLs** to see each companion's path
+and supplied SHA-256. These details stay with the status and any displayed
+frame when you edit the setup for the next run.
+
 ## Guest contract
 
 Link against the Win64 C ABI from `xenora-session-v1.dll`. The

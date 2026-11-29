@@ -579,6 +579,46 @@ fn crt_working_directory_resolution_and_validation() {
     assert_eq!(&verify[..3], b"c:\\");
 }
 
+/// The kernel32 path services resolve anchored absolute paths without
+/// acquiring a second working-directory prefix: the regression form of the
+/// reader stripping the root anchor before the resolution ran.
+#[test]
+fn kernel32_anchored_paths_resolve_without_double_prefix() {
+    const DIR: u64 = SCRATCH + 0x500;
+    const PATH: u64 = SCRATCH + 0x580;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    narrow_at(&mut guest, DIR, "c:\\testdir");
+    assert_eq!(guest.call("CreateDirectoryA", &[DIR, 0]), 1);
+    narrow_at(&mut guest, PATH, "c:\\testdir\\inner");
+    assert_eq!(guest.call("CreateDirectoryA", &[PATH, 0]), 1);
+    // From inside the subdirectory, the anchored absolute form names the
+    // same directories the drive prefix form does.
+    assert_eq!(guest.call("_chdir", &[PATH]), 0);
+    narrow_at(&mut guest, PATH, "\\testdir");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
+    narrow_at(&mut guest, PATH, "\\testdir\\inner");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
+    // The drive-prefixed form stays idempotent, and a relative name still
+    // resolves against the working directory.
+    narrow_at(&mut guest, PATH, "c:\\testdir");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
+    // No doubled prefix appears anywhere: `testdir\testdir` exists nowhere.
+    narrow_at(&mut guest, PATH, "..\\inner");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
+}
+
 /// The string search family: substring scans, span counts, the stateful
 /// tokenizer and case-insensitive comparison, reached through the legacy
 /// msvcrt.dll aliases.

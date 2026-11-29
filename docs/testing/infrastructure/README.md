@@ -50,7 +50,9 @@ permitted files overlap. Reconcile reports mismatches without adjusting planner 
 
 ## Phase III — compatibility intelligence
 
-Checkpoint ledger: [phase3-compat-ledger.md](phase3-compat-ledger.md).
+The original checkpoint ledger is superseded. Its two completed milestones and
+six pending milestones are preserved with their limitations in
+[historical checkpoints](../historical-checkpoints.md#phase-iii-compatibility-intelligence).
 
 `cpu-inventory` consumes the x86 instruction registry (not heuristic opcode scans).
 Declared forms are decodable only; native vs shared-semantic partitions come from

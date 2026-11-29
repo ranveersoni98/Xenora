@@ -278,11 +278,11 @@ fn reported_features_have_all_their_instructions_in_the_fixtures() {
 fn unreported_features_each_have_an_instruction_that_is_refused() {
     // (feature, leaf, result register, bit, an instruction of that feature)
     let witnesses: &[(&str, u32, usize, u32, &[u8])] = &[
-        ("FPU", 1, EDX, 0, &[0xD9, 0xE8]),               // fld1
-        ("CLFSH", 1, EDX, 19, &[0x0F, 0xAE, 0x3E]),      // clflush [rsi]
-        ("MMX", 1, EDX, 23, &[0x0F, 0x77]),              // emms
-        ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0x06]),       // fxsave [rsi]
-        ("SSE", 1, EDX, 25, &[0x0F, 0x18, 0x06]),        // prefetchnta [rsi]
+        ("FPU", 1, EDX, 0, &[0xD9, 0xE8]),          // fld1
+        ("CLFSH", 1, EDX, 19, &[0x0F, 0xAE, 0x3E]), // clflush [rsi]
+        ("MMX", 1, EDX, 23, &[0x0F, 0x77]),         // emms
+        ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0x06]),  // fxsave [rsi]
+        ("SSE", 1, EDX, 25, &[0x0F, 0x18, 0x06]),   // prefetchnta [rsi]
         // MASKMOVDQU itself now runs; its memory form is architecturally
         // invalid (both operands are registers), an honest permanent refusal.
         ("SSE2", 1, EDX, 26, &[0x66, 0x0F, 0xF7, 0x01]), // maskmovdqu xmm0, [rcx]
@@ -301,9 +301,10 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         ), // vpclmulqdq xmm0, xmm1, xmm2, 0
         ("SSSE3", 1, ECX, 9, &[0x0F, 0x38, 0x00, 0xC1]), // pshufb mm0, mm1
         ("MOVBE", 1, ECX, 22, &[0x0F, 0x38, 0xF0, 0x06]), // movbe eax, [rsi]
-        // All six legacy AES-NI forms now run; only the VEX form remains a
-        // genuine refusal while the CPUID bit awaits independent acceptance.
-        ("AESNI", 1, ECX, 25, &[0xC4, 0xE2, 0x71, 0xDC, 0xD0]), // vaesenc xmm0, xmm1, xmm2
+        // All six legacy forms and their VEX encodings now run; VEX.L=1 is
+        // reserved for the AES round forms, so the 256-bit encoding is an
+        // honest refused witness while the bit awaits acceptance.
+        ("AESNI", 1, ECX, 25, &[0xC4, 0xE2, 0x75, 0xDC, 0xD0]), // reserved VEX.L=1 vaesenc
         ("XSAVE", 1, ECX, 26, &[0x0F, 0x01, 0xD0]),             // xgetbv
         ("AVX", 1, ECX, 28, &[0xC5, 0xFC, 0x53, 0xC1]),         // vrcpps ymm0, ymm1
         ("RDRAND", 1, ECX, 30, &[0x0F, 0xC7, 0xF0]),            // rdrand eax

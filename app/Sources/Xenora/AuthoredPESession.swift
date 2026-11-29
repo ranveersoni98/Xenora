@@ -437,6 +437,7 @@ final class AuthoredPESessionModel: ObservableObject {
     @Published private(set) var frame: AuthoredPESessionFrame?
     @Published private(set) var frames = 0
     @Published private(set) var statusText = ""
+    @Published private(set) var completedReplayPlan: AuthoredPEReplayPlan?
 
     private let executable: URL?
     private let shutdownGrace: TimeInterval
@@ -444,6 +445,8 @@ final class AuthoredPESessionModel: ObservableObject {
     private var receivedDone = false
     private var cancelled = false
     private var failure: String?
+    private var pendingReplayInput: UInt32?
+    private var recordedReplayInputs: [UInt32] = []
 
     init(executable: URL? = AuthoredPESessionModel.workerURL(), shutdownGrace: TimeInterval = 17) {
         self.executable = executable
@@ -462,6 +465,9 @@ final class AuthoredPESessionModel: ObservableObject {
 
     func start(_ configuration: AuthoredPESessionConfiguration) {
         guard process == nil else { return }
+        completedReplayPlan = nil
+        pendingReplayInput = nil
+        recordedReplayInputs.removeAll()
         frames = 0
         frame = nil
         statusText = ""
@@ -495,6 +501,7 @@ final class AuthoredPESessionModel: ObservableObject {
         setPhase(.rendering, "Waiting for frame \(frames + 1)…")
         do {
             try process.send(input)
+            if shouldRecordReplay { pendingReplayInput = input }
         } catch {
             abort("Could not write the session input.")
         }
@@ -511,6 +518,7 @@ final class AuthoredPESessionModel: ObservableObject {
     }
 
     private var isReplay: Bool { launchConfiguration?.replayInputFile != nil }
+    private var shouldRecordReplay: Bool { launchConfiguration?.deterministicClock == true && !isReplay }
 
     var canCancel: Bool {
         process != nil && !cancelled && !(isReplay && receivedDone)
@@ -539,6 +547,10 @@ final class AuthoredPESessionModel: ObservableObject {
                 frames = presented.index
                 statusText = "Frame \(frames) verified. Replaying inputs…"
             case .frame(let presented) where phase == .rendering:
+                if let input = pendingReplayInput {
+                    recordedReplayInputs.append(input)
+                    pendingReplayInput = nil
+                }
                 frame = presented
                 frames = presented.index
                 let status = frames == AuthoredPESessionTranscript.maxFrames
@@ -566,6 +578,9 @@ final class AuthoredPESessionModel: ObservableObject {
             } else if let failure = failure ?? problem {
                 setPhase(.failed, failure)
             } else if status == 0 && receivedDone {
+                if shouldRecordReplay {
+                    completedReplayPlan = AuthoredPEReplayPlan(inputs: recordedReplayInputs)
+                }
                 setPhase(.finished, "Session finished with \(frames) verified frames.")
             } else if !diagnostics.isEmpty {
                 setPhase(.failed, diagnostics)

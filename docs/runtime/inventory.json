@@ -9683,6 +9683,16 @@
     {
       "api_set": false,
       "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlCaptureStackBackTrace",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "status": "partial",
+      "symbol": "RtlCaptureStackBackTrace"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
       "canonical_library": "combase.dll",
       "canonical_symbol": "CLSIDFromString",
       "kind": "name",
@@ -13962,6 +13972,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "RtlCaptureContext"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlCaptureStackBackTrace"
     },
     {
       "data_import": false,

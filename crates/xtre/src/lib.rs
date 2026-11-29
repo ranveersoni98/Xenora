@@ -16,7 +16,8 @@ pub mod diagnostics;
 pub mod session;
 
 pub use config::{
-    ApplicationConfig, ConfigError, GuestLayout, MAX_STORAGE_SCOPE, ModuleImage, STORAGE_SCOPE_ENV,
+    ApplicationConfig, ConfigError, GraphicsBackend, GuestLayout, MAX_STORAGE_SCOPE, ModuleImage,
+    STORAGE_SCOPE_ENV,
 };
 pub use diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
 pub use session::{RuntimeSession, run};

@@ -27,6 +27,43 @@ pub const STORAGE_SCOPE_ENV: &str = "XENORA_STORAGE_SCOPE";
 const TLS_ARRAY_BYTES: u64 = 0x1000;
 const STACK_BYTES: u64 = 64 * 1024;
 
+/// Graphics backend a session asks the host to install before launch.
+///
+/// `None` leaves the standard software context untouched. `Reference` selects
+/// the deterministic software rasterizer explicitly. `Metal` installs the
+/// existing native Apple Silicon adapter and fails session creation if no
+/// native device is available.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphicsBackend {
+    #[default]
+    None,
+    Reference,
+    Metal,
+}
+
+impl GraphicsBackend {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "none" => Some(Self::None),
+            "reference" => Some(Self::Reference),
+            "metal" => Some(Self::Metal),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Reference => "reference",
+            Self::Metal => "metal",
+        }
+    }
+
+    pub fn is_configured(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Guest address layout for one application session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestLayout {
@@ -77,6 +114,8 @@ pub struct ApplicationConfig {
     /// synthetic drive. It is exposed to the guest through
     /// [`STORAGE_SCOPE_ENV`]; it is never converted to a host path.
     pub storage_scope: Option<String>,
+    /// Graphics backend the host installs before the guest starts.
+    pub graphics: GraphicsBackend,
     pub expected_exit_code: u32,
 }
 
@@ -96,6 +135,7 @@ impl ApplicationConfig {
             scheduler_quantum: Some(64),
             gaming_runtime: false,
             storage_scope: None,
+            graphics: GraphicsBackend::None,
             expected_exit_code,
         }
     }
@@ -103,6 +143,21 @@ impl ApplicationConfig {
     /// Select an isolated logical storage directory for this session.
     pub fn with_storage_scope(mut self, scope: impl Into<String>) -> Self {
         self.storage_scope = Some(scope.into());
+        self
+    }
+
+    /// Select the graphics backend the host installs before launch.
+    pub fn with_graphics_backend(mut self, backend: GraphicsBackend) -> Self {
+        self.graphics = backend;
+        self
+    }
+
+    /// Add one companion PE DLL with a stable logical file name.
+    pub fn with_module(mut self, file_name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.modules.push(ModuleImage {
+            file_name: file_name.into(),
+            bytes: bytes.into(),
+        });
         self
     }
 

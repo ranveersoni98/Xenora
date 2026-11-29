@@ -12,18 +12,24 @@
 //! call, and `basic_iostream(streambuf*)` as `basic_istream(buffer, false)`
 //! followed by an uninitialized `basic_ostream` base. The element type changes
 //! the decorated symbol and the character width, not the documented x64
-//! data-member offsets used here. The
-//! supported contract uses a nonstandard stream with an empty array/callback
-//! chain. Standard-stream registration, callback invocation, sparse arrays,
-//! wide stream operations and full locale semantics stay explicit refusals.
+//! data-member offsets used here. `init` allocates the one-pointer
+//! `std::locale` wrapper through the shared classic-locale lifetime, retaining
+//! one implementation reference until base destruction deletes the wrapper.
+//! The supported contract uses a nonstandard stream with an empty
+//! array/callback chain. Standard-stream registration, callback invocation,
+//! sparse arrays, wide stream operations and full locale semantics stay
+//! explicit refusals.
 //!
 //! Every handler reads only its Microsoft x64 argument registers and guest
 //! memory; none mutates CPU state, so volatile registers keep the values the
 //! guest placed there.
 
+use std::sync::Arc;
+
+use super::msvc_locale::{Shared as LocaleShared, delete_locale, new_default_locale};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
-use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
+use crate::memory::{GuestMemory, MemoryError};
 
 const MODULE: &str = "msvcp140.dll";
 const BASIC_IOS_CTOR: &str = "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ";
@@ -65,9 +71,6 @@ const IOSTREAM_IOS: u64 = 32;
 /// owned.
 const ISTREAM_GCOUNT: u64 = 8;
 const ISTREAM_IOS: u64 = 16;
-/// Opaque nonzero `_Locimp` token. It is not a Microsoft locale layout and no
-/// Xenora service dereferences it.
-const LOCALE_TOKEN: u64 = 1;
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
 /// Offset of the last `basic_ios` member, the fill character.
 pub(super) const BASIC_IOS_LAST_FIELD: u64 = 88;
@@ -95,18 +98,6 @@ fn clear(memory: &mut GuestMemory, object: u64, fields: &[u64]) -> Result<(), Ex
     Ok(())
 }
 
-/// Allocate the public one-pointer `std::locale` object. Its pointer member
-/// holds a synthetic token; full locale semantics are not modelled.
-fn new_locale(memory: &mut GuestMemory) -> Result<u64, ExitReason> {
-    let address = memory
-        .map_heap_allocation(PROCESS_HEAP, 8)
-        .map_err(ExitReason::MemoryFault)?;
-    memory
-        .write_u64(address, LOCALE_TOKEN)
-        .map_err(ExitReason::MemoryFault)?;
-    Ok(address)
-}
-
 fn construct_ios_base(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
     validate(memory, object, 64)?;
     clear(memory, object, &IOS_BASE_FIELDS)?;
@@ -125,6 +116,7 @@ pub(super) fn initialize(
     buffer: u64,
     standard: bool,
     wide_fill: bool,
+    locale_state: &LocaleShared,
 ) -> Result<u64, ExitReason> {
     // `_Addstd` would own a global standard-stream slot; Xenora's std::cout
     // and std::clog are separate synthesized data imports, so refuse instead
@@ -133,9 +125,9 @@ pub(super) fn initialize(
         return Err(LIMIT);
     }
     validate(memory, object, 88)?;
-    // Allocate before mutating the object so a heap failure leaves the record
-    // unchanged.
-    let locale = new_locale(memory)?;
+    // Allocate the wrapper and retain the classic implementation before
+    // mutating the object so a heap failure leaves the record unchanged.
+    let locale = new_default_locale(memory, locale_state)?;
     if wide_fill {
         // The wide fill member is only 16 bits; do not clear its padding.
         clear(
@@ -197,10 +189,8 @@ fn destroy_base(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason
     if standard != 0 || array != 0 || callbacks != 0 {
         return Err(LIMIT);
     }
-    if locale != 0 && !memory.release_heap_allocation(PROCESS_HEAP, locale) {
-        return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
-            locale,
-        )));
+    if locale != 0 {
+        delete_locale(memory, locale)?;
     }
     Ok(0)
 }
@@ -219,6 +209,7 @@ fn construct_basic_istream(
     object: u64,
     buffer: u64,
     standard: bool,
+    locale_state: &LocaleShared,
 ) -> Result<u64, ExitReason> {
     if standard {
         return Err(LIMIT);
@@ -227,7 +218,14 @@ fn construct_basic_istream(
     memory
         .write_u64(field(object, ISTREAM_GCOUNT)?, 0)
         .map_err(ExitReason::MemoryFault)?;
-    initialize(memory, field(object, ISTREAM_IOS)?, buffer, false, false)?;
+    initialize(
+        memory,
+        field(object, ISTREAM_IOS)?,
+        buffer,
+        false,
+        false,
+        locale_state,
+    )?;
     Ok(object)
 }
 
@@ -250,6 +248,7 @@ fn construct_basic_iostream(
     object: u64,
     buffer: u64,
     wide_fill: bool,
+    locale_state: &LocaleShared,
 ) -> Result<u64, ExitReason> {
     validate(memory, object, IOSTREAM_IOS + 88)?;
     memory
@@ -261,6 +260,7 @@ fn construct_basic_iostream(
         buffer,
         false,
         wide_fill,
+        locale_state,
     )?;
     Ok(object)
 }
@@ -298,7 +298,7 @@ fn rdbuf_replace(memory: &mut GuestMemory, ios: u64, buffer: u64) -> Result<u64,
     Ok(old)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
+pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared) {
     registry.register_with_status(
         MODULE,
         IOS_BASE_CTOR,
@@ -311,11 +311,12 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         ServiceStatus::Partial,
         move |args, _, memory| construct_basic_ios(memory, args.rcx),
     );
+    let shared = Arc::clone(&locale_state);
     registry.register_with_status(
         MODULE,
         BASIC_IOS_INIT,
         ServiceStatus::Partial,
-        move |args, _, memory| initialize(memory, args.rcx, args.rdx, args.r8 != 0, false),
+        move |args, _, memory| initialize(memory, args.rcx, args.rdx, args.r8 != 0, false, &shared),
     );
     registry.register_with_status(
         MODULE,
@@ -329,11 +330,14 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         ServiceStatus::Partial,
         move |args, _, memory| destroy_basic_ios(memory, args.rcx),
     );
+    let shared = Arc::clone(&locale_state);
     registry.register_with_status(
         MODULE,
         BASIC_ISTREAM_CTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| construct_basic_istream(memory, args.rcx, args.rdx, args.r8 != 0),
+        move |args, _, memory| {
+            construct_basic_istream(memory, args.rcx, args.rdx, args.r8 != 0, &shared)
+        },
     );
     registry.register_with_status(
         MODULE,
@@ -341,11 +345,12 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         ServiceStatus::Partial,
         move |args, _, memory| destroy_basic_istream(memory, args.rcx),
     );
+    let shared = Arc::clone(&locale_state);
     registry.register_with_status(
         MODULE,
         BASIC_IOSTREAM_CTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, false),
+        move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, false, &shared),
     );
     registry.register_with_status(
         MODULE,
@@ -353,11 +358,12 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         ServiceStatus::Partial,
         move |args, _, memory| destroy_basic_iostream(memory, args.rcx),
     );
+    let shared = Arc::clone(&locale_state);
     registry.register_with_status(
         MODULE,
         WIDE_BASIC_IOSTREAM_CTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, true),
+        move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, true, &shared),
     );
     registry.register_with_status(
         MODULE,

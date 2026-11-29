@@ -58,6 +58,20 @@ stdin larger than 1 MiB fails during configuration. Reads on C runtime
 (CRT) descriptor 0 see CRLF translated to LF and reach EOF after the
 supplied bytes are consumed.
 
+Call `with_startup_environment(&[("APP_MODE", "demo")])` before launching a
+single-image, package or persistent session. Replay sessions receive the same
+explicit variables. The environment starts with the typed storage scope if
+configured and does not inherit host process variables. The startup builder
+reserves `XENORA_STORAGE_SCOPE` for `ApplicationConfig::with_storage_scope`.
+Names compare ASCII case-insensitively. Later entries replace the value and
+retain the original spelling. Empty values appear in the Win32 environment
+block, including when the current Win32 getter reports them as missing.
+
+The builder rejects empty names, equals signs in names, NUL characters,
+more than 256 entries in a batch or in the resulting environment, names or
+values over 32,767 UTF-16 units, and a resulting UTF-16 block larger than
+1 MiB. It validates the batch before installing any entries.
+
 ## Observable milestones
 
 A successful report records these milestones in observed order:

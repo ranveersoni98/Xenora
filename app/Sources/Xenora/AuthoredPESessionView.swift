@@ -12,7 +12,7 @@ struct AuthoredPESessionView: View {
     }
 
     private enum PickerTarget {
-        case executable, companions
+        case executable, companions, replay
     }
 
     private static let maxCompanions = 255
@@ -22,6 +22,7 @@ struct AuthoredPESessionView: View {
     @State private var selectedExecutable: URL?
     @State private var companions: [Companion] = []
     @State private var environment: [GuestEnvironmentEntry] = []
+    @State private var replayInputFile: URL?
     @State private var guestFilePath = ""
     @State private var guestFileDestination: URL?
     @State private var exportSelection: UUID?
@@ -29,15 +30,15 @@ struct AuthoredPESessionView: View {
     @State private var pickerTarget: PickerTarget = .executable
     @State private var picking = false
     @State private var selectionError: String?
-    @State private var exportingFrame = false
-    @State private var frameExportError: String?
+    @State private var exportingResult = false
+    @State private var resultExportError: String?
     @State private var input = ""
 
     private var executable: URL? { selectedExecutable ?? inspectedExecutable }
 
     private var active: Bool {
         switch model.phase {
-        case .starting, .ready, .rendering, .stopping: true
+        case .starting, .ready, .rendering, .replaying, .stopping: true
         case .idle, .finished, .failed, .cancelled: false
         }
     }
@@ -66,7 +67,8 @@ struct AuthoredPESessionView: View {
             environment: environment,
             guestFileExport: guestFileDestination.map {
                 ProgramGuestFileExport(guestPath: guestFilePath, destination: $0)
-            }
+            },
+            replayInputFile: replayInputFile
         )
     }
 
@@ -84,12 +86,12 @@ struct AuthoredPESessionView: View {
             }
 
             HStack {
-                Button("Start session") { start() }
+                Button(replayInputFile == nil ? "Start session" : "Start replay") { start() }
                     .disabled(active || configuration == nil)
                 Button("Finish session") { model.finish() }
                     .disabled(!ready)
                 Button("Cancel session", role: .cancel) { model.cancel() }
-                    .disabled(!active)
+                    .disabled(!model.canCancel)
             }
 
             HStack {
@@ -110,6 +112,15 @@ struct AuthoredPESessionView: View {
                         .textSelection(.enabled)
                 }
                 LabeledContent("Run graphics backend", value: launch.backend == .metal ? "Metal" : "Reference")
+                if let replay = launch.replayInputFile {
+                    LabeledContent("Run replay file") {
+                        Text(verbatim: replay.path)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(replay.path)
+                            .textSelection(.enabled)
+                    }
+                }
                 if !launch.companions.isEmpty {
                     DisclosureGroup("Run companion DLLs (\(launch.companions.count))") {
                         ForEach(launch.companions.indices, id: \.self) { index in
@@ -137,6 +148,10 @@ struct AuthoredPESessionView: View {
                     }
                 }
             }
+            if let plan = model.completedReplayPlan {
+                Button("Save replay plan…") { saveReplayPlan(plan) }
+                    .disabled(exportingResult)
+            }
             if let frame = model.frame {
                 if let image = frame.image {
                     Image(decorative: image, scale: 1)
@@ -153,10 +168,10 @@ struct AuthoredPESessionView: View {
                         .textSelection(.enabled)
                 }
                 Button("Save frame as PNG…") { saveFrame(frame) }
-                    .disabled(exportingFrame)
+                    .disabled(exportingResult)
             }
-            if let frameExportError {
-                Text(frameExportError).foregroundStyle(.red)
+            if let resultExportError {
+                Text(resultExportError).foregroundStyle(.red)
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item],
@@ -169,21 +184,32 @@ struct AuthoredPESessionView: View {
     }
 
     private func saveFrame(_ frame: AuthoredPESessionFrame) {
-        guard !exportingFrame else { return }
         let export = AuthoredPEFrameExport(frame: frame)
+        saveResult(title: "Save Verified Guest Frame", type: .png, filename: "xenora-frame-\(frame.index).png",
+                   failure: "Could not save the guest frame", write: export.write)
+    }
+
+    private func saveReplayPlan(_ plan: AuthoredPEReplayPlan) {
+        saveResult(title: "Save Replay Plan", type: .plainText, filename: "xenora-replay.txt",
+                   failure: "Could not save the replay plan", write: plan.write)
+    }
+
+    private func saveResult(title: String, type: UTType, filename: String, failure: String,
+                            write: @escaping (URL) throws -> Void) {
+        guard !exportingResult else { return }
         let panel = NSSavePanel()
-        panel.title = "Save Verified Guest Frame"
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "xenora-frame-\(frame.index).png"
-        exportingFrame = true
+        panel.title = title
+        panel.allowedContentTypes = [type]
+        panel.nameFieldStringValue = filename
+        exportingResult = true
         panel.begin { response in
-            defer { exportingFrame = false }
+            defer { exportingResult = false }
             guard response == .OK, let destination = panel.url else { return }
             do {
-                try export.write(to: destination)
-                frameExportError = nil
+                try write(destination)
+                resultExportError = nil
             } catch {
-                frameExportError = "Could not save the guest frame: \(error.localizedDescription)"
+                resultExportError = "\(failure): \(error.localizedDescription)"
             }
         }
     }
@@ -212,6 +238,18 @@ struct AuthoredPESessionView: View {
                 Text("Reference").tag(AuthoredPESessionBackend.reference)
                 Text("Metal").tag(AuthoredPESessionBackend.metal)
             }
+            LabeledContent("Replay input file") {
+                HStack {
+                    Text(replayInputFile?.lastPathComponent ?? "Manual input")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("Choose replay file…") { choose(.replay) }
+                    if replayInputFile != nil {
+                        Button("Clear replay") { replayInputFile = nil }
+                    }
+                }
+            }
+            .disabled(executable == nil)
             GuestEnvironmentEditor(entries: $environment)
                 .disabled(executable == nil)
             guestFileExportEditor
@@ -279,6 +317,8 @@ struct AuthoredPESessionView: View {
                 if !sameExecutable { resetSelection() }
             case .companions:
                 addCompanions(urls)
+            case .replay:
+                if let url = urls.first { replayInputFile = url }
             }
         case .failure(let error):
             if (error as? CocoaError)?.code != .userCancelled {
@@ -312,6 +352,7 @@ struct AuthoredPESessionView: View {
     private func resetSelection() {
         companions = []
         environment = []
+        replayInputFile = nil
         clearGuestFileExport()
         selectionError = nil
         input = ""

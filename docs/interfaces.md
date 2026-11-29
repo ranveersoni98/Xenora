@@ -104,8 +104,13 @@ All three are partial. `exit` flushes no stream, because there are none, and
 runs no thread-local destructor. It does not walk a module's own `_onexit`
 table; that module's startup code runs it through `_execute_onexit_table`.
 `abort` prints no message and does not call a `SIGABRT` handler, which the
-documentation says it does when one is set. `_Exit`, `quick_exit` and
-`_c_exit` are not provided. None of this has been compared with Windows.
+documentation says it does when one is set. `_Exit` and `quick_exit` are not
+provided.
+
+The Universal CRT `_c_exit()` export and its runtime API set return to the
+caller with exit callbacks still pending and open descriptors usable. The call
+skips stream flushing. An original PE fixture exercises the API-set binding
+locally on Apple Silicon.
 
 A TLS callback may end the process too. Startup then reports the exit as its
 outcome, with the status, and runs neither the remaining callbacks nor the
@@ -253,6 +258,10 @@ budget as the arena limit. The tested package is an original no-CRT executable
 with two dependent provider DLLs built by the native ARM64 toolchain; console
 compatibility and game execution are not claimed.
 
+In both standalone and package runs, the runner checks the PE header of the
+admitted root snapshot. A DLL root fails admission before any guest startup,
+regardless of its file suffix.
+
 A separate closed-world provisioned module store admits immutable PE32+ images
 under bounded, printable logical names. Host callers populate it before
 execution; guest strings are never converted to host paths. Admission rejects
@@ -351,6 +360,20 @@ independently authored PE verifies storage identity and initialization only.
 bounds and fault behavior. The original MSVC-ABI guest fixture exercises
 copying, overlap, filling, comparison, searching and zero-length comparison;
 it is not evidence for the rest of VCRUNTIME or for Xbox execution.
+
+### Microsoft x64 nonlocal C jumps (#1409)
+
+`vcruntime140.dll` resolves `__intrinsic_setjmp` and `longjmp` for callers
+using the AMD64 null-frame mode. The first return saves the 256-byte jump
+buffer and returns zero. `longjmp` restores the resume stack and instruction
+pointers, the nonvolatile general and XMM registers, and the floating-point
+control words. It returns to the saved call with the requested integer,
+using one for a requested zero. Both entry points stop with the guest
+unwind failure if given a nonzero frame. Unwind handlers, C++ destructors
+and `__finally` callbacks remain outside this subset.
+[Microsoft x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170#setjmplongjmp),
+[MinGW-w64 AMD64 declaration and null-frame caller](https://github.com/mingw-w64/mingw-w64/blob/7dceb7d776de714a76e7b45d66cb916a8aa8b85f/mingw-w64-headers/crt/setjmp.h#L134-L175),
+and [pinned VCRUNTIME140 exports](https://github.com/mingw-w64/mingw-w64/blob/7dceb7d776de714a76e7b45d66cb916a8aa8b85f/mingw-w64-crt/lib-common/vcruntime140-common.def.in).
 
 ### UCRT standard-stream buffer fields (#1163)
 
@@ -622,6 +645,15 @@ than inventing reserve or free-state bookkeeping the memory model does not
 record. A short output buffer receives only the requested prefix and the
 return value is the number of bytes copied.
 
+`VirtualQueryEx` uses the same committed-region result for the
+`GetCurrentProcess` pseudo-handle. The process handle is validated before
+writing the output. Invalid, closed or non-process handles return
+`ERROR_INVALID_HANDLE`. Ordinary process handles return
+`ERROR_NOT_SUPPORTED` because the runtime does not track their granted
+query rights or retain a child's address space. The canonical Win32 entry
+and the `api-ms-win-core-memory-l1-1-0.dll` binding share this implementation.
+[Microsoft VirtualQueryEx](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex)
+
 `VirtualProtect` supports the non-executable base protections Xenora already
 models: `PAGE_NOACCESS`, `PAGE_READONLY` and `PAGE_READWRITE`. The affected
 range is rounded to whole pages as documented, including a two-byte range
@@ -641,7 +673,8 @@ or game execution is claimed.
 
 ### Structured exceptions and CPU faults
 
-`__C_specific_handler` (`ucrtbase.dll`, and the CRT private API set) is the
+`__C_specific_handler` is registered as a partial service for `ucrtbase.dll`,
+`msvcrt.dll`, `vcruntime140.dll` and the CRT private API set. It is the
 language handler of MSVC-style C structured exception handling (`__try`,
 `__except`, `__finally`) and of the mingw-w64 C runtime's startup frames
 (#453). It reads the function's scope table, calls `__except` filters in the
@@ -787,10 +820,13 @@ together, so both names resolve in each.
 them. Nothing was compared with Windows.
 
 The UCRT and `api-ms-win-crt-runtime-l1-1-0.dll` provide
-`_get_narrow_winmain_command_line`. It returns a pointer into the same
-allocation as `GetCommandLineA`, beginning after the executable name and
-its separator. The tail preserves the serialized quoting and UTF-8 bytes.
-It points at the terminating NUL when there are no arguments.
+`_get_narrow_winmain_command_line` and `_get_wide_winmain_command_line`.
+Each returns a pointer into the corresponding `GetCommandLineA` or
+`GetCommandLineW` allocation after the executable name and its separator.
+The tails preserve the serialized quoting and the original UTF-8 bytes or
+UTF-16 code units. The pointer addresses the terminating NUL when there
+are no arguments. The helpers have partial status for the synthetic
+startup environment.
 
 ### XInput controller state
 
@@ -1244,6 +1280,25 @@ after 3000 are `EINVAL`, as the Microsoft pages say. All `implemented`.
 `GetDateFormatW` and `GetTimeFormatW` belong to the locale package and are
 not served.
 
+**UCRT random numbers and wall-clock seconds (#1393).** The utility API set
+`api-ms-win-crt-utility-l1-1-0.dll` and `ucrtbase.dll` share the same `rand`
+and `srand` state per guest thread. Each thread starts with seed 1 and
+reseeding makes it repeat the same sequence of values from 0 through 32767.
+The legacy `msvcrt.dll` generator has its own state. These are deterministic
+pseudorandom sequences for C compatibility. [Microsoft `rand`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/rand) and [Microsoft `srand`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/srand).
+
+`_time64` through the time API set and `ucrtbase.dll` returns signed UTC
+seconds since the Unix epoch from the injected wall clock. A non-null
+destination receives the same eight-byte value. The conversion truncates
+subseconds toward zero and follows the Windows SDK 10.0.22621 UCRT
+cutoff of 32,536,799,999 seconds. Beyond the cutoff it returns and stores
+`-1`. Microsoft Learn documents calendar support through December 3000.
+The original AMD64 guest tests check both module routes and compare the
+guest's full-width output against explicit clock vectors.
+[Microsoft `_time64`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/time-time32-time64),
+[SDK time calculation](https://github.com/reactos/reactos/blob/04e0dc4a7a18bb1ab69f7ae9720259786025c530/sdk/lib/ucrt/time/time.cpp#L28-L91), and
+[SDK bound](https://github.com/reactos/reactos/blob/04e0dc4a7a18bb1ab69f7ae9720259786025c530/sdk/lib/ucrt/inc/corecrt_internal_time.h#L90-L103).
+
 **The wide conversions and classification (#459, package 6, first
 part).** `mbtowc`/`wctomb`/`mblen`/`mbstowcs`/`wcstombs`/`mbsrtowcs`/
 `wcsrtombs` through `api-ms-win-crt-convert-l1-1-0.dll`, and `iswctype`,
@@ -1288,13 +1343,28 @@ with Windows.
 
 ### The legacy memory services
 
-`GlobalAlloc` and `LocalAlloc` are thin wrappers over the process heap, as
-on every 32- or 64-bit Windows: memory is always fixed, the handle is the
-pointer itself, and the moveable bit and the discardable hints of the
-16-bit memory manager are accepted and inert. Freeing the null handle is
-a no-op success; freeing a non-allocation answers the handle itself with
-the invalid-handle error. Flags outside the documented mask are an invalid
-parameter. Nothing was compared with Windows.
+The legacy `GlobalAlloc` compatibility path returns a process-heap pointer
+for the supported flags. Fixed `LocalAlloc` allocations are also process-heap
+pointers. `LocalFree` accepts these pointers, including buffers returned by
+`FormatMessage` in allocate mode.
+
+`LocalAlloc(LMEM_MOVEABLE)` returns a distinct handle. A zero-size
+allocation creates a discarded object with no backing block. `LocalLock`
+returns the current backing address and increments the lock count.
+`LocalUnlock` clears last error when the last lock is released.
+`LocalHandle`, `LocalSize` and `LocalFlags` expose the pointer mapping, size
+and lock or discard state.
+
+`LocalReAlloc` keeps a movable handle across resizing, discard and
+rehydration. A locked block cannot be discarded. Resizing without
+`LMEM_MOVEABLE` keeps a locked block in place. A failed resize preserves
+the original contents and handle. Attribute-only reallocation with
+`LMEM_MODIFY` remains unsupported.
+
+`LocalFree` also releases locked or discarded movable objects. Freeing
+null succeeds. Invalid or stale handles are returned unchanged with
+`ERROR_INVALID_HANDLE`. The movable table holds up to 1,024 objects with up
+to 255 locks each. [Microsoft global and local memory functions](https://learn.microsoft.com/windows/win32/memory/global-and-local-functions)
 
 ### Error reporting
 
@@ -1340,10 +1410,13 @@ Tokens cannot be used in another guest registry or after process exit.
 `BCryptGenRandom` accepts an open RNG token, the Windows 10 RNG pseudo-handle,
 or a null handle with the system-preferred flag. The Windows 8 and later
 entropy-in-buffer flag is accepted and ignored. A request can write up to
-65,536 bytes. The runtime validates the complete guest span before reading
-host entropy and publishes the bytes only after a successful read. A
-zero-length request with a nonnull pointer writes nothing. The three APIs
-return an NTSTATUS value and leave the caller's Win32 last error intact.
+the 64 MiB guest dynamic memory budget. Larger requests return
+`STATUS_INVALID_PARAMETER`. The runtime validates the complete writable span
+before allocating a temporary buffer or reading host entropy. If that allocation
+fails, it returns `STATUS_NO_MEMORY`. The runtime writes the guest buffer only
+after a complete entropy read. A zero-length request with a nonnull pointer
+writes nothing. The three APIs return an NTSTATUS value and leave the caller's
+Win32 last error intact.
 Provider registration, kernel flags and other algorithms are outside the
 supported subset.
 
@@ -1365,8 +1438,16 @@ the input or copy a NUL-terminated component into a caller-provided buffer.
 The result reports the scheme, port and UTF-16 units written before the
 terminator. A zero extra-info length keeps query and fragment text in the
 path. An empty view returns a null pointer and zero units. Short, invalid or
-overlapping output spans fail before any output changes. The supported flags
-are zero and `ICU_REJECT_USERPWD`. Percent escapes remain intact.
+overlapping output spans fail before any output changes. The raw mode and
+`ICU_REJECT_USERPWD` preserve percent escapes. `ICU_DECODE` converts `%xx`
+sequences once in each copied component, using one wide unit per escaped
+byte. Caller-provided buffers are sized against the decoded lengths,
+including the trailing terminator. A requested view with `ICU_DECODE`
+fails with `ERROR_INVALID_PARAMETER`. Xenora finds component boundaries in
+the original canonical URL and keeps incomplete escape sequences literal
+in accepted path and extra text. Other transformation flags, including
+`ICU_ESCAPE` on `WinHttpCrackUrl`, remain unsupported.
+[Microsoft `WinHttpCrackUrl`](https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpcrackurl).
 
 `WinHttpCreateUrl` composes a URL from the same record without opening a
 connection. A null component pointer omits the component; a zero length reads
@@ -1404,14 +1485,36 @@ configured User-Agent, Accept and Referer values. A request accepts zero
 flags or `WINHTTP_FLAG_SECURE`. The latter records that HTTPS was requested.
 Sending that request fails with `ERROR_NOT_SUPPORTED` before network use.
 
+`WinHttpSetStatusCallback` installs a guest function for handle creation and
+closing. A successful call returns the previous pointer, or zero if none
+was installed. A null pointer removes the callback. A new handle inherits
+its parent's callback and mask. Later changes apply to the selected handle.
+Unsupported notification bits for a non-null callback or a nonzero reserved
+argument fail with `ERROR_INVALID_PARAMETER` and return the invalid callback
+sentinel. A non-null callback must point to executable guest memory.
+
+Xenora delivers these notifications synchronously. Creation supplies the
+parent handle and its current context, with the new handle in the payload.
+Closing supplies the explicitly closed handle, its nonzero context and the
+same handle in the payload. The payload points to an eight-byte guest
+`HINTERNET` valid during the callback. The handle table is unlocked during
+guest execution. An admitted `WinHttpSendRequest` with a nonzero context
+sets the request's callback context.
+
 `WinHttpAddRequestHeaders` updates a live request before sending begins. It
 copies a counted or null-terminated UTF-16 header block and accepts CRLF between
 fields, with an optional trailing CRLF. Add, add-if-new, replace, remove and
 comma or semicolon coalescing operate on case-insensitive field names.
-Replacement and coalescing affect the first match. Each update is atomic and
-the configured collection is bounded at 256 fields, 64 KiB serialized and
-8 KiB per field line. Indexed updates, conflicting modifiers and changes to
-transport-managed framing fields fail explicitly.
+Coalescing and unindexed replacement affect the first match. Replacement
+can select a later zero-based occurrence of that name in wire order using
+the low eight modifier bits. An empty value removes the selected
+occurrence. A missing nonzero occurrence fails with
+`ERROR_WINHTTP_HEADER_NOT_FOUND` even with ADD. The index-zero ADD
+fallback still appends a nonempty value when the field is absent.
+Each update is atomic. The configured collection is bounded at 256 fields,
+64 KiB serialized and 8 KiB per field line. Index bits on other operations,
+reserved bits, conflicting modifiers and changes to transport-managed
+framing fields fail explicitly.
 
 `WinHttpSendRequest` performs one synchronous cleartext HTTP/1.1 exchange.
 The request includes configured fields followed by the call's additional
@@ -1505,14 +1608,11 @@ independent handles may proceed independently. Closing a handle while another
 thread is using it remains caller misuse, but the implementation retains the
 in-flight object rather than corrupting the table.
 
-`WinHttpCloseHandle` closes exactly one session, connection or request handle
-and makes later use of that value fail. Closing a parent does not rewrite an
-existing child object: children carry immutable snapshots of the state they
-need. This is Xenora's object-lifetime policy for the synchronous subset;
-Microsoft's public documentation requires applications to close handles and
-not reuse them but does not give a complete parent-close cascade contract.
-Handles are process-local opaque values and are also discarded when the guest
-process exits.
+`WinHttpCloseHandle` closes exactly one session, connection or request handle.
+Operations on that value or its descendants fail with `ERROR_INVALID_HANDLE`.
+Descendants retain their copied state until explicitly closed, including the
+context for their terminal notification. Guest process exit discards the
+remaining process-local handles.
 
 `WinHttpQueryHeaders` also answers `WINHTTP_QUERY_RAW_HEADERS_CRLF` with the
 exact wire text of the final response head: the status line and every header
@@ -1616,13 +1716,9 @@ with Windows.
 
 ### The legacy memory services
 
-`GlobalAlloc` and `LocalAlloc` are thin wrappers over the process heap, as
-on every 32- or 64-bit Windows: memory is always fixed, the handle is the
-pointer itself, and the moveable bit and the discardable hints of the
-16-bit memory manager are accepted and inert. Freeing the null handle is
-a no-op success; freeing a non-allocation answers the handle itself with
-the invalid-handle error. Flags outside the documented mask are an invalid
-parameter. Nothing was compared with Windows.
+The [legacy memory services](#the-legacy-memory-services) cover fixed
+process-heap pointers and movable local handles, including discarded objects
+and the exact heap API-set binding for `LocalFree`.
 
 ### Error reporting
 
@@ -1757,11 +1853,27 @@ object wait APIs support the same immediate behavior when alerting is
 disabled. Alertable calls and waits that would block return an unsupported
 error.
 
-`CreateSemaphoreA` and `CreateSemaphoreW` create unnamed semaphores
-with default security attributes. A successful wait consumes one permit.
-`ReleaseSemaphore` can return the previous count and rejects a release
-that exceeds the maximum without changing the count. Duplicates share
-the same permit count.
+`CreateSemaphoreA`, `CreateSemaphoreW` and their `Ex` forms support unnamed
+semaphores and case-sensitive names within the guest process. Named creation
+of an existing semaphore preserves its original count and maximum and sets
+`ERROR_ALREADY_EXISTS`. `OpenSemaphoreA` and `OpenSemaphoreW` return a new
+handle with the requested supported access mask or fail with
+`ERROR_FILE_NOT_FOUND` when the name has no live handle. Closing the last
+handle retires the name. Narrow names use the guest UTF-8 code page, and names
+are limited to 260 UTF-16 code units.
+`CreateSemaphoreW` also resolves through `api-ms-win-core-synch-l1-2-1.dll`.
+
+A successful wait consumes one permit and requires synchronize access.
+`ReleaseSemaphore` requires modify-state access, can return the previous
+count and rejects a release above the maximum without changing the count.
+All handles to the same semaphore, including duplicates, share the count.
+Security attributes, handle inheritance, cross-process names and scoped
+namespaces such as `Global\` and `Local\` remain unsupported.
+A spawned guest should close its own handles explicitly because its exit
+does not sweep the shared backing object table.
+
+See Microsoft's [semaphore creation](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-createsemaphorew)
+and [reopening](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-opensemaphorew) documentation.
 
 `CreateMutexA`, `CreateMutexW` and their `Ex` forms create unnamed mutexes,
 optionally owned by the caller. Ownership belongs to the calling guest
@@ -1933,7 +2045,7 @@ The startup settings are declared in the typed registry
 | `__setusermatherr(handler)` | nothing | The handler is never called |
 | `_set_invalid_parameter_handler(handler)` | the previous global handler, null at first | The two explicit invalid-parameter entry points use the global handler. Thread-local overrides are unavailable |
 | `__p__fmode()`, `__p__commode()` | the address of the guest `int` `_fmode` (initially `_O_TEXT`, `0x4000`, as documented) or `_commode` (initially 0; its documentation gives no initial value) | Nothing reads either until stdio exists |
-| `signal(sig, handler)` | the previous handler, `SIG_DFL` at first; `SIG_ERR` and `errno` `EINVAL` for a signal other than `SIGINT`, `SIGILL`, `SIGFPE`, `SIGSEGV`, `SIGTERM` and `SIGABRT` | No signal is ever raised. One table serves the process |
+| `signal(sig, handler)` | the previous handler, `SIG_DFL` at first. Unsupported signal numbers return `SIG_ERR` and set `errno` to `EINVAL` | One table serves the process. The executable SEH filter delivers the two signals below |
 | `SetUnhandledExceptionFilter(filter)` | the previous filter, null at first | Called at the end of an unhandled search (see "Structured exceptions and CPU faults"); no debugger or error-mode handling |
 
 The UCRT and `api-ms-win-crt-runtime-l1-1-0.dll` provide
@@ -1945,6 +2057,20 @@ installed. Xenora models termination with `STATUS_INVALID_CRUNTIME_PARAMETER`
 (`0xC0000417`). Existing CRT validations keep their service-specific error
 paths. Fast-fail exceptions, debugger dispatch and Watson reporting are
 outside this model.
+
+The same runtime API set exposes `_seh_filter_exe` for compiled executable
+`__except` filters. The default disposition and unrecognized exception codes
+continue the SEH search. The handler table maps access violations to `SIGSEGV`
+and both illegal and privileged instructions to `SIGILL`. `SIG_IGN` asks SEH
+to resume and stays installed. A callable handler resets to `SIG_DFL` before
+guest code runs and asks SEH to resume when it returns. Compiled AMD64
+controls verify continuation and outer-handler paths on Apple Silicon.
+
+The enclosing SEH dispatcher retains the exception context. Signal handlers
+receive the signal number as their sole argument. Nondefault `SIGFPE` dispositions,
+including `SIG_IGN`, stop with `InvalidUnwind`. The callback boundary supports
+handlers that return to the filter. Process-wide signal state is shared by
+guest threads.
 
 `_fmode` and `_commode` share one 8-byte block allocated from the process heap
 on the first call to either. `ServicesState::crt_app_type` and
@@ -2331,22 +2457,34 @@ differences already recorded for BC decoding remain per-device observations.
 `Xenora.app` runs a chosen executable only through the `xenora run` worker,
 which `scripts/build-app.sh` bundles as `Contents/MacOS/xenora-cli` (not
 `xenora`: the default macOS file system ignores case, so that name would be
-the app's own `Xenora`). The Run action passes `run --experimental --pe
-<file>`, then `--trace` when the Metal HUD is on, then `--` and the program
-arguments typed in the window. The worker's separate process and 15-second
+the app's own `Xenora`). The Run action passes `--experimental`, `--pe`
+and `--startup-report` to the bundled `xenora run`. It adds `--trace` when
+the Metal HUD is on and passes the typed program arguments after `--`.
+The separate process and 15-second
 wall deadline apply exactly as on the command line, where a program has no
 step limit unless `--max-steps` gives one (#448), and the app
-adds no execution path of its own. The app shows the worker's exit status
-(the program's own; 124 is the wall deadline, 125 any other runner or guest
-failure, 2 a refused command line), the last `trace stage=` it printed, and
-up to 256 KiB of each output stream. `XENORA_CLI` names another worker, for
-`swift run`.
+adds no execution path of its own. The app shows the guest's full 32-bit exit
+status when a complete supervisor report matches the observed process exit.
+Without a matching guest result it uses the host exit code, where 124 denotes
+the wall deadline, 125 a runner or guest failure, and 2 a refused command line.
+It shows the last captured `trace stage=` and up to 256 KiB of each output
+stream. A validated final report is removed from the displayed stderr.
+After the runner exits, the app briefly drains both pipes and shows the
+captured result even if another process still holds a pipe open. The Run
+panel indicates when capture was cut short.
+`XENORA_CLI` names another worker for `swift run`. The app keeps the legacy
+arguments and host-code display for that override.
 
 The optional guest file export takes an absolute path on the synthetic C:
 drive and a new host filename chosen in the Run Program panel. The app passes
 both to `--export-guest-file` before the guest arguments. The CLI exports at
 most 16 MiB from a successful run and preserves any existing destination.
 The Run panel shows export errors in the worker output.
+
+The CLI resolves `.` and `..` in export sources against the synthetic C:
+root. A parent component at that root stays there. For example,
+`C:\scratch\..\guest-export.bin` names the same file as
+`C:\guest-export.bin` even if `scratch` has never existed.
 
 To exercise this path with the original file-writing guest, build it with
 `sh tests/compat_fixtures/build-guest-file-export.sh "$PWD/artifacts/app-guest-export"`,
@@ -2393,14 +2531,31 @@ ERROR_MOD_NOT_FOUND because no library is ever loaded into the address
 space as an image. This is implemented behaviour verified through the unit
 tests. Nothing here was compared with Windows or with an Xbox console.
 
-### The registry is honestly empty
+### Guest registry preferences
 
-Advapi32 provides `RegOpenKeyW`, `RegOpenKeyExA/W`, `RegQueryValueExA/W`
-and `RegCloseKey` against the synthetic guest registry. A null or empty
-subkey name reopens a predefined root and returns the same handle.
-Every named subkey and value is absent and reports `ERROR_FILE_NOT_FOUND`.
-The registry is independent of the host. A guest PE test verifies the
-three-argument `RegOpenKeyW` entry point alongside the extended forms.
+Each guest starts with an empty in-memory `HKEY_CURRENT_USER` tree.
+`RegCreateKeyExW` creates the named key and any missing parents. The
+three-argument `RegOpenKeyW` and `RegOpenKeyExA/W` open existing keys by
+case-insensitive names. `RegOpenKeyW` with a null or empty subkey returns the
+same handle. The extended forms return a new handle for an open named key.
+`RegCloseKey` releases an open handle. Keys and values last for the guest run.
+
+`RegSetValueExW` writes `REG_DWORD` values and `RegQueryValueExA/W` reads them.
+A null or empty value name addresses the default value. Named-key handles need
+the requested query or set access for that operation. Size-only queries report
+four bytes. A short data buffer returns `ERROR_MORE_DATA` and the required size.
+Missing keys and values return `ERROR_FILE_NOT_FOUND`.
+
+The store is isolated from the host and starts empty for a fresh guest.
+It supports up to 128 keys including the root, 256 DWORD values, 128 live
+handles and 32 key levels. Name reads are bounded to 1,024 UTF-8 bytes or UTF-16
+code units. Narrow calls use the guest's synthetic UTF-8 encoding. Names use
+simple Unicode uppercase matching. Both WOW64 selectors address the same
+synthetic view and specifying them together returns `ERROR_INVALID_PARAMETER`.
+Other predefined roots remain empty. Both normal and volatile creation options use
+the guest-run lifetime. Custom security descriptors and additional value types
+are unsupported. An original AMD64 PE verifies creation, reopening, queries,
+handle lifetime and fresh-session isolation locally on Apple Silicon.
 
 ### Memory mappings and process creation
 
@@ -2457,3 +2612,95 @@ synthetic checks. Independent runtime acceptance remains pending.
 Sources: [Initialize](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeinitialize),
 [Uninitialize](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeuninitialize),
 [InitializeWithOptions](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeinitializewithoptions).
+
+## XTRE application startup orchestration
+
+`xenora_xtre` adds a host-side orchestration API over the existing loader,
+service registry, cooperative scheduler and opt-in Gaming Runtime lifecycle.
+The name XTRE identifies this orchestration layer; it is not an Xbox runtime
+and does not authenticate a title.
+
+`ApplicationConfig::single(name, image, expected_exit_code)` describes one
+caller-supplied PE32+ executable with no companion modules. Callers may add
+`ModuleImage` values, choose a `GuestLayout`, set an entry `step_budget` of
+`1..=10_000_000`, set an optional cooperative quantum of `1..=4096`, opt into
+the synthetic Gaming Runtime with `gaming_runtime`, select an optional logical
+storage scope with `with_storage_scope`, and declare the expected process exit
+status. A storage scope is 1 to 64 ASCII letters, digits, hyphens or
+underscores. `validate` rejects empty or path-like names, duplicate image
+names, wrong PE kind, images over 64 MiB, a package over 256 MiB, an unaligned
+or overflowing guest layout, an invalid storage scope and out-of-range budgets
+before any session exists. Bytes come from the host; this layer performs no
+host filesystem search, console-container inference or title authentication.
+
+`RuntimeSession::new(config)` creates one isolated `ServicesState` with a
+deterministic clock and the logical application name as the guest command
+line. A selected storage scope is published to the guest as the
+`XENORA_STORAGE_SCOPE` environment variable; it remains a logical name and is
+never converted to a host path. `RuntimeSession::state()` exposes that same
+state to host integrations.
+`RuntimeSession::launch(self)` or the convenience function `run(config)`
+register standard services, optionally register `register_synthetic_lifecycle`,
+select single-image or explicit-package startup, and stop at the first
+observable failure. A session is consumed by launch; a later attempt needs a
+fresh session, and one session cannot observe another's handles, task queues,
+command line or Gaming Runtime state.
+
+`StartupReport` records the application name, module count, Gaming Runtime
+flag, optional storage scope, ordered milestones, total bound imports,
+completed TLS callbacks, instructions executed, final `ExitReason`, numeric
+exit status, open-handle count and captured standard streams.
+`Milestone::kind()` uses stable strings: `config-validated`,
+`services-prepared`, `storage-scope-prepared` when a scope is selected,
+`parsed`, `mapped`, `relocated`, `imports-bound`, `tls-completed`, `entering`,
+`exited` and, for a package, `package-initialized` and `package-shutdown`. The
+single-image path reports
+all loader bindings, including host services. The package path adds host-service
+dispositions to the loader's package-export slot count because those bindings
+occupy the same import address table but are reported in a different list.
+
+`summary_json` is a compact machine-readable summary. Its `exit_reason` uses a
+fixed vocabulary such as `process-exit`; the loader's human-facing `ExitReason`
+display text remains available in the `exited` milestone but is not a stable
+ABI. A `FirstFailure` reports a `FailurePhase` of `config`, `services`,
+`package`, `imports`, `initialization`, `execution` or `shutdown`, a stable code
+and a message. It never substitutes a later error for the first one, and an
+unexpected exit, a dirty module detach, an unresolved import or a leftover guest
+handle is a failure rather than silent success.
+
+The original `fixtures/pe/xtre-startup.cpp` is built by
+`fixtures/pe/build-xtre-startup.sh --check` with native ARM64 tools and an
+x86-64 PE32+ guest target. It drives the documented XAsync provider operations
+`Begin` (0), `DoWork` (1), `GetResult` (2) and `Cleanup` (4) through the merged
+`xgameruntime.dll` protocol, checks the completion callback and payload, and
+uses the opt-in Gaming Runtime lifecycle. Cancel (3) is not exercised. The
+acceptance suite also reuses the original multi-DLL package fixture and covers
+invalid configuration, an exit-status mismatch and an unresolved package export.
+Five tests in `crates/xtre/tests/startup_slice.rs` pass locally after rebasing
+onto current main (`a1b69294`).
+
+The original `fixtures/pe/xtre-storage.cpp` is built by
+`fixtures/pe/build-xtre-storage.sh --check`. It reads
+`XENORA_STORAGE_SCOPE`, creates `C:\xtre-storage-<scope>`, writes and rereads
+a sixteen-byte journal through `ucrtbase.dll` file services, and exits with the
+first failed check. The host verifies the journal through the session's
+`ServicesState` and checks that a second session cannot see the first session's
+directory. Four tests in `crates/xtre/tests/storage_scope.rs` cover two
+isolated scopes, the maximum scope length, a missing scope and invalid scope
+names. The fixture declares
+seven imports: `GetEnvironmentVariableA` and `ExitProcess` from `kernel32.dll`,
+plus `_mkdir`, `_open`, `_write`, `_read` and `_close` from `ucrtbase.dll`.
+
+This slice has no native launcher, CLI command or app UI. Scoped storage is a
+directory on the synthetic in-memory `C:` drive, not a host filesystem mapping;
+it has no persistence beyond the session and no quota separate from the drive.
+Metal initialization and first-frame milestones remain in the separate graphics
+lane; the persistent interactive session remains in `xenora-pe-session`;
+dynamic module load/unload and wider C/C++ runtime completion remain with their
+owners. The full loader
+robustness suite still fails in debug on merged XAsync unchecked pointer
+arithmetic at `crates/loader/src/services/xasync.rs:269`, whose fix belongs to
+the runtime owner's lane. The XTRE fixture uses valid guest pointers and does
+not mask that defect. No Xbox startup, hardware execution, authenticated SDK
+material, commercial title, independent acceptance or game compatibility is
+claimed.

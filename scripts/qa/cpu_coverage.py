@@ -105,6 +105,20 @@ def scan_opcodes(text: str, *, source: str) -> list[OpcodeEntry]:
 
 
 
+def scan_lane_binary_rules(text: str) -> list[dict[str, Any]]:
+    """Validated declarative lane-wise execution rules from the x86 registry.
+
+    These rows are authoritative execution metadata rather than source-text
+    evidence: `neon` marks an exact ARM64 lowering, while every row is executed
+    by the shared lane-wise interpreter primitive.
+    """
+    return list(tomllib.loads(text).get("lane_binary", []))
+
+
+def rust_operation(name: str) -> str:
+    return "Op::" + name[:1].upper() + name[1:]
+
+
 def _blank_comments_and_strings(text: str) -> str:
     """A same-length copy of the Rust source with the insides of comments,
     strings, raw strings and char literals replaced by spaces (newlines
@@ -428,7 +442,7 @@ def scan_dbt_native_operations(text: str) -> list[str]:
 def build_report(root: Path) -> CoverageReport:
     report = CoverageReport(notes=[
         "Read-only scan of existing sources; not an architectural claim of completeness.",
-        "Operation coverage is a source-text heuristic, not proof of per-encoding semantic completeness.",
+        "Operation coverage combines source-text evidence with generated lane-wise execution metadata; it is not proof of per-encoding semantic completeness.",
     ])
     semantic_names = ["x86_exec.rs", "x86_simd.rs", "x86_float.rs", "x86_avx.rs", "x86_strings.rs"]
     semantic_texts = []
@@ -443,7 +457,13 @@ def build_report(root: Path) -> CoverageReport:
         report.dbt_symbols = scan_dbt_native_operations(_read(dbt))
     registry = root / "crates" / "loader" / "x86" / "instructions.toml"
     if registry.exists():
-        report.opcodes.extend(scan_opcodes(_read(registry), source=str(registry.relative_to(root))))
+        registry_text = _read(registry)
+        report.opcodes.extend(scan_opcodes(registry_text, source=str(registry.relative_to(root))))
+        lane_rules = scan_lane_binary_rules(registry_text)
+        lane_ops = {rust_operation(rule["op"]) for rule in lane_rules}
+        neon_ops = {rust_operation(rule["op"]) for rule in lane_rules if rule.get("neon") is not None}
+        report.interpreter_symbols = sorted(set(report.interpreter_symbols) | lane_ops)
+        report.dbt_symbols = sorted(set(report.dbt_symbols) | neon_ops)
 
     # Import generation / service registries when present.
     for path in sorted((root / "crates").rglob("*.rs")):

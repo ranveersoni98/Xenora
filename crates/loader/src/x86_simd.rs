@@ -15,7 +15,7 @@ use crate::x86_exec::{
 };
 use crate::x86_float;
 use crate::x86_strings;
-use crate::x86_table::{FORMS, Op};
+use crate::x86_table::{FORMS, LaneBinaryKind, LaneBinaryRule, Op, lane_binary_rule};
 
 fn lane_mask(bits: u32) -> u128 {
     (1 << bits) - 1
@@ -215,42 +215,39 @@ fn smallest_word(value: u128) -> u128 {
     })
 }
 
+/// Execute one generated lane-wise packed integer rule.
+fn execute_lane_binary(rule: LaneBinaryRule, a: u128, b: u128) -> u128 {
+    let bits = u32::from(rule.bits);
+    match rule.kind {
+        LaneBinaryKind::BitAnd => a & b,
+        LaneBinaryKind::BitAndNot => !a & b,
+        LaneBinaryKind::BitOr => a | b,
+        LaneBinaryKind::BitXor => a ^ b,
+        LaneBinaryKind::AddWrap => map(a, b, bits, u64::wrapping_add),
+        LaneBinaryKind::SubWrap => map(a, b, bits, u64::wrapping_sub),
+        LaneBinaryKind::AddSaturateSigned => map_signed(a, b, bits, |x, y| saturate(x + y, bits)),
+        LaneBinaryKind::SubSaturateSigned => map_signed(a, b, bits, |x, y| saturate(x - y, bits)),
+        LaneBinaryKind::AddSaturateUnsigned => {
+            map(a, b, bits, |x, y| (x + y).min(lane_mask(bits) as u64))
+        }
+        LaneBinaryKind::SubSaturateUnsigned => map(a, b, bits, u64::saturating_sub),
+        LaneBinaryKind::Equal => map(a, b, bits, |x, y| all_ones(x == y)),
+        LaneBinaryKind::GreaterSigned => map_signed(a, b, bits, |x, y| all_ones(x > y) as i64),
+        LaneBinaryKind::MinUnsigned => map(a, b, bits, u64::min),
+        LaneBinaryKind::MaxUnsigned => map(a, b, bits, u64::max),
+        LaneBinaryKind::MinSigned => map_signed(a, b, bits, i64::min),
+        LaneBinaryKind::MaxSigned => map_signed(a, b, bits, i64::max),
+        LaneBinaryKind::AverageUnsigned => map(a, b, bits, |x, y| (x + y + 1) >> 1),
+        LaneBinaryKind::MultiplyLow => map(a, b, bits, u64::wrapping_mul),
+    }
+}
+
 /// Result of a two-source packed operation.
 pub(crate) fn packed(op: Op, a: u128, b: u128) -> u128 {
+    if let Some(rule) = lane_binary_rule(op) {
+        return execute_lane_binary(rule, a, b);
+    }
     match op {
-        Op::Pand => a & b,
-        Op::Pandn => !a & b,
-        Op::Por => a | b,
-        Op::Pxor => a ^ b,
-        Op::Paddb => map(a, b, 8, u64::wrapping_add),
-        Op::Paddw => map(a, b, 16, u64::wrapping_add),
-        Op::Paddd => map(a, b, 32, u64::wrapping_add),
-        Op::Paddq => map(a, b, 64, u64::wrapping_add),
-        Op::Psubb => map(a, b, 8, u64::wrapping_sub),
-        Op::Psubw => map(a, b, 16, u64::wrapping_sub),
-        Op::Psubd => map(a, b, 32, u64::wrapping_sub),
-        Op::Psubq => map(a, b, 64, u64::wrapping_sub),
-        Op::Paddsb => map_signed(a, b, 8, |x, y| saturate(x + y, 8)),
-        Op::Paddsw => map_signed(a, b, 16, |x, y| saturate(x + y, 16)),
-        Op::Psubsb => map_signed(a, b, 8, |x, y| saturate(x - y, 8)),
-        Op::Psubsw => map_signed(a, b, 16, |x, y| saturate(x - y, 16)),
-        Op::Paddusb => map(a, b, 8, |x, y| (x + y).min(0xFF)),
-        Op::Paddusw => map(a, b, 16, |x, y| (x + y).min(0xFFFF)),
-        Op::Psubusb => map(a, b, 8, u64::saturating_sub),
-        Op::Psubusw => map(a, b, 16, u64::saturating_sub),
-        Op::Pcmpeqb => map(a, b, 8, |x, y| all_ones(x == y)),
-        Op::Pcmpeqw => map(a, b, 16, |x, y| all_ones(x == y)),
-        Op::Pcmpeqd => map(a, b, 32, |x, y| all_ones(x == y)),
-        Op::Pcmpgtb => map_signed(a, b, 8, |x, y| all_ones(x > y) as i64),
-        Op::Pcmpgtw => map_signed(a, b, 16, |x, y| all_ones(x > y) as i64),
-        Op::Pcmpgtd => map_signed(a, b, 32, |x, y| all_ones(x > y) as i64),
-        Op::Pminub => map(a, b, 8, u64::min),
-        Op::Pmaxub => map(a, b, 8, u64::max),
-        Op::Pminsw => map_signed(a, b, 16, i64::min),
-        Op::Pmaxsw => map_signed(a, b, 16, i64::max),
-        Op::Pavgb => map(a, b, 8, |x, y| (x + y + 1) >> 1),
-        Op::Pavgw => map(a, b, 16, |x, y| (x + y + 1) >> 1),
-        Op::Pmullw => map(a, b, 16, u64::wrapping_mul),
         Op::Pmulhw => map_signed(a, b, 16, |x, y| (x * y) >> 16),
         Op::Pmulhuw => map(a, b, 16, |x, y| (x * y) >> 16),
         Op::Pmuludq => map(a, b, 64, |x, y| (x & 0xFFFF_FFFF) * (y & 0xFFFF_FFFF)),
@@ -285,18 +282,7 @@ pub(crate) fn packed(op: Op, a: u128, b: u128) -> u128 {
             let low = |value| signed(lane(value, 32, 2 * index), 32);
             (low(a) * low(b)) as u64
         }),
-        Op::Pmulld => map(a, b, 32, u64::wrapping_mul),
-        Op::Pcmpeqq => map(a, b, 64, |x, y| all_ones(x == y)),
-        Op::Pcmpgtq => map_signed(a, b, 64, |x, y| all_ones(x > y) as i64),
         Op::Packusdw => pack(a, b, 32, saturate_unsigned),
-        Op::Pminsb => map_signed(a, b, 8, i64::min),
-        Op::Pmaxsb => map_signed(a, b, 8, i64::max),
-        Op::Pminsd => map_signed(a, b, 32, i64::min),
-        Op::Pmaxsd => map_signed(a, b, 32, i64::max),
-        Op::Pminuw => map(a, b, 16, u64::min),
-        Op::Pmaxuw => map(a, b, 16, u64::max),
-        Op::Pminud => map(a, b, 32, u64::min),
-        Op::Pmaxud => map(a, b, 32, u64::max),
         Op::Phminposuw => smallest_word(b),
         Op::Pmovsxbw => widen(b, 8, 16, true),
         Op::Pmovsxbd => widen(b, 8, 32, true),

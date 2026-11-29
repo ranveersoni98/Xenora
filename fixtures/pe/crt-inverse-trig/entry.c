@@ -69,9 +69,13 @@ void entry(void) {
     CHECK(near(BITS_OF(acosf, 0xbf800000u), 0x40490fdbu));
     CHECK(*error == 7);
 
-    // Xenora preserves the sign and payload of a quiet input NaN.
+    // Xenora preserves NaN sign and payload and quiets signaling inputs.
     CHECK(BITS_OF(asinf, 0xffc01234u) == 0xffc01234u);
     CHECK(BITS_OF(acosf, 0x7fc05678u) == 0x7fc05678u);
+    CHECK(*error == 7);
+    CHECK(BITS_OF(asinf, 0xff801234u) == 0xffc01234u);
+    CHECK(*error == 7);
+    CHECK(BITS_OF(acosf, 0x7f805678u) == 0x7fc05678u);
     CHECK(*error == 7);
 
     DOMAIN(asinf, 0x3f800001u);

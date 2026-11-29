@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import Darwin
 import Foundation
 import Testing
 @testable import Xenora
@@ -151,6 +152,49 @@ struct AuthoredPESessionTests {
         model.cancel()
         try await wait(for: .failed, in: model)
         #expect(model.statusText == "The session output did not close before the shutdown deadline.")
+    }
+
+    @Test func anEmptyPollBeforeExitDoesNotDiscardBufferedDone() throws {
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        let writer = pipe.fileHandleForWriting
+        defer {
+            try? reader.close()
+            try? writer.close()
+        }
+        func pollReader() -> Int32 {
+            var watched = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            return Darwin.poll(&watched, 1, 0)
+        }
+
+        var exited = false
+        var written = 0
+        let done = Array("done frames=0\n".utf8)
+        let stale = pollAuthoredSessionOutput(hasExited: { exited }) {
+            let available = pollReader()
+            written = done.withUnsafeBytes { buffer in
+                Darwin.write(writer.fileDescriptor, buffer.baseAddress, buffer.count)
+            }
+            exited = true
+            return available
+        }
+        try #require(written == done.count)
+        try #require(stale.available == 0)
+        #expect(!stale.drained)
+
+        let ready = pollAuthoredSessionOutput(hasExited: { exited }, poll: pollReader)
+        try #require(ready.available == 1 && !ready.drained)
+        var received = [UInt8](repeating: 0, count: done.count)
+        let count = received.withUnsafeMutableBytes { buffer in
+            Darwin.read(reader.fileDescriptor, buffer.baseAddress, buffer.count)
+        }
+        try #require(count == done.count)
+        #expect(received == done)
+
+        // Keep the writer open, as if a descendant inherited it. A fresh
+        // post-exit poll with no buffered bytes can still finish the drain.
+        let empty = pollAuthoredSessionOutput(hasExited: { exited }, poll: pollReader)
+        #expect(empty.available == 0 && empty.drained)
     }
 
     @Test func transcriptAcceptsSplitAndCoalescedRecords() throws {

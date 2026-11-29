@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1041 |
+| Canonical services | 1043 |
 | Typed registry services | 304 |
-| Manual code registrations | 737 |
-| Canonical libraries | 28 |
+| Manual code registrations | 739 |
+| Canonical libraries | 29 |
 | Implemented | 253 |
-| Partial | 788 |
+| Partial | 790 |
 | Stub | 0 |
 | Data-import services | 14 |
 | Aliases of every kind | 992 |
@@ -47,6 +47,7 @@ independent acceptance or compatibility claims.
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>ucrtbase.dll</code> | <code>c-runtime</code> | 315 | 213 | 102 | 0 | 108 | 207 | 0 | 11 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
+| <code>vcruntime140.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 65 | 0 | 65 | 0 | 6 | 59 | 0 | 6 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |

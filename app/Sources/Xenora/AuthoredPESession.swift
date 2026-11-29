@@ -221,6 +221,16 @@ nonisolated func authoredSessionOutputPollTimeout(
     return 0
 }
 
+nonisolated func authoredSessionExitProblem(
+    observedAt: DispatchTime?, deadline: DispatchTime
+) -> String? {
+    guard let observedAt else { return "The session launcher did not exit after shutdown." }
+    guard observedAt < deadline else {
+        return "The session launcher did not exit before the shutdown deadline."
+    }
+    return nil
+}
+
 private final class SessionReadState: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
@@ -233,7 +243,8 @@ private final class SessionReadState: @unchecked Sendable {
 
     var isCancelled: Bool { lock.withLock { cancelled } }
     var deadline: DispatchTime? { lock.withLock { shutdownDeadline } }
-    var didExit: Bool { lock.withLock { exitObservedAt != nil } }
+    var observedExitTime: DispatchTime? { lock.withLock { exitObservedAt } }
+    var didExit: Bool { observedExitTime != nil }
     var exitStatus: Int32? { lock.withLock { status } }
     var shouldStopDiagnostics: Bool { lock.withLock { stoppingDiagnostics } }
     /// Exactly one side observes the second of cancellation and output closure.
@@ -349,9 +360,11 @@ private final class AuthoredPESessionProcess {
                 // supervisor abandons the session instead of publishing an export.
                 try? input?.close()
             }
-            let exitProblem = Self.awaitExit(
-                process, semaphore: exit, deadline: state.deadline ?? .now() + shutdownGrace
-            )
+            let deadline = state.deadline ?? .now() + shutdownGrace
+            // A pending semaphore signal can succeed even after its wait
+            // deadline. Check the recorded exit before reporting a success.
+            let exitProblem = Self.awaitExit(process, semaphore: exit, deadline: deadline)
+                ?? authoredSessionExitProblem(observedAt: state.observedExitTime, deadline: deadline)
             if drain.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
                 state.stopDiagnostics()
                 _ = drain.wait(timeout: .now() + .milliseconds(250))

@@ -710,6 +710,11 @@ fn execute_pending_child(
 ) -> Option<u32> {
     let image = state.spawn_image()?;
     let child = state.child_for_spawn();
+    // An explicit environment block replaces the inheritance the child
+    // state cloned, as CreateProcess contracts it.
+    if let Some(environment) = &spec.environment {
+        *child.environment.lock().expect("guest environment") = environment.clone();
+    }
     let arguments: Vec<&str> = spec.argv.iter().map(String::as_str).collect();
     child.set_program_arguments(&arguments).ok()?;
     {

@@ -147,6 +147,13 @@ exact revision and known limitations.
 
 
 - VTESTPS and VTESTPD execute in both engines at both vector widths: the sign bit of each 32- or 64-bit lane decides ZF (no lane with both signs set) and CF (every set sign of the second source meets a set sign of the first), with the remaining flags cleared as the SDM orders. Fixtures compare the flags against an independent byte-array reference in both engines, including the all-zero and all-set edge patterns that decide the reductions. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
+
+
+
+
+- VMASKMOVPS and VMASKMOVPD execute in both engines at 128 and 256 bits: lanes are loaded or stored only when the sign bit of their mask lane is set, masked lanes are never accessed, so fault suppression matches the manual. Validated against an independent byte-array reference in `tests/x86_avx2.rs`, including the memory write-back of masked stores.
+
+### Added
 - The six legacy AES-NI forms `AESENC`, `AESENCLAST`, `AESDEC`, `AESDECLAST`, `AESIMC` and `AESKEYGENASSIST` now run in the interpreter and the ARM64 translation engine (#1188). The SDM operation order is shift rows, substitute bytes, the optional column mix and the round-key XOR; `AESIMC` is InvMixColumns only, and `AESKEYGENASSIST` uses SubWord of X1 and X3 with a zero-extended RCON immediate. No flags are written, and a faulting memory source changes no state. Original LLVM-assembled fixtures cover register and memory sources and all six opcodes; an independent GF(2^8) reference shares no code with the executor, and hand-derived FIPS 197 vectors pass in both engines. VEX and EVEX AES forms remain refused, and the CPUID AES bit stays clear with VEX `VAESENC` as the honest witness. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
 - Documented the current bounded GPU workload resource contract (#164): guest graphics and persistent resource caps, native compute and pipeline bounds, texture staging rules, explicit rejection behavior and the future indirect-count requirement. This consolidates verified source limits only; no runtime behavior, GPU result, game compatibility or independent acceptance is newly claimed.
 - `GetCurrentProcessorNumber` reports virtual processor zero for the guest scheduler, allowing this Microsoft runtime import to resolve (#1201).

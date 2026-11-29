@@ -70,7 +70,13 @@ IMPORT __declspec(noreturn) void ExitProcess(u32);
 #define PAYLOAD_WPARAM 0xfedcba9876543210ull
 #define PAYLOAD_LPARAM 0x1234567887654321ll
 #define PAYLOAD_RESULT 0x23456789abcd1234ll
+#define PM_NOREMOVE 0u
 #define PM_REMOVE 1u
+// winuser.h queue category flags for Windows 8 and later.
+#define PM_QS_INPUT       ((0x0001u | 0x0002u | 0x0004u | 0x0400u | 0x0800u | 0x1000u) << 16)
+#define PM_QS_POSTMESSAGE ((0x0008u | 0x0010u | 0x0080u) << 16)
+#define PM_QS_PAINT       (0x0020u << 16)
+#define PM_QS_SENDMESSAGE (0x0040u << 16)
 #define DESTROY_ON_CREATE (-1)
 
 extern char __ImageBase;
@@ -137,6 +143,45 @@ static iptr on_message(handle window, u32 message, uptr wparam, iptr lparam) {
     }
 }
 
+static void check_queue_categories(handle window) {
+    struct message msg;
+    CHECK(PostMessageA(window, OTHER_MESSAGE, 1, 2));
+    CHECK(PostMessageA(window, PAYLOAD_MESSAGE, PAYLOAD_WPARAM, PAYLOAD_LPARAM));
+    CHECK(PeekMessageA(&msg, window, PAYLOAD_MESSAGE, PAYLOAD_MESSAGE,
+                       PM_QS_POSTMESSAGE | PM_NOREMOVE));
+    CHECK(msg.window == window && msg.id == PAYLOAD_MESSAGE &&
+          msg.wparam == PAYLOAD_WPARAM && msg.lparam == PAYLOAD_LPARAM);
+
+    volatile unsigned char *bytes = (volatile unsigned char *)&msg;
+    for (u32 i = 0; i < sizeof(msg); ++i)
+        bytes[i] = 0xa5;
+    CHECK(!PeekMessageA(&msg, 0, 0, 0, PM_QS_INPUT | PM_REMOVE));
+    for (u32 i = 0; i < sizeof(msg); ++i)
+        CHECK(bytes[i] == 0xa5);
+    CHECK(!PeekMessageA(&msg, window, 0, 0, PM_QS_PAINT | PM_REMOVE));
+    for (u32 i = 0; i < sizeof(msg); ++i)
+        CHECK(bytes[i] == 0xa5);
+    CHECK(!PeekMessageA(&msg, 0, 0, 0, PM_QS_SENDMESSAGE | PM_REMOVE));
+    for (u32 i = 0; i < sizeof(msg); ++i)
+        CHECK(bytes[i] == 0xa5);
+    CHECK(!PeekMessageA(&msg, window, 0, 0, PM_QS_POSTMESSAGE | PM_REMOVE | 4u));
+    CHECK(GetLastError() == 87u);
+    CHECK(!PeekMessageA(&msg, window, 0, 0, PM_QS_POSTMESSAGE | PM_REMOVE | 0x01000000u));
+    CHECK(GetLastError() == 87u);
+    for (u32 i = 0; i < sizeof(msg); ++i)
+        CHECK(bytes[i] == 0xa5);
+
+    CHECK(!PeekMessageA(0, window, 0, 0, PM_QS_POSTMESSAGE | PM_REMOVE));
+    CHECK(GetLastError() == 998u);
+    CHECK(PeekMessageA(&msg, 0, 0, 0, PM_QS_POSTMESSAGE | PM_QS_INPUT | PM_REMOVE));
+    CHECK(msg.window == window && msg.id == OTHER_MESSAGE && msg.wparam == 1 && msg.lparam == 2);
+    CHECK(PeekMessageA(&msg, window, PAYLOAD_MESSAGE, PAYLOAD_MESSAGE,
+                       PM_QS_POSTMESSAGE | PM_REMOVE));
+    CHECK(msg.window == window && msg.id == PAYLOAD_MESSAGE &&
+          msg.wparam == PAYLOAD_WPARAM && msg.lparam == PAYLOAD_LPARAM);
+    CHECK(!PeekMessageA(&msg, 0, 0, 0, PM_QS_POSTMESSAGE | PM_REMOVE));
+}
+
 static handle create_window(void) {
     last_phase = 0;
     callback_window = 0;
@@ -169,6 +214,7 @@ void entry(void) {
     CHECK(IsWindowVisible(window));
     CHECK(ShowWindow(window, 0));
     CHECK(!IsWindowVisible(window));
+    check_queue_categories(window);
 
     struct message msg;
     CHECK(PostMessageA(window, PAYLOAD_MESSAGE, PAYLOAD_WPARAM, PAYLOAD_LPARAM));

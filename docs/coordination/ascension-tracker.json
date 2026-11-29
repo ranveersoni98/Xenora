@@ -1145,14 +1145,14 @@
         "WP-XTRE-01"
       ],
       "owner": "ranveersoni98",
-      "status": "CLAIMED",
-      "evidence_class": "E",
+      "status": "PR_OPEN",
+      "evidence_class": "D",
       "ownership_state": "DeepSeek-owned",
       "counts_toward_personal_workload": true,
-      "issue": null,
-      "pr": null,
-      "test_status": "Work package retained under revised ownership; no implementation evidence recorded here.",
-      "limitations": "Must integrate existing services rather than reimplement Catminou runtime components.",
+      "issue": 417,
+      "pr": 1523,
+      "test_status": "PR #1523 open (stacked on #1522); ApplicationConfig::with_storage_scope validates a 1..=64-character ASCII scope, RuntimeSession publishes XENORA_STORAGE_SCOPE, and StartupReport records the optional scope plus a storage-scope-prepared milestone. The original fixtures/pe/xtre-storage.cpp fixture writes and rereads a journal through existing UCRT file services; four storage tests passed locally on aarch64-apple-darwin together with the five existing XTRE tests (9 passed, 0 failed).",
+      "limitations": "Synthetic in-memory C: drive only; no host filesystem mapping, persistence beyond the session or separate quota. The storage commit is stacked on unmerged PR #1522.",
       "assignment_side": "personal"
     },
     {

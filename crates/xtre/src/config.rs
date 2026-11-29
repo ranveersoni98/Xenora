@@ -20,6 +20,10 @@ pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_STEP_BUDGET: usize = 10_000_000;
 /// Largest cooperative scheduler quantum accepted by this layer.
 pub const MAX_QUANTUM: usize = 4096;
+/// Largest logical storage-scope name accepted by this layer.
+pub const MAX_STORAGE_SCOPE: usize = 64;
+/// Environment variable a guest reads to select its synthetic drive directory.
+pub const STORAGE_SCOPE_ENV: &str = "XENORA_STORAGE_SCOPE";
 const TLS_ARRAY_BYTES: u64 = 0x1000;
 const STACK_BYTES: u64 = 64 * 1024;
 
@@ -69,6 +73,10 @@ pub struct ApplicationConfig {
     /// Opt in to the partial synthetic Gaming Runtime lifecycle. This is not a
     /// claim about authentic Xbox initialization.
     pub gaming_runtime: bool,
+    /// Optional logical directory name for files this session owns on the
+    /// synthetic drive. It is exposed to the guest through
+    /// [`STORAGE_SCOPE_ENV`]; it is never converted to a host path.
+    pub storage_scope: Option<String>,
     pub expected_exit_code: u32,
 }
 
@@ -87,8 +95,15 @@ impl ApplicationConfig {
             step_budget: 2_000_000,
             scheduler_quantum: Some(64),
             gaming_runtime: false,
+            storage_scope: None,
             expected_exit_code,
         }
+    }
+
+    /// Select an isolated logical storage directory for this session.
+    pub fn with_storage_scope(mut self, scope: impl Into<String>) -> Self {
+        self.storage_scope = Some(scope.into());
+        self
     }
 
     /// Validate every field before a session is created.
@@ -99,6 +114,9 @@ impl ApplicationConfig {
                 "application",
                 "the application name must be a logical file name, not a path",
             ));
+        }
+        if let Some(scope) = &self.storage_scope {
+            validate_storage_scope(scope)?;
         }
         validate_image("image", &self.image, false)?;
         if self.modules.len() >= MAX_PACKAGE_MODULES {
@@ -199,6 +217,25 @@ fn validate_name(field: &'static str, name: &str) -> Result<(), ConfigError> {
         return Err(ConfigError::new(
             field,
             "must be 1..=128 characters without a NUL byte",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_storage_scope(scope: &str) -> Result<(), ConfigError> {
+    if scope.is_empty() || scope.len() > MAX_STORAGE_SCOPE {
+        return Err(ConfigError::new(
+            "storage_scope",
+            format!("must be 1..={MAX_STORAGE_SCOPE} characters"),
+        ));
+    }
+    if !scope
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(ConfigError::new(
+            "storage_scope",
+            "must contain only ASCII letters, digits, '-' or '_'",
         ));
     }
     Ok(())

@@ -15661,6 +15661,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ"
     },
     {
@@ -15781,6 +15791,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??1?$basic_ostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ"
     },
     {
@@ -15844,6 +15864,16 @@
       "symbol": "??_8?$basic_ostream@DU?$char_traits@D@std@@@std@@7B@"
     },
     {
+      "data_import": true,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??_8?$basic_ostream@_WU?$char_traits@_W@std@@@std@@7B@"
+    },
+    {
       "data_import": false,
       "family": "other",
       "kind": "name",
@@ -15852,6 +15882,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "??_D?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??_D?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ"
     },
     {
       "data_import": false,
@@ -21851,6 +21891,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??_G?$basic_ostream@_WU?$char_traits@_W@std@@@std@@UEAAPEAXI@Z"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_msvcp140_vtables.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??_G_Locimp@locale@std@@UEAAPEAXI@Z"
     },
     {
@@ -22817,15 +22867,15 @@
   "summary": {
     "aliases": 1070,
     "api_set_aliases": 856,
-    "canonical_services": 1153,
-    "data_import_services": 15,
+    "canonical_services": 1158,
+    "data_import_services": 16,
     "duplicate_registrations": 0,
     "implemented": 264,
     "implicit_status_services": 81,
     "libraries": 31,
-    "manual_services": 849,
+    "manual_services": 854,
     "ordinal_aliases": 35,
-    "partial": 889,
+    "partial": 894,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

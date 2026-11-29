@@ -21,6 +21,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- The find data of `FindFirstFile`/`FindNextFile` now carries the entry times in the three FILETIME slots at offsets 4, 12 and 20 of either width: the narrow serialization never wrote them at all and the wide one wrote them eight bytes lower, split across the wrong fields. Guests reading directory-entry times - the whole mingw `lstat` chain of a real binary does, since reparse detection reads the find data - previously answered the zero of the first day of 1601, whose negative seconds no CRT `ctime` of a mingw binary survives: busybox `ls -l` of a directory entry whose times came from the find data dereferenced the null and died mid-row, surfacing in the parent shell as a spawn failure. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: the long listing of a symlink now completes with its date and `->` target.
+
 - Runtime module loads can be retried with the same service registry after TLS preparation fails. Data imports are bound after TLS preparation so codecvt cells remain readable and writable on retry (#1521).
 - XTRE persistent input plans can be cloned and replayed independently. Session construction rejects a request after Stop or more than 64 inputs before launching the guest (#1555).
 

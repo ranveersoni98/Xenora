@@ -49,6 +49,11 @@ impl Raised {
 enum Kind {
     Arithmetic(Arithmetic),
     SquareRoot,
+    /// Legacy SSE reciprocal approximations. Intel defines a relative-error
+    /// bound rather than a bit pattern, so the implementation uses the host's
+    /// round-to-nearest IEEE division and ignores MXCSR rounding.
+    Reciprocal,
+    ReciprocalSquareRoot,
     Compare,
     Round,
 }
@@ -56,8 +61,12 @@ enum Kind {
 /// Operation, format and whether only the low lane is involved.
 fn classify(op: Op) -> Option<(Kind, Format, bool)> {
     use Arithmetic::{Add, Div, Max, Min, Mul, Sub};
-    use Kind::{Arithmetic as A, Compare, Round, SquareRoot};
+    use Kind::{Arithmetic as A, Compare, Reciprocal, ReciprocalSquareRoot, Round, SquareRoot};
     Some(match op {
+        Op::Rcpps => (Reciprocal, F32, false),
+        Op::Rcpss => (Reciprocal, F32, true),
+        Op::Rsqrtps => (ReciprocalSquareRoot, F32, false),
+        Op::Rsqrtss => (ReciprocalSquareRoot, F32, true),
         Op::Addps => (A(Add), F32, false),
         Op::Addpd => (A(Add), F64, false),
         Op::Addss => (A(Add), F32, true),
@@ -322,6 +331,72 @@ fn insert(target: &mut u128, value: u64, bits: u32, index: u32) {
     *target = (*target & !mask) | ((u128::from(value) << shift) & mask);
 }
 
+const QUIET_BIT: u32 = 0x0040_0000;
+const INDEFINITE: u32 = 0xFFC0_0000;
+const EXPONENT_MASK: u32 = 0x7F80_0000;
+const FRACTION_MASK: u32 = 0x007F_FFFF;
+const SIGN_BIT: u32 = 0x8000_0000;
+const INFINITY: u32 = 0x7F80_0000;
+
+fn nan_bits(bits: u32) -> bool {
+    bits & EXPONENT_MASK == EXPONENT_MASK && bits & FRACTION_MASK != 0
+}
+
+/// Intel's tiny-result rule flushes a subnormal reciprocal to zero with the
+/// sign of the source operand.
+fn flush_tiny(bits: u32, negative: bool) -> u64 {
+    let result = f32::from_bits(bits);
+    u64::from(if result.is_subnormal() {
+        if negative { SIGN_BIT } else { 0 }
+    } else {
+        bits
+    })
+}
+
+/// RCPPS/RCPSS: `APPROXIMATE(1 / SRC)`. The published bound is
+/// `|relative error| <= 1.5 * 2^-12`; correctly rounded division stays inside
+/// it. Denormal inputs are treated as zero of the same sign, MXCSR rounding is
+/// ignored, and no SIMD floating-point exception is raised.
+fn reciprocal(source: u64) -> u64 {
+    let bits = source as u32;
+    if nan_bits(bits) {
+        return u64::from(bits | QUIET_BIT);
+    }
+    let negative = bits & SIGN_BIT != 0;
+    if bits & EXPONENT_MASK == 0 {
+        return u64::from(if negative {
+            SIGN_BIT | INFINITY
+        } else {
+            INFINITY
+        });
+    }
+    let result = 1.0 / f32::from_bits(bits);
+    flush_tiny(result.to_bits(), negative)
+}
+
+/// RSQRTPS/RSQRTSS: `APPROXIMATE(1 / SQRT(SRC))`, with the same approximation,
+/// exception and tiny-result rules as RCP. Negative finite values other than
+/// zero produce the IEEE indefinite encoding.
+fn reciprocal_square_root(source: u64) -> u64 {
+    let bits = source as u32;
+    if nan_bits(bits) {
+        return u64::from(bits | QUIET_BIT);
+    }
+    let negative = bits & SIGN_BIT != 0;
+    if bits & EXPONENT_MASK == 0 {
+        return u64::from(if negative {
+            SIGN_BIT | INFINITY
+        } else {
+            INFINITY
+        });
+    }
+    if negative {
+        return u64::from(INDEFINITE);
+    }
+    let result = 1.0 / f32::from_bits(bits).sqrt();
+    flush_tiny(result.to_bits(), false)
+}
+
 /// Lane-by-lane result in one half of a vector, or `None` if `op` is not such an
 /// operation. Scalar operations keep the rest of `old`.
 fn lanes(
@@ -393,6 +468,14 @@ fn lanes(
             let outcome = match kind {
                 Kind::Arithmetic(kind) => arithmetic(kind, format, a, b, control),
                 Kind::SquareRoot => square_root(format, b, control),
+                Kind::Reciprocal => Outcome {
+                    bits: reciprocal(b),
+                    flags: 0,
+                },
+                Kind::ReciprocalSquareRoot => Outcome {
+                    bits: reciprocal_square_root(b),
+                    flags: 0,
+                },
                 Kind::Compare => predicate(format, a, b, imm & 31, control),
                 Kind::Round => round_by(format, b, imm, control),
             };

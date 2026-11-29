@@ -917,6 +917,60 @@ fn startup_report(run: &Run) -> &str {
     reports[0]
 }
 
+fn session_report(run: &Run) -> &str {
+    let reports: Vec<_> = run
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("xenora-session-compat "))
+        .collect();
+    assert_eq!(reports.len(), 1, "{}", run.stderr);
+    reports[0]
+}
+
+#[test]
+fn session_report_uses_the_shared_schema_and_marks_unsupported_stages() {
+    let path = freestanding("gate-a1-O2");
+    let run = run_program(&path, &["--startup-report"], &[]);
+    let report = session_report(&run);
+    assert!(report.contains(r#""schema_version":1"#), "{report}");
+    assert!(
+        report.contains(r#""kind":"session_compatibility_report""#),
+        "{report}"
+    );
+    assert!(report.contains(r#""source":"cli""#), "{report}");
+    assert!(report.contains(r#""status":"completed""#), "{report}");
+    assert!(report.contains(r#""guest_status":10592673"#), "{report}");
+    assert!(report.contains(r#""detail":"imports_bound""#), "{report}");
+    assert!(
+        report.contains(r#""category":"frame_presentation","state":"unsupported""#),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#""category":"session_shutdown","state":"not_observed""#),
+        "{report}"
+    );
+}
+
+#[test]
+fn session_report_keeps_an_admission_failure_out_of_the_loader_stages() {
+    let run = run_program(
+        &fixture("trusted-runner"),
+        &["--sha256", &"0".repeat(64), "--startup-report"],
+        &[],
+    );
+    let report = session_report(&run);
+    assert!(report.contains(r#""status":"failed""#), "{report}");
+    assert!(report.contains(r#""phase":"admission""#), "{report}");
+    assert!(
+        report.contains(r#""category":"image_admission","state":"not_observed""#),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#""category":"cpu_execution","state":"not_observed""#),
+        "{report}"
+    );
+}
+
 #[test]
 fn startup_report_is_ordered_and_preserves_the_guest_status() {
     let path = freestanding("gate-a1-O2");

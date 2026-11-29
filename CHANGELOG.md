@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An original Microsoft x64 codecvt package fixture verifies that an executable and two DLLs share each synthetic locale ID cell while keeping the four specialization cells distinct. It checks writes across modules, fresh state, and startup refusal for an unsupported specialization (#1325).
 - The Universal CRT executable SEH filter can continue exception search, ignore mapped exceptions, or call a one-shot guest `SIGILL` or `SIGSEGV` handler (#1322). An original compiled AMD64 PE exercises the API-set import on Apple Silicon.
 - An original two-thread COM guest checks separate apartment initialization and shows that the synthetic server stays ineligible to unload until the last thread releases its object. The regression covers balanced cleanup, opt-in refusal before entry, and a fresh run (#1320).
 - An original Microsoft x64 C++ package fixture verifies that two base views share one virtual base, dispatch to the derived object, and release the complete allocation through that virtual base. A rejected handoff leaves the allocation live for a retry. Local Apple Silicon verification only (#1305).

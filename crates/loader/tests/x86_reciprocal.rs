@@ -194,7 +194,10 @@ fn packed_memory_forms_enforce_alignment_and_scalar_forms_report_bad_addresses()
         memory
             .write_bytes(
                 OPERAND + 1,
-                &data.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(),
+                &data
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
             )
             .unwrap();
         let mut before = vec![0; 0x100];

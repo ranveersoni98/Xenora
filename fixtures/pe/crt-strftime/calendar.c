@@ -31,10 +31,12 @@ static void invalid_parameter(const character *expression, const character *func
 }
 
 #define FORMAT_TIME wcsftime
+#define CALENDAR_TEXT(text) L##text
 #else
 typedef char character;
 __declspec(dllimport) size_t strftime(character *, size_t, const character *, const struct tm *);
 #define FORMAT_TIME strftime
+#define CALENDAR_TEXT(text) text
 #endif
 
 #define UNITS(array) (sizeof(array) / sizeof((array)[0]))
@@ -62,6 +64,40 @@ static void check_centuries(void) {
                 ExitProcess(41);
         if (buffer[0] != guard || buffer[capacity + 1] != guard)
             ExitProcess(42);
+    }
+}
+
+static void check_iso_weeks(void) {
+    static const struct {
+        struct tm date;
+        const character *expected;
+    } cases[] = {
+        {{0, 0, 0, 1, 0, 116, 5, 0, 0}, CALENDAR_TEXT("2015-W53-5/15")},
+        {{0, 0, 0, 1, 0, 117, 0, 0, 0}, CALENDAR_TEXT("2016-W52-7/16")},
+        {{0, 0, 0, 31, 11, 118, 1, 364, 0}, CALENDAR_TEXT("2019-W01-1/19")},
+        {{0, 0, 0, 3, 0, 121, 0, 2, 0}, CALENDAR_TEXT("2020-W53-7/20")},
+        {{0, 0, 0, 29, 1, 124, 4, 59, 0}, CALENDAR_TEXT("2024-W09-4/24")},
+    };
+    const character format[] = CALENDAR_TEXT("%G-W%V-%u/%g");
+    const size_t capacity = UNITS(CALENDAR_TEXT("2015-W53-5/15"));
+    const character guard = 0x5a;
+    for (size_t date = 0; date < UNITS(cases); ++date) {
+        character buffer[UNITS(CALENDAR_TEXT("2015-W53-5/15")) + 2];
+        for (size_t i = 0; i < UNITS(buffer); ++i)
+            buffer[i] = guard;
+        if (FORMAT_TIME(buffer + 1, capacity, format, &cases[date].date) != capacity - 1)
+            ExitProcess(43);
+        for (size_t i = 0; i < capacity; ++i)
+            if (buffer[i + 1] != cases[date].expected[i])
+                ExitProcess(44);
+        if (buffer[0] != guard || buffer[capacity + 1] != guard)
+            ExitProcess(45);
+
+        for (size_t i = 0; i < UNITS(buffer); ++i)
+            buffer[i] = guard;
+        if (FORMAT_TIME(buffer + 1, capacity - 1, format, &cases[date].date) != 0 ||
+            buffer[0] != guard || buffer[capacity] != guard || buffer[capacity + 1] != guard)
+            ExitProcess(46);
     }
 }
 
@@ -118,6 +154,7 @@ void entry(void) {
         ExitProcess(38);
 #endif
     check_centuries();
+    check_iso_weeks();
 #if WIDE_CALENDAR
     if (invalid_calls != 3 || _set_invalid_parameter_handler(previous) != invalid_parameter)
         ExitProcess(39);

@@ -9,6 +9,8 @@ IMPORT FILE *__acrt_iob_func(unsigned int);
 IMPORT int fgetc(FILE *);
 IMPORT int getchar(void);
 IMPORT int feof(FILE *);
+IMPORT int ferror(FILE *);
+IMPORT void clearerr(FILE *);
 IMPORT int ungetc(int, FILE *);
 IMPORT int _read(int, void *, unsigned int);
 IMPORT int _write(int, const void *, unsigned int);
@@ -29,10 +31,39 @@ static int scan(FILE *stream, const char *format, ...) {
     return result;
 }
 
+static void check_input_eof(FILE *stream, char mode) {
+    const int short_read = mode != 'e';
+    const int pushback = mode == 'p';
+    if (pushback && (fgetc(stream) != 'a' || ungetc('Q', stream) != 'Q'))
+        ExitProcess(30);
+
+    char bytes[] = {'!', '!', '!', '!'};
+    if (fread(bytes, 0, 4, stream) != 0 || feof(stream) || ferror(stream) ||
+        bytes[0] != '!')
+        ExitProcess(31);
+    if (fread(bytes, 1, short_read ? 4 : 2, stream) != 2 ||
+        bytes[0] != (pushback ? 'Q' : 'a') || bytes[1] != 'b' ||
+        bytes[2] != '!' || bytes[3] != '!')
+        ExitProcess(32);
+    if ((feof(stream) != 0) != short_read || ferror(stream))
+        ExitProcess(33);
+
+    clearerr(stream);
+    if (fread(bytes, 1, 0, stream) != 0 || feof(stream) || ferror(stream))
+        ExitProcess(34);
+    if (fread(bytes, 1, 1, stream) != 0 || !feof(stream) || ferror(stream))
+        ExitProcess(35);
+    ExitProcess(0);
+}
+
 void entry(void) {
     FILE *stream = __acrt_iob_func(0);
     char raw = 0;
-    if (_read(0, &raw, 1) != 1 || raw != 'w')
+    if (_read(0, &raw, 1) != 1)
+        ExitProcess(22);
+    if (raw == 'e' || raw == 's' || raw == 'p')
+        check_input_eof(stream, raw);
+    if (raw != 'w')
         ExitProcess(22);
     if (ungetc('N', stream) != EOF || feof(stream) || fgetc(stream) != 'x')
         ExitProcess(10);

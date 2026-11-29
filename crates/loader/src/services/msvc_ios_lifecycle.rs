@@ -250,17 +250,26 @@ fn construct_basic_istream(
     Ok(object)
 }
 
-/// The public `basic_istream` destructor is empty; compiler-generated base
-/// destruction releases the sparse nodes and the locale allocated through
-/// `basic_ios::init`. Standard slots, callbacks and foreign or corrupted
-/// array chains remain explicit refusals.
-fn destroy_basic_istream(
+/// The public `basic_istream` destructor body is empty: the pinned source
+/// declares `~basic_istream() noexcept override {}` and the compiler-generated
+/// virtual-base destructor sequences this empty body with destruction of the
+/// one virtual `basic_ios` base. Performing base destruction here as well
+/// would release the locale twice on the compiler-driven path.
+fn destroy_basic_istream(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+    validate(memory, object, ISTREAM_IOS + 88)?;
+    Ok(0)
+}
+
+/// `??_D`: the empty `~basic_istream` body followed by exactly one destruction
+/// of the virtual `basic_ios` base, mirroring the sequencing the compiler
+/// emits or imports for virtual-base destruction.
+fn destroy_basic_istream_vbase(
     memory: &mut GuestMemory,
     storage: &Storage,
     object: u64,
 ) -> Result<u64, ExitReason> {
     validate(memory, object, ISTREAM_IOS + 88)?;
-    destroy_base(memory, storage, field(object, ISTREAM_IOS)?)
+    destroy_basic_ios(memory, storage, field(object, ISTREAM_IOS)?)
 }
 
 /// `basic_iostream(buffer)` initializes the `basic_istream` `_Chcount` member
@@ -396,12 +405,18 @@ pub(super) fn register(
             )
         },
     );
-    let shared = Arc::clone(storage);
     registry.register_with_status(
         MODULE,
         BASIC_ISTREAM_DTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_istream(memory, &shared, args.rcx),
+        move |args, _, memory| destroy_basic_istream(memory, args.rcx),
+    );
+    let shared = Arc::clone(storage);
+    registry.register_with_status(
+        MODULE,
+        "??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+        ServiceStatus::Partial,
+        move |args, _, memory| destroy_basic_istream_vbase(memory, &shared, args.rcx),
     );
     let shared = Arc::clone(&locale_state);
     registry.register_with_status(

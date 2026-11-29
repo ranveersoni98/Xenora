@@ -14775,6 +14775,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??0Init@ios_base@std@@QEAA@XZ"
     },
     {
@@ -14835,6 +14845,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??1Init@ios_base@std@@QEAA@XZ"
     },
     {
@@ -14846,6 +14866,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1ios_base@std@@UEAA@XZ"
+    },
+    {
+      "data_import": true,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??_8?$basic_ostream@DU?$char_traits@D@std@@@std@@7B@"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??_D?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ"
     },
     {
       "data_import": false,
@@ -20271,6 +20311,16 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
+      "library": "xenora_msvcp140_vtables.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??_G?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
       "library": "xenora_xaudio2.dll",
       "source": "manual",
       "status": "partial",
@@ -21211,15 +21261,15 @@
   "summary": {
     "aliases": 1000,
     "api_set_aliases": 788,
-    "canonical_services": 1061,
-    "data_import_services": 14,
+    "canonical_services": 1066,
+    "data_import_services": 15,
     "duplicate_registrations": 0,
     "implemented": 257,
     "implicit_status_services": 83,
-    "libraries": 29,
-    "manual_services": 757,
+    "libraries": 30,
+    "manual_services": 762,
     "ordinal_aliases": 35,
-    "partial": 804,
+    "partial": 809,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

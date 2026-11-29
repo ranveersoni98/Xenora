@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use xenora_loader::ExitReason;
 use xenora_loader::imports::ImportRegistry;
 use xenora_loader::module_graph::PackageModule;
 use xenora_loader::module_layout::ModuleLayoutArena;
@@ -17,6 +16,7 @@ use xenora_loader::pe::DEFAULT_MAPPED_IMAGE_BUDGET;
 use xenora_loader::services::gaming_runtime::register_synthetic_lifecycle;
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
 use xenora_loader::startup::{StartupEvent, run_synthetic_startup_scheduled_with_budget};
+use xenora_loader::{Clock, ExitReason};
 
 use crate::config::{ApplicationConfig, GraphicsBackend, STORAGE_SCOPE_ENV};
 use crate::diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
@@ -90,10 +90,17 @@ pub struct RuntimeSession {
 impl RuntimeSession {
     /// Validate the configuration and prepare isolated standard services.
     pub fn new(config: ApplicationConfig) -> Result<Self, FirstFailure> {
+        Self::new_with_clock(config, Arc::new(MockClock::new(0)))
+    }
+
+    pub(crate) fn new_with_clock(
+        config: ApplicationConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, FirstFailure> {
         config.validate().map_err(|error| {
             FirstFailure::new(FailurePhase::Config, "invalid-field", error.to_string())
         })?;
-        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let state = Arc::new(ServicesState::new(clock));
         state
             .set_program_arguments(&[config.name.as_str()])
             .map_err(|error| {
@@ -114,6 +121,10 @@ impl RuntimeSession {
                     format!("could not start native Metal: {error}"),
                 )
             })?;
+        }
+        // The existing self-launch service starts a child from one root PE.
+        if config.modules.is_empty() {
+            state.set_spawn_image(&config.name, &config.image);
         }
         Ok(Self { config, state })
     }

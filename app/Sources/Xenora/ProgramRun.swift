@@ -81,8 +81,37 @@ enum ProgramRunner {
     static let outputLimit = 256 * 1024
     /// A backstop only: the worker enforces its own 15-second wall deadline.
     static let backstopSeconds: Double = 60
-    /// Keep the file admission limit in sync with the CLI worker's input limit.
+    /// Keep these limits in sync with the CLI worker's input and package limits.
     private static let standardInputLimit = 1 << 20
+    private static let companionLimit = 255
+    private static let packageNameLimit = 255
+
+    static func companionValidationError(executable: URL, companionDLLs: [URL]) -> String? {
+        guard !companionDLLs.isEmpty else { return nil }
+        guard companionDLLs.count <= companionLimit else {
+            return "Choose at most \(companionLimit) companion DLLs."
+        }
+        // Match the worker's printable ASCII basename and case-folding rules.
+        var names: Set<[UInt8]> = []
+        for image in [executable] + companionDLLs {
+            guard image.isFileURL, !image.path.utf8.contains(0) else {
+                return "Choose local files for the executable and companion DLLs."
+            }
+            let name = image.lastPathComponent
+            let bytes = name.utf8
+            guard !bytes.isEmpty, bytes.count <= packageNameLimit, !name.hasSuffix("."),
+                  bytes.allSatisfy({ (0x20...0x7e).contains($0) && !"/\\:".utf8.contains($0) }) else {
+                return "The package cannot use “\(name)”. Use a printable ASCII filename of up to \(packageNameLimit) characters without a slash, backslash, colon, or trailing dot."
+            }
+            let key = bytes.map { byte in
+                (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte) ? byte + 32 : byte
+            }
+            guard names.insert(key).inserted else {
+                return "The package already has a file named \(name)."
+            }
+        }
+        return nil
+    }
 
     private enum InputFileError: LocalizedError {
         case notRegular
@@ -176,11 +205,14 @@ enum ProgramRunner {
     /// because a program run has no Metal HUD in the runner yet (#440) and
     /// its startup stages are the statistics it has.
     static func arguments(for file: URL, trace: Bool, programArguments: [String],
-                          guestFileExport: ProgramGuestFileExport? = nil,
+                          guestFileExport: ProgramGuestFileExport? = nil, companionDLLs: [URL] = [],
                           reportStartup: Bool = false) -> [String] {
         var arguments = ["run", "--experimental"]
         if trace { arguments.append("--trace") }
         arguments += ["--pe", file.path]
+        for companion in companionDLLs {
+            arguments += ["--package", companion.path]
+        }
         if reportStartup { arguments.append("--startup-report") }
         if let guestFileExport {
             arguments += ["--export-guest-file", guestFileExport.guestPath, guestFileExport.destination.path]
@@ -203,18 +235,19 @@ enum ProgramRunner {
     /// Run the worker and wait for it. Blocking: call it off the main thread.
     static func run(_ file: URL, trace: Bool, programArguments: [String] = [],
                     standardInput: URL? = nil,
-                    guestFileExport: ProgramGuestFileExport? = nil,
+                    guestFileExport: ProgramGuestFileExport? = nil, companionDLLs: [URL] = [],
                     environment: [String: String] = ProcessInfo.processInfo.environment) -> ProgramRunResult {
         let override = workerOverride(in: environment)
         return run(file, trace: trace, programArguments: programArguments, standardInput: standardInput,
-                   guestFileExport: guestFileExport, worker: override ?? bundledWorkerURL(),
+                   guestFileExport: guestFileExport, companionDLLs: companionDLLs,
+                   worker: override ?? bundledWorkerURL(),
                    reportStartup: override == nil)
     }
 
     /// Run an explicitly selected worker. Tests can supply a report-capable runner.
     static func run(_ file: URL, trace: Bool, programArguments: [String] = [],
                     standardInput: URL? = nil, guestFileExport: ProgramGuestFileExport? = nil,
-                    worker: URL?, reportStartup: Bool = true,
+                    companionDLLs: [URL] = [], worker: URL?, reportStartup: Bool = true,
                     backstop: TimeInterval = backstopSeconds) -> ProgramRunResult {
         let started = Date()
         func failed(_ reason: String) -> ProgramRunResult {
@@ -230,8 +263,15 @@ enum ProgramRunner {
         ) {
             return failed(error)
         }
+        if let error = companionValidationError(executable: file, companionDLLs: companionDLLs) {
+            return failed(error)
+        }
         let scoped = file.startAccessingSecurityScopedResource()
         defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+        let scopedCompanions = companionDLLs.filter { $0.startAccessingSecurityScopedResource() }
+        defer {
+            for companion in scopedCompanions { companion.stopAccessingSecurityScopedResource() }
+        }
         let inputScoped = standardInput?.startAccessingSecurityScopedResource() ?? false
         defer { if inputScoped { standardInput?.stopAccessingSecurityScopedResource() } }
         let destination = guestFileExport?.destination
@@ -252,7 +292,8 @@ enum ProgramRunner {
         let process = Process()
         process.executableURL = worker
         process.arguments = arguments(for: file, trace: trace, programArguments: programArguments,
-                                      guestFileExport: guestFileExport, reportStartup: reportStartup)
+                                      guestFileExport: guestFileExport, companionDLLs: companionDLLs,
+                                      reportStartup: reportStartup)
         process.standardInput = input ?? FileHandle.nullDevice
         let captured: RunnerOutput
         do {
@@ -470,7 +511,7 @@ struct ProgramArgument: Identifiable {
 /// Owns one worker slot and publishes results for the current selection.
 @MainActor
 final class ProgramRunModel: ObservableObject {
-    typealias Worker = @Sendable (URL, Bool, [String], URL?, ProgramGuestFileExport?) async -> ProgramRunResult
+    typealias Worker = @Sendable (URL, Bool, [String], URL?, ProgramGuestFileExport?, [URL]) async -> ProgramRunResult
 
     static let shared = ProgramRunModel()
     @Published private(set) var running = false
@@ -480,13 +521,15 @@ final class ProgramRunModel: ObservableObject {
     @Published var standardInput: URL?
     @Published var guestFilePath = ""
     @Published var guestFileDestination: URL?
+    @Published private(set) var companionDLLs: [URL] = []
+    @Published private(set) var companionSelectionError: String?
     private let worker: Worker
     private(set) var latestRequest: UInt64 = 0
 
-    init(worker: @escaping Worker = { url, trace, arguments, standardInput, guestFileExport in
+    init(worker: @escaping Worker = { url, trace, arguments, standardInput, guestFileExport, companionDLLs in
         await Task.detached {
             ProgramRunner.run(url, trace: trace, programArguments: arguments, standardInput: standardInput,
-                              guestFileExport: guestFileExport)
+                              guestFileExport: guestFileExport, companionDLLs: companionDLLs)
         }.value
     }) {
         self.worker = worker
@@ -502,6 +545,21 @@ final class ProgramRunModel: ObservableObject {
     func clearGuestFileExport() {
         guestFilePath = ""
         guestFileDestination = nil
+    }
+
+    func addCompanionDLLs(_ urls: [URL], for executable: URL) {
+        let selection = companionDLLs + urls
+        companionSelectionError = ProgramRunner.companionValidationError(
+            executable: executable, companionDLLs: selection
+        )
+        if companionSelectionError == nil {
+            companionDLLs = selection
+        }
+    }
+
+    func removeCompanionDLL(_ url: URL) {
+        companionDLLs.removeAll { $0 == url }
+        companionSelectionError = nil
     }
 
     func addArgument() -> UUID {
@@ -527,11 +585,12 @@ final class ProgramRunModel: ObservableObject {
         running = true
         let arguments = workerArguments
         let standardInput = self.standardInput
+        let companionDLLs = self.companionDLLs
         let guestFileExport = guestFileDestination.map {
             ProgramGuestFileExport(guestPath: guestFilePath, destination: $0)
         }
         return Task {
-            let outcome = await worker(url, trace, arguments, standardInput, guestFileExport)
+            let outcome = await worker(url, trace, arguments, standardInput, guestFileExport, companionDLLs)
             if request == latestRequest {
                 result = outcome
             }
@@ -545,6 +604,8 @@ final class ProgramRunModel: ObservableObject {
         result = nil
         fileName = nil
         standardInput = nil
+        companionDLLs = []
+        companionSelectionError = nil
         clearGuestFileExport()
     }
 }
@@ -617,6 +678,7 @@ struct ProgramRunView: View {
 
     var body: some View {
         Section("Run executable (experimental)") {
+            companionEditor
             argumentEditor
             standardInputEditor
             guestFileExportEditor
@@ -648,6 +710,43 @@ struct ProgramRunView: View {
             Text("Runs go through the bundled xenora runner with its own process, 15-second deadline and step limit. Most executables stop at an unresolved import or unsupported instruction; running one is not a claim that it is supported.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private var companionEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Companion DLLs").font(.headline)
+            ForEach(model.companionDLLs, id: \.self) { companion in
+                HStack {
+                    Text(companion.lastPathComponent)
+                    Button("Remove") { model.removeCompanionDLL(companion) }
+                        .accessibilityLabel("Remove \(companion.lastPathComponent)")
+                }
+            }
+            Button("Add DLLs…") {
+                if let url { chooseCompanionDLLs(for: url) }
+            }
+            .accessibilityIdentifier("program-companion-add")
+            if let error = model.companionSelectionError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
+        .disabled(url == nil || model.running)
+    }
+
+    private func chooseCompanionDLLs(for executable: URL) {
+        let request = model.latestRequest
+        let panel = NSOpenPanel()
+        panel.title = "Choose Companion DLLs"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if let type = UTType(filenameExtension: "dll") {
+            panel.allowedContentTypes = [type]
+        }
+        panel.begin { response in
+            guard response == .OK, request == model.latestRequest else { return }
+            model.addCompanionDLLs(panel.urls, for: executable)
         }
     }
 

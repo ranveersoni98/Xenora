@@ -291,6 +291,11 @@ struct ObjectState {
     /// Machine-wide pipe end references by handle value, standing in for
     /// the per-process handle tables the machine-wide object table is not.
     pipe_refs: BTreeMap<u64, u32>,
+    /// The clock file times stamp from: the process clock inside the
+    /// machine, none in a bare drive as the tests build one - file times
+    /// then stamp at the fixed Unix epoch, exactly the answer they report
+    /// for a file no write ever timed.
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl ObjectState {
@@ -526,6 +531,7 @@ impl ConsoleState {
 
 impl ServicesState {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
+        let objects_clock = Arc::clone(&clock);
         Self {
             clock_origin: clock.performance_count(),
             clock,
@@ -533,7 +539,13 @@ impl ServicesState {
             process_id: 0x4100, // Synthetic process ID
             thread_id: 0x4104,  // Synthetic main thread ID
             guest_profile: sysinfo::GuestSystemProfile::default(),
-            objects: Arc::new(Mutex::new(ObjectState::default())),
+            objects: {
+                let objects = ObjectState {
+                    clock: Some(objects_clock),
+                    ..ObjectState::default()
+                };
+                Arc::new(Mutex::new(objects))
+            },
             last_errors: Mutex::default(),
             error_mode: Mutex::new(0),
             file_apis_ansi: AtomicBool::new(true),
@@ -2870,10 +2882,13 @@ pub(crate) mod handlers {
         let Some(page) = pages::resolve(codepage) else {
             return state.fail(teb, pages::ERROR_INVALID_PARAMETER, 0);
         };
-        // WC_ERR_INVALID_CHARS is the only flag these pages take. For UTF-8
-        // the default-character arguments must both be null, as Microsoft's
-        // page requires.
-        if flags & !0x80 != 0 {
+        // The flags these pages take: WC_ERR_INVALID_CHARS (0x80) refuses
+        // the characters the page cannot represent, and WC_NO_BEST_FIT_CHARS
+        // (0x400) declines the best-fit mappings — which the conversions
+        // never apply anyway, so the flag is accepted without an effect.
+        // For UTF-8 the default-character arguments must both be null, as
+        // Microsoft's page requires.
+        if flags & !0x480 != 0 {
             return state.fail(teb, pages::ERROR_INVALID_FLAGS, 0);
         }
         if page == pages::CodePage::Utf8 && (default_char != 0 || used_default != 0) {
@@ -2925,10 +2940,7 @@ pub(crate) mod handlers {
     pub fn is_valid_codepage(_context: &mut ServiceContext<'_>, codepage: u32) -> Outcome<bool> {
         // `CP_ACP` and `CP_OEMCP` are pseudo-values, not pages: only the
         // numbers themselves answer true.
-        Ok(matches!(
-            codepage,
-            1252 | 437 | crate::services::codepages::CP_UTF8
-        ))
+        Ok(crate::services::codepages::serves(codepage))
     }
 
     pub fn get_codepage_info(
@@ -2939,7 +2951,7 @@ pub(crate) mod handlers {
         use crate::services::codepages as pages;
         let state = context.state;
         let teb = context.teb;
-        let valid = matches!(codepage, 1252 | 437 | pages::CP_UTF8);
+        let valid = pages::serves(codepage);
         if !valid || info.0 == 0 {
             return state.fail(teb, pages::ERROR_INVALID_PARAMETER, false);
         }

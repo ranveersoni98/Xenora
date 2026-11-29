@@ -42,6 +42,13 @@ startup, and reports the first failure or a `StartupReport`. A second session
 cannot observe the first session's handles, task queues, command line, storage
 directory, graphics context or Gaming Runtime state.
 
+For a single-image launch, XTRE retains the validated executable for the
+existing `CreateProcess` and CRT spawn services. The same file is visible in
+the session's synthetic drive when it fits the drive's limits. The guest can
+start a child from that image with the runtime's existing descriptor
+redirection and process status. A child uses the standard guest-service
+registry and this path admits one root PE.
+
 ## Observable milestones
 
 A successful report records these milestones in observed order:
@@ -132,7 +139,15 @@ limit, rejected plans, companion state, presentation and cleanup errors,
 and a native Metal comparison against reference output. The Metal case is
 `ignored` in the ordinary suite and is run by `scripts/test-gpu.sh`.
 
-Run locally on native Apple Silicon:
+Use `PersistentSession::new_with_replay_clock(config, inputs)` to replay the
+CLI's `--deterministic-clock` workload through XTRE. Each session starts at
+the Unix epoch, advances guest time by 16 ms per accepted input and advances
+that same clock for a guest sleep. Stop and idle host time consume no guest
+time. The original clock fixture verifies the frame bytes, file journal and
+orderly shutdown on an independent replay.
+
+Run locally on native Apple Silicon. The self-launch test builds the original
+hosted C guest with native MinGW-w64.
 
 ```sh
 fixtures/pe/build-xtre-startup.sh --check

@@ -12,6 +12,7 @@ exact revision and known limitations.
 - CRT heap allocations now commit page-granular memory while reporting exact requested sizes, reproducing the Windows CRT heap's arena slack: small-object adjacent reads that the mingw CRT stdio macros rely on complete instead of faulting, which repairs `diff` end-to-end on differing files (it previously died with a guest access violation); zero-length allocations keep their zero-length marker behaviour, and same-page growth is a pure in-place size change (#1421).
 
 ### Added
+- An original GNU C++ guest checks `std::vector::reserve` rollback after a throwing element copy, successful retry, and balanced construction and destruction. The test builds at two optimization levels and uses an explicitly supplied local GNU unwinder (#1476).
 - An original AMD64 guest checks the canonical Kernel32 context-capture, function-entry lookup and one-frame virtual-unwind exports against assembler-emitted unwind metadata in a relocated image (#1475).
 - `GetProcessIdOfThread` returns the owning guest process ID for current, live, and retained thread handles with query rights. The service is limited to threads in the calling Xenora guest process (#1470).
 - Added an original three-module COM guest that checks task-memory ownership across DLLs and COM import aliases, including failed growth, caller release, and clearing an owned UTF-16 property variant (#1457).

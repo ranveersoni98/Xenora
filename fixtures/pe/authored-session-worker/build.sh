@@ -8,7 +8,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 clang=${CLANG:-$(xcrun --find clang)}
 linker=${LLD_LINK:-"$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"}
 for tool in "$clang" "$linker"; do
-    [ -x "$tool" ] && lipo -verify_arch arm64 "$tool" || {
+    [ -x "$tool" ] && lipo "$tool" -verify_arch arm64 || {
         echo "Expected a native ARM64 tool: $tool" >&2
         exit 1
     }

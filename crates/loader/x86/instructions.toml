@@ -282,6 +282,9 @@ pmaskmov = { ref = "sdm VPMASKMOVD VPMASKMOVQ" }
 
 testps = { writes = "cf zf sf of pf af", ref = "sdm VTESTPS" }
 testpd = { writes = "cf zf sf of pf af", ref = "sdm VTESTPD" }
+
+maskmovps = { ref = "sdm VMASKMOVPS" }
+maskmovpd = { ref = "sdm VMASKMOVPD" }
 pmuldq = { ref = "sdm PMULDQ" }
 pcmpeqq = { ref = "sdm PCMPEQQ" }
 packusdw = { ref = "sdm PACKUSDW" }
@@ -4530,6 +4533,55 @@ opcode = 0x0F
 enc = "xmm_rm"
 length = "any"
 src = "v"
+
+[[vex]]
+
+op = "maskmovps"
+map = "0f38"
+prefix = "66"
+opcode = 0x2C
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+w = "0"
+
+[[vex]]
+op = "maskmovps"
+map = "0f38"
+prefix = "66"
+opcode = 0x2E
+enc = "rm_xmm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+w = "0"
+
+[[vex]]
+op = "maskmovpd"
+map = "0f38"
+prefix = "66"
+opcode = 0x2D
+enc = "xmm_rm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+w = "0"
+
+[[vex]]
+op = "maskmovpd"
+map = "0f38"
+prefix = "66"
+opcode = 0x2F
+enc = "rm_xmm"
+length = "any"
+src = "v"
+nds = true
+memory_only = true
+w = "0"
 
 [[vex]]
 op = "pmuldq"

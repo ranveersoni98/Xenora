@@ -552,6 +552,15 @@ def avx2_cases():
                     f"{op} {v}3, {v}3, {whole[v]}",
                     f"{op} {whole[v]}, {v}9, {v}10",
                     f"{op} {whole[v]}, {v}10, {v}10"]
+
+    # The masked moves have no register form: the ModRM operand is always
+    # memory. Aliasing the mask and the value or destination is valid.
+    for op in ("vmaskmovps", "vmaskmovpd"):
+        for v in ("xmm", "ymm"):
+            out += [f"{op} {v}3, {v}9, {whole[v]}",
+                    f"{op} {v}3, {v}3, {whole[v]}",
+                    f"{op} {whole[v]}, {v}9, {v}10",
+                    f"{op} {whole[v]}, {v}10, {v}10"]
     return list(dict.fromkeys(out))
 
 def fma_cases():

@@ -596,6 +596,7 @@ remains unsupported.
 
 ### Fixed
 
+- XAudio2 source voice creation now accepts the documented 16-byte PCM header at the end of readable guest memory. IEEE float still requires its 18-byte header (#1472).
 - Guest graphics readback returns `E_INVALIDARG` for a length beyond the resource and leaves the output unchanged. Valid reads copy the requested length (#1466).
 - The import metadata generator skips unsupported C prototypes instead of guessing Win64 argument types. Header ingestion preserves reviewed signatures and can report skipped source lines (#1458).
 - `GetTokenInformation(TokenUser)` returns the complete AMD64 header with zero attributes and the synthetic SID after it. Short buffers receive the required size without changing the token data buffer (#1456).

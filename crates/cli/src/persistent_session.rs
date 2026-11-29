@@ -21,7 +21,15 @@ use xenora_loader::services::{MockClock, ServicesState};
 pub const MODULE: &str = "xenora-session-v1.dll";
 /// The largest number of inputs one persistent session accepts.
 pub const MAX_FRAMES: u64 = 64;
+/// Replay advances the guest by 16 ms per accepted input, in 100 ns ticks.
+pub const REPLAY_TICKS_PER_INPUT: u64 = 160_000;
+const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
 const MAX_DIMENSION: u32 = 256;
+
+/// Create a fresh session replay clock at 1970-01-01 00:00:00 UTC.
+pub fn new_replay_clock() -> Arc<MockClock> {
+    Arc::new(MockClock::new(UNIX_EPOCH_FILETIME))
+}
 
 /// One request from the host to the guest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

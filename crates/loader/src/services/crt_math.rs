@@ -14,8 +14,8 @@
 //!   The C standard does not fix them to the last place, so they can differ
 //!   from the Universal CRT's by one unit in the last place.
 //!
-//! `nextafterf` and `nexttowardf` set `errno` to `ERANGE` on overflow. These services do not raise
-//! floating-point exception flags, and the guest MXCSR is not visible to a service, so
+//! `ldexp`, `nextafterf`, and `nexttowardf` set guest `errno` to `ERANGE` on overflow.
+//! These services do not raise guest floating-point exception flags. The guest MXCSR is not visible to a service, so
 //! `rint` and `nearbyint` round to nearest, ties to even. A NaN result keeps the
 //! first NaN argument, quieted, as SSE does; a NaN produced from non-NaN
 //! arguments is the x86 default NaN, which is negative.
@@ -368,14 +368,17 @@ fn split_exponent(bits: u64) -> (u64, i32) {
     (fraction, field - 1022 - bias)
 }
 
-/// Splits `x` into integral and fractional parts, both with the sign of `x`.
-/// `ldexp` scales by a power of two, exactly as IEC 60559 `scalbn` fixes it:
-/// no rounding, a subnormal result where the scaling underflows gradually.
-/// The host C library's `scalbn` is that operation.
-pub fn ldexp(_: &mut ServiceContext<'_>, x: Float64, exponent: i32) -> Outcome<Float64> {
-    Ok(result64(&[x], host::scalbn(value64(x), exponent)))
+/// Scales by a power of two using the host `scalbn` and reports finite overflow to the guest.
+pub fn ldexp(context: &mut ServiceContext<'_>, x: Float64, exponent: i32) -> Outcome<Float64> {
+    let value = value64(x);
+    let scaled = host::scalbn(value, exponent);
+    if value.is_finite() && scaled.is_infinite() {
+        set_errno(context.memory, context.teb, ERANGE)?;
+    }
+    Ok(result64(&[x], scaled))
 }
 
+/// Splits `x` into integral and fractional parts, both with the sign of `x`.
 pub fn modf(context: &mut ServiceContext<'_>, x: Float64, integral: OutPtr<8>) -> Outcome<Float64> {
     let value = value64(x);
     let whole = result64(&[x], value.trunc());

@@ -2010,8 +2010,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     }
 
     // GetFileInformationByHandle: the attributes, size and index of an open
-    // file in the fixed BY_HANDLE_FILE_INFORMATION layout. Times are zero:
-    // the drive has no clock, documented at the top of this file.
+    // file in the fixed BY_HANDLE_FILE_INFORMATION layout, times included:
+    // creation, access and write at offsets 4, 12 and 20, exactly as the
+    // layout orders them.
     let information = Arc::clone(state);
     registry.register(
         KERNEL32,
@@ -2029,8 +2030,20 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 .values()
                 .filter(|canonical| canonical.as_str() == file.path)
                 .count() as u32;
+            let times_key = objects
+                .hardlinks
+                .get(&file.path)
+                .map_or(file.path.as_str(), String::as_str);
+            let times = objects
+                .file_times
+                .get(times_key)
+                .copied()
+                .unwrap_or(EPOCH_FILETIME3);
             let mut bytes = [0u8; 52];
             bytes[..4].copy_from_slice(&0x80u32.to_le_bytes()); // FILE_ATTRIBUTE_NORMAL
+            for (slot, offset) in [(0, 4), (1, 12), (2, 20)] {
+                bytes[offset..offset + 8].copy_from_slice(&times[slot].to_le_bytes());
+            }
             bytes[28..32].copy_from_slice(&link_count.to_le_bytes());
             bytes[32..36].copy_from_slice(&((data.len() >> 32) as u32).to_le_bytes());
             bytes[36..40].copy_from_slice(&(data.len() as u32).to_le_bytes());
@@ -3122,6 +3135,26 @@ impl super::ObjectState {
         Ok(())
     }
 
+    /// The time a mutation stamps, as Windows FILETIME: the machine's clock
+    /// inside it, the fixed Unix epoch in a bare drive that has none.
+    fn stamp_now(&self) -> u64 {
+        self.clock
+            .as_ref()
+            .map_or(EPOCH_FILETIME3[0], |clock| clock.now_filetime())
+    }
+
+    /// The write time of a file moves to now, as Windows moves it on every
+    /// write and truncation: creation and access stay as they were, a file
+    /// with no entry yet is born at the same time.
+    fn touch_write_time(&mut self, canonical: &str) {
+        let now = self.stamp_now();
+        let times = self
+            .file_times
+            .entry(canonical.to_owned())
+            .or_insert([now; 3]);
+        times[2] = now;
+    }
+
     /// Create an empty file. False when the drive already holds as many files
     /// as it can.
     pub(super) fn drive_create(&mut self, path: &str) -> bool {
@@ -3129,6 +3162,8 @@ impl super::ObjectState {
             return false;
         }
         self.files.insert(path.to_owned(), Vec::new());
+        let now = self.stamp_now();
+        self.file_times.insert(path.to_owned(), [now; 3]);
         true
     }
 
@@ -3285,7 +3320,12 @@ impl super::ObjectState {
             .hardlinks
             .get(&followed)
             .map_or(followed.as_str(), String::as_str);
-        self.files.get_mut(canonical).map(Vec::clear).is_some()
+        if self.files.get_mut(canonical).map(Vec::clear).is_some() {
+            let canonical = canonical.to_owned();
+            self.touch_write_time(&canonical);
+            return true;
+        }
+        false
     }
 
     /// Write `bytes` at `position`, growing the file as needed. `None` when
@@ -3319,6 +3359,8 @@ impl super::ObjectState {
             data.resize(end, 0);
         }
         data[start..end].copy_from_slice(bytes);
+        let canonical = canonical.to_owned();
+        self.touch_write_time(&canonical);
         Some(true)
     }
 
@@ -3434,8 +3476,9 @@ impl super::ObjectState {
 #[cfg(test)]
 mod tests {
     use super::super::ObjectState;
-    use super::{read_guest_path, read_guest_path_a};
+    use super::{EPOCH_FILETIME3, read_guest_path, read_guest_path_a};
     use crate::memory::GuestMemory;
+    use crate::services::Clock;
 
     fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
         memory.write_bytes(address, text.as_bytes()).expect("write");
@@ -3450,6 +3493,42 @@ mod tests {
             .map_region(0x1000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
             .expect("map");
         memory
+    }
+
+    /// The write time moves with the clock on creation, writes and
+    /// truncation, exactly as Windows moves it: creation and access stay at
+    /// the birth, and a bare drive without a clock stamps the fixed epoch
+    /// as before. The freshness lattice of `find -newer` and make's
+    /// rebuild decisions reads exactly this.
+    #[test]
+    fn file_times_follow_the_drive_clock() {
+        use std::sync::Arc;
+        let clock = Arc::new(crate::services::MockClock::new(
+            EPOCH_FILETIME3[0] + 10_000_000,
+        ));
+        let mut objects = ObjectState {
+            clock: Some(Arc::clone(&clock) as Arc<dyn crate::services::Clock>),
+            ..ObjectState::default()
+        };
+        let born = clock.now_filetime();
+        assert!(objects.drive_create("timed.txt"));
+        assert_eq!(objects.file_times["timed.txt"], [born; 3]);
+        // A write later moves only the write time.
+        clock.advance(10_000_000);
+        let written = clock.now_filetime();
+        assert_eq!(objects.drive_write("timed.txt", 0, b"abc"), Some(true));
+        assert_eq!(objects.file_times["timed.txt"], [born, born, written]);
+        // Truncation is a write: the write time moves again.
+        clock.advance(10_000_000);
+        let truncated = clock.now_filetime();
+        assert!(objects.drive_truncate("timed.txt"));
+        assert_eq!(objects.file_times["timed.txt"], [born, born, truncated]);
+        // A bare drive stamps the fixed epoch exactly as before.
+        let mut bare = ObjectState::default();
+        assert!(bare.drive_create("plain.txt"));
+        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
+        assert_eq!(bare.drive_write("plain.txt", 0, b"x"), Some(true));
+        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
     }
 
     /// Unicode names are the names NTFS holds: the narrow path arrives as

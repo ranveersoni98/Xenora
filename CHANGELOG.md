@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- V3 vertical acceptance runs an original threaded guest through XTRE at four scheduler quanta, checking synchronization, TLS and FLS, address waits, handle ownership, task-queue cancellation, deterministic replay and deadlock reporting. Local Apple M4 verification only; no independent acceptance.
 - V2 vertical acceptance runs an original C++ package of an executable and three DLLs through XTRE, checking static construction, static TLS, cross-module objects, initialization and teardown order against the dependency graph, and six refused packages with a clean rerun after each. Local Apple M4 verification only; no independent acceptance.
 - `api-ms-win-core-processtopology-l1-1-0.dll` resolves `GetThreadGroupAffinity` and `SetThreadGroupAffinity` through the existing synthetic thread services. The guest sees group zero, and setting affinity accepts only the full simulated processor mask (#1611).
 - V5 vertical acceptance renders an original guest scene through XTRE on the software reference and native Metal and checks every frame against an independent pixel oracle, plus backend depth, blend and compute-to-texture scenes. It reports as blocked that draws replace each other (#1612), the hosted Metal adapter cannot run textured draws (#1613) and a device with a descriptor heap or root signature cannot be destroyed (#1614). Local Apple M4 verification only; no independent acceptance.

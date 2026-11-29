@@ -60,6 +60,7 @@ mod msvc_ostream_lifecycle;
 mod msvc_stl;
 mod msvc_streambuf;
 mod msvc_thread;
+mod msvc_xnotify;
 mod msvc_xtime;
 mod msvc_yarn;
 mod platform_fixture;
@@ -475,6 +476,9 @@ pub struct ServicesState {
     /// ran to completion inside the spawn, so the handle only ever waits on
     /// a status already known.
     spawn_children: Mutex<BTreeMap<u64, u32>>,
+    /// Microsoft STL condition notifications registered for thread exit,
+    /// in registration order. See `msvc_xnotify`.
+    pub(crate) exit_notifications: Mutex<Vec<msvc_xnotify::ExitNotification>>,
     /// `CreateProcess` children not yet run: the machine has no concurrent
     /// processes, so the child executes when the parent waits on it - the
     /// point where the synchronous world can no longer proceed without it.
@@ -612,6 +616,7 @@ impl ServicesState {
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
             crt_clock: Mutex::default(),
+            exit_notifications: Mutex::new(Vec::new()),
             console: Mutex::default(),
             com: Mutex::default(),
             com_fixture: Mutex::default(),
@@ -1107,6 +1112,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_mutex::register(registry, &state);
     msvc_yarn::register(registry);
     msvc_condition::register(registry, &state);
+    msvc_xnotify::register(registry, &state);
     msvc_ctype::register(registry);
     let locale_state = msvc_locale::shared_state();
     let ios_storage = msvc_ios_storage::Storage::new();

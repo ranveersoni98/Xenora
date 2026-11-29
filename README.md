@@ -82,6 +82,8 @@ See [Contributing](CONTRIBUTING.md) for toolchain requirements and verification,
 
 ![Alt](https://repobeats.axiom.co/api/embed/027d13f64ab7a42c0cae148ef8143ad24985cc88.svg "Repobeats analytics image")
 
+## License
+
 Licensed under [GPL-3.0-or-later](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md).
 
 Xenora is independent and is not affiliated with Microsoft, Xbox, Apple or any game publisher.

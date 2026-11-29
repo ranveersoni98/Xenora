@@ -25,7 +25,7 @@
 //! guest placed there.
 
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 
 const MODULE: &str = "msvcp140.dll";
@@ -187,6 +187,103 @@ fn getloc(memory: &mut GuestMemory, ret: u64, object: u64) -> Result<u64, ExitRe
     Ok(locale)
 }
 
+fn stream_virtual(memory: &GuestMemory, buffer: u64, index: u64) -> Result<u64, ExitReason> {
+    let table = memory.read_u64(buffer).map_err(ExitReason::MemoryFault)?;
+    memory
+        .read_u64(field(table, index * 8)?)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// Read the get cursor and remaining count through the documented pointer
+/// indirection: `_IGnext` and `_IGcount` hold the addresses of the actual
+/// cursor and count fields.
+pub(super) fn get_area(memory: &GuestMemory, object: u64) -> Result<(u64, i32), ExitReason> {
+    let next_indirect = memory
+        .read_u64(field(object, IGNEXT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let count_indirect = memory
+        .read_u64(field(object, IGCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if next_indirect == 0 || count_indirect == 0 {
+        return Ok((0, 0));
+    }
+    let cursor = memory
+        .read_u64(next_indirect)
+        .map_err(ExitReason::MemoryFault)?;
+    let count = memory
+        .read_u32(count_indirect)
+        .map_err(ExitReason::MemoryFault)? as i32;
+    Ok((cursor, count))
+}
+
+/// Consume one character through the documented `_Gninc` update: advance the
+/// cursor and decrement the count through the indirection.
+pub(super) fn get_area_commit(memory: &mut GuestMemory, object: u64) -> Result<(), ExitReason> {
+    let next_indirect = memory
+        .read_u64(field(object, IGNEXT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let count_indirect = memory
+        .read_u64(field(object, IGCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let cursor = memory
+        .read_u64(next_indirect)
+        .map_err(ExitReason::MemoryFault)?;
+    let count = memory
+        .read_u32(count_indirect)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(next_indirect, cursor.wrapping_add(1))
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(count_indirect, count.wrapping_sub(1))
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(())
+}
+
+/// An empty get area calls the guest's virtual `underflow` or `uflow` and
+/// answers exactly what it answers: the next character or EOF.
+struct InputVirtualTask;
+
+impl CallbackTask for InputVirtualTask {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        _: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        Ok(CallbackStep::Return(result & 0xFFFF_FFFF))
+    }
+}
+
+/// The documented `sgetc` and `sbumpc`: read through the get area when
+/// positions remain — `sbumpc` additionally consumes — otherwise fall to the
+/// virtual `underflow` or `uflow`. Narrow only.
+fn narrow_input_char(
+    args: &crate::imports::Win64Args,
+    memory: &mut GuestMemory,
+    consume: bool,
+) -> Result<CallbackStart, ExitReason> {
+    let object = args.rcx;
+    validate(memory, object)?;
+    let (cursor, count) = get_area(memory, object)?;
+    if cursor != 0 && count > 0 {
+        let byte = memory.read_u8(cursor).map_err(ExitReason::MemoryFault)?;
+        if consume {
+            get_area_commit(memory, object)?;
+        }
+        return Ok(CallbackStart::Return(u64::from(byte)));
+    }
+    let entry = stream_virtual(memory, object, if consume { 7 } else { 6 })?;
+    if entry == 0 {
+        return Ok(CallbackStart::Return(EOF));
+    }
+    Ok(CallbackStart::Call {
+        task: Box::new(InputVirtualTask),
+        entry,
+        args: [object, 0, 0, 0],
+    })
+}
+
 pub(super) fn register(registry: &mut ImportRegistry) {
     for (ctor, dtor, lock, unlock, imbue, setbuf, showmanyc, sync, uflow, xsgetn, xsputn, sputc) in [
         (
@@ -267,11 +364,17 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         ServiceStatus::Partial,
         move |args, _, memory| getloc(memory, args.rcx, args.rdx),
     );
-    registry.register_with_status(
+    registry.register_callback_task(
         MODULE,
         NARROW_SBUMP,
         ServiceStatus::Partial,
-        move |_, _, _| Ok(EOF),
+        move |args, _, memory, _| narrow_input_char(args, memory, true),
+    );
+    registry.register_callback_task(
+        MODULE,
+        "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        ServiceStatus::Partial,
+        move |args, _, memory, _| narrow_input_char(args, memory, false),
     );
     for (sym, next_off, count_off, elem) in [
         (NARROW_GNINC, GNEXT, GCOUNT, 1u64),

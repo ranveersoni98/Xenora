@@ -934,6 +934,23 @@
       "assignment_side": "external"
     },
     {
+      "id": "WP-RUNTIME-1294",
+      "subsystem": "Runtime",
+      "description": "Bounded Microsoft x64 basic_ios<char> nonstandard object lifecycle services.",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": "ranveersoni98",
+      "status": "MERGED",
+      "evidence_class": "D",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": false,
+      "issue": 1294,
+      "pr": 1529,
+      "test_status": "PR #1529 merged into main at 60aedfca. cargo test --locked -p xenora-loader --test msvc_basic_ios_lifecycle passed 2 tests on the rebased branch. Original freestanding guests and a compiler-built producer/consumer DLL package check construction, both buffer forms, state queries, destruction, locale release, storage reuse, cross-DLL ownership, invalid pointers and explicit refusals. llvm-readobj --coff-imports confirmed the exact decorated imports; strict formatting, Clippy, runtime inventory, status, tracker, claims and dependency audits passed locally on aarch64-apple-darwin.",
+      "limitations": "Partial nonstandard lifecycle only. No Microsoft headers or binaries, wide streams, cerr/clog, callback invocation, sparse arrays, full locale semantics, C++ unwinding, Microsoft binary comparison, Xbox execution or independent acceptance. The locale object holds an opaque synthetic token.",
+      "assignment_side": "personal"
+    },
+    {
       "id": "WP-CPU-SSE",
       "subsystem": "CPU",
       "description": "Implement and verify a bounded SSE/SSE2 integer and move subset with fault and CPUID agreement.",
@@ -1029,7 +1046,7 @@
         "WP-XTRE-01"
       ],
       "owner": "ranveersoni98",
-      "status": "PR_OPEN",
+      "status": "MERGED",
       "evidence_class": "D",
       "ownership_state": "DeepSeek-owned",
       "counts_toward_personal_workload": true,
@@ -1186,14 +1203,14 @@
         "WP-XTRE-09"
       ],
       "owner": "ranveersoni98",
-      "status": "PR_OPEN",
+      "status": "MERGED",
       "evidence_class": "E",
       "ownership_state": "Ready for integration",
-      "counts_toward_personal_workload": true,
+      "counts_toward_personal_workload": false,
       "issue": 417,
       "pr": 1525,
-      "test_status": "Implemented by reusing xenora::persistent_session from both the CLI worker and XTRE. The original authored package keeps companion state across three inputs and writes its journal; missing stop, missing present, extra present and open-handle cases fail at the first protocol error. Three ordinary tests passed and the ignored native Metal comparison passed 1/1 locally on Apple Silicon; the CLI pe_session suite still passed 15/15 ordinary tests after extraction. PR #1525 merged into xtre/graphics-startup at 6e42a95f; a follow-up integration into main is pending.",
-      "limitations": "Bounded to 64 host-supplied inputs and the existing authored ABI. No native window, general event loop, live guest worker spanning frames, Xbox interactive contract, commercial title, independent acceptance or duplicate protocol. PR #1524 is in main; the persistent-session merge itself is not yet in main.",
+      "test_status": "Implemented by reusing xenora::persistent_session from both the CLI worker and XTRE. The original authored package keeps companion state across three inputs and writes its journal; missing stop, missing present, extra present and open-handle cases fail at the first protocol error. Fifteen ordinary XTRE tests passed and one ignored native Metal comparison passed 1/1 locally on Apple Silicon; the CLI pe_session suite passed 15 ordinary tests with one ignored. PR #1525 merged into xtre/graphics-startup at 6e42a95f; PR #1528 integrated the same implementation into main at 7e733b5b.",
+      "limitations": "Bounded to 64 host-supplied inputs and the existing authored ABI. No native window, general event loop, live guest worker spanning frames, Xbox interactive contract, commercial title, independent acceptance or duplicate protocol. Local Apple Silicon evidence only.",
       "assignment_side": "personal"
     },
     {
@@ -1225,14 +1242,14 @@
         "WP-XTRE-11"
       ],
       "owner": "ranveersoni98",
-      "status": "PR_OPEN",
+      "status": "IMPLEMENTING",
       "evidence_class": "D",
       "ownership_state": "DeepSeek-owned",
       "counts_toward_personal_workload": true,
       "issue": 417,
-      "pr": 1522,
-      "test_status": "PR #1522 has five startup tests, PR #1523 four storage tests, and the local graphics branch four ordinary graphics tests plus one ignored native Metal test. On the rebased graphics branch 13 ordinary XTRE tests passed (5 startup + 4 storage + 4 graphics) and the ignored Metal test passed locally. Not yet an application-wide suite. Startup and storage slices are merged; graphics acceptance remains local.",
-      "limitations": "Still not an application-wide suite. No independent acceptance, Xbox execution, commercial title or persistent interactive execution.",
+      "pr": null,
+      "test_status": "Startup and storage slices are merged into main, and the graphics slice merged via PR #1524. The persistent-session slice merged via #1528. These provide bounded component evidence only; a true application-wide suite with positive, negative and repeated cases has not been completed.",
+      "limitations": "Still not an application-wide suite. No independent acceptance, Xbox execution, commercial title or persistent interactive execution. PR #1522 is an implementation PR for component slices and is not evidence that this package is complete.",
       "assignment_side": "personal"
     },
     {
@@ -1584,14 +1601,14 @@
       "priority": "P1",
       "dependencies": [],
       "owner": "ranveersoni98",
-      "status": "CLAIMED",
-      "evidence_class": "E",
+      "status": "MERGED",
+      "evidence_class": "D",
       "issue": 1526,
-      "pr": null,
-      "test_status": "Claim recorded after reproducing the failures on origin/main 0a812f6d; implementation is in progress.",
-      "limitations": "Test, generation and documentation reconciliation only. No CPUID policy change, new instruction execution, weakened test or independent acceptance.",
+      "pr": 1527,
+      "test_status": "Published as PR #1527 and merged into main at dd639e68. Focused runtime_volumes, runtime_x15::test_guest_process_heap_through_iat and soak_workload::bounded_soak_returns_every_resource_to_baseline passed after the final corrections. Final LLD_LINK=/opt/homebrew/bin/lld-link CARGO_BUILD_JOBS=2 cargo test --locked --workspace exited 0 with 331 test-result summaries, 2610 passed, 0 failed and 64 ignored; strict workspace Clippy, formatting and generated/claims/dependency audits passed locally on aarch64-apple-darwin.",
+      "limitations": "Test, generation and documentation reconciliation only. No CPUID policy change, new instruction execution, weakened test, game execution, Xbox hardware execution or independent acceptance.",
       "ownership_state": "Ready for integration",
-      "counts_toward_personal_workload": true,
+      "counts_toward_personal_workload": false,
       "assignment_side": "personal"
     }
   ],
@@ -1608,17 +1625,19 @@
   "continuation": {
     "as_of": "2026-11-29",
     "repository": "ranveersoni98/Xenora",
-    "active_branch": "xtre/graphics-startup",
+    "active_branch": "docs/ascension-final-handoff",
     "branch_stack": [
-      "main (latest)",
-      "xtre/startup-path (#1522) MERGED 540d4f53",
-      "xtre/storage-scope (#1523) MERGED a341ffd3",
-      "xtre/graphics-startup (local only)"
+      "main at 60aedfca (merged #1527, #1528 and #1529)",
+      "qa/ci-baseline-1526 (#1527 MERGED as dd639e68)",
+      "xtre/persistent-session-main (#1528 MERGED as 7e733b5b)",
+      "runtime/msvc-basic-ios-1294 (#1529 MERGED as 60aedfca)",
+      "docs/ascension-final-handoff (this handoff)"
     ],
     "worktrees": {
-      "/Users/ranveersoni/Developer/Xenora": "main worktree, fast-forwarded to merged main 197fd795",
-      "/Users/ranveersoni/Developer/Xenora-xtre": "active XTRE worktree; xtre/graphics-startup stacked on xtre/storage-scope",
-      "/Users/ranveersoni/Developer/Xenora-vop1-799": "removed after integration; all commits preserved on origin/main and local refs retained",
+      "/Users/ranveersoni/Developer/Xenora": "main worktree retained with existing untracked user files unchanged; not fast-forwarded during handoff",
+      "/Users/ranveersoni/Developer/Xenora-xtre": "handoff worktree on docs/ascension-final-handoff, based on merged main 60aedfca",
+      "/private/var/folders/88/c0kjkf0x5pv7r65q0_0hh04r0000gn/T/opencode/xenora-1294": "removed after #1529 merged; branch ref retained",
+      "/private/var/folders/88/c0kjkf0x5pv7r65q0_0hh04r0000gn/T/opencode/xenora-1525": "removed after #1528 merged; branch ref retained",
       "/private/var/folders/88/c0kjkf0x5pv7r65q0_0hh04r0000gn/T/opencode/xenora-merge": "retained because staged user32 changes are not byte-preserved on main"
     },
     "pull_requests": {
@@ -1647,36 +1666,57 @@
         "merge_commit": "e2a3b307",
         "implementation_commit": "520a1eda",
         "note": "Swastick's six Wave32 VOP1 conversions were rebased locally, validated and merged into origin/main with authorship and DCO preserved; the cross-fork PR head was read-only and GitHub rejected refs/pull/799/head writes, so the PR was closed with a detailed integration comment."
+      },
+      "1527": {
+        "state": "MERGED",
+        "head": "fb3ff70d",
+        "base": "main",
+        "note": "strict workspace CI baseline repair for #1526; merged as dd639e68 after a green full workspace rerun",
+        "merge_commit": "dd639e68c1e98a2ae5b27502db7853cb8b213461"
+      },
+      "1528": {
+        "state": "MERGED",
+        "head": "4b5c9915",
+        "base": "main",
+        "note": "integrated the already-reviewed #1525 persistent-session protocol directly into main; merged as 7e733b5b",
+        "merge_commit": "7e733b5bc31f9a1e1ad70ad69b49955b11146517"
+      },
+      "1529": {
+        "state": "MERGED",
+        "head": "764e6820",
+        "base": "main",
+        "note": "bounded Microsoft x64 basic_ios<char> lifecycle for #1294; rebased onto merged main before merge and merged as 60aedfca",
+        "merge_commit": "60aedfcaec0b830c183a183bc045e31a6a8e1b87"
+      },
+      "1530": {
+        "state": "PR_OPEN",
+        "head": "4e79dce595f6c71868f83b411df2f3a9b70619f8",
+        "base": "main",
+        "note": "final human-readable handoff and tracker reconciliation; published for review and not merged in this delivery"
       }
     },
     "verification": [
-      "On merged main 197fd795, cargo test --locked -p xenora-loader --test runtime_robustness random_service_sequences_keep_memory_and_register_invariants -- --exact passed: 1 passed, 0 failed. The earlier XAsync overflow blocker is resolved.",
-      "Rebased #1522: 5 XTRE tests passed. Rebased #1523: 9 XTRE tests passed. Rebased local graphics branch: 13 ordinary XTRE tests passed; the ignored native Metal package-scene test passed locally on Apple Silicon.",
-      "cargo fmt --all -- --check, git diff --check, all three fixture --check scripts, assemble-fixture.sh --check, semantic coverage, status, runtime inventory, claims, dependency and campaign tracker audits passed on the rebased graphics branch.",
-      "Strict workspace Clippy now fails only at crates/loader/src/services/crt_streams.rs:2972 (redundant_pattern_matching) on upstream main; no XTRE file triggers it and ownership belongs to the loader lane.",
-      "PR #799 local gates previously passed on a1b69294 except the shared debug XAsync overflow; that overflow is fixed by merged #1293. The native Metal gate previously reported 48 green groups and 258 vop1_int_to_float Metal cases in 127 programs.",
-      "After upstream main advanced to ddaf1eb0, the whole XTRE stack was rebased again. On the final graphics branch 13 ordinary XTRE tests passed, the ignored native Metal package-scene test passed locally, formatting, all fixture checks and all applicable audits passed; strict Clippy still fails only on the upstream crt_streams.rs:2972 lint.",
-      "PR #799 integration on origin/main e2a3b307: scripts/test-gpu.sh passed on Apple Silicon, with vop1_int_to_float reporting 258 Metal cases in 127 programs and conversions_match_the_guide_on_native_metal passing.",
-      "PR #799 integration: generate_semantics.py --check (199 forms), semantic_coverage.py --check, assemble-fixture.sh --check, status.py --check and runtime_inventory.py --check passed; the XAsync robustness test passed 1/1 on rebased main.",
-      "PR #799 integration: cargo fmt --all -- --check passed. Strict workspace Clippy fails only on upstream crates/loader/src/services/crt_streams.rs:2972; four loader tests (cpu_features, cpu_known_answers, crt_files, x86_avx) fail identically on unmodified main and are not caused by the integration.",
-      "PR #1522 merged by GitHub as 540d4f53; PR #1523 retargeted to main, rebased onto that merge and merged as a341ffd3. Both merge operations used the repository merge API, not a direct bypass.",
-      "After #1523 retarget, cargo fmt --all -- --check, git diff --check, runtime inventory generation/check, 5 startup plus 4 storage XTRE tests, both XTRE fixture checks, status, tracker, claims and dependency audits passed on aarch64-apple-darwin."
+      "QA baseline #1526: final LLD_LINK=/opt/homebrew/bin/lld-link CARGO_BUILD_JOBS=2 cargo test --locked --workspace exited 0 on fb3ff70d with 331 test-result summaries, 2610 passed, 0 failed and 64 ignored; evidence log ci-baseline-workspace-final5.log.",
+      "QA baseline #1526: cargo fmt --all -- --check, git diff --check and strict cargo clippy --workspace --all-targets -- -D warnings passed on the final branch; generated runtime, status, campaign tracker, claims and dependency audits passed.",
+      "Persistent session #1528: strict cargo clippy --locked -p xenora -p xenora-xtre --all-targets -- -D warnings passed; 15 ordinary XTRE tests passed with 1 ignored, CLI pe_session passed 15 ordinary tests with 1 ignored, and the explicitly requested ignored Metal test passed 1/1 locally on Apple Silicon.",
+      "Microsoft basic_ios<char> #1294: rebased head 764e6820 passed cargo fmt --all -- --check, strict workspace Clippy, the two-test msvc_basic_ios_lifecycle suite, runtime inventory/status/tracker/claims/dependency audits and template validation on aarch64-apple-darwin.",
+      "All three implementation PR descriptions passed scripts/pr_template_check.py and their commits carry DCO sign-off; PRs #1527, #1528 and #1529 were merged through the GitHub merge API."
     ],
     "blockers": [
-      "CI jobs for the earlier PR heads remain pending on GitHub Actions; local Apple Silicon validation passed and main is unprotected, and both PRs were merged through the GitHub merge API.",
-      "Strict workspace Clippy fails on a pre-existing upstream lint at crates/loader/src/services/crt_streams.rs:2972; the loader lane owns that correction.",
-      "The graphics branch is local only: remote publication and a pull request require explicit authorization.",
-      "No Xbox hardware, authenticated SDK material, commercial title or independent acceptance is available."
+      "GitHub Actions ARM64 jobs for the merged PR heads were still queued locally at merge time; local native Apple Silicon validation passed and is recorded above. No pending local validation was reported as green.",
+      "Strict workspace Clippy and formatting are now green in main after #1527; the earlier crt_streams.rs:2972 lint blocker is resolved.",
+      "No Xbox hardware, authenticated SDK material, commercial title, independent acceptance or Microsoft binary comparison is available.",
+      "The remaining open work packages need owner decisions; this handoff does not close or invent evidence for them."
     ],
     "remaining_tasks": [
-      "WP-XTRE-10: expose or reuse the existing persistent-session protocol rather than duplicating it, then add tracked-resource and orderly-shutdown acceptance.",
-      "WP-XTRE-12: add V1-V8 acceptance where scope permits, without claiming an application-wide suite.",
-      "Continue bounded SSE/SSE2, persistent translation caching, Xbox startup research, Metal integration, agent queue verification and unified compatibility reporting in their own lanes."
+      "Resolve the six visibly blocked packages (#946, #923, #789, #203, #181 and WP-XTRE-05) with their named owners.",
+      "Decide whether the still-open personal packages should be reassigned, deferred or closed in a separate coordination decision.",
+      "Run a real application-wide acceptance suite and seek independent acceptance before making any compatibility claim; continue CPU, DBT, startup research, Metal integration and queue verification in their own lanes."
     ],
     "next_actions": [
-      "Keep the local graphics branch rebased on main; publish it only with explicit authorization.",
-      "Implement persistent XTRE sessions by reusing the existing persistent-session protocol rather than duplicating it.",
-      "Do not merge, bypass CI, weaken tests or duplicate the persistent-session protocol."
+      "Re-run python3 scripts/audit/campaign_tracker.py --sync --check if main advances after this handoff.",
+      "Do not reopen or duplicate the delivered #1526, #1525/#1528 or #1294/#1529 work.",
+      "Do not open another Operation Ascension package as part of this delivery."
     ],
     "reconciled_worktrees": {
       "removed": [
@@ -1686,10 +1726,11 @@
         "Xenora-campaign-tracker",
         "Xenora-vop1-799"
       ],
-      "reason": "PR #1256, #1267 and #1260 merged; CPU branch is WIP plus full revert with net-zero diff. Branch refs retained.",
-      "disk_before": "4.0G msvc-stream + 617M gpu-budget + 1.1G cpu-limited-cache + 23M campaign-tracker + 1.8G inactive temp target",
-      "disk_after": "1.6G Xenora-xtre + 4.6G Xenora; the final worktree removal recovered 6.7G",
-      "release_executable": "preserved; no release artifact was deleted"
+      "reason": "Final disposable #1525 and #1294 worktrees removed after their PRs merged; the retained xenora-merge worktree contains user changes not byte-preserved on main.",
+      "disk_before": "1.1G #1294 worktree + 1.1G #1525 worktree + 29M retained xenora-merge",
+      "disk_after": "29M retained xenora-merge; approximately 2.2G recovered from disposable worktrees and build caches",
+      "release_executable": "preserved; no release artifact was deleted",
+      "main_worktree": "/Users/ranveersoni/Developer/Xenora retained with untracked user files unchanged"
     }
   }
 }

@@ -43,7 +43,7 @@ IMPORT int XenoraDestroyCommandQueue(u64 queue);
 IMPORT int XenoraDestroyDevice(u64 device);
 
 enum { WIDTH = 4, HEIGHT = 3, MAX_FRAMES = 64, LARGE_SIZE = 64 };
-enum session_mode { NORMAL, MISSING_PRESENT, EXTRA_PRESENT, LEAK_FILE, STALL_FRAME, DETERMINISTIC_CLOCK, LARGE_FRAME, READONLY_NEXT_INPUT };
+enum session_mode { NORMAL, MISSING_PRESENT, EXTRA_PRESENT, LEAK_FILE, STALL_FRAME, DETERMINISTIC_CLOCK, LARGE_FRAME, READONLY_NEXT_INPUT, RETAINED_DEVICE, LATE_DEVICE, SMALL_TRAILING_VIEWPORT, EQUAL_AREA_TRAILING_VIEWPORT };
 
 struct journal_entry {
     u32 sequence;
@@ -84,7 +84,7 @@ static void set_up(struct graphics *graphics) {
     CHECK(XenoraCreateRenderTarget(graphics->device, graphics->width, graphics->height, &graphics->target) == 0, 14);
 }
 
-static void draw_frame(const struct graphics *graphics, u32 input, u32 sequence, u32 blue) {
+static void draw_frame(const struct graphics *graphics, u32 input, u32 sequence, u32 blue, enum session_mode mode) {
     const u32 side = input & 1;
     const u32 clear = 0xff000000u | ((blue & 255) << 16) | (sequence << 8) | (input & 255);
     u64 list;
@@ -93,6 +93,10 @@ static void draw_frame(const struct graphics *graphics, u32 input, u32 sequence,
     CHECK(XenoraSetRenderTarget(list, graphics->target, clear) == 0, 22);
     CHECK(XenoraSetViewport(list, graphics->width, graphics->height) == 0, 23);
     CHECK(XenoraDraw(list, 3, 1, 0) == 0, 24);
+    if (mode == SMALL_TRAILING_VIEWPORT)
+        CHECK(XenoraSetViewport(list, 2, 3) == 0, 63);
+    if (mode == EQUAL_AREA_TRAILING_VIEWPORT)
+        CHECK(XenoraSetViewport(list, 3, 4) == 0, 64);
     CHECK(XenoraCloseCommandList(list) == 0 && XenoraExecuteCommandLists(graphics->queue, list) == 0, 25);
     if (graphics->width == WIDTH && graphics->height == HEIGHT) {
         CHECK(XenoraReadbackResource(graphics->target, (u64)pixels, sizeof(pixels)) == 0, 26);
@@ -103,12 +107,13 @@ static void draw_frame(const struct graphics *graphics, u32 input, u32 sequence,
     CHECK(XenoraDestroyCommandList(list) == 0, 28);
 }
 
-static void tear_down(const struct graphics *graphics) {
+static void tear_down(const struct graphics *graphics, enum session_mode mode) {
     CHECK(XenoraDestroyResource(graphics->target) == 0, 40);
     CHECK(XenoraDestroyResource(graphics->buffer) == 0, 41);
     CHECK(XenoraDestroyCommandAllocator(graphics->allocator) == 0, 42);
     CHECK(XenoraDestroyCommandQueue(graphics->queue) == 0, 43);
-    CHECK(XenoraDestroyDevice(graphics->device) == 0, 44);
+    if (mode != RETAINED_DEVICE)
+        CHECK(XenoraDestroyDevice(graphics->device) == 0, 44);
 }
 
 static u32 clock_milliseconds(void) {
@@ -148,7 +153,7 @@ static void run_session(enum session_mode mode) {
 #else
         const u32 blue = mode == DETERMINISTIC_CLOCK ? clock_milliseconds() : 0x3c;
 #endif
-        draw_frame(&graphics, input, frames, blue);
+        draw_frame(&graphics, input, frames, blue, mode);
 
         if (mode == MISSING_PRESENT) {
             (void)XenoraSessionNextInput(&input);
@@ -175,13 +180,17 @@ static void run_session(enum session_mode mode) {
     for (u32 index = 0; index < frames; ++index)
         CHECK(journal[index].sequence == index + 1 && journal[index].input == expected[index].input, 32);
 
-    tear_down(&graphics);
+    tear_down(&graphics, mode);
     if (mode == LEAK_FILE) {
         (void)XenoraSessionFinish();
         ExitProcess(73);
     }
     CHECK(CloseHandle(file), 45);
     CHECK(XenoraSessionFinish() == 1, 46);
+    if (mode == LATE_DEVICE) {
+        u64 late_device;
+        CHECK(XenoraCreateDevice(&late_device) == 0, 62);
+    }
     ExitProcess(0);
 }
 
@@ -189,6 +198,10 @@ void entry(void) { run_session(NORMAL); }
 void missing_present_entry(void) { run_session(MISSING_PRESENT); }
 void extra_present_entry(void) { run_session(EXTRA_PRESENT); }
 void leak_entry(void) { run_session(LEAK_FILE); }
+void retained_device_entry(void) { run_session(RETAINED_DEVICE); }
+void late_device_entry(void) { run_session(LATE_DEVICE); }
+void small_trailing_viewport_entry(void) { run_session(SMALL_TRAILING_VIEWPORT); }
+void equal_area_trailing_viewport_entry(void) { run_session(EQUAL_AREA_TRAILING_VIEWPORT); }
 void stall_frame_entry(void) { run_session(STALL_FRAME); }
 void deterministic_clock_entry(void) { run_session(DETERMINISTIC_CLOCK); }
 void large_frame_entry(void) { run_session(LARGE_FRAME); }

@@ -118,6 +118,11 @@ An export that has already been published after Finish remains available.
 The app uses the bundled ARM64 `xenora-pe-session` runner and the
 deterministic guest clock by default.
 
+After a successful deterministic manual run, use **Save replay plan…** to
+save the inputs whose frames were verified. A successful run with zero
+frames saves an empty plan. To reproduce a run, use its plan with the same
+package, guest environment and graphics backend.
+
 For a replay, use **Choose replay file…** and **Start replay**. The file uses
 the same decimal-line format as the terminal's `--replay` option. The app
 displays the verified frames as they arrive. The launcher closes the guest

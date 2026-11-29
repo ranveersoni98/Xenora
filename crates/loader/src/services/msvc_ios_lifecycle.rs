@@ -37,6 +37,9 @@ const WIDE_BASIC_IOSTREAM_CTOR: &str = "??0?$basic_iostream@_WU?$char_traits@_W@
 const WIDE_BASIC_IOSTREAM_DTOR: &str = "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ";
 const IOS_BASE_CTOR: &str = "??0ios_base@std@@IEAA@XZ";
 const IOS_BASE_DTOR: &str = "??1ios_base@std@@UEAA@XZ";
+const RDBUF_GET: &str = "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ";
+const RDBUF_SET: &str = "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z";
+const SET_RDBUF: &str = "?set_rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@@Z";
 
 /// Public x64 field offsets. The virtual-table word at offset 0 is guest
 /// owned; Xenora never writes it. A u64 write at 16 covers state and exception
@@ -270,6 +273,31 @@ fn destroy_basic_iostream(memory: &mut GuestMemory, object: u64) -> Result<u64, 
     destroy_base(memory, field(object, IOSTREAM_IOS)?)
 }
 
+/// `rdbuf(new_buffer)`: answer the borrowed pointer, install the
+/// replacement and run the `clear()` update - the state becomes badbit for a
+/// null buffer and goodbit otherwise, replacing rather than merging exactly
+/// as `basic_ios::clear()` specifies. An exception mask intersecting the new
+/// state takes the explicit runtime boundary after the documented update,
+/// where the full runtime would throw `ios_base::failure`.
+fn rdbuf_replace(memory: &mut GuestMemory, ios: u64, buffer: u64) -> Result<u64, ExitReason> {
+    let slot = field(ios, 72)?;
+    let old = memory.read_u64(slot).map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(slot, buffer)
+        .map_err(ExitReason::MemoryFault)?;
+    let state: u32 = if buffer == 0 { BADBIT } else { 0 };
+    memory
+        .write_u32(field(ios, 16)?, state)
+        .map_err(ExitReason::MemoryFault)?;
+    let exceptions = memory
+        .read_u32(field(ios, 20)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if state & exceptions != 0 {
+        return Err(LIMIT);
+    }
+    Ok(old)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry) {
     registry.register_with_status(
         MODULE,
@@ -336,5 +364,35 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         WIDE_BASIC_IOSTREAM_DTOR,
         ServiceStatus::Partial,
         move |args, _, memory| destroy_basic_iostream(memory, args.rcx),
+    );
+    // The narrow buffer accessors. `rdbuf()` answers the borrowed pointer,
+    // `rdbuf(new)` runs the replacement with the documented `clear()` update
+    // and `set_rdbuf` changes the pointer silently.
+    registry.register_with_status(
+        MODULE,
+        RDBUF_GET,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            memory
+                .read_u64(field(args.rcx, 72)?)
+                .map_err(ExitReason::MemoryFault)
+        },
+    );
+    registry.register_with_status(
+        MODULE,
+        RDBUF_SET,
+        ServiceStatus::Partial,
+        move |args, _, memory| rdbuf_replace(memory, args.rcx, args.rdx),
+    );
+    registry.register_with_status(
+        MODULE,
+        SET_RDBUF,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            memory
+                .write_u64(field(args.rcx, 72)?, args.rdx)
+                .map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        },
     );
 }

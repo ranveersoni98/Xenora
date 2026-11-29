@@ -33,6 +33,9 @@ const MAX_CRT_TIME: i64 = 32_535_215_999;
 /// over the lifetime of the process, not just for simultaneously live threads.
 const MAX_TM_BUFFERS: usize = 1 + 2 * MAX_THREADS;
 
+/// Bound the amount of guest format text processed by either entry point.
+const MAX_TIME_FORMAT_UNITS: u64 = 65_536;
+
 /// The nine fields of `struct tm`, in the order the CRT lays them out.
 #[derive(Clone, Copy, Default)]
 struct Tm {
@@ -81,6 +84,16 @@ impl Tm {
             memory.write_u32(address + 4 * index as u64, *field as u32)?;
         }
         Ok(())
+    }
+
+    fn can_format(&self) -> bool {
+        (0..=59).contains(&self.sec)
+            && (0..=59).contains(&self.min)
+            && (0..=23).contains(&self.hour)
+            && (1..=31).contains(&self.mday)
+            && (0..=11).contains(&self.mon)
+            && (0..=6).contains(&self.wday)
+            && (0..=365).contains(&self.yday)
     }
 
     /// Seconds since the epoch, the inverse of `break_down`. Fields outside
@@ -404,18 +417,11 @@ impl ClockServices {
             return Ok(0);
         }
         let tm = Tm::read(memory, tm_address).map_err(fault)?;
-        if !(0..=59).contains(&tm.sec)
-            || !(0..=59).contains(&tm.min)
-            || !(0..=23).contains(&tm.hour)
-            || !(1..=31).contains(&tm.mday)
-            || !(0..=11).contains(&tm.mon)
-            || !(0..=6).contains(&tm.wday)
-            || !(0..=365).contains(&tm.yday)
-        {
+        if !tm.can_format() {
             let _ = set_errno(memory, teb, EINVAL);
             return Ok(0);
         }
-        let format_bytes = c_string(memory, format, 65_536).map_err(fault)?;
+        let format_bytes = c_string(memory, format, MAX_TIME_FORMAT_UNITS).map_err(fault)?;
         let mut bytes = render_strftime(&format_bytes, &tm);
         if bytes.len() + 1 > size as usize {
             return Ok(0);
@@ -426,14 +432,75 @@ impl ClockServices {
     }
 }
 
+/// `wcsftime` uses the supported C-locale conversions and copies literal
+/// UTF-16 code units unchanged. `None` requests the CRT invalid-parameter
+/// handler. A valid result that does not fit returns `Some(0)`.
+pub(super) fn format_wide_time(
+    memory: &mut GuestMemory,
+    out: u64,
+    size: u64,
+    format: u64,
+    tm_address: u64,
+) -> Result<Option<u64>, ExitReason> {
+    if out == 0 || format == 0 || tm_address == 0 {
+        return Ok(None);
+    }
+    let tm = Tm::read(memory, tm_address).map_err(fault)?;
+    if !tm.can_format() {
+        return Ok(None);
+    }
+
+    let mut units = Vec::new();
+    for index in 0..=MAX_TIME_FORMAT_UNITS {
+        let address = format
+            .checked_add(2 * index)
+            .ok_or_else(|| fault(MemoryError::Overflow))?;
+        let unit = memory.read_u16(address).map_err(fault)?;
+        if unit == 0 {
+            break;
+        }
+        if index == MAX_TIME_FORMAT_UNITS {
+            return Ok(None);
+        }
+        units.push(unit);
+    }
+
+    let mut wide = Vec::with_capacity(units.len());
+    let mut text = String::new();
+    let mut units = units.into_iter();
+    while let Some(unit) = units.next() {
+        if unit != u16::from(b'%') {
+            wide.push(unit);
+            continue;
+        }
+        let Some(conversion) = units.next().and_then(|unit| u8::try_from(unit).ok()) else {
+            return Ok(None);
+        };
+        if !append_strftime_conversion(&mut text, conversion, &tm) {
+            return Ok(None);
+        }
+        wide.extend(text.encode_utf16());
+        text.clear();
+    }
+
+    let length = wide.len() as u64;
+    if length >= size {
+        return Ok(Some(0));
+    }
+    let bytes: Vec<_> = wide
+        .into_iter()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    memory.write_bytes(out, &bytes).map_err(fault)?;
+    Ok(Some(length))
+}
+
 /// Renders the strftime conversions without recoding literal format bytes.
 fn render_strftime(format: &[u8], tm: &Tm) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(format.len());
     let mut out = String::new();
     let mut index = 0;
-    let weekday = usize::try_from(tm.wday).unwrap_or(0).min(6);
-    let month = usize::try_from(tm.mon).unwrap_or(0).min(11);
-    let year = i64::from(tm.year) + 1900;
     while index < format.len() {
         if format[index] != b'%' {
             bytes.push(format[index]);
@@ -446,55 +513,64 @@ fn render_strftime(format: &[u8], tm: &Tm) -> Vec<u8> {
         }
         let conversion = format[index];
         index += 1;
-        match conversion {
-            b'a' => out.push_str(WEEKDAYS[weekday]),
-            b'A' => out.push_str(WEEKDAYS_LONG[weekday]),
-            b'b' | b'h' => out.push_str(MONTHS[month]),
-            b'B' => out.push_str(MONTHS_LONG[month]),
-            b'c' => out.push_str(&format!(
-                "{} {} {:2} {:02}:{:02}:{:02} {}",
-                WEEKDAYS[weekday], MONTHS[month], tm.mday, tm.hour, tm.min, tm.sec, year
-            )),
-            b'd' => out.push_str(&format!("{:02}", tm.mday)),
-            b'e' => out.push_str(&format!("{:2}", tm.mday)),
-            b'F' => out.push_str(&format!("{year}-{:02}-{:02}", tm.mon + 1, tm.mday)),
-            b'H' => out.push_str(&format!("{:02}", tm.hour)),
-            b'I' => {
-                let hour = if tm.hour % 12 == 0 { 12 } else { tm.hour % 12 };
-                out.push_str(&format!("{hour:02}"));
-            }
-            b'j' => out.push_str(&format!("{:03}", tm.yday + 1)),
-            b'm' => out.push_str(&format!("{:02}", tm.mon + 1)),
-            b'M' => out.push_str(&format!("{:02}", tm.min)),
-            b'p' => out.push_str(if tm.hour < 12 { "AM" } else { "PM" }),
-            b'R' => out.push_str(&format!("{:02}:{:02}", tm.hour, tm.min)),
-            b'S' => out.push_str(&format!("{:02}", tm.sec)),
-            b'U' => out.push_str(&format!("{:02}", week_of_year(tm, 0))),
-            b'w' => out.push_str(&format!("{weekday}")),
-            b'W' => out.push_str(&format!("{:02}", week_of_year(tm, 1))),
-            b'D' | b'x' => out.push_str(&format!(
-                "{:02}/{:02}/{:02}",
-                tm.mon + 1,
-                tm.mday,
-                year % 100
-            )),
-            b'T' | b'X' => out.push_str(&format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)),
-            b'y' => out.push_str(&format!("{:02}", year % 100)),
-            b'Y' => out.push_str(&format!("{year}")),
-            b'z' => out.push_str("+0000"),
-            b'Z' => out.push_str("UTC"),
-            b'n' => out.push('\n'),
-            b't' => out.push('\t'),
-            b'%' => out.push('%'),
-            other => {
-                bytes.extend_from_slice(&[b'%', other]);
-                continue;
-            }
+        if !append_strftime_conversion(&mut out, conversion, tm) {
+            bytes.extend_from_slice(&[b'%', conversion]);
+            continue;
         }
         bytes.extend_from_slice(out.as_bytes());
         out.clear();
     }
     bytes
+}
+
+/// Appends one of the supported synthetic C-locale calendar conversions.
+fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool {
+    let weekday = usize::try_from(tm.wday).unwrap_or(0).min(6);
+    let month = usize::try_from(tm.mon).unwrap_or(0).min(11);
+    let year = i64::from(tm.year) + 1900;
+    match conversion {
+        b'a' => out.push_str(WEEKDAYS[weekday]),
+        b'A' => out.push_str(WEEKDAYS_LONG[weekday]),
+        b'b' | b'h' => out.push_str(MONTHS[month]),
+        b'B' => out.push_str(MONTHS_LONG[month]),
+        b'c' => out.push_str(&format!(
+            "{} {} {:2} {:02}:{:02}:{:02} {}",
+            WEEKDAYS[weekday], MONTHS[month], tm.mday, tm.hour, tm.min, tm.sec, year
+        )),
+        b'd' => out.push_str(&format!("{:02}", tm.mday)),
+        b'e' => out.push_str(&format!("{:2}", tm.mday)),
+        b'F' => out.push_str(&format!("{year}-{:02}-{:02}", tm.mon + 1, tm.mday)),
+        b'H' => out.push_str(&format!("{:02}", tm.hour)),
+        b'I' => {
+            let hour = if tm.hour % 12 == 0 { 12 } else { tm.hour % 12 };
+            out.push_str(&format!("{hour:02}"));
+        }
+        b'j' => out.push_str(&format!("{:03}", tm.yday + 1)),
+        b'm' => out.push_str(&format!("{:02}", tm.mon + 1)),
+        b'M' => out.push_str(&format!("{:02}", tm.min)),
+        b'p' => out.push_str(if tm.hour < 12 { "AM" } else { "PM" }),
+        b'R' => out.push_str(&format!("{:02}:{:02}", tm.hour, tm.min)),
+        b'S' => out.push_str(&format!("{:02}", tm.sec)),
+        b'U' => out.push_str(&format!("{:02}", week_of_year(tm, 0))),
+        b'w' => out.push_str(&format!("{weekday}")),
+        b'W' => out.push_str(&format!("{:02}", week_of_year(tm, 1))),
+        b'D' | b'x' => out.push_str(&format!(
+            "{:02}/{:02}/{:02}",
+            tm.mon + 1,
+            tm.mday,
+            year % 100
+        )),
+        b'T' | b'X' => out.push_str(&format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)),
+        b'y' => out.push_str(&format!("{:02}", year % 100)),
+        b'Y' => out.push_str(&format!("{year}")),
+        b'z' => out.push_str("+0000"),
+        b'Z' => out.push_str("UTC"),
+        b'n' => out.push('\n'),
+        b't' => out.push('\t'),
+        b'%' => out.push('%'),
+        _ => return false,
+    }
+    true
 }
 
 /// The week number for `%U` (first Sunday starts week 1) or `%W` (first

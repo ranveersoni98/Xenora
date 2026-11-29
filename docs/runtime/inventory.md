@@ -70,7 +70,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 813 |
+| API-set | 804 |
 | Ordinal | 35 |
 | Other module | 178 |
 

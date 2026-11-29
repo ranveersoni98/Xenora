@@ -971,6 +971,24 @@ with a NULL target frame) and the `ExceptionNestedException` and
 `ExitReason::InvalidUnwind`. Nothing here was compared with Windows or with an
 Xbox console.
 
+### CaptureStackBackTrace
+
+`RtlCaptureStackBackTrace` is a Partial service under `kernel32.dll` and the
+[Microsoft-documented RTL support API sets](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlcapturestackbacktrace),
+including `ntdll.dll`. The guest passes the number of frames to skip, the
+number to capture, an output array of pointers and an optional hash output.
+Xenora records the return address at the service call first, then follows saved
+return addresses in mapped guest memory. It stops at a sentinel dispatcher
+return, a zero pointer, or a pointer that is not readable. At most 64 frames are
+examined, including skipped ones. The returned count is the number of pointers
+written; a zero count writes no pointers. The optional hash is a stable FNV-1a
+over the captured pointer bytes. Microsoft documents that the hash is derived
+from those pointers but does not publish its algorithm, so Xenora's value is a
+synthetic diagnostic and is not Windows-compatible. Unwind codes, frame-pointer
+chains, chained unwind data and host stacks are not interpreted. A null hash
+pointer suppresses the hash, and an unwritable output address faults before any
+pointer is stored.
+
 ### CRT strings and byte memory
 
 The standard registry provides `strlen` and `strnlen` under UCRT and the CRT

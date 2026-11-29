@@ -48,6 +48,7 @@ mod msvc_ios_lifecycle;
 mod msvc_locale;
 mod msvc_ostream_lifecycle;
 mod msvc_stl;
+mod msvc_streambuf;
 mod platform_fixture;
 mod pointer;
 mod process;
@@ -1042,6 +1043,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ios_lifecycle::register(registry);
     msvc_locale::register(registry);
     msvc_ostream_lifecycle::register(registry);
+    msvc_streambuf::register(registry);
     msvc_stl::register_stream_buffer_pointers(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);

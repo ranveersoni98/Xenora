@@ -595,6 +595,7 @@ remains unsupported.
 
 ### Fixed
 
+- Guest graphics readback returns `E_INVALIDARG` for a length beyond the resource and leaves the output unchanged. Valid reads copy the requested length (#1466).
 - The import metadata generator skips unsupported C prototypes instead of guessing Win64 argument types. Header ingestion preserves reviewed signatures and can report skipped source lines (#1458).
 - `GetTokenInformation(TokenUser)` returns the complete AMD64 header with zero attributes and the synthetic SID after it. Short buffers receive the required size without changing the token data buffer (#1456).
 - Invalid XAudio2 `GetState` flags or output pointers no longer advance the synthetic audio clock or consume queued audio (#1394).

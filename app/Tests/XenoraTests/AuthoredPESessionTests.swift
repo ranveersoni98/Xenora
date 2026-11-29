@@ -10,24 +10,20 @@ struct AuthoredPESessionTests {
     private let redDigest = "34aaa746c25a0f105c4316bbb1f009aa359f49582656ee97d73c58132d563423"
     private var redFrame: String { "frame 1 width=1 height=1 sha256=\(redDigest) rgba=ff0000ff" }
 
-    @Test func packageArgumentsPreservePathsAndPins() throws {
-        let executable = AuthoredPESessionImage(
-            url: URL(fileURLWithPath: "/tmp/root image.exe"), sha256: String(repeating: "AB", count: 32)
-        )
-        let companion = AuthoredPESessionImage(
-            url: URL(fileURLWithPath: "/tmp/extra module.dll"), sha256: String(repeating: "54", count: 32)
-        )
+    @Test func packageArgumentsPreservePathsWithoutExecutablePins() throws {
+        let executable = AuthoredPESessionImage(url: URL(fileURLWithPath: "/tmp/root image.exe"))
+        let companion = AuthoredPESessionImage(url: URL(fileURLWithPath: "/tmp/extra module.dll"))
         var config = AuthoredPESessionConfiguration(executable: executable, companions: [companion], backend: .metal)
         #expect(try config.arguments() == [
-            "--experimental", "--pe", "/tmp/root image.exe", "--sha256", executable.sha256.lowercased(),
+            "--experimental", "--pe", "/tmp/root image.exe",
             "--graphics-backend", "metal", "--pixels", "--package", "/tmp/extra module.dll",
-            companion.sha256, "--deterministic-clock",
+            "--deterministic-clock",
         ])
         config.deterministicClock = false
         #expect(try !config.arguments().contains("--deterministic-clock"))
 
-        let badPin = AuthoredPESessionImage(url: executable.url, sha256: String(repeating: "z", count: 64))
-        let malformed = AuthoredPESessionConfiguration(executable: executable, companions: [badPin], backend: .reference)
+        let remote = AuthoredPESessionImage(url: URL(string: "https://example.invalid/root.exe")!)
+        let malformed = AuthoredPESessionConfiguration(executable: remote, companions: [], backend: .reference)
         #expect(throws: AuthoredPESessionError.self) { try malformed.arguments() }
         let oversized = AuthoredPESessionConfiguration(
             executable: executable, companions: Array(repeating: companion, count: 256), backend: .reference
@@ -87,7 +83,7 @@ struct AuthoredPESessionTests {
         defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
         let model = AuthoredPESessionModel(executable: worker)
         let first = configuration()
-        let next = configuration(path: "/tmp/other/original.exe", digest: String(repeating: "BC", count: 32))
+        let next = configuration(path: "/tmp/other/original.exe")
         #expect(model.launchConfiguration == nil)
         model.start(first)
         try await wait(for: .ready, in: model)
@@ -129,12 +125,12 @@ struct AuthoredPESessionTests {
         let companion = URL(fileURLWithPath: "/tmp/companion.dll")
         let first = AuthoredPESessionConfiguration(
             executable: executable,
-            companions: [AuthoredPESessionImage(url: companion, sha256: String(repeating: "b", count: 64))],
+            companions: [AuthoredPESessionImage(url: companion)],
             backend: .reference
         )
         let next = AuthoredPESessionConfiguration(
             executable: executable,
-            companions: [AuthoredPESessionImage(url: companion, sha256: String(repeating: "c", count: 64))],
+            companions: [AuthoredPESessionImage(url: companion)],
             backend: .metal
         )
         model.start(first)
@@ -274,7 +270,7 @@ struct AuthoredPESessionTests {
         #expect(missing.launchConfiguration == first)
 
         let worker = try sample("""
-            printf 'digest rejected\\n' >&2
+            printf 'guest rejected\\n' >&2
             printf '%20000s' '' >&2
             exit 125
             """)
@@ -283,7 +279,7 @@ struct AuthoredPESessionTests {
         let rejected = configuration(path: "/tmp/rejected.exe")
         model.start(rejected)
         try await wait(for: .failed, in: model)
-        #expect(model.statusText.hasPrefix("digest rejected"))
+        #expect(model.statusText.hasPrefix("guest rejected"))
         #expect(model.statusText.hasSuffix("Session diagnostics were truncated."))
         #expect(model.launchConfiguration == rejected)
         #expect(model.frame == nil)
@@ -304,10 +300,9 @@ struct AuthoredPESessionTests {
         #expect(model.statusText == "Could not write the session input.")
     }
 
-    private func configuration(path: String = "/tmp/original.exe",
-                               digest: String = String(repeating: "a", count: 64)) -> AuthoredPESessionConfiguration {
+    private func configuration(path: String = "/tmp/original.exe") -> AuthoredPESessionConfiguration {
         AuthoredPESessionConfiguration(
-            executable: AuthoredPESessionImage(url: URL(fileURLWithPath: path), sha256: digest),
+            executable: AuthoredPESessionImage(url: URL(fileURLWithPath: path)),
             companions: [],
             backend: .reference
         )

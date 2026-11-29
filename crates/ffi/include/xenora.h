@@ -421,8 +421,11 @@ xenora_status xenora_session_frame_loop_journal(
     uint64_t capacity,
     uint64_t *out_required);
 
-/* Largest file xenora_inspect_executable accepts, in bytes. */
+/* Largest file the read-only inspection functions accept, in bytes. */
 #define XENORA_MAX_INSPECT_BYTES 268435456u
+
+/* Version of the additive static compatibility JSON schema. */
+#define XENORA_COMPAT_REPORT_SCHEMA_VERSION 1u
 
 /* Opaque persistent GPU resource handle (Gate 5, #279) */
 typedef uint64_t xenora_resource;
@@ -676,6 +679,21 @@ xenora_status xenora_session_run_audio_vfs_fixture(
  * XENORA_LIMIT_EXCEEDED.
  */
 xenora_status xenora_inspect_executable(
+    const uint8_t *bytes,
+    uint64_t length,
+    char *out_report,
+    uint64_t capacity,
+    uint64_t *out_required);
+
+/*
+ * Additive versioned static compatibility report. The output is one JSON
+ * object with `schema_version` and a `status` of "accepted" or "rejected".
+ * XENORA_OK means the report was produced, including for a rejected file;
+ * findings are static potential blockers, never observed runtime failures.
+ * The two-call capacity protocol and file-size limit match
+ * xenora_inspect_executable.
+ */
+xenora_status xenora_compat_report_executable(
     const uint8_t *bytes,
     uint64_t length,
     char *out_report,

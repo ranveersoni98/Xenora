@@ -470,11 +470,10 @@ fn wide_format_string(memory: &GuestMemory, format: u64) -> Result<Vec<u16>, Exi
     Err(RUNTIME_LIMIT)
 }
 
-/// `__stdio_common_vswprintf` (#459). The result and termination rules are
-/// the narrow buffer forms', counted in wide characters: standard behavior
-/// always answers the length the text would have and terminates whenever
-/// `count` is not zero; legacy truncates without a terminator and answers
-/// -1. A null buffer with a zero count is the size query.
+/// `__stdio_common_vswprintf` (#459) counts UTF-16 units. The default
+/// bounded form reserves a terminator and reports insufficient capacity.
+/// The legacy flag permits filling the buffer without a terminator, and
+/// the sizing flag returns the full length even when the output is truncated.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn print_to_wide_buffer(
     memory: &mut GuestMemory,
@@ -490,10 +489,9 @@ pub(super) fn print_to_wide_buffer(
     if standard && legacy {
         return Err(RUNTIME_LIMIT);
     }
-    // The size query is the standard behavior's: without the bit a null
-    // buffer is an invalid parameter however small the count, which is what
-    // a mingw-w64 `swprintf` answers -1 for.
-    let invalid = format == 0 || buffer == 0 && (count != 0 || !standard);
+    // Default vswprintf and the explicit sizing mode accept a null buffer
+    // with zero capacity as a size query.
+    let invalid = format == 0 || buffer == 0 && (count != 0 || legacy);
     if invalid {
         return Ok(Err(Failed(-1, EINVAL)));
     }
@@ -522,9 +520,9 @@ pub(super) fn print_to_wide_buffer(
         return Ok(Ok(len as i32));
     }
     if count != 0 {
-        let capacity = count - u64::from(standard);
+        let capacity = count - u64::from(!legacy);
         units.truncate(len.min(capacity) as usize);
-        if standard || len < count {
+        if !legacy || len < count {
             units.push(0);
         }
         let mut stored = Vec::with_capacity(units.len() * 2);
@@ -533,7 +531,7 @@ pub(super) fn print_to_wide_buffer(
         }
         memory.write_bytes(buffer, &stored).map_err(fault)?;
     }
-    Ok(Ok(if standard || len <= count {
+    Ok(Ok(if standard || len < count || (legacy && len == count) {
         len as i32
     } else {
         -1

@@ -3065,7 +3065,6 @@ const UNSUPPORTED: &[(&str, usize)] = &[
     ("btr16_memory_negative_16bit_offset", 0),
     ("bts_memory_negative_offset", 0),
     ("enter_leave_round_trip", 0),
-    ("haddps_hsubpd_addsubps", 0),
     ("maskmovdqu_selects_bytes", 0),
     ("movddup_movsldup_movshdup", 0),
     ("push16_moves_rsp_by_two", 0),

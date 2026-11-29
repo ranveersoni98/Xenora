@@ -175,11 +175,13 @@ pub(crate) struct MainImage {
 #[derive(Default, Clone)]
 pub struct GuestMemory {
     regions: Vec<MappedRegion>,
-    /// Exact requested size of each live heap allocation, keyed by its base.
-    /// Heap commits are page granular (see `map_heap_allocation`), so the
-    /// region length is the commit, not the size the guest asked for; the
-    /// Win32 heap APIs report the requested size.
-    heap_exact_bytes: std::collections::HashMap<u64, usize>,
+    /// Exact requested size of each live heap allocation, keyed by owning
+    /// heap and base. Heap commits are page granular (see
+    /// `map_heap_allocation`), so the region length is the commit, not the
+    /// size the guest asked for; the Win32 heap APIs report the requested
+    /// size. The heap is part of the key so a release attempt on the wrong
+    /// heap cannot erase another heap's size record.
+    heap_exact_bytes: std::collections::HashMap<(u64, u64), usize>,
     /// Complete `[base, end)` spans retained for explicit module images. The
     /// committed headers and sections remain ordinary regions inside these
     /// spans; the records themselves cost no per-byte backing and exist so
@@ -436,6 +438,7 @@ impl GuestMemory {
         }
         self.regions
             .retain(|region| region.allocation != AllocationKind::Heap(heap));
+        self.heap_exact_bytes.retain(|&(owner, _), _| owner != heap);
         true
     }
 
@@ -470,7 +473,7 @@ impl GuestMemory {
             AllocationKind::Heap(heap),
             alignment,
         )?;
-        self.heap_exact_bytes.insert(base, size);
+        self.heap_exact_bytes.insert((heap, base), size);
         Ok(base)
     }
 
@@ -611,7 +614,7 @@ impl GuestMemory {
             // operation at all: the slack stays committed, exactly as the
             // Windows heap keeps the arena page committed. Only the exact
             // requested size tracked for the heap APIs changes.
-            self.heap_exact_bytes.insert(base, size);
+            self.heap_exact_bytes.insert((heap, base), size);
             return Ok(base);
         }
 
@@ -653,8 +656,8 @@ impl GuestMemory {
             region.base = destination;
             self.regions.sort_by_key(|region| region.base);
         }
-        self.heap_exact_bytes.remove(&base);
-        self.heap_exact_bytes.insert(destination, size);
+        self.heap_exact_bytes.remove(&(heap, base));
+        self.heap_exact_bytes.insert((heap, destination), size);
         Ok(destination)
     }
 
@@ -830,11 +833,10 @@ impl GuestMemory {
         self.regions.iter().find(|region| {
             region.base == base && region.allocation == AllocationKind::Heap(heap)
         })?;
-        self.heap_exact_bytes.get(&base).copied()
+        self.heap_exact_bytes.get(&(heap, base)).copied()
     }
 
     fn release_dynamic_allocation(&mut self, base: u64, allocation: AllocationKind) -> bool {
-        self.heap_exact_bytes.remove(&base);
         if allocation == AllocationKind::Virtual {
             let before = self.regions.len();
             // VirtualProtect may split one virtual allocation into adjacent
@@ -858,7 +860,15 @@ impl GuestMemory {
         else {
             return false;
         };
-        self.regions.remove(index);
+        let removed = self.regions.remove(index).allocation;
+        if let AllocationKind::Heap(heap) = removed
+            // Empty markers may share a base with another live allocation.
+            // Keeping a stale zero is harmless, whereas erasing the record
+            // could hide that other allocation's exact size.
+            && self.heap_exact_bytes.get(&(heap, base)).copied() != Some(0)
+        {
+            self.heap_exact_bytes.remove(&(heap, base));
+        }
         true
     }
 
@@ -1164,6 +1174,10 @@ mod tests {
         let retained = memory.map_heap_allocation(peer, 16).unwrap();
         assert!(!memory.release_heap_allocation(peer, address));
         assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, address), None);
+        // A release attempt on the wrong heap must not erase the owner's
+        // exact-size record. LocalFree's fixed-handle fallback relies on this
+        // when a guest passes the backing address of a movable allocation.
+        assert_eq!(memory.heap_allocation_size(private, address), Some(16));
         assert!(!memory.destroy_private_heap(PROCESS_HEAP));
         assert!(memory.destroy_private_heap(private));
         assert!(!memory.destroy_private_heap(private));

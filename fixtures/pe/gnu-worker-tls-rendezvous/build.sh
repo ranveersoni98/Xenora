@@ -13,7 +13,7 @@ fi
 verify_native() {
     file -L "$1"
     lipo -archs "$1"
-    lipo -verify_arch arm64 "$1"
+    lipo "$1" -verify_arch arm64
     otool -L "$1"
 }
 verify_native "$gxx"

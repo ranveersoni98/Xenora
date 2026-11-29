@@ -574,6 +574,36 @@ fn retained_graphics_device_prevents_clean_native_metal_completion() {
     check_graphics_cleanup("metal");
 }
 
+fn check_trailing_viewport(backend: &str) {
+    for image in [
+        "authored-session-small-trailing-viewport",
+        "authored-session-equal-area-trailing-viewport",
+    ] {
+        let mut session = Session::start(command(&fixture(image), None).args([
+            "--graphics-backend",
+            backend,
+            "--pixels",
+        ]));
+        assert_eq!(session.next_line(), "ready", "{image}");
+        session.send(10);
+        assert_eq!(session.next_line(), expected_frame(1, 10, true), "{image}");
+        let completed = session.finish();
+        completed.assert_code(0);
+        assert_eq!(completed.lines, ["done frames=1"], "{image}");
+    }
+}
+
+#[test]
+fn trailing_viewport_keeps_reference_draw_dimensions_and_pixels() {
+    check_trailing_viewport("reference");
+}
+
+#[test]
+#[ignore = "requires native Metal on Apple Silicon"]
+fn trailing_viewport_keeps_native_metal_draw_dimensions_and_pixels() {
+    check_trailing_viewport("metal");
+}
+
 #[test]
 fn a_frame_phase_deadline_terminates_the_worker() {
     let path = fixture("authored-session-stall-frame");

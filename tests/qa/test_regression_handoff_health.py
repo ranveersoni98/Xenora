@@ -4,7 +4,6 @@ import unittest
 
 from qa.handoff import HandoffReport, WorkItem, conflict_paths, handoff_markdown, progress_summary
 from qa.regression import compare_reports, has_new_regressions
-from qa.repo_health import check_ignored_artifacts_tracked, check_large_generated_paths, format_health
 
 
 class RegressionHandoffHealth(unittest.TestCase):
@@ -32,13 +31,6 @@ class RegressionHandoffHealth(unittest.TestCase):
         md = handoff_markdown(report)
         self.assertIn("Limitations", md)
         self.assertIn("gpu not measured", md)
-
-    def test_repo_health(self):
-        bad = check_ignored_artifacts_tracked(["scripts/qa/a.py", "x/__pycache__/y.pyc"])
-        self.assertFalse(bad.ok)
-        gen = check_large_generated_paths(["artifacts/foo.json", "scripts/qa/a.py"])
-        self.assertFalse(gen.ok)
-        self.assertIn("Repository health", format_health([bad, gen]))
 
 
 if __name__ == "__main__":

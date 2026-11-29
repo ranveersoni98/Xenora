@@ -283,7 +283,9 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         ("MMX", 1, EDX, 23, &[0x0F, 0x77]),              // emms
         ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0x06]),       // fxsave [rsi]
         ("SSE", 1, EDX, 25, &[0x0F, 0x18, 0x06]),        // prefetchnta [rsi]
-        ("SSE2", 1, EDX, 26, &[0x66, 0x0F, 0xF7, 0xC1]), // maskmovdqu xmm0, xmm1
+        // MASKMOVDQU itself now runs; its memory form is architecturally
+        // invalid (both operands are registers), an honest permanent refusal.
+        ("SSE2", 1, EDX, 26, &[0x66, 0x0F, 0xF7, 0x01]), // maskmovdqu xmm0, [rcx]
         // The SSE3 horizontal and add-subtract forms now execute, so haddps
         // is no longer a refused witness here. The bit still stays clear:
         // FISTTP, MONITOR, MWAIT, and the legacy LDDQU, MOVDDUP, MOVSLDUP

@@ -746,6 +746,64 @@ fn kernel32_anchored_paths_resolve_without_double_prefix() {
     );
 }
 
+/// Resolving dot components must not erase an empty component: only a single
+/// leading separator is the drive-root anchor. The other kernel32 entrances
+/// share this resolver, so `CreateDirectoryA` is enough to pin the shape.
+#[test]
+fn kernel32_paths_reject_empty_components_without_losing_the_root_anchor() {
+    const PATH: u64 = SCRATCH + 0x580;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    narrow_at(&mut guest, PATH, "valid");
+    assert_eq!(guest.call("CreateDirectoryA", &[PATH, 0]), 1);
+    for bad in [
+        "valid\\\\inner",    // interior double separator
+        "\\valid\\\\inner",  // anchored interior double separator
+        "\\\\server\\share", // UNC prefix leaves a second empty component
+        "valid\\",           // trailing separator names no object
+    ] {
+        narrow_at(&mut guest, PATH, bad);
+        assert_eq!(guest.call("CreateDirectoryA", &[PATH, 0]), 0, "{bad:?}");
+    }
+    // The one allowed leading separator still anchors at the drive root.
+    narrow_at(&mut guest, PATH, "\\valid");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
+}
+
+/// The bare volume root must survive the raw shape check in either width and
+/// with either separator: the empty drive key and one leading separator name
+/// the root directory, while two leading separators still name no object.
+#[test]
+fn kernel32_bare_root_forms_still_name_the_volume_root() {
+    const NAME: u64 = SCRATCH + 0x580;
+    const ATTRS: u64 = SCRATCH + 0x600;
+    let mut guest = Guest::new(IMPORTS, &[]);
+
+    for path in ["C:", "C:/", "C:\\", "\\", "/"] {
+        narrow_at(&mut guest, NAME, path);
+        assert_eq!(
+            guest.call("GetFileAttributesExA", &[NAME, 0, ATTRS]),
+            1,
+            "narrow {path:?}"
+        );
+        assert_eq!(guest.u32_at(ATTRS), 0x10, "narrow {path:?}");
+    }
+    for path in ["C:\\", "\\"] {
+        wide_at2(&mut guest, NAME, path);
+        assert_eq!(
+            guest.call("GetFileAttributesExW", &[NAME, 0, ATTRS]),
+            1,
+            "wide {path:?}"
+        );
+        assert_eq!(guest.u32_at(ATTRS), 0x10, "wide {path:?}");
+    }
+
+    wide_at2(&mut guest, NAME, "\\\\server\\share");
+    assert_eq!(guest.call("GetFileAttributesExW", &[NAME, 0, ATTRS]), 0);
+}
+
 /// The string search family: substring scans, span counts, the stateful
 /// tokenizer and case-insensitive comparison, reached through the legacy
 /// msvcrt.dll aliases.

@@ -104,8 +104,13 @@ All three are partial. `exit` flushes no stream, because there are none, and
 runs no thread-local destructor. It does not walk a module's own `_onexit`
 table; that module's startup code runs it through `_execute_onexit_table`.
 `abort` prints no message and does not call a `SIGABRT` handler, which the
-documentation says it does when one is set. `_Exit`, `quick_exit` and
-`_c_exit` are not provided. None of this has been compared with Windows.
+documentation says it does when one is set. `_Exit` and `quick_exit` are not
+provided.
+
+The Universal CRT `_c_exit()` export and its runtime API set return to the
+caller with exit callbacks still pending and open descriptors usable. The call
+skips stream flushing. An original PE fixture exercises the API-set binding
+locally on Apple Silicon.
 
 A TLS callback may end the process too. Startup then reports the exit as its
 outcome, with the status, and runs neither the remaining callbacks nor the
@@ -1356,10 +1361,13 @@ Tokens cannot be used in another guest registry or after process exit.
 `BCryptGenRandom` accepts an open RNG token, the Windows 10 RNG pseudo-handle,
 or a null handle with the system-preferred flag. The Windows 8 and later
 entropy-in-buffer flag is accepted and ignored. A request can write up to
-65,536 bytes. The runtime validates the complete guest span before reading
-host entropy and publishes the bytes only after a successful read. A
-zero-length request with a nonnull pointer writes nothing. The three APIs
-return an NTSTATUS value and leave the caller's Win32 last error intact.
+the 64 MiB guest dynamic memory budget. Larger requests return
+`STATUS_INVALID_PARAMETER`. The runtime validates the complete writable span
+before allocating a temporary buffer or reading host entropy. If that allocation
+fails, it returns `STATUS_NO_MEMORY`. The runtime writes the guest buffer only
+after a complete entropy read. A zero-length request with a nonnull pointer
+writes nothing. The three APIs return an NTSTATUS value and leave the caller's
+Win32 last error intact.
 Provider registration, kernel flags and other algorithms are outside the
 supported subset.
 
@@ -1968,7 +1976,7 @@ The startup settings are declared in the typed registry
 | `__setusermatherr(handler)` | nothing | The handler is never called |
 | `_set_invalid_parameter_handler(handler)` | the previous global handler, null at first | The two explicit invalid-parameter entry points use the global handler. Thread-local overrides are unavailable |
 | `__p__fmode()`, `__p__commode()` | the address of the guest `int` `_fmode` (initially `_O_TEXT`, `0x4000`, as documented) or `_commode` (initially 0; its documentation gives no initial value) | Nothing reads either until stdio exists |
-| `signal(sig, handler)` | the previous handler, `SIG_DFL` at first; `SIG_ERR` and `errno` `EINVAL` for a signal other than `SIGINT`, `SIGILL`, `SIGFPE`, `SIGSEGV`, `SIGTERM` and `SIGABRT` | No signal is ever raised. One table serves the process |
+| `signal(sig, handler)` | the previous handler, `SIG_DFL` at first. Unsupported signal numbers return `SIG_ERR` and set `errno` to `EINVAL` | One table serves the process. The executable SEH filter delivers the two signals below |
 | `SetUnhandledExceptionFilter(filter)` | the previous filter, null at first | Called at the end of an unhandled search (see "Structured exceptions and CPU faults"); no debugger or error-mode handling |
 
 The UCRT and `api-ms-win-crt-runtime-l1-1-0.dll` provide
@@ -1980,6 +1988,20 @@ installed. Xenora models termination with `STATUS_INVALID_CRUNTIME_PARAMETER`
 (`0xC0000417`). Existing CRT validations keep their service-specific error
 paths. Fast-fail exceptions, debugger dispatch and Watson reporting are
 outside this model.
+
+The same runtime API set exposes `_seh_filter_exe` for compiled executable
+`__except` filters. The default disposition and unrecognized exception codes
+continue the SEH search. The handler table maps access violations to `SIGSEGV`
+and both illegal and privileged instructions to `SIGILL`. `SIG_IGN` asks SEH
+to resume and stays installed. A callable handler resets to `SIG_DFL` before
+guest code runs and asks SEH to resume when it returns. Compiled AMD64
+controls verify continuation and outer-handler paths on Apple Silicon.
+
+The enclosing SEH dispatcher retains the exception context. Signal handlers
+receive the signal number as their sole argument. Nondefault `SIGFPE` dispositions,
+including `SIG_IGN`, stop with `InvalidUnwind`. The callback boundary supports
+handlers that return to the filter. Process-wide signal state is shared by
+guest threads.
 
 `_fmode` and `_commode` share one 8-byte block allocated from the process heap
 on the first call to either. `ServicesState::crt_app_type` and
@@ -2382,6 +2404,11 @@ drive and a new host filename chosen in the Run Program panel. The app passes
 both to `--export-guest-file` before the guest arguments. The CLI exports at
 most 16 MiB from a successful run and preserves any existing destination.
 The Run panel shows export errors in the worker output.
+
+The CLI resolves `.` and `..` in export sources against the synthetic C:
+root. A parent component at that root stays there. For example,
+`C:\scratch\..\guest-export.bin` names the same file as
+`C:\guest-export.bin` even if `scratch` has never existed.
 
 To exercise this path with the original file-writing guest, build it with
 `sh tests/compat_fixtures/build-guest-file-export.sh "$PWD/artifacts/app-guest-export"`,

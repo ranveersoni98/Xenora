@@ -199,12 +199,19 @@ struct AuthoredPESessionTests {
         try await wait(for: .ready, in: model)
         #expect(model.frames == 1)
         #expect(model.frame?.rgba == Data([255, 0, 0, 255]))
+        #expect(model.completedReplayPlan == nil)
         model.finish()
         try await wait(for: .finished, in: model)
         #expect(model.launchConfiguration == first)
         #expect(model.frame?.sha256 == redDigest)
+        let plan = try #require(model.completedReplayPlan)
+        #expect(plan.inputs == [UInt32.max])
+        let destination = worker.appendingPathExtension("replay.txt")
+        try plan.write(to: destination)
+        #expect(try Data(contentsOf: destination) == Data("4294967295\n".utf8))
 
         model.start(next)
+        #expect(model.completedReplayPlan == nil)
         #expect(model.launchConfiguration == next)
         #expect(model.frame == nil && model.frames == 0)
         try await wait(for: .ready, in: model)
@@ -274,21 +281,57 @@ struct AuthoredPESessionTests {
             try await wait(for: .ready, in: model)
             model.finish()
             try await wait(for: .failed, in: model)
+            #expect(model.completedReplayPlan == nil)
         }
+    }
+
+    @Test func onlyDeterministicManualCompletionExposesAnEmptyReplayPlan() async throws {
+        let worker = try sample("""
+            printf 'ready\\n'
+            if IFS= read -r unexpected; then exit 4; fi
+            printf 'done frames=0\\n'
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let model = AuthoredPESessionModel(executable: worker)
+        defer { model.cancel() }
+        var config = configuration()
+        model.start(config)
+        try await wait(for: .ready, in: model)
+        #expect(model.completedReplayPlan == nil)
+        model.finish()
+        try await wait(for: .finished, in: model)
+        let plan = try #require(model.completedReplayPlan)
+        #expect(plan.inputs.isEmpty)
+        let destination = worker.appendingPathExtension("empty-replay.txt")
+        try plan.write(to: destination)
+        #expect(try Data(contentsOf: destination).isEmpty)
+
+        config.deterministicClock = false
+        model.start(config)
+        try await wait(for: .ready, in: model)
+        model.finish()
+        try await wait(for: .finished, in: model)
+        #expect(model.completedReplayPlan == nil)
     }
 
     @Test func cancellationWaitsForExitAndCanRestart() async throws {
         let worker = try sample("""
             printf 'ready\\n'
             read -r _ || exit 0
+            printf '%s\\n' '\(redFrame)'
+            read -r _ || exit 0
             """)
         defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
         let model = AuthoredPESessionModel(executable: worker)
         model.start(configuration())
         try await wait(for: .ready, in: model)
+        model.send(10)
+        try await wait(for: .ready, in: model)
+        #expect(model.frames == 1)
         model.cancel()
         #expect(model.phase == .stopping)
         try await wait(for: .cancelled, in: model)
+        #expect(model.completedReplayPlan == nil)
 
         model.start(configuration())
         try await wait(for: .ready, in: model)

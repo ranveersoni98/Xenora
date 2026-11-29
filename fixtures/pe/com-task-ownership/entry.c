@@ -31,10 +31,19 @@ static int matches(const uint16_t *text, uint16_t first) {
            text[3] == 0 && text[4] == 0xb17e;
 }
 
+// Heap commits are page granular (#1421), so VirtualQuery reports the
+// committed region rather than the exact allocation request. The Win32 heap
+// API tests pin the exact requested size separately; this guest pins the
+// committed extent that the mapping must cover.
+static size_t committed_bytes(size_t bytes) {
+    return (bytes + 4095u) / 4096u * 4096u;
+}
+
 static int mapped(uintptr_t address, size_t bytes) {
     Region region;
     return VirtualQuery((const void *)address, &region, sizeof region) == sizeof region &&
-           region.base == address && region.size == bytes && region.state == 0x1000;
+           region.base == address && region.size == committed_bytes(bytes) &&
+           region.state == 0x1000;
 }
 
 static int released(uintptr_t address) {

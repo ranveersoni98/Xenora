@@ -9950,6 +9950,34 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
+        "symbol": "CreateHardLinkA"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "CreateHardLinkW"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "CreateSymbolicLinkA"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "CreateSymbolicLinkW"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
         "symbol": "CreateToolhelp32Snapshot"
       },
       {
@@ -11165,6 +11193,26 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
+      "symbol": "CreateHardLinkA"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
+      "symbol": "CreateHardLinkW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexA"
@@ -11288,6 +11336,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
+      "symbol": "CreateSymbolicLinkA"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
+      "symbol": "CreateSymbolicLinkW"
     },
     {
       "data_import": false,
@@ -12358,6 +12426,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcessId"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetProcessIdOfThread"
     },
     {
       "data_import": false,
@@ -20933,15 +21011,15 @@
   "summary": {
     "aliases": 993,
     "api_set_aliases": 784,
-    "canonical_services": 1043,
+    "canonical_services": 1048,
     "data_import_services": 14,
     "duplicate_registrations": 0,
-    "implemented": 253,
-    "implicit_status_services": 79,
+    "implemented": 257,
+    "implicit_status_services": 83,
     "libraries": 29,
-    "manual_services": 739,
+    "manual_services": 744,
     "ordinal_aliases": 35,
-    "partial": 790,
+    "partial": 791,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

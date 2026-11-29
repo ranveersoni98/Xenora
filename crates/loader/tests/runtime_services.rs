@@ -8009,7 +8009,7 @@ fn fmode_controls_the_default_translation_of_open() {
         // counts the bytes the drive really carries.
         guest.memory.write_bytes(buf, name).unwrap();
         guest.memory.write_u8(buf + name.len() as u64, 0).unwrap();
-        let fd = guest.call("_open", &[buf, 0 | 0x8000, 0]) & 0xFFFF_FFFF;
+        let fd = guest.call("_open", &[buf, 0x8000, 0]) & 0xFFFF_FFFF;
         assert!((3..0x8000).contains(&fd), "{fd:x}");
         let mut total = 0;
         loop {
@@ -8626,7 +8626,6 @@ fn osfhandle_interop_wraps_a_kernel_pipe() {
 fn osfhandle_of_a_crt_file_types_and_sizes_as_the_file() {
     let (mut guest, _) = stdio_guest();
     let buf = guest.call("malloc", &[0x100]);
-    let stat = guest.call("malloc", &[0x100]);
     guest.memory.write_bytes(buf, b"of.bin ").unwrap();
     let fd = guest.call("_open", &[buf, 2 | 0x100 | 0x200 | 0x8000, 0]) & 0xFFFF_FFFF;
     assert!((3..0x8000).contains(&fd), "{fd:x}");

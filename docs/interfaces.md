@@ -2037,6 +2037,21 @@ present. SSE, SSE2, AVX, AVX2 and unrecognized feature values answer false
 because the synthetic CPUID does not advertise them as complete features.
 Nothing was compared with Windows.
 
+### Threadpool work objects
+
+`CreateThreadpoolWork`, `SubmitThreadpoolWork`,
+`WaitForThreadpoolWorkCallbacks` and `CloseThreadpoolWork` are registered as
+partial synthetic services through `kernel32.dll` and the documented threadpool
+API sets. The documented callback form is `Callback(Instance, Context, Work)`.
+Submission queues work; waiting runs pending callbacks synchronously on the
+calling guest scheduler thread in FIFO order. `fCancelPendingCallbacks` cancels
+queued callbacks before waiting. The model ignores `PTP_CALLBACK_ENVIRON`,
+creates no host worker threads, runs no callbacks in parallel, and does not
+model Windows threadpool scheduling or priority behavior. Original byte-built
+PE guests cover callback sequencing, cancel-on-wait, invalid arguments, and
+API-set binding. No Windows comparison, game execution, or independent
+acceptance is claimed.
+
 ### Guest modules
 
 The program's module handle is the base address its image was loaded at.

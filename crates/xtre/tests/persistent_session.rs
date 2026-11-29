@@ -125,6 +125,14 @@ fn check_clock_replay(backend: GraphicsBackend, inputs: &[u32]) -> PersistentRep
         .stop();
     let session =
         PersistentSession::new_with_replay_clock(config, plan).expect("create the replay session");
+    check_clock_session(session, backend, inputs)
+}
+
+fn check_clock_session(
+    session: PersistentSession,
+    backend: GraphicsBackend,
+    inputs: &[u32],
+) -> PersistentReport {
     let state = session.state();
     assert_eq!(state.clock.now_filetime(), REPLAY_FILETIME);
     let report = session.launch().expect("run the deterministic-clock guest");
@@ -158,6 +166,97 @@ fn check_clock_replay(backend: GraphicsBackend, inputs: &[u32]) -> PersistentRep
         REPLAY_FILETIME + inputs.len() as u64 * 210_000
     );
     report
+}
+
+#[test]
+fn saved_replay_plan_drives_the_original_package_and_stops_at_eof() {
+    const PLAN: &[u8] = b"10\r\n21\n10\r\n";
+    for (plan, inputs) in [(PLAN, REPLAY_INPUTS.as_slice()), (&[][..], &[][..])] {
+        let session = PersistentSession::new_with_replay_plan(
+            config("authored-session-package", GraphicsBackend::Reference),
+            plan,
+        )
+        .expect("construct a session from the saved plan");
+        let state = session.state();
+        let report = session.launch().expect("stop and finish at plan EOF");
+        assert_eq!(
+            report.startup.exit_reason,
+            xenora_loader::ExitReason::ProcessExit(0)
+        );
+        assert_eq!(report.startup.exit_status, Some(0));
+        assert_eq!(report.startup.open_handles, 0);
+        assert!(report.startup.milestones.iter().any(|milestone| {
+            matches!(milestone, xenora_xtre::Milestone::PackageShutdown { .. })
+        }));
+        assert_eq!(report.frames.len(), inputs.len());
+        for (index, (frame, input)) in report.frames.iter().zip(inputs).enumerate() {
+            let sequence = index as u8 + 1;
+            assert_eq!(frame.sequence, u64::from(sequence));
+            assert_eq!((frame.width, frame.height, frame.draw_count), (4, 3, 1));
+            assert_eq!(frame.backend, Some(GraphicsBackendId::SoftwareReference));
+            assert_eq!(
+                frame.rgba,
+                expected_rgba(sequence, *input, [0x4a, 0x5f, 0x69][index])
+            );
+        }
+        assert_journal(&state, inputs);
+    }
+}
+
+fn check_saved_replay_clock(backend: GraphicsBackend) -> PersistentReport {
+    let root = "authored-session-deterministic-clock";
+    let bytes = fs::read(executable(root)).expect("read the deterministic-clock guest");
+    let config =
+        ApplicationConfig::single(format!("{root}.exe"), bytes, 0).with_graphics_backend(backend);
+    let session = PersistentSession::new_with_replay_plan(config, b"0000000010\n21\r\n10\n")
+        .expect("construct a clock session from the saved plan");
+    check_clock_session(session, backend, &REPLAY_INPUTS)
+}
+
+#[test]
+fn saved_replay_plan_uses_the_deterministic_guest_clock() {
+    check_saved_replay_clock(GraphicsBackend::Reference);
+}
+
+#[test]
+#[ignore = "requires a native Metal device"]
+fn saved_replay_plan_uses_the_deterministic_guest_clock_on_native_metal() {
+    check_saved_replay_clock(GraphicsBackend::Metal);
+}
+
+#[test]
+fn saved_replay_plan_enforces_the_byte_and_record_limits() {
+    let config = config("authored-session-package", GraphicsBackend::Reference);
+    let maximum = b"4294967295\r\n".repeat(64);
+    let session = PersistentSession::new_with_replay_plan(config.clone(), &maximum)
+        .expect("accept exactly 64 maximum-width records");
+    let state = session.state();
+    let report = session.launch().expect("finish the full replay");
+    assert_eq!(report.startup.exit_status, Some(0));
+    assert_eq!(report.startup.open_handles, 0);
+    assert_eq!(report.frame_count(), 64);
+    assert_journal(&state, &[u32::MAX; 64]);
+
+    const INVALID: &str = "expected one unsigned 32-bit decimal value followed by a newline";
+    let mut invalid_last = b"1\n".repeat(64);
+    invalid_last.extend_from_slice(b"-1\n");
+    for (plan, diagnostic) in [
+        (
+            b"10\n21\n4294967296\n".to_vec(),
+            format!("line 3: {INVALID}"),
+        ),
+        (b"10\n21".to_vec(), format!("line 2: {INVALID}")),
+        (invalid_last, format!("line 65: {INVALID}")),
+        (b"1\n".repeat(65), "line 65: at most 64 inputs".to_owned()),
+        (vec![b'1'; 769], "exceeds 768 bytes".to_owned()),
+    ] {
+        let failure = PersistentSession::new_with_replay_plan(config.clone(), &plan)
+            .err()
+            .expect("reject the entire malformed plan before launch");
+        assert_eq!(failure.phase, FailurePhase::Config);
+        assert_eq!(failure.code, "persistent-replay-plan");
+        assert_eq!(failure.message, diagnostic);
+    }
 }
 
 #[test]

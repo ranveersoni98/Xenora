@@ -26,8 +26,9 @@ const EMPTY_LOOP: &[u8] = include_bytes!("../../../fixtures/pe/acceptance-bench/
 const CALLS: f64 = 100_000.0;
 const BUDGET: usize = 5_000_000;
 
-pub const GROUPS: [&str; 6] = [
+pub const GROUPS: [&str; 7] = [
     "cpu",
+    "persistent-cache",
     "startup",
     "service",
     "session-reference",
@@ -371,6 +372,7 @@ fn metal_group(_: bool) -> Vec<Metric> {
 pub fn run_group(group: &str, quick: bool) -> Option<Vec<Metric>> {
     Some(match group {
         "cpu" => cpu_group(quick),
+        "persistent-cache" => crate::bench_cache::run(quick),
         "startup" => startup_group(quick),
         "service" => service_group(quick),
         "session-reference" => session_group(GraphicsBackend::Reference, quick),

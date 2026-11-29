@@ -326,9 +326,7 @@ impl ThreadpoolState {
         if wait.pending == 0 {
             return None;
         }
-        let Some(handle) = wait.wait_handle else {
-            return None;
-        };
+        let handle = wait.wait_handle?;
         let timeout_ms = wait.timeout_ms.unwrap_or(super::events::INFINITE);
         let result = super::events::wait_for_objects(state, teb, &[handle], false, 0).ok()?;
         let wait_result = if result == 0 {

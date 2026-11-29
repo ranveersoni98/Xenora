@@ -337,6 +337,7 @@ pub(super) fn leave_section(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) fn delete_section(state: &ServicesState, address: u64) -> Result<(), ExitReason> {
     let mut synch = state.synch.lock().expect("guest synchronization state");
     if synch.sections.remove(&address).is_none() {

@@ -12,8 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+use xenora::guest_file_export::{self as export, GuestExport, SupervisorExport, export_guest_path};
 use xenora::hosted_graphics as graphics;
 use xenora::startup_environment::EnvironmentOptions;
+use xenora::worker_endpoint::validate_endpoint;
 use xenora_loader::module_graph::{MAX_PACKAGE_MODULES, ModuleGraphError, PackageModule};
 use xenora_loader::module_store::{MAX_PROVISIONED_MODULES, MAX_PROVISIONED_TOTAL_BYTES};
 use xenora_loader::scheduler::DEFAULT_QUANTUM;
@@ -30,10 +32,7 @@ use xenora_shader::{PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT};
 
 #[path = "runner_diagnostics.rs"]
 mod diagnostics;
-#[path = "runner_export.rs"]
-mod export;
 use diagnostics::{Collector, FailurePhase, Reporter, Stage, Termination};
-use export::SupervisorExport;
 
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/pe/trusted-runner.exe");
 const SERVICES_FIXTURE: &[u8] = include_bytes!("../../../fixtures/pe/runtime-services.exe");
@@ -90,17 +89,6 @@ fn parse_provisioned_module(argument: &OsString) -> Result<ProvisionedModuleArg,
     })
 }
 
-enum GuestExport {
-    Host {
-        guest_path: String,
-        destination: PathBuf,
-    },
-    Worker {
-        guest_path: String,
-        descriptor: RawFd,
-    },
-}
-
 struct Options {
     path: PathBuf,
     /// Explicit package modules loaded beside the entry executable.
@@ -126,13 +114,6 @@ struct Options {
     digest: Option<[u8; 32]>,
     /// What the program receives after its own name.
     arguments: Vec<String>,
-}
-
-fn export_guest_path(argument: Option<OsString>) -> Result<String, String> {
-    argument
-        .and_then(|path| path.into_string().ok())
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| "guest file path must be nonempty UTF-8".to_owned())
 }
 
 fn parse_sha256(text: &str) -> Option<[u8; 32]> {
@@ -391,10 +372,8 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
     };
     if let Some(GuestExport::Worker { descriptor, .. }) = &options.export
-        && let Err(error) = diagnostics::validate_endpoint(
-            *descriptor,
-            "guest export descriptor must be outside stdio",
-        )
+        && let Err(error) =
+            validate_endpoint(*descriptor, "guest export descriptor must be outside stdio")
     {
         eprintln!("run failed: cannot open guest file export channel: {error}");
         return ExitCode::from(FAILURE_CODE);

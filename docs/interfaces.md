@@ -104,8 +104,13 @@ All three are partial. `exit` flushes no stream, because there are none, and
 runs no thread-local destructor. It does not walk a module's own `_onexit`
 table; that module's startup code runs it through `_execute_onexit_table`.
 `abort` prints no message and does not call a `SIGABRT` handler, which the
-documentation says it does when one is set. `_Exit`, `quick_exit` and
-`_c_exit` are not provided. None of this has been compared with Windows.
+documentation says it does when one is set. `_Exit` and `quick_exit` are not
+provided.
+
+The Universal CRT `_c_exit()` export and its runtime API set return to the
+caller with exit callbacks still pending and open descriptors usable. The call
+skips stream flushing. An original PE fixture exercises the API-set binding
+locally on Apple Silicon.
 
 A TLS callback may end the process too. Startup then reports the exit as its
 outcome, with the status, and runs neither the remaining callbacks nor the
@@ -626,6 +631,15 @@ than inventing reserve or free-state bookkeeping the memory model does not
 record. A short output buffer receives only the requested prefix and the
 return value is the number of bytes copied.
 
+`VirtualQueryEx` uses the same committed-region result for the
+`GetCurrentProcess` pseudo-handle. The process handle is validated before
+writing the output. Invalid, closed or non-process handles return
+`ERROR_INVALID_HANDLE`. Ordinary process handles return
+`ERROR_NOT_SUPPORTED` because the runtime does not track their granted
+query rights or retain a child's address space. The canonical Win32 entry
+and the `api-ms-win-core-memory-l1-1-0.dll` binding share this implementation.
+[Microsoft VirtualQueryEx](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex)
+
 `VirtualProtect` supports the non-executable base protections Xenora already
 models: `PAGE_NOACCESS`, `PAGE_READONLY` and `PAGE_READWRITE`. The affected
 range is rounded to whole pages as documented, including a two-byte range
@@ -791,10 +805,13 @@ together, so both names resolve in each.
 them. Nothing was compared with Windows.
 
 The UCRT and `api-ms-win-crt-runtime-l1-1-0.dll` provide
-`_get_narrow_winmain_command_line`. It returns a pointer into the same
-allocation as `GetCommandLineA`, beginning after the executable name and
-its separator. The tail preserves the serialized quoting and UTF-8 bytes.
-It points at the terminating NUL when there are no arguments.
+`_get_narrow_winmain_command_line` and `_get_wide_winmain_command_line`.
+Each returns a pointer into the corresponding `GetCommandLineA` or
+`GetCommandLineW` allocation after the executable name and its separator.
+The tails preserve the serialized quoting and the original UTF-8 bytes or
+UTF-16 code units. The pointer addresses the terminating NUL when there
+are no arguments. The helpers have partial status for the synthetic
+startup environment.
 
 ### XInput controller state
 
@@ -1344,10 +1361,13 @@ Tokens cannot be used in another guest registry or after process exit.
 `BCryptGenRandom` accepts an open RNG token, the Windows 10 RNG pseudo-handle,
 or a null handle with the system-preferred flag. The Windows 8 and later
 entropy-in-buffer flag is accepted and ignored. A request can write up to
-65,536 bytes. The runtime validates the complete guest span before reading
-host entropy and publishes the bytes only after a successful read. A
-zero-length request with a nonnull pointer writes nothing. The three APIs
-return an NTSTATUS value and leave the caller's Win32 last error intact.
+the 64 MiB guest dynamic memory budget. Larger requests return
+`STATUS_INVALID_PARAMETER`. The runtime validates the complete writable span
+before allocating a temporary buffer or reading host entropy. If that allocation
+fails, it returns `STATUS_NO_MEMORY`. The runtime writes the guest buffer only
+after a complete entropy read. A zero-length request with a nonnull pointer
+writes nothing. The three APIs return an NTSTATUS value and leave the caller's
+Win32 last error intact.
 Provider registration, kernel flags and other algorithms are outside the
 supported subset.
 
@@ -1408,14 +1428,36 @@ configured User-Agent, Accept and Referer values. A request accepts zero
 flags or `WINHTTP_FLAG_SECURE`. The latter records that HTTPS was requested.
 Sending that request fails with `ERROR_NOT_SUPPORTED` before network use.
 
+`WinHttpSetStatusCallback` installs a guest function for handle creation and
+closing. A successful call returns the previous pointer, or zero if none
+was installed. A null pointer removes the callback. A new handle inherits
+its parent's callback and mask. Later changes apply to the selected handle.
+Unsupported notification bits for a non-null callback or a nonzero reserved
+argument fail with `ERROR_INVALID_PARAMETER` and return the invalid callback
+sentinel. A non-null callback must point to executable guest memory.
+
+Xenora delivers these notifications synchronously. Creation supplies the
+parent handle and its current context, with the new handle in the payload.
+Closing supplies the explicitly closed handle, its nonzero context and the
+same handle in the payload. The payload points to an eight-byte guest
+`HINTERNET` valid during the callback. The handle table is unlocked during
+guest execution. An admitted `WinHttpSendRequest` with a nonzero context
+sets the request's callback context.
+
 `WinHttpAddRequestHeaders` updates a live request before sending begins. It
 copies a counted or null-terminated UTF-16 header block and accepts CRLF between
 fields, with an optional trailing CRLF. Add, add-if-new, replace, remove and
 comma or semicolon coalescing operate on case-insensitive field names.
-Replacement and coalescing affect the first match. Each update is atomic and
-the configured collection is bounded at 256 fields, 64 KiB serialized and
-8 KiB per field line. Indexed updates, conflicting modifiers and changes to
-transport-managed framing fields fail explicitly.
+Coalescing and unindexed replacement affect the first match. Replacement
+can select a later zero-based occurrence of that name in wire order using
+the low eight modifier bits. An empty value removes the selected
+occurrence. A missing nonzero occurrence fails with
+`ERROR_WINHTTP_HEADER_NOT_FOUND` even with ADD. The index-zero ADD
+fallback still appends a nonempty value when the field is absent.
+Each update is atomic. The configured collection is bounded at 256 fields,
+64 KiB serialized and 8 KiB per field line. Index bits on other operations,
+reserved bits, conflicting modifiers and changes to transport-managed
+framing fields fail explicitly.
 
 `WinHttpSendRequest` performs one synchronous cleartext HTTP/1.1 exchange.
 The request includes configured fields followed by the call's additional
@@ -1509,14 +1551,11 @@ independent handles may proceed independently. Closing a handle while another
 thread is using it remains caller misuse, but the implementation retains the
 in-flight object rather than corrupting the table.
 
-`WinHttpCloseHandle` closes exactly one session, connection or request handle
-and makes later use of that value fail. Closing a parent does not rewrite an
-existing child object: children carry immutable snapshots of the state they
-need. This is Xenora's object-lifetime policy for the synchronous subset;
-Microsoft's public documentation requires applications to close handles and
-not reuse them but does not give a complete parent-close cascade contract.
-Handles are process-local opaque values and are also discarded when the guest
-process exits.
+`WinHttpCloseHandle` closes exactly one session, connection or request handle.
+Operations on that value or its descendants fail with `ERROR_INVALID_HANDLE`.
+Descendants retain their copied state until explicitly closed, including the
+context for their terminal notification. Guest process exit discards the
+remaining process-local handles.
 
 `WinHttpQueryHeaders` also answers `WINHTTP_QUERY_RAW_HEADERS_CRLF` with the
 exact wire text of the final response head: the status line and every header
@@ -1761,11 +1800,27 @@ object wait APIs support the same immediate behavior when alerting is
 disabled. Alertable calls and waits that would block return an unsupported
 error.
 
-`CreateSemaphoreA` and `CreateSemaphoreW` create unnamed semaphores
-with default security attributes. A successful wait consumes one permit.
-`ReleaseSemaphore` can return the previous count and rejects a release
-that exceeds the maximum without changing the count. Duplicates share
-the same permit count.
+`CreateSemaphoreA`, `CreateSemaphoreW` and their `Ex` forms support unnamed
+semaphores and case-sensitive names within the guest process. Named creation
+of an existing semaphore preserves its original count and maximum and sets
+`ERROR_ALREADY_EXISTS`. `OpenSemaphoreA` and `OpenSemaphoreW` return a new
+handle with the requested supported access mask or fail with
+`ERROR_FILE_NOT_FOUND` when the name has no live handle. Closing the last
+handle retires the name. Narrow names use the guest UTF-8 code page, and names
+are limited to 260 UTF-16 code units.
+`CreateSemaphoreW` also resolves through `api-ms-win-core-synch-l1-2-1.dll`.
+
+A successful wait consumes one permit and requires synchronize access.
+`ReleaseSemaphore` requires modify-state access, can return the previous
+count and rejects a release above the maximum without changing the count.
+All handles to the same semaphore, including duplicates, share the count.
+Security attributes, handle inheritance, cross-process names and scoped
+namespaces such as `Global\` and `Local\` remain unsupported.
+A spawned guest should close its own handles explicitly because its exit
+does not sweep the shared backing object table.
+
+See Microsoft's [semaphore creation](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-createsemaphorew)
+and [reopening](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-opensemaphorew) documentation.
 
 `CreateMutexA`, `CreateMutexW` and their `Ex` forms create unnamed mutexes,
 optionally owned by the caller. Ownership belongs to the calling guest
@@ -1937,7 +1992,7 @@ The startup settings are declared in the typed registry
 | `__setusermatherr(handler)` | nothing | The handler is never called |
 | `_set_invalid_parameter_handler(handler)` | the previous global handler, null at first | The two explicit invalid-parameter entry points use the global handler. Thread-local overrides are unavailable |
 | `__p__fmode()`, `__p__commode()` | the address of the guest `int` `_fmode` (initially `_O_TEXT`, `0x4000`, as documented) or `_commode` (initially 0; its documentation gives no initial value) | Nothing reads either until stdio exists |
-| `signal(sig, handler)` | the previous handler, `SIG_DFL` at first; `SIG_ERR` and `errno` `EINVAL` for a signal other than `SIGINT`, `SIGILL`, `SIGFPE`, `SIGSEGV`, `SIGTERM` and `SIGABRT` | No signal is ever raised. One table serves the process |
+| `signal(sig, handler)` | the previous handler, `SIG_DFL` at first. Unsupported signal numbers return `SIG_ERR` and set `errno` to `EINVAL` | One table serves the process. The executable SEH filter delivers the two signals below |
 | `SetUnhandledExceptionFilter(filter)` | the previous filter, null at first | Called at the end of an unhandled search (see "Structured exceptions and CPU faults"); no debugger or error-mode handling |
 
 The UCRT and `api-ms-win-crt-runtime-l1-1-0.dll` provide
@@ -1949,6 +2004,20 @@ installed. Xenora models termination with `STATUS_INVALID_CRUNTIME_PARAMETER`
 (`0xC0000417`). Existing CRT validations keep their service-specific error
 paths. Fast-fail exceptions, debugger dispatch and Watson reporting are
 outside this model.
+
+The same runtime API set exposes `_seh_filter_exe` for compiled executable
+`__except` filters. The default disposition and unrecognized exception codes
+continue the SEH search. The handler table maps access violations to `SIGSEGV`
+and both illegal and privileged instructions to `SIGILL`. `SIG_IGN` asks SEH
+to resume and stays installed. A callable handler resets to `SIG_DFL` before
+guest code runs and asks SEH to resume when it returns. Compiled AMD64
+controls verify continuation and outer-handler paths on Apple Silicon.
+
+The enclosing SEH dispatcher retains the exception context. Signal handlers
+receive the signal number as their sole argument. Nondefault `SIGFPE` dispositions,
+including `SIG_IGN`, stop with `InvalidUnwind`. The callback boundary supports
+handlers that return to the filter. Process-wide signal state is shared by
+guest threads.
 
 `_fmode` and `_commode` share one 8-byte block allocated from the process heap
 on the first call to either. `ServicesState::crt_app_type` and
@@ -2335,22 +2404,34 @@ differences already recorded for BC decoding remain per-device observations.
 `Xenora.app` runs a chosen executable only through the `xenora run` worker,
 which `scripts/build-app.sh` bundles as `Contents/MacOS/xenora-cli` (not
 `xenora`: the default macOS file system ignores case, so that name would be
-the app's own `Xenora`). The Run action passes `run --experimental --pe
-<file>`, then `--trace` when the Metal HUD is on, then `--` and the program
-arguments typed in the window. The worker's separate process and 15-second
+the app's own `Xenora`). The Run action passes `--experimental`, `--pe`
+and `--startup-report` to the bundled `xenora run`. It adds `--trace` when
+the Metal HUD is on and passes the typed program arguments after `--`.
+The separate process and 15-second
 wall deadline apply exactly as on the command line, where a program has no
 step limit unless `--max-steps` gives one (#448), and the app
-adds no execution path of its own. The app shows the worker's exit status
-(the program's own; 124 is the wall deadline, 125 any other runner or guest
-failure, 2 a refused command line), the last `trace stage=` it printed, and
-up to 256 KiB of each output stream. `XENORA_CLI` names another worker, for
-`swift run`.
+adds no execution path of its own. The app shows the guest's full 32-bit exit
+status when a complete supervisor report matches the observed process exit.
+Without a matching guest result it uses the host exit code, where 124 denotes
+the wall deadline, 125 a runner or guest failure, and 2 a refused command line.
+It shows the last captured `trace stage=` and up to 256 KiB of each output
+stream. A validated final report is removed from the displayed stderr.
+After the runner exits, the app briefly drains both pipes and shows the
+captured result even if another process still holds a pipe open. The Run
+panel indicates when capture was cut short.
+`XENORA_CLI` names another worker for `swift run`. The app keeps the legacy
+arguments and host-code display for that override.
 
 The optional guest file export takes an absolute path on the synthetic C:
 drive and a new host filename chosen in the Run Program panel. The app passes
 both to `--export-guest-file` before the guest arguments. The CLI exports at
 most 16 MiB from a successful run and preserves any existing destination.
 The Run panel shows export errors in the worker output.
+
+The CLI resolves `.` and `..` in export sources against the synthetic C:
+root. A parent component at that root stays there. For example,
+`C:\scratch\..\guest-export.bin` names the same file as
+`C:\guest-export.bin` even if `scratch` has never existed.
 
 To exercise this path with the original file-writing guest, build it with
 `sh tests/compat_fixtures/build-guest-file-export.sh "$PWD/artifacts/app-guest-export"`,

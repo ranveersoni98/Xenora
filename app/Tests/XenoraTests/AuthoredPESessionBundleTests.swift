@@ -286,6 +286,36 @@ struct AuthoredPESessionBundleTests {
         #expect(try Data(contentsOf: replayJournal) == journal)
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["XENORA_PE_SESSION_TEST_DIRECTORY"] != nil))
+    func bundledRunnerInstallsLiteralStartupArgumentsAndBinaryGuestInput() async throws {
+        let runner = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["XENORA_PE_SESSION"]))
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("fixtures/pe/xtre-startup-inputs/xtre-startup-inputs-persistent.exe")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Xenora guest startup \(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("Boot guest.exe")
+        try FileManager.default.copyItem(at: fixture, to: executable)
+        let input = directory.appendingPathComponent("guest input.bin")
+        try Data([0x41, 0, 0x0d, 0x0a, 0xff, 0x0d, 0x42, 0x0a]).write(to: input)
+
+        let config = AuthoredPESessionConfiguration(
+            executable: AuthoredPESessionImage(url: executable), companions: [], backend: .reference,
+            programArguments: ["two words", "", "say\"hello", "Δ🚀"], standardInputFile: input
+        )
+        let model = AuthoredPESessionModel(executable: runner)
+        defer { model.cancel() }
+        model.start(config)
+        try await reach(.ready, with: model)
+        #expect(model.launchConfiguration == config)
+        model.finish()
+        try await reach(.finished, with: model)
+        #expect(model.frames == 0 && model.frame == nil)
+    }
+
     private func replay(backend: AuthoredPESessionBackend) async throws {
         let environment = ProcessInfo.processInfo.environment
         let directory = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION_TEST_DIRECTORY"]))

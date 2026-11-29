@@ -4655,7 +4655,28 @@ mod tests {
         outcome(result, &memory)
     }
 
+    fn interpreted_with_cpu(
+        cpu: CpuState,
+        code: &[u8],
+        permissions: MemoryPermissions,
+        budget: usize,
+    ) -> Outcome {
+        let mut memory = link_memory(code, permissions);
+        let result = crate::cpu::Interpreter::new(cpu, &mut memory, budget).run();
+        outcome(result, &memory)
+    }
+
     fn translated(
+        code: &[u8],
+        permissions: MemoryPermissions,
+        budget: usize,
+        linking: bool,
+    ) -> (Outcome, DbtEngine) {
+        translated_with_cpu(link_cpu(), code, permissions, budget, linking)
+    }
+
+    fn translated_with_cpu(
+        cpu: CpuState,
         code: &[u8],
         permissions: MemoryPermissions,
         budget: usize,
@@ -4664,7 +4685,8 @@ mod tests {
         let mut memory = link_memory(code, permissions);
         let mut engine = DbtEngine::new(256 * 1024).unwrap();
         engine.set_block_linking(linking);
-        let result = engine.run(&mut link_cpu(), &mut memory, budget);
+        let mut cpu = cpu;
+        let result = engine.run(&mut cpu, &mut memory, budget);
         (outcome(result, &memory), engine)
     }
 
@@ -4714,6 +4736,61 @@ mod tests {
         // Followed links skip the dispatcher, so it entered native code far
         // fewer times than blocks ran.
         assert!(engine.metrics.dbt_dispatches < 20, "{:?}", engine.metrics);
+    }
+
+    #[test]
+    fn pushfq_and_popfq_run_on_the_dbt_shared_semantics() {
+        let mut cpu = link_cpu();
+        cpu.flags = RFlags {
+            cf: true,
+            pf: true,
+            af: false,
+            zf: true,
+            sf: false,
+            of: true,
+        };
+        cpu.df = true;
+
+        // PUSHFQ; POP RAX; HLT. Bit 1 and the six modelled status flags plus
+        // DF are visible in the pushed word; unmodelled bits read as zero.
+        let push_word = [0x9c, 0x58, 0xf4];
+        let expected =
+            interpreted_with_cpu(cpu.clone(), &push_word, MemoryPermissions::READ_EXECUTE, 8);
+        assert_eq!(expected.final_state.get(Register::Rax), 0xc47);
+        for linking in [false, true] {
+            let (got, engine) = translated_with_cpu(
+                cpu.clone(),
+                &push_word,
+                MemoryPermissions::READ_EXECUTE,
+                8,
+                linking,
+            );
+            assert_eq!(got, expected, "PUSHFQ with linking {linking}");
+            assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+        }
+
+        // PUSHFQ; POPFQ; HLT. The modelled status flags and DF round-trip, and
+        // neither the stack pointer nor any other guest register changes.
+        let round_trip = [0x9c, 0x9d, 0xf4];
+        let expected =
+            interpreted_with_cpu(cpu.clone(), &round_trip, MemoryPermissions::READ_EXECUTE, 8);
+        assert_eq!(expected.final_state.flags, cpu.flags);
+        assert_eq!(expected.final_state.df, cpu.df);
+        assert_eq!(
+            expected.final_state.get(Register::Rsp),
+            cpu.get(Register::Rsp)
+        );
+        for linking in [false, true] {
+            let (got, engine) = translated_with_cpu(
+                cpu.clone(),
+                &round_trip,
+                MemoryPermissions::READ_EXECUTE,
+                8,
+                linking,
+            );
+            assert_eq!(got, expected, "POPFQ with linking {linking}");
+            assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+        }
     }
 
     #[test]

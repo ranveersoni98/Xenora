@@ -2457,8 +2457,8 @@
       "evidence_class": "B",
       "issue": 1313,
       "pr": null,
-      "test_status": "A clean ARM64 rebuild and second independent exact-binary replay of signed 79b2dccf each pass four tests. The original Win64 PE verifies double results in XMM0, origin on fresh instances, a 100 ns tick and an injected 0.125 second interval. A separate omp_get_num_threads image is refused before entry.",
-      "limitations": "The original claim defers the shared inventory. Open #312, #535 and #1473 touch services/threads.rs. The timing candidate remains local, and the test scope is limited to the two clock functions.",
+      "test_status": "A clean ARM64 rebuild and second independent exact-binary replay of signed 79b2dccf each pass four tests. The original Win64 PE verifies double results in XMM0, origin on fresh instances, a 100 ns tick and an injected 0.125 second interval. A separate omp_get_num_threads image is refused before entry. The candidate reconciled on 332f9381 is signed at a0eeb65c. Both independent ARM64 replays pass two guest VCOMP timing and two neighboring clock tests. A separate live inventory adds exactly two partial functions and leaves the 993 aliases unchanged.",
+      "limitations": "The independently reproduced candidate remains local pending the shared inventory work. The injected clock provides deterministic timing. Windows timer parity and OpenMP team management are outside the witness.",
       "ownership_state": "Awaiting external dependency",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
@@ -2748,8 +2748,8 @@
       "evidence_class": "D",
       "issue": 1301,
       "pr": 1309,
-      "test_status": "PR #1309 is open at 3e23d26e.",
-      "limitations": "The candidate touches crt_files.rs. #1494 awaits coordination on that file.",
+      "test_status": "PR #1309 reconciled at 1ec0ef8d on main 332f9381. The original guest exits 16 upstream and zero on the reconciled branch. The 180 loader integration tests and five selected CRT file tests all pass without skips. Two independent ARM64 replays confirm the guest-owned file, pipe and stat paths.",
+      "limitations": "The synchronous synthetic descriptor inheritance model shares the wrapped file position. Explicit CreateProcess standard-handle wiring and wrapped seek are outside the new ownership witness. #1494 still awaits integration of this shared CRT file.",
       "ownership_state": "Catminou-owned",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"

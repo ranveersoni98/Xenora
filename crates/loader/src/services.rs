@@ -926,6 +926,20 @@ impl ServicesState {
         self.console.lock().expect("console state")
     }
 
+    /// The current standard input handle exactly as `GetStdHandle` answers
+    /// it, after any `SetStdHandle` replacement.
+    pub(crate) fn standard_input_handle(&self) -> u64 {
+        let mut console = self.console();
+        console.initialize();
+        console.input_handle.expect("initialized input handle")
+    }
+
+    /// Bytes read from the captured standard input for the Win32 handle
+    /// layer; empty once the finite captured input is consumed.
+    pub(crate) fn read_standard_input(&self, count: usize) -> Vec<u8> {
+        self.crt_streams().stdin_bytes(count)
+    }
+
     fn com(&self) -> std::sync::MutexGuard<'_, com::Com> {
         self.com.lock().expect("COM state")
     }

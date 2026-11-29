@@ -1961,7 +1961,11 @@ fn file_positions_round_trip_and_files_are_removed_and_renamed() {
     // target in a directory that does not exist.
     let failures: [(&[u8], &[u8], u32); 4] = [
         (b"pos.bin\0", b"x.bin\0", ENOENT),
-        (b"moved.bin\0", b"gap.bin\0", EACCES),
+        // An existing file target is EEXIST, exactly as the mingw-w64 CRT
+        // answers it: busybox-w32's own mingw_rename reads that very errno
+        // to decide the MoveFileEx replace fallback is worth attempting,
+        // and sed -i depends on the chain.
+        (b"moved.bin\0", b"gap.bin\0", EEXIST),
         (b"moved.bin\0", b"nodir\\x.bin\0", EACCES),
         (b"\0", b"x.bin\0", STDIO_EINVAL),
     ];
@@ -8818,6 +8822,14 @@ fn the_wide_file_operations_follow_the_drive() {
     assert_eq!(guest.errno(), 2);
     // Invalid modes fail with EINVAL.
     let dir_narrow = place(&mut guest, TEXT + 0x2000, b"c:\\wdir");
+    // `_chmod` accepts a directory exactly as `SetFileAttributes` accepts
+    // one on Windows, the read-only bit included: nothing the drive
+    // enforces against directories changes, but the call succeeds. Before
+    // the acceptance busybox `cp -r` complained it could not preserve the
+    // permissions of every directory it copied.
+    assert_eq!(guest.call("_wchmod", &[dir, 0x100]) & 0xFFFF_FFFF, 0);
+    assert_eq!(guest.call("_chmod", &[dir_narrow, 0x180]) & 0xFFFF_FFFF, 0);
+    assert_eq!(guest.call("_access", &[dir_narrow, 0]) & 0xFFFF_FFFF, 0);
     assert_eq!(
         guest.call("_access", &[dir_narrow, 8]) & 0xFFFF_FFFF,
         0xFFFF_FFFF

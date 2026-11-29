@@ -291,6 +291,11 @@ struct ObjectState {
     /// Machine-wide pipe end references by handle value, standing in for
     /// the per-process handle tables the machine-wide object table is not.
     pipe_refs: BTreeMap<u64, u32>,
+    /// The clock file times stamp from: the process clock inside the
+    /// machine, none in a bare drive as the tests build one - file times
+    /// then stamp at the fixed Unix epoch, exactly the answer they report
+    /// for a file no write ever timed.
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl ObjectState {
@@ -526,6 +531,7 @@ impl ConsoleState {
 
 impl ServicesState {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
+        let objects_clock = Arc::clone(&clock);
         Self {
             clock_origin: clock.performance_count(),
             clock,
@@ -533,7 +539,13 @@ impl ServicesState {
             process_id: 0x4100, // Synthetic process ID
             thread_id: 0x4104,  // Synthetic main thread ID
             guest_profile: sysinfo::GuestSystemProfile::default(),
-            objects: Arc::new(Mutex::new(ObjectState::default())),
+            objects: {
+                let objects = ObjectState {
+                    clock: Some(objects_clock),
+                    ..ObjectState::default()
+                };
+                Arc::new(Mutex::new(objects))
+            },
             last_errors: Mutex::default(),
             error_mode: Mutex::new(0),
             file_apis_ansi: AtomicBool::new(true),

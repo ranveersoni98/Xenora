@@ -585,8 +585,8 @@ fn mxcsr_resets_loads_stores_and_rejects_reserved_bits() {
 fn unsupported_vector_encodings_are_rejected() {
     let rejected: &[&[u8]] = &[
         &[0x0F, 0xFC, 0xC1],                         // paddb mm0, mm1 (MMX)
-        &[0x0F, 0x53, 0xC1],                         // rcpps xmm0, xmm1 (approximation)
-        &[0xF3, 0x0F, 0x52, 0xC1],                   // rsqrtss xmm0, xmm1 (approximation)
+        &[0x0F, 0x2A, 0xC1],                         // cvtpi2ps xmm0, mm1 (MMX source)
+        &[0x0F, 0x2C, 0xC1],                         // cvttps2pi mm0, xmm1 (MMX)
         &[0x0F, 0x2D, 0xC1],                         // cvtps2pi mm0, xmm1 (MMX)
         &[0x0F, 0x38, 0x00, 0xC1],                   // pshufb mm0, mm1 (MMX)
         &[0x0F, 0x3A, 0x0F, 0xC1, 0x08],             // palignr mm0, mm1, 8 (MMX)

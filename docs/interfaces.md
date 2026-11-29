@@ -21,11 +21,12 @@ The native backend exposes `NativeCompute::new()` and `run_words(source, entry, 
 
 ## Synthetic guest experiment
 
-The separate [X1–X4 driver](../experiments/x1/README.md) loads fixed-base
-PE32+ fixtures, interprets a bounded x86-64 subset and dispatches synthetic
-services. X3 and X4 validate fixed-size command records from read-only
-guest bytes before issuing compute or draw work. Their command formats and
-Metal shaders are authored for the experiment.
+The retired X1–X4 prototype loaded fixed-base PE32+ fixtures, interpreted a
+bounded x86-64 subset and dispatched synthetic services. Its fixed-size
+compute and draw command records and Metal shaders are superseded by the
+production guest graphics and native Metal contracts described below. The
+[retirement record](testing/x1-retirement.md) maps the prototype files to
+their production equivalents and retains its byte-built fixtures.
 
 The multi-function guest fixture (X6) maps PE32+ sections with separate
 read, write and execute permissions. Its interpreter tracks the expected
@@ -2375,7 +2376,7 @@ native compute submission and staged texture upload. It cross-references the
 contracts](#graphics-draw-and-blend-contracts), and the
 [guest graphics service ABI](runtime/guest-graphics.md). The source of truth is
 the validation code and named constants in `crates/loader/src/graphics.rs`,
-`crates/loader/src/services/graphics.rs`, `experiments/x1/src/x9.rs`,
+`crates/loader/src/services/graphics.rs`,
 `crates/metal/src/compute.rs`, `crates/metal/src/render.rs`,
 `crates/metal/src/texture_pipeline.rs` and `crates/texture/src/upload.rs`;
 this section collects their existing contracts, not a new API. The limits are

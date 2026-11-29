@@ -2800,6 +2800,16 @@ request, presents at the wrong boundary, uses the wrong backend, omits a
 presentation, or finishes with open handles stops at the first
 `persistent-session-abi` failure. The queue accepts at most 64 inputs.
 
+The native app and `xenora-pe-session` accept any bounded guest PE the user
+selects without asking for an executable or companion SHA-256. The CLI still
+accepts `--sha256` and a per-`--package` digest as optional caller-supplied
+integrity checks; a mismatch is an explicit refusal, not an authorization
+gate. Omitting a pin does not relax PE parsing, module role checks, the
+combined 64 MiB input bound, regular-file reads, import and mapping budgets,
+the session ABI, step and phase deadlines, or handle cleanup. The frame
+SHA-256 in the worker transcript verifies returned pixels, not the executable.
+No ownership, acquisition or provenance prompt is part of file loading.
+
 `StartupReport` records the application name, module count, Gaming Runtime
 flag, optional storage scope, graphics backend, ordered milestones, total
 bound imports, completed TLS callbacks, instructions executed, final

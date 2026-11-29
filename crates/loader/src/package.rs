@@ -926,9 +926,9 @@ pub fn run_package_startup_with_entry_observer(
         result
     };
 
-    // Cleanup runs after the process outcome is fixed. It cannot change the
-    // exit status; faults are recorded in the shutdown evidence.
-    run_detach(
+    // The process outcome remains in the entry record. Cleanup records
+    // callback outcomes or reports an executor setup failure with the diagnostics.
+    if let Err(detail) = run_detach(
         &mut engine,
         &mut memory,
         &order,
@@ -937,7 +937,12 @@ pub fn run_package_startup_with_entry_observer(
         layout.stack_top,
         teb_base,
         &mut diagnostics.shutdown,
-    );
+    ) {
+        return Err(PackageStartupError::Initialization {
+            detail,
+            diagnostics: Box::new(diagnostics),
+        });
+    }
 
     Ok(PackageStartupResult {
         graph,
@@ -1340,26 +1345,24 @@ fn run_detach(
     stack_top: u64,
     teb_base: u64,
     records: &mut Vec<InitializationRecord>,
-) {
+) -> Result<(), String> {
     // Detach runs after the guest requested process exit, which latches the
     // engine. A fresh engine continues cleanup with the same registry and
     // address space.
-    let Some(registry) = engine.take_import_registry() else {
-        return;
-    };
-    let mut cleanup = match DbtEngine::new(1024 * 1024) {
-        Ok(engine) => engine,
-        Err(_) => return,
-    };
+    let registry = engine
+        .take_import_registry()
+        .ok_or_else(|| "package cleanup has no import registry".to_owned())?;
+    let mut cleanup = DbtEngine::new(1024 * 1024)
+        .map_err(|error| format!("could not create the package cleanup executor: {error}"))?;
     cleanup.set_import_registry(registry);
     let mut cpu = CpuState::new(0, stack_top);
     cpu.gs_base = teb_base;
     for &order_index in attached.iter().rev() {
         let metadata = order[order_index];
         let base = metadata_base(metadata, reservations);
-        if !metadata.tls_callbacks.is_empty()
-            && let Ok(count) = execute_tls_callbacks_with_reason(
-                &metadata.tls_callbacks,
+        for (callback_index, &address) in metadata.tls_callbacks.iter().enumerate() {
+            let outcome = match execute_tls_callbacks_with_reason(
+                std::slice::from_ref(&address),
                 base,
                 base,
                 stack_top,
@@ -1367,19 +1370,31 @@ fn run_detach(
                 &mut cpu,
                 memory,
                 &mut cleanup,
-            )
-        {
-            for index in 0..count {
-                records.push(InitializationRecord {
-                    image_index: metadata.package_index,
-                    file_name: metadata.file_name.clone(),
-                    phase: InitializationPhase::TlsDetach {
-                        callback_index: index,
-                    },
-                    address: metadata.tls_callbacks[index],
-                    steps: 0,
-                    outcome: InitializationOutcome::Completed,
-                });
+            ) {
+                Ok(_) => InitializationOutcome::Completed,
+                Err(TlsError::CallbackExecutionFault(ExitReason::ProcessExit(status))) => {
+                    InitializationOutcome::ProcessExit(status)
+                }
+                Err(TlsError::CallbackExecutionFault(reason)) => {
+                    InitializationOutcome::Fault(reason)
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "TLS detach callback {callback_index} for {} failed to start: {error}",
+                        metadata.file_name
+                    ));
+                }
+            };
+            records.push(InitializationRecord {
+                image_index: metadata.package_index,
+                file_name: metadata.file_name.clone(),
+                phase: InitializationPhase::TlsDetach { callback_index },
+                address,
+                steps: 0,
+                outcome,
+            });
+            if outcome != InitializationOutcome::Completed {
+                break;
             }
         }
         if let ModuleInitializationEntry::DllMain { address } = metadata.entry {
@@ -1421,4 +1436,5 @@ fn run_detach(
             });
         }
     }
+    Ok(())
 }

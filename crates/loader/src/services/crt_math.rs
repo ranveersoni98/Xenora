@@ -35,6 +35,7 @@ type Outcome<T> = Result<T, ExitReason>;
 
 const DEFAULT_NAN64: u64 = 0xFFF8_0000_0000_0000;
 const DEFAULT_NAN32: u32 = 0xFFC0_0000;
+const EDOM: u32 = 33;
 const QUIET64: u64 = 1 << 51;
 const QUIET32: u32 = 1 << 22;
 const SIGN64: u64 = 1 << 63;
@@ -92,6 +93,23 @@ pub(super) fn register_math_primitives(registry: &mut ImportRegistry) {
             move |args, cpu, memory| {
                 let input = Call::new(args, cpu, memory).f32(0)?;
                 Ok(result32(&[input], function(value32(input))).place(cpu))
+            },
+        );
+        registry.alias(MATH_API, UCRT, symbol);
+    }
+    for (symbol, function) in [("acosf", f32::acos as fn(f32) -> f32), ("asinf", f32::asin)] {
+        registry.register_with_status(
+            UCRT,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, cpu, memory| {
+                let input = Call::new(args, cpu, memory).f32(0)?;
+                let value = value32(input);
+                if value.abs() > 1.0 {
+                    set_errno(memory, cpu.gs_base, EDOM)?;
+                    return Ok(Float32(DEFAULT_NAN32).place(cpu));
+                }
+                Ok(result32(&[input], function(value)).place(cpu))
             },
         );
         registry.alias(MATH_API, UCRT, symbol);

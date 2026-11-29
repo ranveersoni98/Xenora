@@ -197,6 +197,47 @@ struct AuthoredPESessionTests {
         #expect(empty.available == 0 && empty.drained)
     }
 
+    @Test func anOnTimeExitAllowsBufferedDoneToBeDrainedAfterTheDeadline() throws {
+        let deadline = DispatchTime(uptimeNanoseconds: 100_000_000)
+        let onTime = DispatchTime(uptimeNanoseconds: 90_000_000)
+        let later = DispatchTime(uptimeNanoseconds: 110_000_000)
+        #expect(authoredSessionOutputPollTimeout(now: onTime, deadline: deadline, exitObservedAt: nil) == 100)
+        #expect(authoredSessionOutputPollTimeout(now: later, deadline: deadline, exitObservedAt: nil) == nil)
+        #expect(authoredSessionOutputPollTimeout(now: later, deadline: deadline, exitObservedAt: deadline) == nil)
+        #expect(authoredSessionOutputPollTimeout(now: later, deadline: deadline, exitObservedAt: later) == nil)
+        let timeout = try #require(
+            authoredSessionOutputPollTimeout(now: later, deadline: deadline, exitObservedAt: onTime)
+        )
+        #expect(timeout == 0)
+
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        let writer = pipe.fileHandleForWriting
+        defer {
+            try? reader.close()
+            try? writer.close()
+        }
+        let completion = Data("ready\ndone frames=0\n".utf8)
+        try writer.write(contentsOf: completion)
+        func pollReader() -> Int32 {
+            var watched = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            return Darwin.poll(&watched, 1, timeout)
+        }
+        let ready = pollAuthoredSessionOutput(hasExited: { true }, poll: pollReader)
+        try #require(ready.available == 1 && !ready.drained)
+        let bytes = try reader.read(upToCount: completion.count)
+        let received = try #require(bytes)
+        var transcript = AuthoredPESessionTranscript()
+        var records: [AuthoredPESessionRecord] = []
+        try Array(received).withUnsafeBufferPointer { bytes in
+            try transcript.append(bytes) { records.append($0) }
+        }
+        try transcript.end()
+        #expect(records == [.ready, .done])
+        let empty = pollAuthoredSessionOutput(hasExited: { true }, poll: pollReader)
+        #expect(empty.available == 0 && empty.drained)
+    }
+
     @Test func transcriptAcceptsSplitAndCoalescedRecords() throws {
         var transcript = AuthoredPESessionTranscript()
         var records: [AuthoredPESessionRecord] = []

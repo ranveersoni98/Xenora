@@ -83,7 +83,7 @@ exact revision and known limitations.
 
 ### Fixed
 
-- The macOS Authored PE Session keeps the final completion record when the launcher finishes just after an output poll times out (#1824).
+- The macOS Authored PE Session keeps the final completion record when the launcher finishes just after an output poll times out, or when the launcher exits on time and the reader resumes after the shutdown deadline (#1824).
 - The standalone Microsoft x64 `basic_ostream<char>` lifecycle now uses the vtordisp layout of the pinned public declaration: a 112-byte complete object, vbtable entries `{0, 16}`, the virtual `basic_ios` base at offset 16 and the construction-displacement word immediately before it. Construction, derived-object lookup through the caller's vbtable, complete destruction and scalar deletion use the corrected displacement, and stream initialization now owns the shared classic `std::locale` implementation through a real one-pointer locale wrapper rather than a synthetic token, releasing that reference and wrapper at base destruction. Original compiled guests cover automatic, heap, placement and derived objects, cross-DLL construction and deletion, raw negative controls and locale reference ownership. Local Apple Silicon verification only; no Microsoft binary execution, Xbox execution or independent acceptance is claimed (#1659).
 - A zero-byte `_read` on captured standard input preserves the stream’s EOF indicator and input position, including through a duplicate descriptor (#1726).
 - A short `fread` from captured standard input sets `feof` immediately, including when the read consumes a byte saved by `ungetc`. Exact-length and zero-length reads leave the EOF indicator unchanged (#1721).

@@ -211,19 +211,29 @@ nonisolated func pollAuthoredSessionOutput(
     return (available, available == 0 && exitedBeforePoll)
 }
 
+nonisolated func authoredSessionOutputPollTimeout(
+    now: DispatchTime, deadline: DispatchTime?, exitObservedAt: DispatchTime?
+) -> Int32? {
+    guard let deadline, now >= deadline else { return 100 }
+    // After an on-time exit, read buffered output without waiting on a pipe
+    // that another process might still hold open.
+    guard let exitObservedAt, exitObservedAt < deadline else { return nil }
+    return 0
+}
+
 private final class SessionReadState: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var outputClosed = false
     private var shutdownDeadline: DispatchTime?
-    private var exited = false
+    private var exitObservedAt: DispatchTime?
     private var status: Int32?
     private var stoppingDiagnostics = false
     private var diagnostics = ""
 
     var isCancelled: Bool { lock.withLock { cancelled } }
     var deadline: DispatchTime? { lock.withLock { shutdownDeadline } }
-    var didExit: Bool { lock.withLock { exited } }
+    var didExit: Bool { lock.withLock { exitObservedAt != nil } }
     var exitStatus: Int32? { lock.withLock { status } }
     var shouldStopDiagnostics: Bool { lock.withLock { stoppingDiagnostics } }
     /// Exactly one side observes the second of cancellation and output closure.
@@ -242,10 +252,17 @@ private final class SessionReadState: @unchecked Sendable {
         }
     }
     func beginShutdown(by deadline: DispatchTime) { lock.withLock { shutdownDeadline = deadline } }
+    func outputPollTimeout() -> Int32? {
+        lock.withLock {
+            authoredSessionOutputPollTimeout(
+                now: .now(), deadline: shutdownDeadline, exitObservedAt: exitObservedAt
+            )
+        }
+    }
     func recordExit(_ status: Int32?) {
         lock.withLock {
             self.status = status
-            exited = true
+            exitObservedAt = .now()
         }
     }
     func stopDiagnostics() { lock.withLock { stoppingDiagnostics = true } }
@@ -297,8 +314,8 @@ private final class AuthoredPESessionProcess {
         let exit = DispatchSemaphore(value: 0)
         process.terminationHandler = { child in
             let status = child.terminationReason == .exit ? child.terminationStatus : nil
-            for url in scoped { url.stopAccessingSecurityScopedResource() }
             state.recordExit(status)
+            for url in scoped { url.stopAccessingSecurityScopedResource() }
             exit.signal()
         }
         do {
@@ -404,12 +421,12 @@ private final class AuthoredPESessionProcess {
         var buffer = [UInt8](repeating: 0, count: 8192)
         do {
             while !state.isCancelled {
-                if let deadline = state.deadline, DispatchTime.now() >= deadline {
+                guard let timeout = state.outputPollTimeout() else {
                     throw AuthoredPESessionError("The session output did not close before the shutdown deadline.")
                 }
                 let (available, drained) = pollAuthoredSessionOutput(
                     hasExited: { state.didExit },
-                    poll: { Darwin.poll(&watched, 1, 100) }
+                    poll: { Darwin.poll(&watched, 1, timeout) }
                 )
                 if drained {
                     try transcript.end()

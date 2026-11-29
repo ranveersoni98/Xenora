@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- The exact `vcruntime140.dll!__C_specific_handler` import resolves to the existing partial C structured exception handler. Compiled guests verify both unwind into a catch and resumption without unwind when a filter continues execution (#1438).
 - `PropVariantClear` releases task-allocated GUID and binary BLOB payloads and resets the guest record to `VT_EMPTY` (#1429). Overlapping or unwritable descriptors leave the payload allocation intact.
 - An original hosted C text index checks C-locale transform bounds, collation, callback sorting and binary searches at two optimization levels in fresh guest states (#1425).
 - Added an original GNU C++ package fixture for nested exceptions across two DLLs and an EXE (#1424). It checks inner cleanup before rethrow, outer object identity across both typed handlers, and exact guard and destructor order. The fixture exercises the installed shared SEH unwinder at two optimization levels, with pre-entry refusal when the unwinder is omitted and a fresh successful replay.

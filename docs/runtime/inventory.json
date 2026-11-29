@@ -9524,6 +9524,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "__C_specific_handler",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "status": "partial",
+      "symbol": "__C_specific_handler"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "memchr",
       "kind": "name",
       "library": "vcruntime140.dll",
@@ -20921,7 +20931,7 @@
     }
   ],
   "summary": {
-    "aliases": 992,
+    "aliases": 993,
     "api_set_aliases": 784,
     "canonical_services": 1043,
     "data_import_services": 14,

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use xenora::hosted_graphics as graphics;
+use xenora::startup_environment::EnvironmentOptions;
 use xenora_loader::module_graph::{MAX_PACKAGE_MODULES, ModuleGraphError, PackageModule};
 use xenora_loader::module_store::{MAX_PROVISIONED_MODULES, MAX_PROVISIONED_TOTAL_BYTES};
 use xenora_loader::scheduler::DEFAULT_QUANTUM;
@@ -58,9 +59,10 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
+       --env supplies one variable to the isolated guest environment and may be repeated
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
        a hosted export copies up to 16 MiB from the synthetic C: drive to a new UTF-8 filename in an existing directory
@@ -105,6 +107,7 @@ struct Options {
     package: Vec<PathBuf>,
     /// Authorized module snapshots admitted to the closed-world store.
     modules: Vec<ProvisionedModuleArg>,
+    environment: EnvironmentOptions,
     max_steps: Option<usize>,
     wall_seconds: Option<u64>,
     executable_budget: u64,
@@ -156,6 +159,7 @@ impl Options {
         let mut path = None;
         let mut package = Vec::new();
         let mut modules = Vec::new();
+        let mut environment = EnvironmentOptions::default();
         let mut max_steps = None;
         let mut digest = None;
         let mut arguments = Vec::new();
@@ -173,6 +177,7 @@ impl Options {
                 Some("--pe") if path.is_none() => {
                     path = Some(PathBuf::from(args.next().ok_or("missing --pe path")?));
                 }
+                Some("--env") => environment.push(args.next())?,
                 Some("--package") => {
                     let module = args.next().ok_or("missing --package path")?;
                     if module.is_empty() {
@@ -279,6 +284,10 @@ impl Options {
         if !package.is_empty() && worker && !program {
             return Err("--package applies to a program".into());
         }
+        if worker && !program && !environment.is_empty() {
+            return Err("--env applies to a hosted program".into());
+        }
+        environment.validate()?;
         if (worker && startup_report) || (!worker && report_fd.is_some()) {
             return Err("invalid startup report option for this runner".into());
         }
@@ -297,6 +306,7 @@ impl Options {
             path: path.ok_or("missing --pe path")?,
             package,
             modules,
+            environment,
             max_steps,
             wall_seconds,
             executable_budget: executable_budget.unwrap_or(DEFAULT_EXECUTABLE_BUDGET),
@@ -362,7 +372,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     };
     // An embedded fixture, given as it is, keeps its own path: its draw is
     // verified and its result is checked. Every other file, and any file
-    // given a digest or arguments, runs as a program.
+    // given explicit program options, runs as a program.
     let program = if options.worker {
         options.program
     } else {
@@ -370,6 +380,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             || !options.arguments.is_empty()
             || !options.package.is_empty()
             || !options.modules.is_empty()
+            || !options.environment.is_empty()
             || verify_fixture(&options.path).is_err()
     };
     let (steps, wall) = match options.limits(program) {
@@ -502,6 +513,7 @@ fn launch_worker(
             argument.push(&module.path);
             command.arg("--module").arg(argument);
         }
+        options.environment.forward(&mut command);
         command.arg("--").args(&options.arguments);
     }
 
@@ -848,6 +860,10 @@ fn run_program(
     let mut arguments = vec![name];
     arguments.extend(options.arguments.iter().map(String::as_str));
     state.set_program_arguments(&arguments)?;
+    options
+        .environment
+        .install(&state)
+        .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     // The image stays available to the guest itself: a `_spawnve` of the
     // program's own path loads the child from these bytes, not the host disk.
     state.set_spawn_image(name, &bytes);

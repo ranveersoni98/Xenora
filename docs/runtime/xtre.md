@@ -122,12 +122,15 @@ input-and-presentation pairs, write a journal to
 `XenoraSessionFinish` only after closing their runtime handles. The shared
 `xenora::persistent_session` ABI is installed by both the CLI worker and XTRE;
 XTRE supplies `PersistentInputs` from memory and captures each presentation in
-`PersistentReport`. `crates/xtre/tests/persistent_session.rs` covers three
-frames with companion state, a missing stop request, a missing presentation,
-an extra presentation, an open file handle and a native Metal comparison against
-reference output. The Metal case is `ignored` in the ordinary suite and is run
-by `scripts/test-gpu.sh`. This is a bounded host-driven loop, not a native
-window, a general event loop or an Xbox interactive contract.
+`PersistentReport`. Build a plan with up to 64 inputs followed by one
+`stop()` request. A cloned plan holds its own requests and can seed a separate
+session. `PersistentSession::new` rejects over-limit plans and requests after
+Stop before preparing the application. If a plan omits Stop, exhausting
+the input queue still produces an execution-phase protocol error.
+`crates/xtre/tests/persistent_session.rs` covers independent replay, the input
+limit, rejected plans, companion state, presentation and cleanup errors,
+and a native Metal comparison against reference output. The Metal case is
+`ignored` in the ordinary suite and is run by `scripts/test-gpu.sh`.
 
 Run locally on native Apple Silicon:
 

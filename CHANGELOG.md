@@ -40,6 +40,19 @@ exact revision and known limitations.
   which the worker acquires after release, expires while the owner still
   holds the mutex and subsequently reuses it through the infinite wait,
   verified under the deterministic guest clock.
+- Microsoft STL legacy thread creation `_Thrd_create`: the worker starts
+  through the shared CRT thread machinery with its function and parameter
+  captured in the initial processor state — the startup hand-off the
+  Microsoft binder protocol guarantees — and the sixteen-byte descriptor is
+  filled with the thread handle and identifier exactly as `_Thrd_join`
+  consumes them. The automatic condition notification drain runs at the
+  worker's exit. The original compiled witness verifies the handoff, the
+  signed negative exit status bit-for-bit, the notification delivery and
+  the failure answers at several scheduler quanta.
+
+
+### Added
+
 - Microsoft STL condition notifications at guest thread exit:
   `_Cnd_register_at_thread_exit`, `_Cnd_unregister_at_thread_exit` and
   `_Cnd_do_broadcast_at_thread_exit` follow the pinned Microsoft

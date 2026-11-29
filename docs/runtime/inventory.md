@@ -12,11 +12,11 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1331 |
+| Canonical services | 1332 |
 | Typed registry services | 311 |
-| Manual code registrations | 1020 |
+| Manual code registrations | 1021 |
 | Canonical libraries | 38 |
-| Implemented | 311 |
+| Implemented | 312 |
 | Partial | 1020 |
 | Stub | 0 |
 | Data-import services | 17 |
@@ -47,7 +47,7 @@ independent acceptance or compatibility claims.
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 229 | 0 | 229 | 6 | 49 | 180 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 230 | 0 | 230 | 6 | 50 | 180 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |

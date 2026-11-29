@@ -20,6 +20,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Runtime module loads can be retried with the same service registry after TLS preparation fails. Data imports are bound after TLS preparation so codecvt cells remain readable and writable on retry (#1521).
 - XTRE persistent input plans can be cloned and replayed independently. Session construction rejects a request after Stop or more than 64 inputs before launching the guest (#1555).
 
 - `_ctime64_s` and its `ctime_s` binding write an empty string to a valid output buffer when returning `EINVAL` for a null or out-of-range source time. A zero-capacity buffer stays intact (#1556).

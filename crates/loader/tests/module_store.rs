@@ -2,22 +2,25 @@
 
 //! Bounded provisioned module store and transactional runtime load preparation.
 //!
-//! The positive cases use the original three-image multi-DLL fixture. Negative
-//! cases reuse those images under bounded logical names or malformed bytes; no
-//! restricted module, host search or guest execution takes part.
+//! These cases use original multi-DLL and codecvt fixtures and exercise load
+//! preparation without executing guest code.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use xenora_loader::export_table::ExportTableError;
 use xenora_loader::import_table::ImportTableError;
 use xenora_loader::module_graph::{ModuleGraph, PackageModule};
 use xenora_loader::module_layout::{AddressInterval, ModuleLayoutArena};
+use xenora_loader::module_tls::ModuleTlsError;
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
 use xenora_loader::{
-    GuestMemory, ImportDisposition, ImportFailure, ImportRegistry, MemoryPermissions,
-    ModuleStoreError, ProvisionedModuleStore, RuntimeLoadPreparationError, prepare_runtime_load,
+    GuestMemory, ImportDisposition, ImportFailure, ImportRegistry, MemoryError, MemoryPermissions,
+    ModuleStoreError, PreparedModuleLoad, ProvisionedModuleStore, RuntimeLoadPreparationError,
+    prepare_runtime_load,
 };
 
+const CODECVT: &[u8] = include_bytes!("../../../fixtures/pe/msvc-codecvt-ids.exe");
 const CONSUMER: &[u8] = include_bytes!("../../../fixtures/pe/multidll/multidll-consumer.exe");
 const CHAIN: &[u8] = include_bytes!("../../../fixtures/pe/multidll/xenora_chain.dll");
 const MATH: &[u8] = include_bytes!("../../../fixtures/pe/multidll/xenora_math.dll");
@@ -148,6 +151,156 @@ fn dependency_chain_binds_package_and_service_slots_for_readback() {
             .expect("the service IAT slot is mapped"),
         address
     );
+}
+
+fn assert_codecvt_cells(prepared: &PreparedModuleLoad, memory: &mut GuestMemory) {
+    let mut addresses = BTreeSet::new();
+    for import in prepared
+        .diagnostics
+        .imports
+        .iter()
+        .filter(|import| import.requested_module == "msvcp140_codecvt_ids.dll")
+    {
+        let ImportDisposition::Service {
+            address,
+            data: true,
+            ..
+        } = import.disposition
+        else {
+            panic!("expected a codecvt data import: {import:?}");
+        };
+        assert!(addresses.insert(address), "duplicate codecvt cell address");
+        let iat = prepared.reservations[import.image_index].base + u64::from(import.iat_rva);
+        let cell = memory
+            .read_u64(iat)
+            .expect("the codecvt IAT slot is mapped");
+        assert_eq!(cell, address);
+        assert_eq!(
+            memory.read_u64(cell),
+            Ok(0),
+            "codecvt cell {}",
+            import.symbol
+        );
+        memory.write_u64(cell, addresses.len() as u64).unwrap();
+        assert_eq!(memory.read_u64(cell), Ok(addresses.len() as u64));
+    }
+    assert_eq!(addresses.len(), 4);
+}
+
+#[test]
+fn invalid_tls_base_keeps_codecvt_cells_usable_on_retry() {
+    let roots = ["msvc-codecvt-ids.exe"];
+    let store = store_of(&[(roots[0], CODECVT)]);
+    let mut services = registry();
+    let mut memory = GuestMemory::new();
+    let invalid_base = TLS_BASE + 1;
+
+    let error = prepare_runtime_load(
+        &store,
+        &roots,
+        arena(),
+        &occupied(),
+        &mut services,
+        invalid_base,
+        &mut memory,
+    )
+    .expect_err("an unaligned TLS base must refuse preparation");
+    assert!(matches!(
+        error,
+        RuntimeLoadPreparationError::Tls(ModuleTlsError::InvalidThreadTlsBase { thread_tls_base })
+            if thread_tls_base == invalid_base
+    ));
+    assert_eq!(
+        memory.read_u8(ARENA_BASE),
+        Err(MemoryError::UnmappedAddress(ARENA_BASE))
+    );
+
+    let prepared = prepare_runtime_load(
+        &store,
+        &roots,
+        arena(),
+        &occupied(),
+        &mut services,
+        TLS_BASE,
+        &mut memory,
+    )
+    .expect("retry with an aligned TLS base");
+    assert_codecvt_cells(&prepared, &mut memory);
+}
+
+#[test]
+fn exhausted_tls_slots_keep_codecvt_cells_usable_on_retry() {
+    let roots = ["msvc-codecvt-ids.exe", "xenora_math.dll"];
+    let store = store_of(&[(roots[0], CODECVT), (roots[1], MATH)]);
+    let mut services = registry();
+    let mut memory = GuestMemory::new();
+    let existing_tls_data = TLS_BASE + TLS_SIZE;
+    memory
+        .map_region(
+            TLS_BASE,
+            TLS_SIZE as usize * 2,
+            MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
+    let occupied = [AddressInterval::new(TLS_BASE, existing_tls_data + TLS_SIZE)];
+    for offset in (0..TLS_SIZE).step_by(8) {
+        memory
+            .write_u64(TLS_BASE + offset, existing_tls_data + offset)
+            .unwrap();
+    }
+
+    let error = prepare_runtime_load(
+        &store,
+        &roots,
+        arena(),
+        &occupied,
+        &mut services,
+        TLS_BASE,
+        &mut memory,
+    )
+    .expect_err("math needs a free TLS slot");
+    assert!(matches!(
+        error,
+        RuntimeLoadPreparationError::Tls(ModuleTlsError::ThreadTlsSlotsExhausted {
+            needed: 1,
+            free: 0
+        })
+    ));
+    assert_eq!(
+        memory.read_u8(ARENA_BASE),
+        Err(MemoryError::UnmappedAddress(ARENA_BASE))
+    );
+    for offset in (0..TLS_SIZE).step_by(8) {
+        assert_eq!(
+            memory.read_u64(TLS_BASE + offset),
+            Ok(existing_tls_data + offset)
+        );
+    }
+
+    let free_slot = TLS_BASE + TLS_SIZE - 8;
+    memory.write_u64(free_slot, 0).unwrap();
+    let prepared = prepare_runtime_load(
+        &store,
+        &roots,
+        arena(),
+        &occupied,
+        &mut services,
+        TLS_BASE,
+        &mut memory,
+    )
+    .expect("retry with one free TLS slot");
+    assert_codecvt_cells(&prepared, &mut memory);
+    let tls = prepared
+        .tls
+        .iter()
+        .find_map(|report| report.prepared.as_ref())
+        .unwrap();
+    assert_eq!(u64::from(tls.tls_index), (free_slot - TLS_BASE) / 8);
+    let storage = tls.storage.expect("the math DLL has a TLS template");
+    assert_eq!(memory.read_u64(free_slot), Ok(storage.base));
+    let mut template = [0; 8];
+    memory.read_bytes(storage.base, &mut template).unwrap();
+    assert_eq!(template, [1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[test]

@@ -17,7 +17,7 @@ fi
 for tool in "$clang" "$linker"; do
     file -L "$tool"
     lipo -archs "$tool"
-    lipo -verify_arch arm64 "$tool"
+    lipo "$tool" -verify_arch arm64
     otool -L "$tool"
 done
 link() {

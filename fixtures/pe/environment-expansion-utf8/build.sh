@@ -8,7 +8,7 @@ test "$(uname -m)" = arm64
 for tool in "$clang" "$linker"; do
     file -L "$tool"
     lipo -archs "$tool"
-    lipo -verify_arch arm64 "$tool"
+    lipo "$tool" -verify_arch arm64
     otool -L "$tool"
 done
 output=${1:?usage: build.sh OUTPUT_DIRECTORY}

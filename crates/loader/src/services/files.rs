@@ -212,6 +212,28 @@ fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
     }
 }
 
+/// The kernel32 path entrance: every service resolves a relative name
+/// against the working directory exactly as the kernel32 paths of Windows
+/// do, so the services share one reader-resolver pair per width.
+fn kernel32_path_a(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    address: u64,
+) -> Result<Option<String>, MemoryError> {
+    // The raw name keeps its root anchor: stripping it before the working
+    // directory resolution would read an absolute path as relative and
+    // prefix the working directory a second time.
+    Ok(read_guest_path_a(memory, address)?.and_then(|name| resolve_bare_path(state, &name)))
+}
+
+fn kernel32_path_w(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    address: u64,
+) -> Result<Option<String>, MemoryError> {
+    Ok(read_guest_path(memory, address)?.and_then(|name| resolve_bare_path(state, &name)))
+}
+
 fn guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>, MemoryError> {
     Ok(read_guest_path(memory, address)?
         .map(|name| resolve_dots(strip_root_anchor(&name)))
@@ -801,7 +823,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if matches!(disposition, 2 | 5) && access & WRITE == 0 {
             return open.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
         }
-        let Some(path) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) = read_guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
             return open.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
         };
         // Relative names resolve against the working directory exactly as
@@ -980,7 +1002,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if matches!(disposition, 2 | 5) && access & WRITE == 0 {
             return open_a.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
         }
-        let Some(path) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) = read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return open_a.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
         };
         // Relative names resolve against the working directory exactly as
@@ -1128,7 +1151,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if args.rdx != 0 {
             return create.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
-        let Some(path) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) =
+            kernel32_path_w(&create, memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return create.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = create.objects.lock().expect("guest object state");
@@ -1143,7 +1168,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if args.rdx != 0 {
             return create_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
-        let Some(path) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) =
+            kernel32_path_a(&create_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return create_a.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = create_a.objects.lock().expect("guest object state");
@@ -1155,7 +1182,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let remove = Arc::clone(state);
     registry.register(KERNEL32, "RemoveDirectoryW", move |args, cpu, memory| {
-        let Some(path) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) =
+            kernel32_path_w(&remove, memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return remove.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = remove.objects.lock().expect("guest object state");
@@ -1167,7 +1196,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let remove_a = Arc::clone(state);
     registry.register(KERNEL32, "RemoveDirectoryA", move |args, cpu, memory| {
-        let Some(path) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) =
+            kernel32_path_a(&remove_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return remove_a.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = remove_a.objects.lock().expect("guest object state");
@@ -1206,7 +1237,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let attributes = Arc::clone(state);
     registry.register(KERNEL32, "GetFileAttributesW", move |args, cpu, memory| {
         const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
-        let Some(path) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) =
+            kernel32_path_w(&attributes, memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return attributes.fail(cpu.gs_base, INVALID_NAME, INVALID_ATTRIBUTES);
         };
         let objects = attributes.objects.lock().expect("guest object state");
@@ -1234,7 +1267,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let attributes_a = Arc::clone(state);
     registry.register(KERNEL32, "GetFileAttributesA", move |args, cpu, memory| {
         const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
-        let Some(path) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) =
+            kernel32_path_a(&attributes_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return attributes_a.fail(cpu.gs_base, INVALID_NAME, INVALID_ATTRIBUTES);
         };
         let objects = attributes_a.objects.lock().expect("guest object state");
@@ -1261,10 +1296,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let rename = Arc::clone(state);
     registry.register(KERNEL32, "MoveFileW", move |args, cpu, memory| {
-        let Some(source) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(source) =
+            kernel32_path_w(&rename, memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return rename.fail(cpu.gs_base, INVALID_NAME, 0);
         };
-        let Some(target) = guest_path(memory, args.rdx).map_err(ExitReason::MemoryFault)? else {
+        let Some(target) =
+            kernel32_path_w(&rename, memory, args.rdx).map_err(ExitReason::MemoryFault)?
+        else {
             return rename.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = rename.objects.lock().expect("guest object state");
@@ -1276,10 +1315,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let rename_a = Arc::clone(state);
     registry.register(KERNEL32, "MoveFileA", move |args, cpu, memory| {
-        let Some(source) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(source) =
+            kernel32_path_a(&rename_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return rename_a.fail(cpu.gs_base, INVALID_NAME, 0);
         };
-        let Some(target) = guest_path_a(memory, args.rdx).map_err(ExitReason::MemoryFault)? else {
+        let Some(target) =
+            kernel32_path_a(&rename_a, memory, args.rdx).map_err(ExitReason::MemoryFault)?
+        else {
             return rename_a.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = rename_a.objects.lock().expect("guest object state");
@@ -2003,7 +2046,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // anything else is refused rather than silently dropped.
     let set_attributes = Arc::clone(state);
     registry.register(KERNEL32, "SetFileAttributesW", move |args, cpu, memory| {
-        let Some(path) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) =
+            kernel32_path_w(&set_attributes, memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return set_attributes.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         if args.rdx != 0x80 && args.rdx != 0x20 {
@@ -2021,7 +2066,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let set_attributes_a = Arc::clone(state);
     registry.register(KERNEL32, "SetFileAttributesA", move |args, cpu, memory| {
-        let Some(path) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(path) = kernel32_path_a(&set_attributes_a, memory, args.rcx)
+            .map_err(ExitReason::MemoryFault)?
+        else {
             return set_attributes_a.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         if args.rdx != 0x80 && args.rdx != 0x20 {

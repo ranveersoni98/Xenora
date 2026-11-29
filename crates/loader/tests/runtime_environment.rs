@@ -10,6 +10,7 @@
 mod support;
 
 use support::*;
+use xenora_loader::MemoryPermissions;
 
 const KERNEL32: &str = "kernel32.dll";
 
@@ -31,6 +32,15 @@ fn narrow(guest: &mut Guest, at: u64, text: &str) {
     guest.memory.write_u8(at + text.len() as u64, 0).unwrap();
 }
 
+fn wide(guest: &mut Guest, at: u64, text: &str) {
+    let bytes: Vec<u8> = text
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    guest.memory.write_bytes(at, &bytes).unwrap();
+}
+
 fn narrow_string(guest: &Guest, at: u64) -> String {
     let mut text = String::new();
     for i in 0.. {
@@ -41,6 +51,53 @@ fn narrow_string(guest: &Guest, at: u64) -> String {
         text.push(byte as char);
     }
     unreachable!()
+}
+
+#[test]
+fn oversized_wide_update_preserves_the_previous_value() {
+    const NARROW_NAME: u64 = SCRATCH + 0x80;
+    const LONG_VALUE: u64 = 0x10_0000;
+    const NEAR_LIMIT: usize = 32_760;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    wide(&mut guest, SCRATCH, "V");
+    narrow(&mut guest, NARROW_NAME, "V");
+    wide(&mut guest, BUFFER, "old");
+    assert_eq!(guest.call("SetEnvironmentVariableW", &[SCRATCH, BUFFER]), 1);
+
+    let oversized = "x".repeat(32_768);
+    guest
+        .memory
+        .map_region(
+            LONG_VALUE,
+            2 * (oversized.len() + 1),
+            MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
+    wide(&mut guest, LONG_VALUE, &oversized);
+    let replaced = guest.call("SetEnvironmentVariableW", &[SCRATCH, LONG_VALUE]);
+    let read = guest.call("GetEnvironmentVariableA", &[NARROW_NAME, BUFFER, 16]);
+    assert_eq!(
+        (replaced, read, narrow_string(&guest, BUFFER)),
+        (0, 3, String::from("old"))
+    );
+
+    guest
+        .memory
+        .write_u16(LONG_VALUE + 2 * NEAR_LIMIT as u64, 0)
+        .unwrap();
+    assert_eq!(
+        guest.call("SetEnvironmentVariableW", &[SCRATCH, LONG_VALUE]),
+        1
+    );
+    assert_eq!(
+        guest.call("GetEnvironmentVariableA", &[NARROW_NAME, 0, 0]),
+        NEAR_LIMIT as u64 + 1
+    );
+    assert_eq!(guest.call("SetEnvironmentVariableW", &[SCRATCH, 0]), 1);
+    assert_eq!(
+        guest.call("GetEnvironmentVariableA", &[NARROW_NAME, 0, 0]),
+        0
+    );
 }
 
 #[test]

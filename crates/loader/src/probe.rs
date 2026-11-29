@@ -613,7 +613,7 @@ pub struct ImportedSymbol {
 }
 
 impl ImportedSymbol {
-    fn coverage_label(&self) -> &'static str {
+    pub(crate) fn coverage_label(&self) -> &'static str {
         if let Some(status) = self.service_status {
             return status.as_str();
         }

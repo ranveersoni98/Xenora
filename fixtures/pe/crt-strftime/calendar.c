@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The same leap-day calendar check is built with both character widths.
+struct tm {
+    int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year;
+    int tm_wday, tm_yday, tm_isdst;
+};
+
+typedef __SIZE_TYPE__ size_t;
+__declspec(dllimport) __declspec(noreturn) void ExitProcess(unsigned int);
+
+#if WIDE_CALENDAR
+typedef unsigned short character;
+__declspec(dllimport) size_t wcsftime(character *, size_t, const character *, const struct tm *);
+typedef void (*invalid_parameter_handler)(const character *, const character *, const character *,
+                                          unsigned int, size_t);
+__declspec(dllimport) invalid_parameter_handler
+_set_invalid_parameter_handler(invalid_parameter_handler);
+__declspec(dllimport) int *_errno(void);
+
+static volatile unsigned int invalid_calls;
+
+static void invalid_parameter(const character *expression, const character *function,
+                              const character *file, unsigned int line, size_t reserved) {
+    (void)expression;
+    (void)function;
+    (void)file;
+    (void)line;
+    (void)reserved;
+    ++invalid_calls;
+}
+
+#define FORMAT_TIME wcsftime
+#else
+typedef char character;
+__declspec(dllimport) size_t strftime(character *, size_t, const character *, const struct tm *);
+#define FORMAT_TIME strftime
+#endif
+
+#define UNITS(array) (sizeof(array) / sizeof((array)[0]))
+
+void entry(void) {
+    const struct tm leap_day = {0, 0, 0, 29, 1, 124, 4, 59, 0};
+#if WIDE_CALENDAR
+    const character format[] = L"\u03a9:%Y-%m-%d:\U0001f680";
+    const character expected[] = {0x03a9, ':', '2', '0', '2', '4', '-', '0', '2', '-',
+                                  '2', '9', ':', 0xd83d, 0xde80, 0};
+    _Static_assert(UNITS(expected) == 16, "15 UTF-16 units and NUL");
+#else
+    const character format[] = "%Y-%m-%d";
+    const character expected[] = "2024-02-29";
+#endif
+    character buffer[UNITS(expected) + 2];
+    const character guard = 0x5a;
+    for (size_t i = 0; i < UNITS(buffer); ++i)
+        buffer[i] = guard;
+
+    if (FORMAT_TIME(buffer + 1, UNITS(expected), format, &leap_day) != UNITS(expected) - 1)
+        ExitProcess(31);
+    for (size_t i = 0; i < UNITS(expected); ++i)
+        if (buffer[i + 1] != expected[i])
+            ExitProcess(32);
+    if (buffer[0] != guard || buffer[UNITS(buffer) - 1] != guard)
+        ExitProcess(33);
+
+    for (size_t i = 0; i < UNITS(buffer); ++i)
+        buffer[i] = guard;
+    if (FORMAT_TIME(buffer + 1, UNITS(expected) - 1, format, &leap_day) != 0)
+        ExitProcess(34);
+    // Windows leaves the contents inside the short capacity indeterminate.
+    if (buffer[0] != guard || buffer[UNITS(expected)] != guard ||
+        buffer[UNITS(buffer) - 1] != guard)
+        ExitProcess(35);
+#if WIDE_CALENDAR
+    invalid_parameter_handler previous = _set_invalid_parameter_handler(invalid_parameter);
+    int *errno_value = _errno();
+    *errno_value = 0;
+    if (wcsftime(buffer + 1, UNITS(expected), L"%Q", &leap_day) != 0 ||
+        *errno_value != 22 || invalid_calls != 1)
+        ExitProcess(36);
+
+    struct tm invalid_month = leap_day;
+    invalid_month.tm_mon = 12;
+    *errno_value = 0;
+    if (wcsftime(buffer + 1, UNITS(expected), format, &invalid_month) != 0 ||
+        *errno_value != 22 || invalid_calls != 2)
+        ExitProcess(37);
+
+    *errno_value = 0;
+    if (wcsftime(buffer + 1, UNITS(expected), 0, &leap_day) != 0 ||
+        *errno_value != 22 || invalid_calls != 3)
+        ExitProcess(38);
+    if (_set_invalid_parameter_handler(previous) != invalid_parameter)
+        ExitProcess(39);
+#endif
+    ExitProcess(0);
+}

@@ -3,6 +3,11 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+native_check_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+native_check=$native_check_dir/../../scripts/check-native-tool.sh
+if [ ! -f "$native_check" ]; then
+    native_check=$native_check_dir/../../../scripts/check-native-tool.sh
+fi
 out=${1:?usage: build.sh OUTPUT_DIRECTORY}
 mkdir -p "$out"
 out=$(CDPATH= cd -- "$out" && pwd)
@@ -15,10 +20,7 @@ if [ -z "${LLD_LINK:-}" ] && [ ! -x "$linker" ]; then
     linker="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
 fi
 for tool in "$clang" "$linker"; do
-    file -L "$tool"
-    lipo -archs "$tool"
-    lipo "$tool" -verify_arch arm64
-    otool -L "$tool"
+    sh "$native_check" "$tool"
 done
 link() {
     case "${linker##*/}" in

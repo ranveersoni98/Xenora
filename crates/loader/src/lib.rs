@@ -35,6 +35,7 @@ pub mod runtime;
 pub mod runtime_table;
 pub mod scheduler;
 pub mod services;
+pub mod session_report;
 pub mod softfloat;
 pub mod startup;
 pub mod tasks;
@@ -100,5 +101,10 @@ pub use reloc::{
     apply_relocations,
 };
 pub use services::{Clock, MockClock, ServicesState, SystemClock, register_standard_services};
+pub use session_report::{
+    SESSION_COMPAT_REPORT_SCHEMA_VERSION, SESSION_STAGE_CATEGORIES, SessionCompatibilityInput,
+    SessionOutcome, SessionOutcomeKind, SessionStage, SessionStageState,
+    session_compat_report_json,
+};
 pub use tls::{TlsDirectory, TlsError, execute_tls_callbacks, parse_tls_directory, setup_tls};
 pub use triage::{TriageReport, triage_bytes, triage_file};

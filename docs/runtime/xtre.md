@@ -15,9 +15,9 @@ compatibility and has not received independent acceptance.
 A caller supplies an `ApplicationConfig`: a logical application name, the
 original PE32+ executable bytes, zero or more companion PE DLL bytes, a guest
 address layout, a step budget, an optional cooperative scheduler quantum, an
-opt-in Gaming Runtime flag, an optional logical storage scope and the expected
-process exit status. No host filesystem search, title metadata inference or
-authentication is performed.
+opt-in Gaming Runtime flag, an optional logical storage scope, an optional
+graphics backend and the expected process exit status. No host filesystem
+search, title metadata inference or authentication is performed.
 
 `ApplicationConfig::validate` runs before any session exists. It rejects an
 empty or path-like name, duplicate image names, non-PE bytes, a DLL supplied as
@@ -30,12 +30,17 @@ underscores, a step budget outside `1..=10_000_000` and a quantum outside
 `RuntimeSession::new` owns a fresh `ServicesState` with a deterministic clock
 and the application name as the guest command line. A selected storage scope
 is published as the `XENORA_STORAGE_SCOPE` environment variable; it stays a
-logical name and is never converted to a host path. `launch` consumes the
-session, registers the standard service set, optionally registers the synthetic
-Gaming Runtime lifecycle, runs either the single-image startup or the explicit
-package startup, and reports the first failure or a `StartupReport`. A second
-session cannot observe the first session's handles, task queues, command line,
-storage directory or Gaming Runtime state.
+logical name and is never converted to a host path. A selected graphics backend
+is installed before launch: `Reference` selects the deterministic software
+rasterizer, while `Metal` installs the existing native adapter from
+`xenora::hosted_graphics::install_metal` and fails session creation with the
+`graphics-backend` service failure when no native device is available. XTRE
+does not add a second renderer or a Vulkan path. `launch` consumes the session,
+registers the standard service set, optionally registers the synthetic Gaming
+Runtime lifecycle, runs either the single-image startup or the explicit package
+startup, and reports the first failure or a `StartupReport`. A second session
+cannot observe the first session's handles, task queues, command line, storage
+directory, graphics context or Gaming Runtime state.
 
 ## Observable milestones
 
@@ -44,16 +49,17 @@ A successful report records these milestones in observed order:
 1. `config-validated`
 2. `services-prepared`
 3. `storage-scope-prepared` when a storage scope is selected
-4. `parsed`, `mapped`, `relocated`, `imports-bound`, `tls-completed` and
+4. `graphics-prepared` when a graphics backend is selected
+5. `parsed`, `mapped`, `relocated`, `imports-bound`, `tls-completed` and
    `entering` for a single-image launch
-5. `package-initialized` and `package-shutdown` around a multi-module launch
-6. `exited`
+6. `package-initialized` and `package-shutdown` around a multi-module launch
+7. `exited`
 
 `StartupReport::summary_json` uses stable machine-readable codes, the optional
-storage scope, a numeric exit status, open-handle count, captured standard
-streams and a comma-separated milestone list. Its human-facing `ExitReason` display text is reported
-separately in the `exited` milestone; callers must not parse that display text
-as a stable ABI.
+storage scope, the graphics backend name, a numeric exit status, open-handle
+count, captured standard streams and a comma-separated milestone list. Its
+human-facing `ExitReason` display text is reported separately in the `exited`
+milestone; callers must not parse that display text as a stable ABI.
 
 ## First failures
 
@@ -99,12 +105,26 @@ scope length, a missing scope and invalid scope names. Its seven imports are
 `GetEnvironmentVariableA` and `ExitProcess` from `kernel32.dll`, plus `_mkdir`,
 `_open`, `_write`, `_read` and `_close` from `ucrtbase.dll`.
 
+The original `fixtures/pe/package-scene` package is reused unchanged as the
+graphics acceptance fixture. Its executable and provider DLL draw two frames
+through the standard graphics services, export 96 bytes to
+`C:\package-frames.bin`, and destroy every graphics object before exit. The
+host checks the exported bytes and the last `FramePresentation` through
+`ServicesState`. The reference case runs in the ordinary CPU suite; the native
+Metal case is marked `ignored` and is run by `scripts/test-gpu.sh`. A rejected
+provider DLL stops initialization before anything is exported, and the
+reference case is repeated to check session isolation.
+
 Run locally on native Apple Silicon:
 
 ```sh
 fixtures/pe/build-xtre-startup.sh --check
 fixtures/pe/build-xtre-storage.sh --check
+fixtures/pe/package-scene/build-package-scene.sh --check
 LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre
+# Native Metal case only:
+LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre \
+    --test graphics_startup -- --ignored --nocapture --test-threads=1
 ```
 
 ## Current boundaries
@@ -113,10 +133,12 @@ LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre
 - Scoped storage is a directory on the synthetic in-memory `C:` drive. It has
   no host filesystem mapping, no persistence beyond the session and no quota
   separate from the drive's existing byte bound.
-- Native Metal initialization and first-frame milestones are not part of this
-  slice; graphics remains a separate integration work package.
+- Native Metal startup is opt-in and covered by a headless two-frame package
+  acceptance test. It is not a native window, a first-frame host loop or an
+  interactive present path; those remain separate integration work.
 - The persistent interactive PE session remains in `xenora-pe-session`; this
-  slice only proves bounded startup and repeated isolated launches.
+  slice proves bounded startup, repeated isolated launches, scoped storage and
+  headless graphics startup, not a persistent host-driven guest session.
 - Dynamic module load/unload and the wider C/C++ runtime work remain with their
   existing owners. XTRE registers the available services; it does not replace
   them.

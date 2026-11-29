@@ -187,6 +187,29 @@ that same clock for a guest sleep. Stop and idle host time consume no guest
 time. The original clock fixture verifies the frame bytes, file journal and
 orderly shutdown on an independent replay.
 
+Use `PersistentSession::new_with_input_callback` or
+`PersistentSession::new_with_replay_input_callback` to choose requests as the
+guest runs. The first callback receives `None`. Each following callback
+borrows the preceding frame after XTRE checks its backend, sequence,
+dimensions and RGBA byte count. Return `SessionRequest::Input(value)` to
+continue or `SessionRequest::Stop` to let the guest finish.
+
+```rust
+let session = PersistentSession::new_with_replay_input_callback(config, |previous| {
+    Ok(match previous {
+        None => SessionRequest::Input(10),
+        Some(frame) if frame.sequence == 1 => SessionRequest::Input(u32::from(frame.rgba[0])),
+        Some(_) => SessionRequest::Stop,
+    })
+})?;
+let report = session.launch()?;
+```
+
+The callback runs synchronously in `launch`, so the guest instruction
+budget cannot interrupt it. A callback error ends the launch with its
+diagnostic. The input boundary after frame 64 still accepts Stop. A further
+Input is rejected before the guest input buffer or replay clock changes.
+
 Run locally on native Apple Silicon. The self-launch test builds the original
 hosted C guest with native MinGW-w64.
 
@@ -211,10 +234,9 @@ LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre \
 - Native Metal startup is opt-in and covered by a headless two-frame package
   acceptance test. It is not a native window, a first-frame host loop or an
   interactive present path; those remain separate integration work.
-- Persistent sessions are bounded to 64 host-supplied inputs and the existing
-  authored ABI. They are not a native window, a general event loop, a live
-  guest worker spanning frames, or an Xbox interactive contract. Catminou's
-  separate worker-spanning qualification remains outside this slice.
+- Persistent XTRE sessions accept up to 64 host-supplied inputs through the
+  authored ABI. The Rust callback runs in the caller's launch, while the
+  authored CLI supervises its worker as a separate process.
 - Dynamic module load/unload and the wider C/C++ runtime work remain with their
   existing owners. XTRE registers the available services; it does not replace
   them.

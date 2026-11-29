@@ -21,5 +21,7 @@ pub use config::{
     MAX_STORAGE_SCOPE, ModuleImage, STORAGE_SCOPE_ENV, StartupInputs,
 };
 pub use diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
-pub use persistent::{PersistentFrame, PersistentInputs, PersistentReport, PersistentSession};
+pub use persistent::{
+    PersistentFrame, PersistentInputs, PersistentReport, PersistentSession, SessionRequest,
+};
 pub use session::{RuntimeSession, run};

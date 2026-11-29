@@ -17,6 +17,7 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <io.h>
@@ -40,7 +41,17 @@ static int wait_for_child(HANDLE alias) {
 
 int main(int argc, char **argv) {
     const int wide_child = argc >= 2 && strcmp(argv[1], "child-wide") == 0;
-    if (wide_child || (argc >= 2 && strcmp(argv[1], "child") == 0)) {
+    const int env_child = argc >= 2 && strcmp(argv[1], "child-env") == 0;
+    if (wide_child || env_child || (argc >= 2 && strcmp(argv[1], "child") == 0)) {
+        if (env_child) {
+            /* The parent's explicit environment block carries exactly one
+             * variable; the copy loop below only runs when it arrives
+             * whole, so a dropped block fails the run twice over. */
+            const char *sentinel = getenv("GUEST_SENTINEL");
+            if (sentinel == NULL || strcmp(sentinel, "present-42") != 0) {
+                return 3;
+            }
+        }
         if (wide_child) {
             static const WCHAR expected[] = WIDE_COMMAND;
             const WCHAR *actual = GetCommandLineW();
@@ -77,6 +88,7 @@ int main(int argc, char **argv) {
         return 42;
     }
 
+    const int env = argc >= 2 && strcmp(argv[1], "env") == 0;
     const int capacity = argc >= 2 && strcmp(argv[1], "capacity") == 0;
     const int bad_arguments = argc >= 2 && strcmp(argv[1], "bad-arguments") == 0;
     const int wide = argc >= 2 && strcmp(argv[1], "wide") == 0;
@@ -128,7 +140,8 @@ int main(int argc, char **argv) {
     startup.hStdError = wait_first ? write_end : GetStdHandle(STD_ERROR_HANDLE);
 
     char command[520];
-    snprintf(command, sizeof command, "\"%s\" child%s", argv[0],
+    snprintf(command, sizeof command, "\"%s\" %s%s", argv[0],
+             env ? "child-env" : "child",
              wait_first ? " shared-output" : "");
     static HANDLE fillers[2048];
     unsigned filled = 0;
@@ -209,8 +222,9 @@ int main(int argc, char **argv) {
             printf("guest cp: CreateProcessW failed, error %lu\n", (unsigned long)GetLastError());
             return 1;
         }
-    } else if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
-                               &startup, &process)) {
+    } else if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0,
+                               env ? (void *)"GUEST_SENTINEL=present-42\0" : NULL,
+                               NULL, &startup, &process)) {
         printf("guest cp: CreateProcessA failed\n");
         return 1;
     }
@@ -324,7 +338,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     /* expected: "guest cp: payload intact, status 42\n" */
-    if (capacity) {
+    if (env) {
+        printf("guest cp: environment block intact, payload intact, status %u\n", (unsigned)code);
+    } else if (capacity) {
         printf("guest cp: capacity recovered, payload intact, status %u\n", (unsigned)code);
     } else if (bad_arguments) {
         printf("guest cp: invalid arguments rejected, payload intact, status %u\n", (unsigned)code);

@@ -636,6 +636,10 @@ impl Arm64Assembler {
     /// Load a 64-bit constant into Xd. Keep a one-word wide move when possible.
     /// Otherwise try ORR with a logical immediate before using a wide sequence.
     pub fn load_imm_64(&mut self, xd: u8, val: u64) {
+        if val <= u64::from(u16::MAX) {
+            self.movz_64(xd, val as u16, 0);
+            return;
+        }
         let halves: [u16; 4] = std::array::from_fn(|i| (val >> (16 * i)) as u16);
         let zeros = halves.iter().filter(|&&h| h == 0).count();
         let ones = halves.iter().filter(|&&h| h == 0xffff).count();
@@ -666,26 +670,26 @@ impl Arm64Assembler {
 
     /// Encode a repeated element with one cyclic run of set bits.
     fn logical_immediate_64(value: u64) -> Option<u32> {
-        let mut width = 64;
-        let mut element = value;
-        while width > 2 {
-            let half = width / 2;
-            let low = element & ((1 << half) - 1);
-            if element >> half != low {
-                break;
-            }
-            width = half;
-            element = low;
-        }
-
-        let element_mask = u64::MAX >> (64 - width);
-        let previous = ((element << 1) | (element >> (width - 1))) & element_mask;
-        let starts = element & !previous;
-        if !starts.is_power_of_two() {
+        let starts = value & !value.rotate_left(1);
+        if starts == 0 {
             return None;
         }
 
-        let rotate = (width - starts.trailing_zeros()) & (width - 1);
+        // With one run per element, adjacent starts give the element width.
+        // Confirm the proposed period before encoding it.
+        let first = starts.trailing_zeros();
+        let rest = starts & (starts - 1);
+        let width = if rest == 0 {
+            64
+        } else {
+            rest.trailing_zeros() - first
+        };
+        if !width.is_power_of_two() || value.rotate_right(width) != value {
+            return None;
+        }
+
+        let element = value & (u64::MAX >> (64 - width));
+        let rotate = width.wrapping_sub(first) & (width - 1);
         let length = element.count_ones() - 1;
         let n = u32::from(width == 64);
         let imms = (!(2 * width - 1) & 0x3f) | length;

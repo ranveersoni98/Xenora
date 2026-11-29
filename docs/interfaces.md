@@ -61,6 +61,47 @@ byte offset and byte length. The backend validates slot zero, little-endian
 range into a Metal buffer. Slot one holds a separate output buffer. The call
 returns owned words after command completion or a stage-specific error.
 
+## Persistent ARM64 DBT translation cache
+
+`xenora_loader::dbt_cache` stores bounded ARM64 translations in a caller-owned
+directory. It is opt-in: `DbtEngine::attach_persistent_cache` takes a cache and
+a `CacheIdentity`, and `DbtEngine::detach_persistent_cache` removes the seam.
+`CacheIdentity::new` binds a host architecture, a translator-configuration
+digest and a guest-code digest; `default_identity` uses the current portable
+translator for one guest image. Every cache operation first checks that the
+identity belongs to this host and translator revision.
+
+Only translations the emitter proved free of host code pointers and direct
+links may be written. Such a translation carries its guest source bytes, its
+ARM64 words, the starting guest RIP and the block limit. A file is published by
+writing a temporary file, syncing it, renaming it and syncing the directory;
+an advisory lock covers updates and lookups, and interrupted temporary files
+are removed before the next write. Storage is bounded by entry count and total
+bytes, with deterministic eviction.
+
+A lookup is a candidate hit only when the whole file digest, the identity, a
+portable-entry marker, the source and native digests, the current host and the
+guest bytes at the recorded address all match. Before publication the engine
+then decodes the verified source, re-emits the ARM64 words through the same
+deterministic translation path used for a cold block, and compares them with
+the stored words. Digests are integrity checks, not authority: an entry whose
+words differ from a fresh translation of its source is rejected even when every
+digest was recomputed, and no stored word reaches executable memory. Entries
+that would need link stubs or helper pointers cannot be reproduced and are
+rejected. A missing file is a miss; a present file that fails any check is an
+explicit `CacheError`, which the engine reports as
+`ExitReason::PersistentCacheRejected` instead of falling back to a new
+translation. Cached blocks never carry direct links, so every entry into one
+passes the dispatcher's source check. `persistent_cache_error` exposes the most
+recent rejection, and `persistent_cache_snapshot` returns stable process-local
+counters for cold/warm benchmark harnesses; a post-lookup validation failure
+counts as a rejection, not a hit. These counters are operation counts, not guest
+timing or host speed.
+
+The interface is ARM64-native only. It does not validate Microsoft binaries,
+Xbox hardware behavior, commercial-title compatibility or guest execution, and
+it has not received independent acceptance.
+
 ## PE32+ fixture startup and static import reports
 
 `xenora_loader::startup::run_synthetic_startup` takes an original, trusted

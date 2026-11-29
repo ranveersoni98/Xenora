@@ -861,6 +861,12 @@ impl FileStreams {
             }
         }
         self.descriptors.insert(fd, entry);
+        if fd < 3 {
+            // The slot is live again exactly as a reused lowio slot is on
+            // Windows: the closed mark of the standard stream that number
+            // once named does not follow the new descriptor.
+            self.closed[fd as usize] = false;
+        }
         Ok(fd)
     }
 
@@ -1313,6 +1319,12 @@ impl FileStreams {
             // The terminal check above passed only for the standard
             // descriptors the table does not carry.
             self.descriptors.insert(target, Descriptor::Standard(fd));
+        }
+        if target < 3 {
+            // The number answers through the table now, exactly as a lowio
+            // slot a duplication reused does: the closed mark of the
+            // standard stream does not follow it.
+            self.closed[target as usize] = false;
         }
         Ok(target)
     }

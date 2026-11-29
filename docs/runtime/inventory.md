@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1058 |
+| Canonical services | 1061 |
 | Typed registry services | 304 |
-| Manual code registrations | 754 |
+| Manual code registrations | 757 |
 | Canonical libraries | 29 |
 | Implemented | 257 |
-| Partial | 801 |
+| Partial | 804 |
 | Stub | 0 |
 | Data-import services | 14 |
-| Aliases of every kind | 994 |
-| API-set aliases | 785 |
+| Aliases of every kind | 995 |
+| API-set aliases | 786 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
@@ -40,12 +40,12 @@ independent acceptance or compatibility claims.
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 27 | 0 | 27 | 3 | 0 | 27 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 29 | 0 | 29 | 3 | 0 | 29 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 13 | 28 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 316 | 213 | 103 | 0 | 108 | 208 | 0 | 11 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 317 | 213 | 104 | 0 | 108 | 209 | 0 | 11 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -68,7 +68,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 785 |
+| API-set | 786 |
 | Ordinal | 35 |
 | Other module | 174 |
 

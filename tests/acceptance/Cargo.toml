@@ -1,0 +1,25 @@
+[package]
+name = "xenora-acceptance"
+description = "Vertical acceptance workloads, evidence records and runners for Xenora milestones V1 to V8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "xenora-acceptance"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
+xenora-loader = { path = "../../crates/loader" }
+xenora-shader = { path = "../../crates/shader" }
+xenora-xtre = { path = "../../crates/xtre" }
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+xenora-metal = { path = "../../crates/metal" }
+xenora-texture = { path = "../../crates/texture" }

@@ -115,6 +115,20 @@ Metal case is marked `ignored` and is run by `scripts/test-gpu.sh`. A rejected
 provider DLL stops initialization before anything is exported, and the
 reference case is repeated to check session isolation.
 
+The original `fixtures/pe/authored-session` package is reused unchanged as the
+persistent-session fixture. Its executable and companion DLL keep state across
+input-and-presentation pairs, write a journal to
+`C:\authored-session.bin`, draw a bounded 4-by-3 frame for each input, and call
+`XenoraSessionFinish` only after closing their runtime handles. The shared
+`xenora::persistent_session` ABI is installed by both the CLI worker and XTRE;
+XTRE supplies `PersistentInputs` from memory and captures each presentation in
+`PersistentReport`. `crates/xtre/tests/persistent_session.rs` covers three
+frames with companion state, a missing stop request, a missing presentation,
+an extra presentation, an open file handle and a native Metal comparison against
+reference output. The Metal case is `ignored` in the ordinary suite and is run
+by `scripts/test-gpu.sh`. This is a bounded host-driven loop, not a native
+window, a general event loop or an Xbox interactive contract.
+
 Run locally on native Apple Silicon:
 
 ```sh
@@ -122,9 +136,11 @@ fixtures/pe/build-xtre-startup.sh --check
 fixtures/pe/build-xtre-storage.sh --check
 fixtures/pe/package-scene/build-package-scene.sh --check
 LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre
-# Native Metal case only:
+# Native Metal cases only:
 LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre \
     --test graphics_startup -- --ignored --nocapture --test-threads=1
+LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre \
+    --test persistent_session -- --ignored --nocapture --test-threads=1
 ```
 
 ## Current boundaries
@@ -136,15 +152,16 @@ LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre \
 - Native Metal startup is opt-in and covered by a headless two-frame package
   acceptance test. It is not a native window, a first-frame host loop or an
   interactive present path; those remain separate integration work.
-- The persistent interactive PE session remains in `xenora-pe-session`; this
-  slice proves bounded startup, repeated isolated launches, scoped storage and
-  headless graphics startup, not a persistent host-driven guest session.
+- Persistent sessions are bounded to 64 host-supplied inputs and the existing
+  authored ABI. They are not a native window, a general event loop, a live
+  guest worker spanning frames, or an Xbox interactive contract. Catminou's
+  separate worker-spanning qualification remains outside this slice.
 - Dynamic module load/unload and the wider C/C++ runtime work remain with their
   existing owners. XTRE registers the available services; it does not replace
   them.
-- The full loader robustness suite still fails in debug on the merged XAsync
-  pointer arithmetic at `crates/loader/src/services/xasync.rs:269`. That fix
-  belongs to the runtime owner's lane. The XTRE fixture uses valid guest
-  pointers and does not mask that defect.
+- The earlier XAsync debug overflow was corrected by #1293 and the targeted
+  runtime robustness test passes. Four unrelated upstream loader test targets
+  still fail on unmodified main and remain in their owners' lanes; the XTRE
+  fixture does not weaken or mask them.
 - No Xbox hardware execution, authenticated SDK material, commercial title,
   independent acceptance or game compatibility is claimed.

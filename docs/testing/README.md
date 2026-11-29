@@ -4,6 +4,7 @@
 - [Test inventory comparison](test-inventory.md) — Detect missing or newly ignored Cargo tests across commits.
 - [Persistent resource and translated rendering acceptance](x9-acceptance.md) — Native ARM64 results and unsupported cases.
 - [Baseline acceptance](phase-02-baseline.md) and [Phase 01 assurance](phase01-assurance.md) — Candidate-specific evidence.
+- [Historical checkpoints](historical-checkpoints.md) — Superseded Phase 01, Phase III, infrastructure and Phase 02 research evidence, with its original limitations.
 - [Independent reviews](review-log.md) — Review findings and acceptance records.
 - [Mutation testing](mutation.md) and [benchmark protocol](benchmarks.md) — Sensitivity and timing requirements.
 - [Infrastructure QA tooling](infrastructure/README.md) — Advisory orchestration, PR validation, benchmark analysis and release checks.

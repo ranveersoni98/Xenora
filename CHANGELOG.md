@@ -148,6 +148,8 @@ exact revision and known limitations.
 - Decode and execute the SSE3 horizontal and add-subtract float forms HADDPS, HSUBPS, HADDPD, HSUBPD, ADDSUBPS and ADDSUBPD and their AVX forms in both engines, validated against exact rational arithmetic in the independent reference, which composes them lane by lane across positions.
 
 ### Changed
+
+- The Ascension tracker records the consolidated hosted CRT matrix, closes the workflow rows for verified merges, and links the exact XTRE startup and replay evidence. R1 remains partial and R9 remains blocked on dynamic guest loading (#1642).
 - The Ascension tracker links merged CRT, loader and XTRE work to exact test revisions and records the remaining wide calendar and dynamic-loading work (#1587).
 - Reconciled the Ascension tracker with upstream CRT and XTRE merges through `332f9381`. The tracker records 16 passing tests in the ordinary Apple Silicon XTRE suite, which leaves two opt-in Metal cases ignored by default. Both cases passed in a separate native M1 Max replay. It also records the open host TLS-preparation retry fix (#1552). Direct CRT gaps and dynamic module lifecycle through XTRE remain open.
 - Updated the Ascension tracker with verified hexadecimal conversion evidence for binary32 and binary64 (#1493) and independent native checks of the two VCOMP140 timing calls (#1313).

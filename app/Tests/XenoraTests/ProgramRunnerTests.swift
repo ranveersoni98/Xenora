@@ -45,6 +45,19 @@ struct ProgramRunnerTests {
         ) == ["run", "--experimental", "--pe", program.path, "--"] + guestArguments)
     }
 
+    @Test func metalBackendOptionPrecedesOpaqueGuestArguments() {
+        let program = URL(fileURLWithPath: "/temporary files/scene.exe")
+        let companion = URL(fileURLWithPath: "/temporary files/provider.dll")
+        let guest = ["--graphics-backend", "reference", ""]
+        #expect(ProgramRunner.arguments(
+            for: program, trace: true, programArguments: guest,
+            companionDLLs: [companion], graphicsBackend: .metal, reportStartup: true
+        ) == [
+            "run", "--experimental", "--trace", "--pe", program.path,
+            "--package", companion.path, "--graphics-backend", "metal", "--startup-report", "--",
+        ] + guest)
+    }
+
     @Test func packageValidationUsesTheWorkersNameAndCountLimits() {
         let program = URL(fileURLWithPath: "/fixtures/Guest.exe")
         let valid = URL(fileURLWithPath: "/provider path/data file.dll")
@@ -105,6 +118,45 @@ struct ProgramRunnerTests {
         #expect(standalone.exitStatus == 125, "\(standalone.standardError)")
         #expect(standalone.guestExitStatus == nil)
         #expect(standalone.standardError.contains("xenora_math.dll!XenoraAdd"))
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["XENORA_TEST_PROGRAM_METAL"] == "1"))
+    func theNativeRunnerExportsBothOriginalPackageSceneFramesWithMetal() throws {
+        let worker = try #require(Self.packageTestWorker)
+        let scene = Self.repository.appendingPathComponent("fixtures/pe/package-scene", isDirectory: true)
+        let program = scene.appendingPathComponent("xenora-package-scene.exe")
+        let companion = scene.appendingPathComponent("xenora_scene.dll")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Xenora Metal scene \(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        var expected = Data()
+        let colors: [[UInt8]] = [[255, 0, 0, 255], [10, 20, 30, 255]]
+        for color in colors {
+            for _ in 0..<12 { expected.append(contentsOf: color) }
+        }
+        var referencePixels: Data?
+        for backend in [AuthoredPESessionBackend.reference, .metal] {
+            let destination = directory.appendingPathComponent("\(backend.rawValue).bin")
+            let export = ProgramGuestFileExport(guestPath: #"C:\package-frames.bin"#, destination: destination)
+            let result = ProgramRunner.run(
+                program, trace: true, guestFileExport: export, companionDLLs: [companion],
+                graphicsBackend: backend, worker: worker
+            )
+            #expect(result.launchError == nil)
+            #expect(result.exitStatus == 0, "\(result.standardError)")
+            #expect(result.guestExitStatus == 0)
+            #expect(!result.truncated)
+            let pixels = try Data(contentsOf: destination)
+            #expect(pixels == expected)
+            if backend == .metal {
+                #expect(result.standardError.contains("trace graphics backend=metal frames=2 last_draws=1 width=4 height=3"))
+                #expect(pixels == referencePixels)
+            } else {
+                referencePixels = pixels
+            }
+        }
     }
 
     @Test @MainActor
@@ -304,7 +356,7 @@ struct ProgramRunnerTests {
         let stages = zip(categories, states).map { category, state in
             #"{"category":"\#(category)","state":"\#(state)","detail":null}"#
         }.joined(separator: ",")
-        return #"{"schema_version":1,"kind":"session_compatibility_report","status":"completed","scope":"runtime_observed","source":"cli","protocol":"complete","application":null,"graphics_backend":null,"stages":[\#(stages)],"unsupported_capabilities":["graphics_submission","frame_presentation"],"outcome":{"kind":"guest_exit","guest_status":\#(guest),"phase":null,"message":null,"message_truncated":false,"worker_code":\#(code),"worker_signal":null,"exit_reason":null,"exit_status":null},"resources":{"open_handles":null},"interpretation":"Stages are runtime observations; absence is not success."}"#
+        return #"xenora-session-compat {"schema_version":1,"kind":"session_compatibility_report","status":"completed","scope":"runtime_observed","source":"cli","protocol":"complete","application":null,"graphics_backend":null,"stages":[\#(stages)],"unsupported_capabilities":["graphics_submission","frame_presentation"],"outcome":{"kind":"guest_exit","guest_status":\#(guest),"phase":null,"message":null,"message_truncated":false,"worker_code":\#(code),"worker_signal":null,"exit_reason":null,"exit_status":null},"resources":{"open_handles":null},"interpretation":"Stages are runtime observations; absence is not success."}"#
     }
 
     @Test func aValidSessionReportIsConsumedAfterTheStartupReport() throws {
@@ -332,6 +384,7 @@ struct ProgramRunnerTests {
         let valid = Self.sessionReport(guest: 256, code: 1)
         let startup = Self.guestReport(256, code: 1)
         let invalid = [
+            valid.replacingOccurrences(of: "xenora-session-compat ", with: "", options: .anchored),
             valid.replacingOccurrences(of: "\"schema_version\":1", with: "\"schema_version\":2"),
             valid.replacingOccurrences(of: "\"worker_code\":1", with: "\"worker_code\":125"),
             valid.replacingOccurrences(of: "\"guest_status\":256", with: "\"guest_status\":257"),

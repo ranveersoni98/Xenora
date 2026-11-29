@@ -12,6 +12,7 @@ struct ProgramRunModelTests {
         let standardInput: URL?
         let guestFileExport: ProgramGuestFileExport?
         let companionDLLs: [URL]
+        let graphicsBackend: AuthoredPESessionBackend
     }
 
     private actor InvocationLog {
@@ -44,10 +45,10 @@ struct ProgramRunModelTests {
             nextGate.continuation.finish()
         }
         let invocations = InvocationLog()
-        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport, companionDLLs in
+        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport, companionDLLs, graphicsBackend in
             await invocations.append(Invocation(
                 url: url, trace: trace, arguments: arguments, standardInput: standardInput,
-                guestFileExport: guestFileExport, companionDLLs: companionDLLs
+                guestFileExport: guestFileExport, companionDLLs: companionDLLs, graphicsBackend: graphicsBackend
             ))
             switch url {
             case firstURL:
@@ -104,7 +105,7 @@ struct ProgramRunModelTests {
         #expect(model.result == nil)
         let firstInvocation = Invocation(
             url: firstURL, trace: true, arguments: ["  first argument  ", ""], standardInput: firstInput,
-            guestFileExport: firstExport, companionDLLs: []
+            guestFileExport: firstExport, companionDLLs: [], graphicsBackend: .reference
         )
         #expect(await invocations.entries == [firstInvocation])
 
@@ -119,7 +120,7 @@ struct ProgramRunModelTests {
         #expect(model.result == nextOutcome)
         let nextInvocation = Invocation(
             url: nextURL, trace: false, arguments: ["edited argument", ""], standardInput: nil,
-            guestFileExport: nil, companionDLLs: []
+            guestFileExport: nil, companionDLLs: [], graphicsBackend: .reference
         )
         #expect(await invocations.entries == [firstInvocation, nextInvocation])
     }
@@ -130,7 +131,7 @@ struct ProgramRunModelTests {
             exitStatus: nil, guestExitStatus: nil, standardOutput: "", standardError: "", truncated: false,
             lastStage: nil, launchError: "runner not found", hostMilliseconds: 1
         )
-        let model = ProgramRunModel(worker: { _, _, _, _, _, _ in failure })
+        let model = ProgramRunModel(worker: { _, _, _, _, _, _, _ in failure })
         for _ in 0..<2 {
             let run = try #require(model.run(url, trace: false))
             await run.value
@@ -144,10 +145,10 @@ struct ProgramRunModelTests {
         let destination = URL(fileURLWithPath: "/nonexistent/host output.bin")
         let invocations = InvocationLog()
         let successfulRun = outcome(output: "ran", status: 0)
-        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport, companionDLLs in
+        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport, companionDLLs, graphicsBackend in
             await invocations.append(Invocation(
                 url: url, trace: trace, arguments: arguments, standardInput: standardInput,
-                guestFileExport: guestFileExport, companionDLLs: companionDLLs
+                guestFileExport: guestFileExport, companionDLLs: companionDLLs, graphicsBackend: graphicsBackend
             ))
             return successfulRun
         })
@@ -168,11 +169,11 @@ struct ProgramRunModelTests {
             url: program, trace: false, arguments: [], standardInput: nil,
             guestFileExport: ProgramGuestFileExport(
                 guestPath: #"c:/Guest Files/guest.bin"#, destination: destination
-            ), companionDLLs: []
+            ), companionDLLs: [], graphicsBackend: .reference
         )])
     }
 
-    @Test func snapshotsCompanionOrderAndClearsItWhenTheRootChanges() async throws {
+    @Test func snapshotsCompanionOrderAndGraphicsBackendAtLaunch() async throws {
         let directory = try selectionDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let firstRoot = try selection("first.exe", in: directory)
@@ -181,10 +182,10 @@ struct ProgramRunModelTests {
         let second = try selection("alpha.dll", in: directory)
         let invocations = InvocationLog()
         let successfulRun = outcome(output: "ran", status: 0)
-        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport, companionDLLs in
+        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport, companionDLLs, graphicsBackend in
             await invocations.append(Invocation(
                 url: url, trace: trace, arguments: arguments, standardInput: standardInput,
-                guestFileExport: guestFileExport, companionDLLs: companionDLLs
+                guestFileExport: guestFileExport, companionDLLs: companionDLLs, graphicsBackend: graphicsBackend
             ))
             return successfulRun
         })
@@ -193,8 +194,12 @@ struct ProgramRunModelTests {
         model.addCompanionDLLs([second], for: firstRoot)
         #expect(model.companionSelectionError == nil)
         #expect(model.companionDLLs == [first, second])
+        #expect(model.graphicsBackend == .reference)
+        model.graphicsBackend = .metal
         let run = try #require(model.run(firstRoot, trace: false))
         model.clear()
+        #expect(model.graphicsBackend == .metal)
+        model.graphicsBackend = .reference
         #expect(model.companionDLLs.isEmpty)
         #expect(model.companionSelectionError == nil)
         await run.value
@@ -204,6 +209,7 @@ struct ProgramRunModelTests {
         let entries = await invocations.entries
         #expect(entries.map(\.url) == [firstRoot, nextRoot])
         #expect(entries.map(\.companionDLLs) == [[first, second], []])
+        #expect(entries.map(\.graphicsBackend) == [.metal, .reference])
     }
 
     @Test func rejectsCaseInsensitiveNameCollisionsWithoutMutatingPriorSelections() throws {

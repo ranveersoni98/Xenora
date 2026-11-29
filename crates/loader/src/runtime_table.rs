@@ -840,7 +840,10 @@ pub static SERVICES: [ServiceMetadata; 304] = [
         parameters: &[Parameter { name: "fd", kind: "i32" }, Parameter { name: "mode", kind: "ptr" }],
         result: "ptr",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-crt-stdio-l1-1-0.dll", "msvcrt.dll"],
+        // The mingw-w64 import library attributes `_fdopen` to the math
+        // api-set contract, and the binaries it makes load on Windows: the
+        // alias is the resolution the real loader's api-set schema gives.
+        aliases: &["api-ms-win-crt-stdio-l1-1-0.dll", "msvcrt.dll", "api-ms-win-crt-math-l1-1-0.dll"],
         failure: "null with errno EINVAL for a descriptor of a standard stream or a mode string that does not parse; the mode is not matched against the descriptor's access",
         reference: "stdio.h _fdopen",
         tests: &["legacy_fdopen_wraps_a_descriptor"],
@@ -3632,6 +3635,11 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
+        // A pipe the deferred CreateProcess child feeds cannot answer until
+        // the child has run: stream reads pull straight from the descriptor
+        // layer, so the stream half of the pipe trigger fires here as the
+        // `_read` wiring does.
+        crate::services::crt::run_pending_writer_for_stream(&s, a3, memory);
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::fread(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))

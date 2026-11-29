@@ -8,7 +8,6 @@ struct AuthoredPESessionView: View {
     private struct Companion: Identifiable {
         let id = UUID()
         let url: URL
-        var pin = ""
     }
 
     private enum PickerTarget {
@@ -20,7 +19,6 @@ struct AuthoredPESessionView: View {
     let inspectedExecutable: URL?
     @ObservedObject var model: AuthoredPESessionModel
     @State private var selectedExecutable: URL?
-    @State private var executablePin = ""
     @State private var companions: [Companion] = []
     @State private var backend: AuthoredPESessionBackend = .reference
     @State private var pickerTarget: PickerTarget = .executable
@@ -47,14 +45,10 @@ struct AuthoredPESessionView: View {
     }
 
     private var configuration: AuthoredPESessionConfiguration? {
-        guard let executable, let pin = Self.digest(executablePin) else { return nil }
-        let images = companions.compactMap { companion in
-            Self.digest(companion.pin).map { AuthoredPESessionImage(url: companion.url, sha256: $0) }
-        }
-        guard images.count == companions.count else { return nil }
+        guard let executable else { return nil }
         return AuthoredPESessionConfiguration(
-            executable: AuthoredPESessionImage(url: executable, sha256: pin),
-            companions: images,
+            executable: AuthoredPESessionImage(url: executable),
+            companions: companions.map { AuthoredPESessionImage(url: $0.url) },
             backend: backend
         )
     }
@@ -98,11 +92,6 @@ struct AuthoredPESessionView: View {
                         .help(root.url.path)
                         .textSelection(.enabled)
                 }
-                LabeledContent("Supplied SHA-256") {
-                    Text(verbatim: root.sha256)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                }
                 LabeledContent("Run graphics backend", value: launch.backend == .metal ? "Metal" : "Reference")
                 if !launch.companions.isEmpty {
                     DisclosureGroup("Run companion DLLs (\(launch.companions.count))") {
@@ -113,8 +102,6 @@ struct AuthoredPESessionView: View {
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .help(companion.url.path)
-                                Text(verbatim: companion.sha256)
-                                    .font(.caption.monospaced())
                             }
                             .textSelection(.enabled)
                         }
@@ -160,21 +147,12 @@ struct AuthoredPESessionView: View {
                     Button("Choose executable…") { choose(.executable) }
                 }
             }
-            if executable != nil {
-                TextField("Executable SHA-256", text: $executablePin, prompt: Text("64 hexadecimal digits"))
-                    .font(.body.monospaced())
-            }
-            ForEach($companions) { $companion in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(companion.url.lastPathComponent)
-                        Spacer()
-                        Button("Remove") { companions.removeAll { $0.id == companion.id } }
-                            .accessibilityLabel("Remove \(companion.url.lastPathComponent)")
-                    }
-                    TextField("Companion SHA-256", text: $companion.pin, prompt: Text("64 hexadecimal digits"))
-                        .font(.body.monospaced())
-                        .accessibilityLabel("SHA-256 for \(companion.url.lastPathComponent)")
+            ForEach(companions) { companion in
+                HStack {
+                    Text(companion.url.lastPathComponent)
+                    Spacer()
+                    Button("Remove") { companions.removeAll { $0.id == companion.id } }
+                        .accessibilityLabel("Remove \(companion.url.lastPathComponent)")
                 }
             }
             Button("Add companion DLLs…") { choose(.companions) }
@@ -235,7 +213,6 @@ struct AuthoredPESessionView: View {
     }
 
     private func resetSelection() {
-        executablePin = ""
         companions = []
         selectionError = nil
         input = ""
@@ -251,13 +228,5 @@ struct AuthoredPESessionView: View {
         guard acceptingInput, let inputValue else { return }
         model.send(inputValue)
         input = ""
-    }
-
-    private static func digest(_ value: String) -> String? {
-        let pin = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard pin.utf8.count == 64, pin.utf8.allSatisfy({
-            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
-        }) else { return nil }
-        return pin.lowercased()
     }
 }

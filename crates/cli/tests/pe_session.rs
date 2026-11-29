@@ -41,13 +41,12 @@ fn sha256(path: &Path) -> String {
     format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
 }
 
-fn command(path: &Path, digest: Option<&str>) -> Command {
+fn command(path: &Path, pin: Option<&str>) -> Command {
     let mut command = Command::new(EXECUTABLE);
-    let digest = digest.map_or_else(|| sha256(path), str::to_owned);
-    command
-        .arg("--pe")
-        .arg(path)
-        .args(["--sha256", &digest, "--experimental"]);
+    command.arg("--pe").arg(path).arg("--experimental");
+    if let Some(pin) = pin {
+        command.args(["--sha256", pin]);
+    }
     command
 }
 
@@ -628,9 +627,16 @@ fn required_options_and_invalid_limits_are_usage_errors() {
     let digest = "0".repeat(64);
     for flags in [
         vec!["--experimental", "--sha256", &digest, "--pe", "--pixels"],
-        vec!["--experimental", "--pe", "some.exe"],
         vec!["--pe", "some.exe", "--sha256", &digest],
         vec!["--experimental", "--pe", "some.exe", "--sha256", "xyz"],
+        vec![
+            "--experimental",
+            "--pe",
+            "some.exe",
+            "--package",
+            "some.dll",
+            "xyz",
+        ],
         vec![
             "--experimental",
             "--pe",

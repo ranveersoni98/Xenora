@@ -8,12 +8,8 @@ import Foundation
 
 struct AuthoredPESessionImage: Equatable, Sendable {
     let url: URL
-    let sha256: String
 
-    fileprivate var isValid: Bool {
-        url.isFileURL && sha256.utf8.count == 64 &&
-            sha256.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
-    }
+    fileprivate var isValid: Bool { url.isFileURL }
 }
 
 enum AuthoredPESessionBackend: String, CaseIterable, Sendable {
@@ -34,14 +30,14 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
             throw AuthoredPESessionError("A session accepts up to 255 companion DLLs.")
         }
         guard images.allSatisfy(\.isValid) else {
-            throw AuthoredPESessionError("Every guest file requires a 64-digit hexadecimal SHA-256.")
+            throw AuthoredPESessionError("Every guest file must be a local file URL.")
         }
         var result = [
-            "--experimental", "--pe", executable.url.path, "--sha256", executable.sha256.lowercased(),
+            "--experimental", "--pe", executable.url.path,
             "--graphics-backend", backend.rawValue, "--pixels",
         ]
         for companion in companions {
-            result += ["--package", companion.url.path, companion.sha256.lowercased()]
+            result += ["--package", companion.url.path]
         }
         if deterministicClock { result.append("--deterministic-clock") }
         return result

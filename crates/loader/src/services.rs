@@ -3780,10 +3780,17 @@ pub(crate) mod handlers {
     }
 
     pub fn initialize_narrow_environment(context: &mut ServiceContext<'_>) -> Outcome<i32> {
-        context
+        let entries = context.state.environment_block_entries();
+        // The arguments guard is taken before the CRT environment's here and
+        // at every other site that needs both, so no two locks ever order
+        // against each other.
+        let mut arguments = context.state.crt_arguments();
+        let mut crt_environment = context
             .state
-            .crt_arguments()
-            .initialize_environment(context.memory)
+            .crt_environment
+            .lock()
+            .expect("crt environment");
+        arguments.initialize_environment(context.memory, &entries, &mut crt_environment)
     }
 
     pub fn virtual_alloc(
@@ -4075,7 +4082,13 @@ pub(crate) mod handlers {
         // the two modes build the same table.
         let mode = if dowildcard == 0 { 1 } else { 2 };
         arguments.configure(context.memory, mode)?;
-        arguments.initialize_environment(context.memory)?;
+        let entries = context.state.environment_block_entries();
+        let mut crt_environment = context
+            .state
+            .crt_environment
+            .lock()
+            .expect("crt environment");
+        arguments.initialize_environment(context.memory, &entries, &mut crt_environment)?;
         let count_address = arguments.address(context.memory, crt_arguments::Variable::Argc)?;
         let argv_address = arguments.address(context.memory, crt_arguments::Variable::Argv)?;
         let environ_address =

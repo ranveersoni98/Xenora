@@ -536,6 +536,60 @@ fn spawnve(
     let argv = super::process::parse_command_line(&flatten_command_line(&verbatim));
 
     let child = state.child_for_spawn();
+    // The environment vector is the child's whole environment, as the CRT
+    // contracts it: the parent's kernel32 block - which `child_for_spawn`
+    // copies as a starting point - is not part of a spawn that carries
+    // an explicit vector. Entries are the same pointer-array encoding as
+    // argv, `NAME=value` strings split at the first '='.
+    if args.r9 != 0 {
+        let envp_bytes = spawn_string_vector(memory, args.r9, wide)?;
+        let mut entries = Vec::with_capacity(envp_bytes.len());
+        for entry in &envp_bytes {
+            match std::str::from_utf8(entry) {
+                Ok(text) => {
+                    if let Some((name, value)) = text.split_once('=') {
+                        entries.push((name.to_owned(), value.to_owned()));
+                    }
+                }
+                Err(_) => {
+                    set_errno(memory, cpu.gs_base, EINVAL)?;
+                    return Ok(u64::MAX);
+                }
+            }
+        }
+        *child.environment.lock().expect("guest environment") = entries;
+    } else {
+        // A null environment vector inherits the parent's CRT environment,
+        // as the CRT contracts the spawn it performs: the copy `_putenv`
+        // maintains, not the kernel32 block `child_for_spawn` cloned - the
+        // shell shapes that count on this update the CRT copy right before
+        // spawning. The CRT-owned strings are read back out of the parent's
+        // memory and become the child's whole environment block, which the
+        // child's CRT startup snapshots in turn.
+        let mut entries = Vec::new();
+        let inherited: Vec<u64> = state
+            .crt_environment
+            .lock()
+            .expect("crt environment")
+            .iter()
+            .map(|(_, pointer)| *pointer)
+            .collect();
+        for pointer in inherited {
+            let bytes = spawn_string(memory, pointer, false)?;
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    if let Some((name, value)) = text.split_once('=') {
+                        entries.push((name.to_owned(), value.to_owned()));
+                    }
+                }
+                Err(_) => {
+                    set_errno(memory, cpu.gs_base, EINVAL)?;
+                    return Ok(u64::MAX);
+                }
+            }
+        }
+        *child.environment.lock().expect("guest environment") = entries;
+    }
     {
         // The descriptors the child inherited are references of its own,
         // as Windows handle inheritance adds to the kernel object's count.

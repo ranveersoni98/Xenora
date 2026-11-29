@@ -6,3 +6,4 @@
 pub mod hosted_graphics;
 
 pub mod host_output;
+pub mod persistent_session;

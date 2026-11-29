@@ -4,10 +4,14 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use xenora::hosted_graphics::{Backend, install_metal};
+use xenora::persistent_session::{
+    MAX_FRAMES, MODULE, SessionHost, SessionProtocol, SessionProtocolConfig, SessionRequest,
+    check_open_handles,
+};
 use xenora_loader::graphics::FramePresentation;
 use xenora_loader::module_graph::PackageModule;
 use xenora_loader::module_layout::ModuleLayoutArena;
@@ -16,7 +20,6 @@ use xenora_loader::package::{
     StartupDiagnostics, run_package_startup_with_entry_observer,
 };
 use xenora_loader::pe::{DEFAULT_MAPPED_IMAGE_BUDGET, ParsedPe};
-use xenora_loader::runtime::OutPtr;
 use xenora_loader::startup::{StartupEvent, StartupLayout, run_synthetic_startup_scheduled};
 use xenora_loader::{
     Clock, ExitReason, ImportRegistry, MockClock, ServicesState, SystemClock,
@@ -24,9 +27,8 @@ use xenora_loader::{
 };
 
 use super::Options;
-use super::wire::{MAX_FRAMES, Reply, Request, frame_len, read_request, write_reply};
+use super::wire::{Reply, Request, read_request, write_reply};
 
-const MODULE: &str = "xenora-session-v1.dll";
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const QUANTUM: usize = 64;
 const REPLAY_FILETIME: u64 = 116_444_736_000_000_000; // 1970-01-01 00:00:00 UTC
@@ -104,17 +106,23 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         .map_err(|_| "the graphics context is poisoned")?
         .last_presentation
         .clone();
-    let phase = Arc::new(Mutex::new(Session::default()));
+    let mut protocol = SessionProtocol::new(
+        presentation,
+        Arc::clone(&services),
+        WorkerHost,
+        SessionProtocolConfig {
+            backend: options.backend.id(),
+            backend_name: options.backend.name(),
+            max_frames: MAX_FRAMES,
+            ticks_per_input: replay_clock.as_ref().map(|_| TICKS_PER_INPUT),
+        },
+    );
+    if let Some(clock) = replay_clock {
+        protocol = protocol.with_replay_clock(clock);
+    }
     let mut imports = ImportRegistry::new();
     register_standard_services(&mut imports, Arc::clone(&services));
-    register_protocol(
-        &mut imports,
-        &phase,
-        &presentation,
-        &services,
-        replay_clock,
-        options.backend,
-    );
+    protocol.register(&mut imports);
 
     let result = if companions.is_empty() {
         run_synthetic_startup_scheduled(
@@ -126,7 +134,7 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
             QUANTUM,
             |event| {
                 if matches!(event, StartupEvent::Entering { .. }) {
-                    phase.lock().expect("guest session state").entry_teb = Some(MAIN_TEB);
+                    protocol.set_entry_teb(Some(MAIN_TEB));
                 }
             },
         )
@@ -157,19 +165,18 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
             steps,
             Some((Arc::clone(&services), QUANTUM)),
             |event| {
-                phase.lock().expect("guest session state").entry_teb = match event {
+                protocol.set_entry_teb(match event {
                     PackageEntryEvent::Entering { main_teb, .. } => Some(main_teb),
                     PackageEntryEvent::Leaving => None,
-                };
+                });
             },
         )
         .map(|result| (result.execution, Some(result.diagnostics)))
         .map_err(|error| format!("guest package startup: {error}"))
     };
 
-    let session = phase.lock().map_err(|_| "the session state is poisoned")?;
-    if let Some(error) = &session.failure {
-        return Err(error.clone());
+    if let Some(error) = protocol.failure() {
+        return Err(error);
     }
     let (execution, diagnostics) = result?;
     match execution.exit_reason {
@@ -184,12 +191,12 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         }
         reason => return Err(format!("guest execution stopped: {reason:?}")),
     }
-    session.expect(Phase::Finished, "guest exited before XenoraSessionFinish")?;
+    protocol.expect_finished()?;
     if let Some(diagnostics) = diagnostics {
         check_package_shutdown(&diagnostics)?;
         check_open_handles(&services)?;
     }
-    session.check_frame_index(&presentation)?;
+    protocol.check_frame_index()?;
     send(&Reply::Done)
 }
 
@@ -285,183 +292,36 @@ fn snapshot(path: &Path, digest: [u8; 32], remaining: u64) -> Result<Vec<u8>, St
     Ok(bytes)
 }
 
-#[derive(PartialEq, Eq, Default)]
-enum Phase {
-    #[default]
-    Input,
-    Present,
-    Stopped,
-    Finished,
-}
-
-#[derive(Default)]
-struct Session {
-    entry_teb: Option<u64>,
-    phase: Phase,
-    frames: u64,
-    failure: Option<String>,
-}
-
-impl Session {
-    fn expect(&self, phase: Phase, message: &str) -> Result<(), String> {
-        if self.phase == phase {
-            Ok(())
-        } else {
-            Err(message.to_owned())
-        }
-    }
-
-    fn check_frame_index(&self, presentation: &Mutex<FramePresentation>) -> Result<(), String> {
-        let frame = presentation
-            .lock()
-            .map_err(|_| "the presentation is poisoned")?;
-        if frame.frame_index != self.frames {
-            return Err("guest rendered outside an input and its presentation".to_owned());
-        }
-        Ok(())
-    }
-}
-
-fn invoke(
-    session: &Mutex<Session>,
-    teb: u64,
-    operation: impl FnOnce(&mut Session) -> Result<u64, String>,
-) -> Result<u64, ExitReason> {
-    let mut session = session
-        .lock()
-        .map_err(|_| ExitReason::ServiceAbiViolation)?;
-    let result = if session.entry_teb == Some(teb) {
-        operation(&mut session)
-    } else {
-        Err("session imports require the main guest thread after startup".to_owned())
-    };
-    result.map_err(|message| {
-        session.failure.get_or_insert(message);
-        ExitReason::ServiceAbiViolation
-    })
-}
-
 fn send(reply: &Reply) -> Result<(), String> {
     write_reply(io::stdout().lock(), reply)
         .map_err(|error| format!("could not send session reply: {error}"))
 }
 
-fn register_protocol(
-    imports: &mut ImportRegistry,
-    session: &Arc<Mutex<Session>>,
-    presentation: &Arc<Mutex<FramePresentation>>,
-    services: &Arc<ServicesState>,
-    replay_clock: Option<Arc<MockClock>>,
-    backend: Backend,
-) {
-    let next = Arc::clone(session);
-    let current = Arc::clone(presentation);
-    imports.register(
-        MODULE,
-        "XenoraSessionNextInput",
-        move |args, cpu, memory| {
-            invoke(&next, cpu.gs_base, |session| {
-                session.expect(
-                    Phase::Input,
-                    "XenoraSessionNextInput called out of sequence",
-                )?;
-                session.check_frame_index(&current)?;
-                let output = OutPtr::<4>(args.rcx);
-                if args.rcx == 0 {
-                    return Err("invalid NextInput output address: null pointer".to_owned());
-                }
-                output
-                    .check_write(memory)
-                    .map_err(|error| format!("invalid NextInput output address: {error}"))?;
-                send(&Reply::Ready)?;
-                match read_request(io::stdin().lock())
-                    .map_err(|error| format!("could not read session request: {error}"))?
-                {
-                    Request::Input(input) => {
-                        if session.frames >= MAX_FRAMES as u64 {
-                            return Err(format!(
-                                "session exceeds the limit of {MAX_FRAMES} inputs"
-                            ));
-                        }
-                        output.store(memory, input.to_le_bytes()).map_err(|error| {
-                            format!("invalid NextInput output address: {error}")
-                        })?;
-                        if let Some(clock) = &replay_clock {
-                            clock.advance(TICKS_PER_INPUT);
-                        }
-                        session.phase = Phase::Present;
-                        Ok(1)
-                    }
-                    Request::Stop => {
-                        session.phase = Phase::Stopped;
-                        Ok(0)
-                    }
-                }
-            })
-        },
-    );
+struct WorkerHost;
 
-    let presented = Arc::clone(session);
-    let current = Arc::clone(presentation);
-    imports.register(MODULE, "XenoraSessionPresent", move |_, cpu, _| {
-        invoke(&presented, cpu.gs_base, |session| {
-            session.expect(
-                Phase::Present,
-                "XenoraSessionPresent called without a pending input",
-            )?;
-            let reply = {
-                let frame = current.lock().map_err(|_| "the presentation is poisoned")?;
-                if frame.frame_index != session.frames + 1 || frame.backend != Some(backend.id()) {
-                    return Err(format!(
-                        "each input requires exactly one new {} presentation",
-                        backend.name()
-                    ));
-                }
-                let width =
-                    u32::try_from(frame.width).map_err(|_| "frame width is out of range")?;
-                let height =
-                    u32::try_from(frame.height).map_err(|_| "frame height is out of range")?;
-                let size = frame_len(width, height).map_err(|error| error.to_string())?;
-                if frame.pixels.len() != size {
-                    return Err("frame does not have the expected RGBA byte count".to_owned());
-                }
-                Reply::Frame {
-                    width,
-                    height,
-                    rgba: frame.pixels.clone(),
-                }
-            };
-            send(&reply)?;
-            session.frames += 1;
-            session.phase = Phase::Input;
-            Ok(1)
+impl SessionHost for WorkerHost {
+    fn ready(&self) -> Result<(), String> {
+        send(&Reply::Ready)
+    }
+
+    fn frame(&self, frame: &FramePresentation) -> Result<(), String> {
+        let width =
+            u32::try_from(frame.width).map_err(|_| "frame width is out of range".to_owned())?;
+        let height =
+            u32::try_from(frame.height).map_err(|_| "frame height is out of range".to_owned())?;
+        send(&Reply::Frame {
+            width,
+            height,
+            rgba: frame.pixels.clone(),
         })
-    });
+    }
 
-    let finish = Arc::clone(session);
-    let current = Arc::clone(presentation);
-    let services = Arc::clone(services);
-    imports.register(MODULE, "XenoraSessionFinish", move |_, cpu, _| {
-        invoke(&finish, cpu.gs_base, |session| {
-            session.expect(
-                Phase::Stopped,
-                "XenoraSessionFinish requires a Stop request",
-            )?;
-            session.check_frame_index(&current)?;
-            check_open_handles(&services)?;
-            session.phase = Phase::Finished;
-            Ok(1)
-        })
-    });
-}
-
-fn check_open_handles(services: &ServicesState) -> Result<(), String> {
-    let open_handles = services.open_handle_count();
-    if open_handles == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "guest retained {open_handles} open runtime handles"
-        ))
+    fn request(&self) -> Result<SessionRequest, String> {
+        match read_request(io::stdin().lock())
+            .map_err(|error| format!("could not read session request: {error}"))?
+        {
+            Request::Input(input) => Ok(SessionRequest::Input(input)),
+            Request::Stop => Ok(SessionRequest::Stop),
+        }
     }
 }

@@ -36,7 +36,17 @@ class basic_streambuf;
 
 class __declspec(dllimport) ios_base {
 public:
+    typedef int fmtflags;
+    typedef i64 streamsize;
+
     virtual ~ios_base() noexcept;
+
+    fmtflags flags(fmtflags);
+    fmtflags setf(fmtflags);
+    fmtflags setf(fmtflags, fmtflags);
+    void unsetf(fmtflags);
+    streamsize precision(streamsize);
+    streamsize width(streamsize);
 
 protected:
     ios_base();
@@ -56,7 +66,10 @@ private:
 template <class Elem, class Traits>
 class basic_ios : public ios_base {
 public:
+    typedef Elem char_type;
+
     ~basic_ios() noexcept override;
+    char_type fill(char_type);
 
 protected:
     basic_ios();

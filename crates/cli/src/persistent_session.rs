@@ -17,6 +17,8 @@ use xenora_loader::imports::ImportRegistry;
 use xenora_loader::runtime::OutPtr;
 use xenora_loader::services::{MockClock, ServicesState};
 
+pub mod replay;
+
 /// The guest-visible module name reserved for the session ABI.
 pub const MODULE: &str = "xenora-session-v1.dll";
 /// The largest number of inputs one persistent session accepts.
@@ -249,16 +251,25 @@ impl<H: SessionHost> SessionProtocol<H> {
     }
 }
 
-/// Reject guest handle leaks before a session can be reported as complete.
+/// Reject live runtime handles or graphics devices before reporting completion.
 pub fn check_open_handles(services: &ServicesState) -> Result<(), String> {
     let open_handles = services.open_handle_count();
-    if open_handles == 0 {
-        Ok(())
-    } else {
-        Err(format!(
+    if open_handles != 0 {
+        return Err(format!(
             "guest retained {open_handles} open runtime handles"
-        ))
+        ));
     }
+    let live_devices = services
+        .graphics
+        .lock()
+        .map_err(|_| "the graphics context is poisoned".to_owned())?
+        .live_device_count();
+    if live_devices != 0 {
+        return Err(format!(
+            "guest retained {live_devices} live graphics device(s)"
+        ));
+    }
+    Ok(())
 }
 
 /// Validate the RGBA byte count of one bounded synthetic frame.

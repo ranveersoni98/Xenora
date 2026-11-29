@@ -43,7 +43,7 @@ IMPORT int XenoraDestroyCommandQueue(u64 queue);
 IMPORT int XenoraDestroyDevice(u64 device);
 
 enum { WIDTH = 4, HEIGHT = 3, MAX_FRAMES = 64, LARGE_SIZE = 64 };
-enum session_mode { NORMAL, MISSING_PRESENT, EXTRA_PRESENT, LEAK_FILE, STALL_FRAME, DETERMINISTIC_CLOCK, LARGE_FRAME, READONLY_NEXT_INPUT };
+enum session_mode { NORMAL, MISSING_PRESENT, EXTRA_PRESENT, LEAK_FILE, STALL_FRAME, DETERMINISTIC_CLOCK, LARGE_FRAME, READONLY_NEXT_INPUT, RETAINED_DEVICE, LATE_DEVICE };
 
 struct journal_entry {
     u32 sequence;
@@ -103,12 +103,13 @@ static void draw_frame(const struct graphics *graphics, u32 input, u32 sequence,
     CHECK(XenoraDestroyCommandList(list) == 0, 28);
 }
 
-static void tear_down(const struct graphics *graphics) {
+static void tear_down(const struct graphics *graphics, enum session_mode mode) {
     CHECK(XenoraDestroyResource(graphics->target) == 0, 40);
     CHECK(XenoraDestroyResource(graphics->buffer) == 0, 41);
     CHECK(XenoraDestroyCommandAllocator(graphics->allocator) == 0, 42);
     CHECK(XenoraDestroyCommandQueue(graphics->queue) == 0, 43);
-    CHECK(XenoraDestroyDevice(graphics->device) == 0, 44);
+    if (mode != RETAINED_DEVICE)
+        CHECK(XenoraDestroyDevice(graphics->device) == 0, 44);
 }
 
 static u32 clock_milliseconds(void) {
@@ -175,13 +176,17 @@ static void run_session(enum session_mode mode) {
     for (u32 index = 0; index < frames; ++index)
         CHECK(journal[index].sequence == index + 1 && journal[index].input == expected[index].input, 32);
 
-    tear_down(&graphics);
+    tear_down(&graphics, mode);
     if (mode == LEAK_FILE) {
         (void)XenoraSessionFinish();
         ExitProcess(73);
     }
     CHECK(CloseHandle(file), 45);
     CHECK(XenoraSessionFinish() == 1, 46);
+    if (mode == LATE_DEVICE) {
+        u64 late_device;
+        CHECK(XenoraCreateDevice(&late_device) == 0, 62);
+    }
     ExitProcess(0);
 }
 
@@ -189,6 +194,8 @@ void entry(void) { run_session(NORMAL); }
 void missing_present_entry(void) { run_session(MISSING_PRESENT); }
 void extra_present_entry(void) { run_session(EXTRA_PRESENT); }
 void leak_entry(void) { run_session(LEAK_FILE); }
+void retained_device_entry(void) { run_session(RETAINED_DEVICE); }
+void late_device_entry(void) { run_session(LATE_DEVICE); }
 void stall_frame_entry(void) { run_session(STALL_FRAME); }
 void deterministic_clock_entry(void) { run_session(DETERMINISTIC_CLOCK); }
 void large_frame_entry(void) { run_session(LARGE_FRAME); }

@@ -418,6 +418,34 @@ fn protocol_and_cleanup_violations_stop_before_a_successful_report() {
 }
 
 #[test]
+fn a_retained_graphics_device_refuses_finish_after_a_valid_frame() {
+    let root = "authored-session-retained-device";
+    let bytes = fs::read(executable(root)).expect("read the retained-device guest");
+    let config = ApplicationConfig::single(format!("{root}.exe"), bytes, 0)
+        .with_graphics_backend(GraphicsBackend::Reference);
+    let queue = PersistentInputs::new().input(10).stop();
+    let session = PersistentSession::new(config, queue).expect("create the persistent session");
+    let state = session.state();
+
+    let failure = session
+        .launch()
+        .expect_err("a live device prevents a successful session report");
+    assert_eq!(failure.phase, FailurePhase::Execution);
+    assert_eq!(failure.code, "persistent-session-abi");
+    assert_eq!(failure.message, "guest retained 1 live graphics device(s)");
+    assert_eq!(state.open_handle_count(), 0);
+    assert_journal(&state, &[10]);
+
+    let graphics = state.graphics.lock().expect("graphics context");
+    let presentation = graphics
+        .last_presentation
+        .lock()
+        .expect("last presentation");
+    assert_eq!(presentation.frame_index, 1);
+    assert_eq!(presentation.pixels, expected_rgba(1, 10, 0x3c));
+}
+
+#[test]
 fn a_missing_stop_request_is_reported_instead_of_hanging() {
     let queue = PersistentInputs::new().input(10);
     let failure = PersistentSession::new(

@@ -43,6 +43,7 @@ mod graphics;
 mod heap;
 mod locale;
 pub(crate) mod modules;
+mod msvc_ctype;
 mod msvc_ios_lifecycle;
 mod msvc_ostream_lifecycle;
 mod msvc_stl;
@@ -1036,6 +1037,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     threads::register(registry, &state);
     static_cxx::register(registry, &state);
     msvc_stl::register(registry, &state);
+    msvc_ctype::register(registry);
     msvc_ios_lifecycle::register(registry);
     msvc_ostream_lifecycle::register(registry);
     msvc_stl::register_stream_buffer_pointers(registry, &state);

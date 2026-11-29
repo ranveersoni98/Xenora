@@ -7534,6 +7534,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "wcsftime",
+      "kind": "name",
+      "library": "api-ms-win-crt-time-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "wcsftime"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "bsearch",
       "kind": "name",
       "library": "api-ms-win-crt-utility-l1-1-0.dll",
@@ -18495,6 +18505,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "wcsftime"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "wcslen"
     },
     {
@@ -21139,17 +21159,17 @@
     }
   ],
   "summary": {
-    "aliases": 994,
-    "api_set_aliases": 785,
-    "canonical_services": 1060,
+    "aliases": 995,
+    "api_set_aliases": 786,
+    "canonical_services": 1059,
     "data_import_services": 14,
     "duplicate_registrations": 0,
     "implemented": 257,
     "implicit_status_services": 83,
     "libraries": 29,
-    "manual_services": 756,
+    "manual_services": 755,
     "ordinal_aliases": 35,
-    "partial": 803,
+    "partial": 802,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

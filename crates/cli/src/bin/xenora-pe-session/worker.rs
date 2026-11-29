@@ -244,7 +244,7 @@ fn file_name(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("guest PE file name must be UTF-8: {}", path.display()))
 }
 
-fn snapshot(path: &Path, digest: [u8; 32], remaining: u64) -> Result<Vec<u8>, String> {
+fn snapshot(path: &Path, digest: Option<[u8; 32]>, remaining: u64) -> Result<Vec<u8>, String> {
     let read_error = |error| format!("could not read guest PE {}: {error}", path.display());
     let size_error = || {
         format!(
@@ -282,12 +282,14 @@ fn snapshot(path: &Path, digest: [u8; 32], remaining: u64) -> Result<Vec<u8>, St
         return Err(size_error());
     }
 
-    let actual: [u8; 32] = Sha256::digest(&bytes).into();
-    if actual != digest {
-        return Err(format!(
-            "guest PE SHA-256 does not match: {}",
-            path.display()
-        ));
+    if let Some(expected) = digest {
+        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+        if actual != expected {
+            return Err(format!(
+                "guest PE SHA-256 does not match: {}",
+                path.display()
+            ));
+        }
     }
     Ok(bytes)
 }

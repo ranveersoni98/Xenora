@@ -10,6 +10,7 @@ use crate::memory::{GuestMemory, MemoryError};
 use super::ServicesState;
 use super::crt::{EINVAL, set_errno};
 use super::crt_callbacks::start_invalid_parameter;
+use super::crt_clock::format_wide_time;
 
 /// The legacy CRT module that pre-UCRT mingw binaries import directly.
 const MSVCRT: &str = "msvcrt.dll";
@@ -134,6 +135,22 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         },
     );
     registry.alias(UCRT_TIME_API, UCRT, "_ftime64");
+
+    let clock_state = Arc::clone(state);
+    registry.register_callback_task(
+        UCRT,
+        "wcsftime",
+        ServiceStatus::Partial,
+        move |args, teb, memory, scratch| {
+            if let Some(length) = format_wide_time(memory, args.rcx, args.rdx, args.r8, args.r9)? {
+                return Ok(CallbackStart::Return(length));
+            }
+            let callback = start_invalid_parameter(&clock_state, memory, scratch, false)?;
+            set_errno(memory, teb, EINVAL)?;
+            Ok(callback)
+        },
+    );
+    registry.alias(UCRT_TIME_API, UCRT, "wcsftime");
 
     // `_tzset` computes the timezone variables from the host's rules. The
     // hosted environment is UTC — documented at the `_timezone` data import —

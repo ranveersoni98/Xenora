@@ -2694,6 +2694,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "VirtualQueryEx",
+      "kind": "name",
+      "library": "api-ms-win-core-memory-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "VirtualQueryEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "ExpandEnvironmentStringsA",
       "kind": "name",
       "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
@@ -4109,6 +4119,16 @@
       "library": "api-ms-win-core-synch-l1-2-1.dll",
       "status": "partial",
       "symbol": "CreateSemaphoreExW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateSemaphoreW",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-1.dll",
+      "status": "partial",
+      "symbol": "CreateSemaphoreW"
     },
     {
       "api_set": true,
@@ -5704,6 +5724,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_c_exit",
+      "kind": "name",
+      "library": "api-ms-win-crt-runtime-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "_c_exit"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_cexit",
       "kind": "name",
       "library": "api-ms-win-crt-runtime-l1-1-0.dll",
@@ -5794,6 +5824,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_get_wide_winmain_command_line",
+      "kind": "name",
+      "library": "api-ms-win-crt-runtime-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_get_wide_winmain_command_line"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_getpid",
       "kind": "name",
       "library": "api-ms-win-crt-runtime-l1-1-0.dll",
@@ -5879,6 +5919,16 @@
       "library": "api-ms-win-crt-runtime-l1-1-0.dll",
       "status": "partial",
       "symbol": "_register_onexit_function"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_seh_filter_exe",
+      "kind": "name",
+      "library": "api-ms-win-crt-runtime-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_seh_filter_exe"
     },
     {
       "api_set": true,
@@ -10057,6 +10107,13 @@
         "library": "ucrtbase.dll",
         "source": "manual",
         "status": "implemented",
+        "symbol": "_c_exit"
+      },
+      {
+        "kind": "name",
+        "library": "ucrtbase.dll",
+        "source": "manual",
+        "status": "implemented",
         "symbol": "_chdir"
       },
       {
@@ -12947,6 +13004,26 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "OpenSemaphoreA"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "OpenSemaphoreW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -13870,6 +13947,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "VirtualQueryEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "WaitForMultipleObjects"
     },
     {
@@ -14391,6 +14478,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?bad@ios_base@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": true,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
     },
     {
       "data_import": true,
@@ -15148,6 +15245,16 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
+      "symbol": "_c_exit"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_cexit"
@@ -15488,6 +15595,16 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_get_wide_winmain_command_line"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": false,
       "symbol": "_getcwd"
@@ -15781,6 +15898,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_rmdir"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_seh_filter_exe"
     },
     {
       "data_import": false,
@@ -18350,6 +18477,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "WinHttpSetStatusCallback"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "winhttp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "WinHttpSetTimeouts"
     },
     {
@@ -20554,17 +20691,17 @@
     }
   ],
   "summary": {
-    "aliases": 975,
-    "api_set_aliases": 767,
-    "canonical_services": 1024,
-    "data_import_services": 13,
+    "aliases": 980,
+    "api_set_aliases": 772,
+    "canonical_services": 1032,
+    "data_import_services": 14,
     "duplicate_registrations": 0,
-    "implemented": 249,
-    "implicit_status_services": 78,
+    "implemented": 250,
+    "implicit_status_services": 79,
     "libraries": 28,
-    "manual_services": 720,
+    "manual_services": 728,
     "ordinal_aliases": 35,
-    "partial": 775,
+    "partial": 782,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

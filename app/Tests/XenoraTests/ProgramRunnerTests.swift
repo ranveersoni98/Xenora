@@ -321,9 +321,9 @@ struct ProgramRunnerTests {
             #expect(result.guestExitStatus == 256)
             let report = try #require(result.sessionCompatibility)
             #expect(report.status == "completed")
-            #expect(report.summary.contains("cpu_execution: observed_completed"))
-            #expect(report.summary.contains("graphics_submission: unsupported"))
-            #expect(report.summary.contains("frame_presentation: unsupported"))
+            #expect(report.summary().contains("cpu_execution: observed_completed"))
+            #expect(report.summary().contains("graphics_submission: unsupported"))
+            #expect(report.summary().contains("frame_presentation: unsupported"))
             #expect(result.standardError == "diagnostic\n")
         }
     }

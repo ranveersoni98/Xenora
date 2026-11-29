@@ -4,10 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::{CallbackStart, ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError};
 
 use super::ServicesState;
+use super::crt::{EINVAL, set_errno};
+use super::crt_callbacks::start_invalid_parameter;
 
 /// The legacy CRT module that pre-UCRT mingw binaries import directly.
 const MSVCRT: &str = "msvcrt.dll";
@@ -105,6 +107,33 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         },
     );
     registry.alias(UCRT_TIME_API, UCRT, "_time64");
+
+    let clock_state = Arc::clone(state);
+    registry.register_callback_task(
+        UCRT,
+        "_ftime64",
+        ServiceStatus::Partial,
+        move |args, teb, memory, scratch| {
+            if args.rcx == 0 {
+                let callback = start_invalid_parameter(&clock_state, memory, scratch, false)?;
+                set_errno(memory, teb, EINVAL)?;
+                return Ok(callback);
+            }
+
+            // Win64 __timeb64 has four fields and two bytes of trailing
+            // padding. The guest clock and its timezone model are UTC.
+            let ticks = clock_state.clock.now_filetime();
+            let elapsed = i128::from(ticks) - i128::from(FILETIME_TO_UNIX);
+            let seconds = (elapsed / i128::from(TICKS_PER_SECOND)) as i64;
+            let millis = (ticks % TICKS_PER_SECOND / (TICKS_PER_SECOND / 1000)) as u16;
+            let mut fields = [0; 14];
+            fields[..8].copy_from_slice(&seconds.to_le_bytes());
+            fields[8..10].copy_from_slice(&millis.to_le_bytes());
+            memory.write_bytes(args.rcx, &fields).map_err(fault)?;
+            Ok(CallbackStart::Return(0))
+        },
+    );
+    registry.alias(UCRT_TIME_API, UCRT, "_ftime64");
 
     // `_tzset` computes the timezone variables from the host's rules. The
     // hosted environment is UTC — documented at the `_timezone` data import —

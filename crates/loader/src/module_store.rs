@@ -602,6 +602,10 @@ pub fn prepare_runtime_load(
             .map_err(RuntimeLoadPreparationError::Exceptions)?;
         let imports = bind_module_iat(&images, &reservations, &graph, &binding_plan, memory)
             .map_err(RuntimeLoadPreparationError::Bind)?;
+        // Data providers can cache guest addresses outside the memory snapshot.
+        // Finish TLS preparation before those providers can retain new addresses.
+        let tls = prepare_module_tls(&images, &reservations, memory, thread_tls_base)
+            .map_err(RuntimeLoadPreparationError::Tls)?;
 
         for binding in &service_bindings {
             let slot = services
@@ -633,8 +637,6 @@ pub fn prepare_runtime_load(
             });
         }
 
-        let tls = prepare_module_tls(&images, &reservations, memory, thread_tls_base)
-            .map_err(RuntimeLoadPreparationError::Tls)?;
         diagnostics.modules = module_diagnostics(
             &graph,
             &bases,

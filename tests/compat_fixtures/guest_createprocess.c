@@ -24,6 +24,8 @@
 
 #define PAYLOAD "0123456789abcdef"
 #define PAYLOAD_LEN 16
+#define WIDE_ARGUMENT "gr\xc3\xbc\xc3\x9f" "e \xf0\x9f\x9a\x80"
+#define WIDE_COMMAND L"\"guest display\" child-wide shared-output \"gr\u00fc\u00dfe \U0001f680\""
 
 static int wait_for_child(HANDLE alias) {
     DWORD wait = WaitForSingleObject(alias, INFINITE);
@@ -37,7 +39,21 @@ static int wait_for_child(HANDLE alias) {
 }
 
 int main(int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "child") == 0) {
+    const int wide_child = argc >= 2 && strcmp(argv[1], "child-wide") == 0;
+    if (wide_child || (argc >= 2 && strcmp(argv[1], "child") == 0)) {
+        if (wide_child) {
+            static const WCHAR expected[] = WIDE_COMMAND;
+            const WCHAR *actual = GetCommandLineW();
+            if (argc != 4 || strcmp(argv[0], "guest display") != 0 ||
+                strcmp(argv[3], WIDE_ARGUMENT) != 0 || actual == NULL) {
+                return 2;
+            }
+            for (unsigned i = 0; i < sizeof expected / sizeof expected[0]; ++i) {
+                if (actual[i] != expected[i]) {
+                    return 2;
+                }
+            }
+        }
         char buffer[128];
         for (;;) {
             int n = _read(0, buffer, sizeof buffer);
@@ -63,7 +79,8 @@ int main(int argc, char **argv) {
 
     const int capacity = argc >= 2 && strcmp(argv[1], "capacity") == 0;
     const int bad_arguments = argc >= 2 && strcmp(argv[1], "bad-arguments") == 0;
-    const int wait_first = capacity || bad_arguments ||
+    const int wide = argc >= 2 && strcmp(argv[1], "wide") == 0;
+    const int wait_first = capacity || bad_arguments || wide ||
                            (argc >= 2 && strcmp(argv[1], "wait-first") == 0);
     FILE *out = fopen("cp-payload.bin", "wb");
     if (out == NULL) {
@@ -101,7 +118,7 @@ int main(int argc, char **argv) {
     }
     SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFO startup;
+    STARTUPINFOA startup;
     PROCESS_INFORMATION process;
     ZeroMemory(&startup, sizeof startup);
     startup.cb = sizeof startup;
@@ -163,9 +180,38 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
-                        &startup, &process)) {
-        printf("guest cp: CreateProcess failed\n");
+    if (wide) {
+        STARTUPINFOW wide_startup = {0};
+        wide_startup.cb = sizeof wide_startup;
+        wide_startup.dwFlags = startup.dwFlags;
+        wide_startup.hStdInput = startup.hStdInput;
+        wide_startup.hStdOutput = startup.hStdOutput;
+        wide_startup.hStdError = startup.hStdError;
+        WCHAR wide_application[520];
+        WCHAR wide_command[] = WIDE_COMMAND;
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, argv[0], -1,
+                                 wide_application, 520)) {
+            printf("guest cp: could not encode the wide application name\n");
+            return 1;
+        }
+        WCHAR invalid_command[] = {0xd800, 0};
+        memset(&process, 0x5a, sizeof process);
+        PROCESS_INFORMATION before = process;
+        if (CreateProcessW(wide_application, invalid_command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           &wide_startup, &process) ||
+            GetLastError() != ERROR_INVALID_PARAMETER ||
+            memcmp(&process, &before, sizeof process) != 0) {
+            printf("guest cp: malformed UTF-16 changed the process information\n");
+            return 1;
+        }
+        if (!CreateProcessW(wide_application, wide_command, NULL, NULL, TRUE, 0, NULL, NULL,
+                            &wide_startup, &process)) {
+            printf("guest cp: CreateProcessW failed, error %lu\n", (unsigned long)GetLastError());
+            return 1;
+        }
+    } else if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                               &startup, &process)) {
+        printf("guest cp: CreateProcessA failed\n");
         return 1;
     }
     while (filled != 0) {
@@ -282,6 +328,8 @@ int main(int argc, char **argv) {
         printf("guest cp: capacity recovered, payload intact, status %u\n", (unsigned)code);
     } else if (bad_arguments) {
         printf("guest cp: invalid arguments rejected, payload intact, status %u\n", (unsigned)code);
+    } else if (wide) {
+        printf("guest cp: UTF-16 argument intact, payload intact, status %u\n", (unsigned)code);
     } else if (wait_first) {
         printf("guest cp: alias waited first, payload intact, status %u\n", (unsigned)code);
     } else {

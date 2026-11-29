@@ -10,7 +10,11 @@ __declspec(dllimport) void ExitProcess(u32);
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) u64 HeapSize(void* heap, u32 flags, const void* address);
 
-__declspec(dllimport) Istream* raw_construct(Istream* object, Streambuf* buffer, bool standard)
+// The Microsoft x64 compiler appends a hidden most-derived integer argument
+// after the documented parameters: 1 for a standalone stream, 0 when the
+// object is inherited into a further-derived stream.
+__declspec(dllimport) Istream* raw_construct(Istream* object, Streambuf* buffer, bool standard,
+                                             u32 most_derived)
     __asm("??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
 __declspec(dllimport) void raw_destroy(Istream* object)
     __asm("??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ");
@@ -31,7 +35,7 @@ static_assert(sizeof(Istream*) == 8, "x64 pointer");
 
 [[maybe_unused]] static void check_guest_owned_words(Mirror* fields) {
     u64* words = reinterpret_cast<u64*>(fields);
-    const u64 preserved[] = {0, 2};
+    const u64 preserved[] = {0, 2, 3};
     for (u64 index = 0; index < sizeof(preserved) / sizeof(preserved[0]); ++index) {
         const u64 i = preserved[index];
         if (words[i] != 0xA5A500000000ull + i) {
@@ -66,14 +70,15 @@ static_assert(sizeof(Istream*) == 8, "x64 pointer");
 }
 
 #if !defined(XENORA_FAULT_CONSTRUCT) && !defined(XENORA_FAULT_DESTROY) && \
-    !defined(XENORA_UNSUPPORTED_STANDARD) && !defined(XENORA_UNSUPPORTED_TIDY)
+    !defined(XENORA_UNSUPPORTED_STANDARD) && !defined(XENORA_UNSUPPORTED_INHERITED) && \
+    !defined(XENORA_UNSUPPORTED_TIDY)
 static void normal_case() {
     alignas(8) static u8 storage[sizeof(Mirror) + 64];
     auto* object = reinterpret_cast<Istream*>(storage);
     alignas(8) u8 buffer[64] = {};
 
     fill_storage(object);
-    Istream* result = raw_construct(object, reinterpret_cast<Streambuf*>(buffer), false);
+    Istream* result = raw_construct(object, reinterpret_cast<Streambuf*>(buffer), false, 1);
     if (result != object) {
         ExitProcess(5);
     }
@@ -84,7 +89,7 @@ static void normal_case() {
     check_locale_freed(first_locale);
 
     fill_storage(object);
-    result = raw_construct(object, nullptr, false);
+    result = raw_construct(object, nullptr, false, 1);
     if (result != object) {
         ExitProcess(6);
     }
@@ -96,7 +101,7 @@ static void normal_case() {
 
     // A second construction in the same storage must not depend on prior state.
     fill_storage(object);
-    result = raw_construct(object, reinterpret_cast<Streambuf*>(buffer), false);
+    result = raw_construct(object, reinterpret_cast<Streambuf*>(buffer), false, 1);
     if (result != object) {
         ExitProcess(7);
     }
@@ -108,7 +113,7 @@ static void normal_case() {
 
 extern "C" void entry() {
 #if defined(XENORA_FAULT_CONSTRUCT)
-    raw_construct(reinterpret_cast<Istream*>(~u64(0)), nullptr, false);
+    raw_construct(reinterpret_cast<Istream*>(~u64(0)), nullptr, false, 1);
     ExitProcess(9);
 #elif defined(XENORA_FAULT_DESTROY)
     raw_destroy(reinterpret_cast<Istream*>(~u64(0)));
@@ -117,13 +122,20 @@ extern "C" void entry() {
     alignas(8) static u8 storage[sizeof(Mirror) + 64];
     auto* object = reinterpret_cast<Istream*>(storage);
     fill_storage(object);
-    raw_construct(object, nullptr, true);
+    raw_construct(object, nullptr, true, 1);
+    ExitProcess(9);
+#elif defined(XENORA_UNSUPPORTED_INHERITED)
+    alignas(8) static u8 storage[sizeof(Mirror) + 64];
+    auto* object = reinterpret_cast<Istream*>(storage);
+    alignas(8) u8 buffer[64] = {};
+    fill_storage(object);
+    raw_construct(object, reinterpret_cast<Streambuf*>(buffer), false, 0);
     ExitProcess(9);
 #elif defined(XENORA_UNSUPPORTED_TIDY)
     alignas(8) static u8 storage[sizeof(Mirror) + 64];
     auto* object = reinterpret_cast<Istream*>(storage);
     fill_storage(object);
-    raw_construct(object, nullptr, false);
+    raw_construct(object, nullptr, false, 1);
     view(object)->callbacks = reinterpret_cast<u64>(storage);
     raw_destroy(object);
     ExitProcess(9);

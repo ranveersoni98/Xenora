@@ -26,6 +26,7 @@ exact revision and known limitations.
 - `CreateHardLinkA`/`CreateHardLinkW` create hard links in the virtual drive: several names share the one file's content, times, attributes and locks exactly as the directory entries of Windows do, writes through any name are visible through all of them, deleting one name keeps the file alive through the others with a surviving alias taking over the canonical entry, and `GetFileInformationByHandle` reports the true link count. busybox `ln` now creates working hard links, measured with the public mingw64 binary on Apple Silicon.
 
 ### Fixed
+- The C-locale `strftime` and `wcsftime` formatters emit the two-digit century for `%C`. The shared guest fixture checks the 1999 to 2000 boundary for both widths (#1605).
 - The Ascension tracker preserves verified work during GitHub synchronization and excludes completed or superseded packages from remaining implementation counts (#1278).
 - Guest file streams now set `feof` when `fgetws` encounters the end of input, including the text-mode `Ctrl+Z` marker. The hosted C fixture checks the indicator, exact-capacity reads, and reset after `clearerr` and seek (#1494).
 

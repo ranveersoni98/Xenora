@@ -284,7 +284,10 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0x06]),       // fxsave [rsi]
         ("SSE", 1, EDX, 25, &[0x0F, 0x52, 0xC1]),        // rsqrtps xmm0, xmm1
         ("SSE2", 1, EDX, 26, &[0x66, 0x0F, 0xF7, 0xC1]), // maskmovdqu xmm0, xmm1
-        ("SSE3", 1, ECX, 0, &[0xF2, 0x0F, 0x7C, 0xC1]),  // haddps xmm0, xmm1
+        // The SSE3 horizontal and add-subtract forms now execute, so haddps
+        // is no longer a refused witness here. The bit still stays clear:
+        // FISTTP, MONITOR, MWAIT, and the legacy LDDQU, MOVDDUP, MOVSLDUP
+        // and MOVSHDUP forms remain absent.
         // Every legacy imm8 is accepted: SDM Table 4-13 ignores all bits but
         // 0 and 4. The VEX form remains refused and is the witness.
         (

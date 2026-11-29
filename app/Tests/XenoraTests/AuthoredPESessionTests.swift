@@ -86,8 +86,13 @@ struct AuthoredPESessionTests {
             """)
         defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
         let model = AuthoredPESessionModel(executable: worker)
-        model.start(configuration())
+        let first = configuration()
+        let next = configuration(path: "/tmp/other/original.exe", digest: String(repeating: "BC", count: 32))
+        #expect(model.launchConfiguration == nil)
+        model.start(first)
         try await wait(for: .ready, in: model)
+        model.start(next)
+        #expect(model.launchConfiguration == first)
         model.send(UInt32.max)
         model.send(8)
         try await wait(for: .ready, in: model)
@@ -95,6 +100,62 @@ struct AuthoredPESessionTests {
         #expect(model.frame?.rgba == Data([255, 0, 0, 255]))
         model.finish()
         try await wait(for: .finished, in: model)
+        #expect(model.launchConfiguration == first)
+        #expect(model.frame?.sha256 == redDigest)
+
+        model.start(next)
+        #expect(model.launchConfiguration == next)
+        #expect(model.frame == nil && model.frames == 0)
+        try await wait(for: .ready, in: model)
+        model.cancel()
+        try await wait(for: .cancelled, in: model)
+        #expect(model.launchConfiguration == next)
+    }
+
+    @Test func restartingTheSameExecutableReplacesItsLaunchConfiguration() async throws {
+        let worker = try sample("""
+            printf 'ready\\n'
+            if IFS= read -r _; then
+                printf '%s\\n' '\(redFrame)'
+                if IFS= read -r _; then exit 4; fi
+                printf 'done frames=1\\n'
+            else
+                printf 'done frames=0\\n'
+            fi
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let model = AuthoredPESessionModel(executable: worker)
+        let executable = configuration().executable
+        let companion = URL(fileURLWithPath: "/tmp/companion.dll")
+        let first = AuthoredPESessionConfiguration(
+            executable: executable,
+            companions: [AuthoredPESessionImage(url: companion, sha256: String(repeating: "b", count: 64))],
+            backend: .reference
+        )
+        let next = AuthoredPESessionConfiguration(
+            executable: executable,
+            companions: [AuthoredPESessionImage(url: companion, sha256: String(repeating: "c", count: 64))],
+            backend: .metal
+        )
+        model.start(first)
+        try await wait(for: .ready, in: model)
+        model.send(10)
+        try await wait(for: .ready, in: model)
+        model.start(next)
+        #expect(model.launchConfiguration == first)
+        #expect(model.frames == 1 && model.frame?.sha256 == redDigest)
+        model.finish()
+        try await wait(for: .finished, in: model)
+        #expect(model.launchConfiguration == first)
+        #expect(model.frame?.sha256 == redDigest)
+
+        model.start(next)
+        #expect(model.launchConfiguration == next)
+        #expect(model.frame == nil && model.frames == 0)
+        try await wait(for: .ready, in: model)
+        model.finish()
+        try await wait(for: .finished, in: model)
+        #expect(model.launchConfiguration == next)
     }
 
     @Test func processStatusAndCompleteTranscriptBothMatter() async throws {
@@ -205,10 +266,12 @@ struct AuthoredPESessionTests {
     }
 
     @Test func launchAndDiagnosticFailuresAreReported() async throws {
+        let first = configuration()
         let missing = AuthoredPESessionModel(executable: URL(fileURLWithPath: "/nonexistent/xenora-pe-session"))
-        missing.start(configuration())
+        missing.start(first)
         #expect(missing.phase == .failed)
         #expect(!missing.statusText.isEmpty)
+        #expect(missing.launchConfiguration == first)
 
         let worker = try sample("""
             printf 'digest rejected\\n' >&2
@@ -217,10 +280,13 @@ struct AuthoredPESessionTests {
             """)
         defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
         let model = AuthoredPESessionModel(executable: worker)
-        model.start(configuration())
+        let rejected = configuration(path: "/tmp/rejected.exe")
+        model.start(rejected)
         try await wait(for: .failed, in: model)
         #expect(model.statusText.hasPrefix("digest rejected"))
         #expect(model.statusText.hasSuffix("Session diagnostics were truncated."))
+        #expect(model.launchConfiguration == rejected)
+        #expect(model.frame == nil)
     }
 
     @Test func aClosedWorkerInputReportsAWriteFailure() async throws {
@@ -238,11 +304,10 @@ struct AuthoredPESessionTests {
         #expect(model.statusText == "Could not write the session input.")
     }
 
-    private func configuration() -> AuthoredPESessionConfiguration {
+    private func configuration(path: String = "/tmp/original.exe",
+                               digest: String = String(repeating: "a", count: 64)) -> AuthoredPESessionConfiguration {
         AuthoredPESessionConfiguration(
-            executable: AuthoredPESessionImage(
-                url: URL(fileURLWithPath: "/tmp/original.exe"), sha256: String(repeating: "a", count: 64)
-            ),
+            executable: AuthoredPESessionImage(url: URL(fileURLWithPath: path), sha256: digest),
             companions: [],
             backend: .reference
         )

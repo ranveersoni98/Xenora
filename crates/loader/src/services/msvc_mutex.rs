@@ -8,6 +8,8 @@
 //! at offset 76. Exclusive admission shares the Win32 SRW machinery and the
 //! cooperative scheduler, so a blocked guest worker never blocks the host.
 
+use super::events::TICKS_PER_MILLI;
+use super::msvc_xtime::{Timespec64, diff_to_millis2, timespec64_get_sys};
 use super::threads::SrwMode;
 use super::{ServicesState, synch};
 use crate::cpu::ExitReason;
@@ -30,6 +32,7 @@ const MTX_RECURSIVE: u32 = 0x100;
 const THRD_SUCCESS: u64 = 0;
 const THRD_NOMEM: u64 = 1;
 const THRD_BUSY: u64 = 3;
+const THRD_TIMEDOUT: u64 = 4;
 
 const UNOWNED: i32 = -1;
 
@@ -151,6 +154,72 @@ fn trylock(
     Ok(THRD_SUCCESS)
 }
 
+/// `_Mtx_timedlock`: one shared path for every kind, exactly as the public
+/// `mtx_do_lock` does. A null target is the infinite wait — the plain lock
+/// admission. A zero or already-expired target tries the acquisition once
+/// without blocking; any other target parks the caller on the slim lock with
+/// a wake deadline, so the cooperative scheduler retries the admission when
+/// the mutex is released or when the deadline passes, whichever comes first.
+/// The export maps the busy answer to timed-out, so the caller only ever
+/// observes success or timed-out.
+fn timedlock(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    mtx: u64,
+    teb: u64,
+    xt: u64,
+) -> Result<u64, ExitReason> {
+    if xt == 0 {
+        return lock(state, memory, mtx, teb);
+    }
+    let kind = read_type(memory, mtx)?;
+    let current = state.thread_id_of(teb) as i32;
+    let target = Timespec64::read(memory, xt)?;
+    if read_thread_id(memory, mtx)? != current {
+        // An already-passed deadline never parks the caller, so the expired
+        // and zero targets share the single-try path. The conversion rounds
+        // the remaining time up to whole milliseconds, so the wake can never
+        // precede the documented target.
+        let zeroish = target.sec < 0 || (target.sec == 0 && target.nsec <= 0);
+        let deadline = if zeroish {
+            0
+        } else {
+            let now = timespec64_get_sys(state.clock.as_ref());
+            let millis = diff_to_millis2(target, now);
+            if millis <= 0 {
+                0
+            } else {
+                state
+                    .clock
+                    .performance_count()
+                    .saturating_add(millis as u64 * TICKS_PER_MILLI)
+            }
+        };
+        match synch::acquire_srw_timed(
+            state,
+            memory,
+            mtx + MTX_SRW_LOCK,
+            teb,
+            SrwMode::Exclusive,
+            deadline,
+        )? {
+            synch::LockOutcome::Acquired => {}
+            synch::LockOutcome::TimedOut => return Ok(THRD_TIMEDOUT),
+        }
+    }
+    let count = read_count(memory, mtx)? + 1;
+    write_count(memory, mtx, count)?;
+    if count > 1 {
+        if (kind & MTX_RECURSIVE) != MTX_RECURSIVE {
+            write_count(memory, mtx, count - 1)?;
+            return Ok(THRD_TIMEDOUT);
+        }
+    } else {
+        write_thread_id(memory, mtx, current)?;
+    }
+    Ok(THRD_SUCCESS)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status(
         MODULE,
@@ -218,6 +287,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "_Mtx_trylock",
         ServiceStatus::Implemented,
         move |args, cpu, memory| trylock(&s, memory, args.rcx, cpu.gs_base),
+    );
+
+    let s = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "_Mtx_timedlock",
+        ServiceStatus::Implemented,
+        move |args, cpu, memory| timedlock(&s, memory, args.rcx, cpu.gs_base, args.rdx),
     );
 
     let s = Arc::clone(state);

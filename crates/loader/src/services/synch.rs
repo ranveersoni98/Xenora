@@ -455,10 +455,65 @@ pub(super) fn acquire_srw(
             lock: address,
             mode,
             ticket: table.ticket(),
+            deadline: None,
         };
         table.waits.insert(teb, pending);
     }
     Err(ExitReason::GuestBlocked)
+}
+
+/// Acquire a slim lock with a wake deadline, or block the calling guest thread
+/// until it is available or the deadline passes. The retry reports whether the
+/// deadline expired so the service can convert the wake into its timed-out
+/// result instead of blocking again.
+pub(super) fn acquire_srw_timed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    teb: u64,
+    mode: SrwMode,
+    deadline: u64,
+) -> Result<LockOutcome, ExitReason> {
+    let ticket = {
+        let table = state.threads.lock().expect("guest thread table");
+        match table.waits.get(&teb) {
+            Some(Pending::Srw { ticket, .. }) => Some(*ticket),
+            _ => None,
+        }
+    };
+    if take_srw(state, memory, address, teb, mode, ticket)? {
+        if ticket.is_some() {
+            let mut table = state.threads.lock().expect("guest thread table");
+            table.waits.remove(&teb);
+        }
+        return Ok(LockOutcome::Acquired);
+    }
+    if state.clock.performance_count() >= deadline {
+        if ticket.is_some() {
+            let mut table = state.threads.lock().expect("guest thread table");
+            table.waits.remove(&teb);
+        }
+        return Ok(LockOutcome::TimedOut);
+    }
+    if !state.hooks.is_attached() {
+        return unsupported();
+    }
+    if ticket.is_none() {
+        let mut table = state.threads.lock().expect("guest thread table");
+        let pending = Pending::Srw {
+            lock: address,
+            mode,
+            ticket: table.ticket(),
+            deadline: Some(deadline),
+        };
+        table.waits.insert(teb, pending);
+    }
+    Err(ExitReason::GuestBlocked)
+}
+
+pub(super) enum LockOutcome {
+    Acquired,
+    TimedOut,
 }
 
 /// Acquire without blocking, behind any writer that has waited longer. No ticket

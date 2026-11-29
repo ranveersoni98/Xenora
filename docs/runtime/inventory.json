@@ -17095,6 +17095,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "_Mtx_timedlock"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "_Mtx_trylock"
     },
     {
@@ -23821,13 +23831,13 @@
   "summary": {
     "aliases": 1079,
     "api_set_aliases": 865,
-    "canonical_services": 1243,
+    "canonical_services": 1244,
     "data_import_services": 16,
     "duplicate_registrations": 0,
-    "implemented": 277,
+    "implemented": 278,
     "implicit_status_services": 83,
     "libraries": 38,
-    "manual_services": 939,
+    "manual_services": 940,
     "ordinal_aliases": 35,
     "partial": 966,
     "structural_consistency_findings": 0,

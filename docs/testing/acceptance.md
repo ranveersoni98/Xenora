@@ -1,0 +1,146 @@
+# Vertical acceptance
+
+Vertical acceptance runs original guest programs through Xenora's production
+crates and checks what they computed. The milestones are numbered V1 to V8.
+The code is in [`tests/acceptance`](../../tests/acceptance). Every result is
+synthetic: no Xbox hardware, commercial title or comparison with x86 hardware
+is involved, and no milestone has had independent review yet.
+
+## Running
+
+The workloads run as ordinary tests:
+
+```sh
+cargo test --locked -p xenora-acceptance
+```
+
+The same workloads write machine-readable evidence:
+
+```sh
+cargo run --release -p xenora-acceptance -- v1 --report artifacts/acceptance/v1.jsonl
+cargo run --release -p xenora-acceptance -- v5 --report artifacts/acceptance/v5.jsonl
+```
+
+V5's Metal cases are ignored in the ordinary suite. `scripts/test-gpu.sh` runs
+them, or run them directly on Apple Silicon:
+
+```sh
+cargo test --locked -p xenora-acceptance --test v5_graphics -- --include-ignored --test-threads=1
+```
+
+Each line is one JSON object with the milestone, fixture, case, engine, runtime
+configuration, GPU backend, expected and actual results, cleanup, limitations,
+status, failure class and detail, blocker URL, source commit, dirty-tree flag,
+host architecture, macOS version, processor and build profile. The runner exits
+with status 1 if any record failed.
+
+## Statuses
+
+| Status | Meaning |
+| --- | --- |
+| `pass` | Matched the independently derived expectation. |
+| `fail` | Did not match. The gate fails. |
+| `blocked` | Failed exactly as a tracked missing contract predicts. The case is not verified. |
+| `resolved` | A blocked case now succeeds. The gate fails until the blocker marker is removed. |
+
+A blocker names its issue, the failure class and text the failure must contain,
+such as the bytes of the missing instruction. Any other failure of the same
+case is reported as `fail`.
+
+## V1: dual-engine CPU execution
+
+[`fixtures/pe/acceptance-cpu`](../../fixtures/pe/acceptance-cpu) is an original
+freestanding x86-64 program in C. The harness enters its dispatcher with the
+Win64 calling convention and a halting return address.
+
+| Workload | Coverage |
+| --- | --- |
+| `integer` | 8 to 64-bit arithmetic, 128-bit multiply and add, division, shifts, rotates, bit scans |
+| `branches` | Jump table, loops, signed and unsigned comparisons |
+| `calls` | Recursion, indirect calls, stack arguments, a 2 KiB frame |
+| `addressing` | Scaled indexing, unaligned access, `REP STOSB`/`MOVSQ`, locked operations |
+| `scalar-float` | Scalar SSE arithmetic and conversion, signed zero, subnormals, the x86 default NaN |
+| `sse2` | Packed integer and single-precision operations |
+| `avx2` | 256-bit integer and single-precision operations |
+| `fma` | Fused results that differ from separately rounded ones |
+| `state` | MXCSR rounding modes, carry and borrow chains, status flags, the direction flag |
+
+Each workload runs on one edge-value input set and three seeded sets, on four
+engines: the interpreter, a cold DBT, the same DBT warm, and a DBT with block
+linking disabled. A case passes only if
+
+- the output words equal those of
+  [`cpu_oracle.rs`](../../tests/acceptance/src/cpu_oracle.rs), which computes
+  them on the host without Xenora's decoder or semantics;
+- the Win64 nonvolatile registers, RSP, the MXCSR control bits and the
+  direction flag come back unchanged; and
+- every engine ends with the same exit reason, retired instruction count, CPU
+  state and guest memory as the interpreter.
+
+Six controlled faults check the classification, that RIP names the faulting
+instruction, and that earlier stores are committed while later ones are not:
+an unmapped read, a write to read-only data, execution of a data page, a divide
+by zero, a misaligned `MOVAPS` and `UD2`.
+
+The fixture is rebuilt and compared byte for byte with
+`fixtures/pe/acceptance-cpu/build.sh --check`, which needs a native ARM64 clang
+and lld-link.
+
+### Blocked V1 cases
+
+| Cases | Issue |
+| --- | --- |
+| `vex256-logic`, `vpmovzxbw-ymm`, `vpmovsxbw-ymm`, `vpalignr-ymm`, `vpblendw-ymm` | [#1602](https://github.com/ranveersoni98/Xenora/issues/1602): AVX2 256-bit forms are illegal instructions |
+| `pushfq` | [#1603](https://github.com/ranveersoni98/Xenora/issues/1603): `PUSHFQ` is an illegal instruction |
+
+### Not covered by V1
+
+Exceptions, threads, imports, x87 and MMX, self-modifying code and comparison
+with physical x86 hardware.
+
+## V5: native graphics frame
+
+[`fixtures/pe/acceptance-scene`](../../fixtures/pe/acceptance-scene) is an
+original guest that creates buffers, a texture, descriptor tables, a fence and
+a 64 by 64 render target, then renders six frames and exports their pixels:
+a flat draw, a 16-bit indexed draw, a textured draw, a 32-bit indexed textured
+draw, two draws in one list, and the first frame again after fourteen calls the
+runtime must refuse.
+
+The guest never inspects a pixel.
+[`raster.rs`](../../tests/acceptance/src/raster.rs) computes each expected
+frame from integer edge functions in quarter-pixel units and rejects a fixture
+in which a pixel centre lies on an edge, so no tie rule is assumed. Frames must
+match exactly.
+
+| Runtime | What it shows |
+| --- | --- |
+| XTRE, software reference | Guest command path and the oracle, in ordinary CI |
+| XTRE, hosted Metal adapter | The adapter the CLI and XTRE ship; translated flat stages |
+| XTRE, plus an acceptance textured adapter | The guest path with the translated `image_sample_lz` stage; not a shipped path |
+
+Each configuration runs twice and must repeat every pixel. Fence completion,
+frame information, refused calls, open handles and destroy results are checked.
+
+Three further cases call the Metal backend directly, because no guest export
+reaches these features: a three-triangle depth-tested scene with its stored
+depth values, an opaque, additive and source-alpha blended scene (within 1 per
+channel), and the translated gfx1030 `add` compute shader producing a texture
+that the translated pixel stage then samples. They are backend evidence, not
+application evidence.
+
+### Blocked V5 cases
+
+| Cases | Issue |
+| --- | --- |
+| `frame/two-draws`, every runtime | [#1612](https://github.com/ranveersoni98/Xenora/issues/1612): each draw replaces the target |
+| `frame/textured`, `frame/textured-indexed32`, hosted Metal | [#1613](https://github.com/ranveersoni98/Xenora/issues/1613): the hosted adapter has no textured renderer |
+| `session`, every runtime | [#1614](https://github.com/ranveersoni98/Xenora/issues/1614): a device with a descriptor heap or root signature cannot be destroyed |
+
+### Not covered by V5
+
+The guest command path has no constant buffers, depth, blending, compute
+dispatch, linear filtering or targets larger than 64 by 64, and draws one
+triangle at a time, so no guest scene exercises them. The host cannot count
+live graphics objects; leak evidence comes from the guest's destroy results.
+Windows presentation and the native app window are not involved.

@@ -109,6 +109,11 @@ cargo test --locked -p xenora-xtre --test persistent_session --no-run
 timeout 30s cargo test --locked -p xenora-xtre --test persistent_session -- \
     --ignored --nocapture --test-threads=1
 
+# Vertical acceptance V5: guest scenes and backend scenes on native Metal.
+cargo test --locked -p xenora-acceptance --test v5_graphics --no-run
+timeout 60s cargo test --locked -p xenora-acceptance --test v5_graphics -- \
+    --ignored --nocapture --test-threads=1
+
 # Native Metal known answers of the independent semantic review, including SOP2 scalar ALU
 # and VOPC compares.
 cargo test --locked -p xenora-semantic-review --no-run

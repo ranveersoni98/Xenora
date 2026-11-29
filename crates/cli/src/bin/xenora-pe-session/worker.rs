@@ -9,8 +9,8 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use xenora::hosted_graphics::{Backend, install_metal};
 use xenora::persistent_session::{
-    MAX_FRAMES, MODULE, SessionHost, SessionProtocol, SessionProtocolConfig, SessionRequest,
-    check_open_handles,
+    MAX_FRAMES, MODULE, REPLAY_TICKS_PER_INPUT, SessionHost, SessionProtocol,
+    SessionProtocolConfig, SessionRequest, check_open_handles, new_replay_clock,
 };
 use xenora_loader::graphics::FramePresentation;
 use xenora_loader::module_graph::PackageModule;
@@ -22,8 +22,7 @@ use xenora_loader::package::{
 use xenora_loader::pe::{DEFAULT_MAPPED_IMAGE_BUDGET, ParsedPe};
 use xenora_loader::startup::{StartupEvent, StartupLayout, run_synthetic_startup_scheduled};
 use xenora_loader::{
-    Clock, ExitReason, ImportRegistry, MockClock, ServicesState, SystemClock,
-    register_standard_services,
+    Clock, ExitReason, ImportRegistry, ServicesState, SystemClock, register_standard_services,
 };
 
 use super::Options;
@@ -31,8 +30,6 @@ use super::wire::{Reply, Request, read_request, write_reply};
 
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const QUANTUM: usize = 64;
-const REPLAY_FILETIME: u64 = 116_444_736_000_000_000; // 1970-01-01 00:00:00 UTC
-const TICKS_PER_INPUT: u64 = 160_000; // 16 milliseconds in 100 ns ticks
 const LAYOUT: StartupLayout = StartupLayout {
     image_base: 0x150000000,
     stack_top: 0x200010000,
@@ -86,9 +83,7 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         companions.push((name, bytes));
     }
 
-    let replay_clock = options
-        .deterministic_clock
-        .then(|| Arc::new(MockClock::new(REPLAY_FILETIME)));
+    let replay_clock = options.deterministic_clock.then(new_replay_clock);
     let clock: Arc<dyn Clock> = match &replay_clock {
         Some(clock) => clock.clone(),
         None => Arc::new(SystemClock),
@@ -114,7 +109,7 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
             backend: options.backend.id(),
             backend_name: options.backend.name(),
             max_frames: MAX_FRAMES,
-            ticks_per_input: replay_clock.as_ref().map(|_| TICKS_PER_INPUT),
+            ticks_per_input: replay_clock.as_ref().map(|_| REPLAY_TICKS_PER_INPUT),
         },
     );
     if let Some(clock) = replay_clock {
@@ -244,7 +239,7 @@ fn file_name(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("guest PE file name must be UTF-8: {}", path.display()))
 }
 
-fn snapshot(path: &Path, digest: [u8; 32], remaining: u64) -> Result<Vec<u8>, String> {
+fn snapshot(path: &Path, digest: Option<[u8; 32]>, remaining: u64) -> Result<Vec<u8>, String> {
     let read_error = |error| format!("could not read guest PE {}: {error}", path.display());
     let size_error = || {
         format!(
@@ -282,12 +277,14 @@ fn snapshot(path: &Path, digest: [u8; 32], remaining: u64) -> Result<Vec<u8>, St
         return Err(size_error());
     }
 
-    let actual: [u8; 32] = Sha256::digest(&bytes).into();
-    if actual != digest {
-        return Err(format!(
-            "guest PE SHA-256 does not match: {}",
-            path.display()
-        ));
+    if let Some(expected) = digest {
+        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+        if actual != expected {
+            return Err(format!(
+                "guest PE SHA-256 does not match: {}",
+                path.display()
+            ));
+        }
     }
     Ok(bytes)
 }

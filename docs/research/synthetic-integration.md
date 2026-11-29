@@ -33,16 +33,16 @@ in this checkout uses original fixtures and public specifications.
 
 ## Commercial startup gap
 
-- The [guest experiments](../../experiments/x1/README.md) cover bounded
+- The retired [X1 prototype](../testing/x1-retirement.md) covered bounded
   synthetic CPU execution, fixed-base executable loading, service dispatch,
   native compute and an offscreen render. See the [baseline acceptance
-  record](../testing/phase-02-baseline.md#track-b--guest-execution) for X1–X4.
-- The X6 fixture reads and writes mapped guest regions, exercises function
-  calls and returns, and checks output and the number of retired
-  instructions. The [X7 fixtures](../../tests/compat_fixtures/README.md)
-  exercise named imports in an independent compiler output. The positive
-  guest invoked both services and returned 36. The unresolved-import guest
-  failed before entry.
+  record](../testing/phase-02-baseline.md#track-b--guest-execution) for the
+  historical X1–X4 results.
+- The retired X6 prototype read and wrote mapped guest regions, exercised
+  function calls and returns, and checked output and the number of retired
+  instructions. Its [retirement record](../testing/x1-retirement.md) preserves
+  the historical X7 report: the positive guest invoked both named services and
+  returned 36, while the unresolved-import guest failed before entry.
 - Apple M5 readback provides class A evidence for the synthetic guest compute
   import, partial Wave32 arithmetic, and native BC1 texture reads. The
   source-compiled PE guest submits a writable range and one-shot descriptor,
@@ -50,8 +50,9 @@ in this checkout uses original fixtures and public specifications.
   Wave32 check covers inactive-lane preservation across 67 invocations.
   The BC1 test checks 61 texels using authored Metal Shading Language
   and the synthetic tiled layout. The layout has no validated console
-  equivalent. See the [guest compute gate](../../tests/compat_fixtures/verify-compute.sh)
-  and [compute and texture interfaces](../interfaces.md).
+  equivalent. The historical prototype record is in
+  [X1 retirement](../testing/x1-retirement.md); the current contracts are in
+  [compute and texture interfaces](../interfaces.md).
 - AMD's published RDNA 2 ISA and the public PE format provide class B
   evidence for their documented contracts. Console loader behavior, guest
   services, hardware queues, formats and memory initialization need their
@@ -71,8 +72,8 @@ test host. The local checks do not change release acceptance.
 
 | Check | Result |
 | --- | --- |
-| `cargo run --locked --manifest-path experiments/x1/Cargo.toml --target aarch64-apple-darwin -- x6` | Exit 0. Stored 0, 2, 4, 6 and retired 12, 16, 20, 24 instructions. LLVM disassembly and a separate control-flow trace agreed. |
-| `tests/compat_fixtures/verify.sh` | The positive guest passed `[4, 10, 22]` through both services and returned 36. The unresolved-import case returned host exit 1 and produced no guest output. |
+| Historical X6 prototype run, preserved in [X1 retirement](../testing/x1-retirement.md) | Exit 0. Stored 0, 2, 4, 6 and retired 12, 16, 20, 24 instructions. LLVM disassembly and a separate control-flow trace agreed. |
+| Historical X7 prototype verification, preserved in [X1 retirement](../testing/x1-retirement.md) | The positive guest passed `[4, 10, 22]` through both services and returned 36. The unresolved-import case returned host exit 1 and produced no guest output. |
 | `scripts/test-gpu.sh` | Exit 0. Fourteen tests passed, including the translated XOR shader and nine invalid views checked in a single test. |
 | `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-semantic-review wave32_masked_ashr_native_metal_known_answers -- --ignored --nocapture` | Exit 0. The translated Wave32 control-flow fixture matched native readback. |
 | `cargo test --locked --workspace` | Exit 0. Includes five CPU-only tiled texture and BC1 tests. |

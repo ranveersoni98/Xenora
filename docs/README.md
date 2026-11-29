@@ -3,10 +3,11 @@
 ## Getting started
 
 Start with the [project README](../README.md) for scope and build commands,
-then read the [interface contracts](interfaces.md). Reproduce an
-[original guest test program](../experiments/x1/README.md) or run the
+then read the [interface contracts](interfaces.md). Run the
 [independent validation suite](../tests/validation/README.md) before changing
-either path. The [changelog](../CHANGELOG.md) records notable changes.
+either path. The [changelog](../CHANGELOG.md) records notable changes. The
+retired prototype's fixture and coverage record is in
+[X1 retirement](testing/x1-retirement.md).
 
 ## Architecture and technical design
 
@@ -40,7 +41,7 @@ either path. The [changelog](../CHANGELOG.md) records notable changes.
 
 ## Guest CPU and runtime experiments
 
-- [Guest experiment guide](../experiments/x1/README.md) — Bounded x86-64 execution, executable loading, experimental services, native compute, and offscreen rendering.
+- [X1 prototype retirement](testing/x1-retirement.md) — Historical coverage map and byte-built fixtures from the retired standalone experiment workspace.
 - [x86-64 instruction registry](cpu/instruction-registry.md) — Shared decoder, generated tables, semantics, native lowering and how to add a verified instruction form.
 - [Runtime service registry](runtime/registry.md), [typed service coverage](runtime/services.md) and the [live inventory](runtime/inventory.md) — Import resolution, typed Win64 adapters, manual registrations, aliases and status metadata.
 - [XTRE startup slice](runtime/xtre.md) — Validated application configuration, isolated sessions, scoped synthetic storage, opt-in reference or native Metal graphics startup, bounded persistent authored sessions, ordered milestones, first-failure diagnostics and the original executable acceptance fixtures.

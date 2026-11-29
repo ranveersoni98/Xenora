@@ -2663,7 +2663,7 @@
       "evidence_class": "D",
       "issue": 1521,
       "pr": 1552,
-      "test_status": "At 467abcefffa944a5c28ff1ac7cc0bdb6110271cc, moving TLS preparation ahead of the data providers makes both pre-fix failing regressions pass. All 27 tests pass across the module store, startup, TLS layout and codecvt suites. Two independent native ARM64 binary replays confirm the targeted result, including retrying with the same registry and guest memory, and checking distinct readable and writable Microsoft codecvt cells.",
+      "test_status": "At 467abcefffa944a5c28ff1ac7cc0bdb6110271cc, moving TLS preparation ahead of the data providers makes both pre-fix failing regressions pass. All 27 tests pass across the module store, startup, TLS layout and codecvt suites. Two independent native ARM64 binary replays confirm the targeted result, including retrying with the same registry and guest memory, and checking distinct readable and writable Microsoft codecvt cells. The ARM64 CI workspace job also passes 2,624 Rust tests with 65 ignored and zero failures on GitHub merge revision 808556a5.",
       "limitations": "Covers the host preparation API and the TLS-failure ordering only. Rollback after later service binding, guest LoadLibrary publication, full failure recovery and unload remain separate.",
       "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": false,
@@ -2770,6 +2770,23 @@
       "ownership_state": "Catminou-owned",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-1556",
+      "subsystem": "Runtime",
+      "description": "Clear narrow secure calendar output after an invalid source time",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": "catminou4",
+      "status": "PR_OPEN",
+      "evidence_class": "D",
+      "issue": 1556,
+      "pr": 1558,
+      "test_status": "PR #1558 at a5d8cf83. The original guest exits 48 before the fix and zero after it. Six focused native tests pass without skips. Two non-author ARM64 replays check the exact UCRT import and the source-built guest.",
+      "limitations": "Narrow _ctime64_s API-set path, including exact UTC epoch output and bounded writes. Windows local zones, wide calendar behavior and invalid-parameter dispatch remain outside this test.",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
     }
   ],
   "ownership_states": {
@@ -2787,7 +2804,7 @@
       "id": "R1",
       "status": "PARTIAL",
       "goal": "Original compiled C application with comprehensive supported CRT coverage",
-      "evidence": "On c8210aaf, Gate A1 and A2 passed 13 tests covering startup, allocation, strings, arithmetic, files, stdio, errors and exit. Merged PR #1330 adds byte-exact narrow time formatting and six documented directives, with two independent native fixture runs. Merged PR #1385 verifies that escaped percent signs count toward the narrow and wide CRT output limits, with successful sizing at the limit and refusal one unit above it. Merged PR #1391 combines CRT environment variables, file scanning, exact floating arithmetic, leap-day UTC formatting and file output in one original hosted C program. It checks absent initial state, a malformed scan and fresh replay at two compiler optimization levels. Draft PR #1401 independently verifies narrow-input scanf character and string destination widths for ASCII, including secure wide buffers and terminator capacity. One shared legacy test still expects %ls to be unsupported and awaits coordination. Merged PR #1432 verifies a hosted C-locale index at two compiler optimization levels. It checks exact transform capacity and byte ordering, sorts transformed keys with an ordinal tie-break, and repeats successful and missing binary searches from a fresh state with reversed input. Merged PR #1448 reports a wide WinMain command-line tail through the exact UCRT runtime API-set binding. Before #312 closed without merging, two native builds of its exact branch reproduced an aligned allocation application with qsort and bsearch, and a non-power-of-two alignment refusal with EINVAL. A zero-size allocation returns non-null instead. The same exact aligned API-set imports prevent startup on clean a1b69294. Merged PR #1496 combines overlapping allocation moves, numeric scan, bounded C-locale conversion, UTC and exact math, wide report I/O, worker errno and ordered exit cleanup in one original hosted program. Exact CLI runs pass valid, malformed, missing and fresh cases independently at both optimization levels. On exact 332f9381, the ordinary hosted matrix passes eight original guest runs. A separate native CLI replay of wide-eof reaches entry_returned and exits 50 for both O1 and O2, after running both registered exit callbacks. The file-backed wide-line path returns at exhaustion without recording EOF. The diagnostic is outside the automated positive matrix. Direct strtod is still absent on 332f9381. Separate compiled #1499 controls verify the exact missing fegetround and fesetround routes and a working x64 MXCSR instruction path. Two independent original probes in #1502 confirm separate UCRT wide collation and transform import refusals at both optimization levels while the wcscmp control succeeds. The exact #312 and #535 standard loaders independently pass the scoped decimal, end-pointer and range probes at O1 and O2, including atof ERANGE. Both reach the guest and stop on the separately built hexadecimal strtod input. Clean main still refuses direct strtod and misses the atof overflow ERANGE check. The dedicated nearest-even hex converter has independent ARM64 exact-rational and Darwin evidence. Original #535 PE probes now establish the corresponding decimal and post-entry refusal boundary for all four strtod, strtof, wcstod and wcstof API-set bindings. Merged #1517 covers scoped UCRT math rounding with an original fixture. This does not supply the missing floating-point environment bindings.",
+      "evidence": "On c8210aaf, Gate A1 and A2 passed 13 tests covering startup, allocation, strings, arithmetic, files, stdio, errors and exit. Merged PR #1330 adds byte-exact narrow time formatting and six documented directives, with two independent native fixture runs. Merged PR #1385 verifies that escaped percent signs count toward the narrow and wide CRT output limits, with successful sizing at the limit and refusal one unit above it. Merged PR #1391 combines CRT environment variables, file scanning, exact floating arithmetic, leap-day UTC formatting and file output in one original hosted C program. It checks absent initial state, a malformed scan and fresh replay at two compiler optimization levels. Draft PR #1401 independently verifies narrow-input scanf character and string destination widths for ASCII, including secure wide buffers and terminator capacity. One shared legacy test still expects %ls to be unsupported and awaits coordination. Merged PR #1432 verifies a hosted C-locale index at two compiler optimization levels. It checks exact transform capacity and byte ordering, sorts transformed keys with an ordinal tie-break, and repeats successful and missing binary searches from a fresh state with reversed input. Merged PR #1448 reports a wide WinMain command-line tail through the exact UCRT runtime API-set binding. Before #312 closed without merging, two native builds of its exact branch reproduced an aligned allocation application with qsort and bsearch, and a non-power-of-two alignment refusal with EINVAL. A zero-size allocation returns non-null instead. The same exact aligned API-set imports prevent startup on clean a1b69294. Merged PR #1496 combines overlapping allocation moves, numeric scan, bounded C-locale conversion, UTC and exact math, wide report I/O, worker errno and ordered exit cleanup in one original hosted program. Exact CLI runs pass valid, malformed, missing and fresh cases independently at both optimization levels. On exact 332f9381, the ordinary hosted matrix passes eight original guest runs. A separate native CLI replay of wide-eof reaches entry_returned and exits 50 for both O1 and O2, after running both registered exit callbacks. The file-backed wide-line path returns at exhaustion without recording EOF. The diagnostic is outside the automated positive matrix. Direct strtod is still absent on 332f9381. Separate compiled #1499 controls verify the exact missing fegetround and fesetround routes and a working x64 MXCSR instruction path. Two independent original probes in #1502 confirm separate UCRT wide collation and transform import refusals at both optimization levels while the wcscmp control succeeds. The exact #312 and #535 standard loaders independently pass the scoped decimal, end-pointer and range probes at O1 and O2, including atof ERANGE. Both reach the guest and stop on the separately built hexadecimal strtod input. Clean main still refuses direct strtod and misses the atof overflow ERANGE check. The dedicated nearest-even hex converter has independent ARM64 exact-rational and Darwin evidence. Original #535 PE probes now establish the corresponding decimal and post-entry refusal boundary for all four strtod, strtof, wcstod and wcstof API-set bindings. Merged #1517 covers scoped UCRT math rounding with an original fixture. This does not supply the missing floating-point environment bindings. PR #1558 verifies that the exact narrow UCRT _ctime64_s API-set binding clears a valid buffer on null or negative source time without writing at zero capacity. Two independent ARM64 replays verify the compiled case and UTC control.",
       "remaining": "Complete supported wide stream end-of-file reporting and coordinate direct numeric conversion coverage. Aligned allocation, floating-point environment and wide calendar bindings remain separate open CRT requirements. Direct wide collation and transformation bindings need shared CRT coordination. Keep numeric conversion with the existing candidate branches and resolve documented hexadecimal parsing and integration. Select the shared converter base, then run the PE regression against the integrated cursor, end-pointer, errno and XMM0 code.",
       "sources": [
         "https://github.com/ranveersoni98/Xenora/blob/main/docs/testing/gate-a.md",
@@ -2809,7 +2826,8 @@
         "https://github.com/ranveersoni98/Xenora/issues/1493#issuecomment-7247288660",
         "https://github.com/ranveersoni98/Xenora/blob/332f93819ec8f98316312cf6fb8c5357f4ba51b6/crates/loader/tests/guest_hosted_crt_report.rs",
         "https://github.com/ranveersoni98/Xenora/blob/332f93819ec8f98316312cf6fb8c5357f4ba51b6/crates/loader/src/services/crt_files.rs",
-        "https://github.com/ranveersoni98/Xenora/pull/1517"
+        "https://github.com/ranveersoni98/Xenora/pull/1517",
+        "https://github.com/ranveersoni98/Xenora/pull/1558"
       ]
     },
     {
@@ -3344,6 +3362,15 @@
       "evidence": "Merged PR #1369 verifies UTF-16 names with surrogate pairs, expanded UTF-16 values, exact capacity including NUL and preservation of unknown references. Case matching is ASCII-only.",
       "source": "https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-expandenvironmentstringsw",
       "witness": "PR #1369 at 87404810, cargo test --locked -p xenora-loader --test guest_environment_expansion_utf8"
+    },
+    {
+      "library": "ucrtbase.dll",
+      "kind": "name",
+      "symbol": "_ctime64_s",
+      "evidence_class": "D",
+      "evidence": "Open PR #1558 routes invalid source times to the existing checked formatter. Its original API-set guest verifies EINVAL, destination clearing and zero-capacity preservation under the Xenora narrow UTC contract.",
+      "source": "https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/ctime-s-ctime32-s-ctime64-s-wctime-s-wctime32-s-wctime64-s?view=msvc-170#error-conditions",
+      "witness": "PR #1558 at a5d8cf83, cargo test --offline --locked --target aarch64-apple-darwin -p xenora-loader --test runtime_crt_clock"
     }
   ],
   "continuation": {

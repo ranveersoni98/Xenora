@@ -64,6 +64,7 @@ retired prototype's fixture and coverage record is in
 ## Testing, validation, and benchmarks
 
 - [Testing and acceptance index](testing/README.md) — Entry point for test procedures, evidence and review records.
+- [Vertical acceptance](testing/acceptance.md) — Original guest workloads for milestones V1 to V8, their evidence records and blocked cases.
 - [AMD RDNA2 desktop GPU (gfx1030) form acceptance](testing/shader-form-acceptance.md) — Independence, command, log and promotion rules for fixture-verified instruction forms.
 - [Engineering progress](progress.md) — Verification commands, metric definitions, and open release gates.
 - [CPU test runtime and shard selection](testing/cpu-coverage.md) — Measured CPU gate cost and deterministic test-target shards.

@@ -530,6 +530,7 @@ final class InspectionModel: ObservableObject {
     @Published var importing = false
     /// Why the last file selection could not be used, shown until the next selection.
     @Published var selectionError: String?
+    @Published private(set) var exportError: String?
 
     /// Shows the read-only file importer, from the button or File > Open Executable….
     func requestImport() {
@@ -566,6 +567,7 @@ final class InspectionModel: ObservableObject {
         latestRequest &+= 1
         let request = latestRequest
         selectionError = nil
+        exportError = nil
         fileName = url.lastPathComponent
         self.url = url
         ProgramRunModel.shared.clear()
@@ -645,12 +647,25 @@ final class InspectionModel: ObservableObject {
     }
 
     func exportCompatibilityJSON() {
-        guard !compatJSON.isEmpty else { return }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "compatibility-report.json"
-        panel.allowedContentTypes = [.json]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        try? compatJSON.write(to: url, atomically: true, encoding: .utf8)
+        exportCompatibilityJSON {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "compatibility-report.json"
+            panel.allowedContentTypes = [.json]
+            return panel.runModal() == .OK ? panel.url : nil
+        }
+    }
+
+    func exportCompatibilityJSON(chooseDestination: () -> URL?) {
+        let json = compatJSON
+        guard !json.isEmpty, let destination = chooseDestination() else { return }
+        let scoped = destination.startAccessingSecurityScopedResource()
+        defer { if scoped { destination.stopAccessingSecurityScopedResource() } }
+        do {
+            try json.write(to: destination, atomically: true, encoding: .utf8)
+            exportError = nil
+        } catch {
+            exportError = "Could not export the compatibility report: \(error.localizedDescription)"
+        }
     }
 }
 
@@ -672,6 +687,9 @@ struct InspectorView: View {
                 Text("or drop a file on this window").foregroundStyle(.secondary)
             }
             if let error = model.selectionError {
+                Text(error).foregroundStyle(.red)
+            }
+            if let error = model.exportError {
                 Text(error).foregroundStyle(.red)
             }
             if let name = model.fileName {

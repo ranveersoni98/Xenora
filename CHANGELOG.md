@@ -565,6 +565,7 @@ remains unsupported.
 - The synthetic XAudio2 clock carries fractional frames between state queries, so slow voices make progress and fractional sample rates do not drift (#1428).
 - XAsync reports overflowing guest addresses as guest memory faults. `XAsyncBegin` validates the complete block header and writes provider data before publishing the operation (#1285).
 
+- `xenora-pe-session` stops the guest when the macOS output consumer disconnects during a frame, startup, or shutdown (#1329). Actual worker stalls still use the configured phase deadline.
 - UTF-8 conversion through `MultiByteToWideChar` now replaces each malformed Unicode maximal subpart with one U+FFFD. An original compiled guest checks replacement counts, UTF-16 output and strict-mode rejection on Apple Silicon (#1355).
 - `FormatMessageA` and `FormatMessageW` now expand message escapes and stop at `%0`. Original compiled guests cover both widths, numbered inserts, and exact buffer sizing on Apple Silicon (#1348).
 - The release readiness bundle check now rejects missing or non-executable Xenora launch files and invalid app metadata (#1453).

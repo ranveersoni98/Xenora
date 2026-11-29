@@ -415,7 +415,10 @@ fn write_find_data(
     // conversion accepts.
     let mut bytes = [0u8; 592];
     bytes[..4].copy_from_slice(&entry.attributes.to_le_bytes());
-    for (slot, offset) in [8usize, 16, 24].into_iter().enumerate() {
+    // The FILETIMEs begin at offset 4, right after the attributes: writing
+    // them further down splits them across the wrong fields and into the
+    // size words, which is no time at all.
+    for (slot, offset) in [4usize, 12, 20].into_iter().enumerate() {
         bytes[offset..offset + 8].copy_from_slice(&entry.times[slot].to_le_bytes());
     }
     bytes[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
@@ -448,6 +451,13 @@ fn write_find_data_a(
     // stack - the fixture caught exactly that.
     let mut bytes = [0u8; 318];
     bytes[..4].copy_from_slice(&entry.attributes.to_le_bytes());
+    // The FILETIMEs sit at 4, 12 and 20 exactly as in the wide layout:
+    // leaving them zero hands the guest the first day of 1601, whose
+    // negative seconds no CRT ctime of a mingw binary answers - the busybox
+    // ls long format dereferences that null and dies mid-row.
+    for (slot, offset) in [4usize, 12, 20].into_iter().enumerate() {
+        bytes[offset..offset + 8].copy_from_slice(&entry.times[slot].to_le_bytes());
+    }
     bytes[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
     bytes[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
     bytes[36..40].copy_from_slice(&entry.tag.to_le_bytes());

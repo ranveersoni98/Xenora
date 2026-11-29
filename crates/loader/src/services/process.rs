@@ -24,6 +24,8 @@ const ABORT_STATUS: u32 = 3;
 /// GetExitCodeProcess result while the process runs (Microsoft Learn,
 /// "GetExitCodeProcess").
 const STILL_ACTIVE: u32 = 259;
+const MAX_LAUNCH_STRING_UNITS: u64 = 4096;
+type LaunchStringReader = fn(&GuestMemory, u64) -> Result<String, u32>;
 const EXCEPTION_CONTINUE_SEARCH: u64 = 0;
 const EXCEPTION_CONTINUE_EXECUTION: u64 = u32::MAX as u64;
 
@@ -109,13 +111,14 @@ pub(crate) fn parse_command_line(command_line: &str) -> Vec<String> {
 
 /// Read one NUL-terminated narrow string with a scan cap, empty for a null
 /// pointer as the Win32 convention treats it.
-fn narrow_string(memory: &crate::memory::GuestMemory, address: u64) -> Result<String, u32> {
+fn narrow_string(memory: &GuestMemory, address: u64) -> Result<String, u32> {
     if address == 0 {
         return Ok(String::new());
     }
     let mut bytes = Vec::new();
-    for at in 0..4096u64 {
-        let byte = memory.read_u8(address + at).map_err(|_| ERROR_NOACCESS)?;
+    for offset in 0..MAX_LAUNCH_STRING_UNITS {
+        let at = address.checked_add(offset).ok_or(ERROR_NOACCESS)?;
+        let byte = memory.read_u8(at).map_err(|_| ERROR_NOACCESS)?;
         if byte == 0 {
             return String::from_utf8(bytes).map_err(|_| ERROR_INVALID_PARAMETER);
         }
@@ -124,25 +127,42 @@ fn narrow_string(memory: &crate::memory::GuestMemory, address: u64) -> Result<St
     Err(ERROR_INVALID_PARAMETER)
 }
 
-/// `CreateProcessA` (processthreadsapi.h): create the deferred child object
+fn wide_string(memory: &GuestMemory, address: u64) -> Result<String, u32> {
+    if address == 0 {
+        return Ok(String::new());
+    }
+    let mut units = Vec::new();
+    for index in 0..MAX_LAUNCH_STRING_UNITS {
+        let at = address.checked_add(index * 2).ok_or(ERROR_NOACCESS)?;
+        let unit = memory.read_u16(at).map_err(|_| ERROR_NOACCESS)?;
+        if unit == 0 {
+            return String::from_utf16(&units).map_err(|_| ERROR_INVALID_PARAMETER);
+        }
+        units.push(unit);
+    }
+    Err(ERROR_INVALID_PARAMETER)
+}
+
+/// `CreateProcessA/W` (processthreadsapi.h): create the deferred child object
 /// and its first thread handle, capture the execution spec, and answer the
 /// process information. Nothing runs here - the machine executes the child
 /// when the parent waits on it or reads a pipe it feeds. x64 offsets are
 /// the documented layout: `dwFlags` at 60, the standard handles at 80, 88
 /// and 96; `STARTF_USESTDHANDLES` is 0x100.
-fn create_process_a(
+fn create_process(
     state: &Arc<ServicesState>,
     args: &crate::imports::Win64Args,
     teb: u64,
-    memory: &mut crate::memory::GuestMemory,
+    memory: &mut GuestMemory,
+    read_string: LaunchStringReader,
 ) -> Result<u64, ExitReason> {
     use super::PendingChild;
     const STARTF_USESTDHANDLES: u32 = 0x100;
-    let application = match narrow_string(memory, args.rcx) {
+    let application = match read_string(memory, args.rcx) {
         Ok(text) => text,
         Err(error) => return state.fail(teb, error, 0),
     };
-    let command_line = match narrow_string(memory, args.rdx) {
+    let command_line = match read_string(memory, args.rdx) {
         Ok(text) => text,
         Err(error) => return state.fail(teb, error, 0),
     };
@@ -384,39 +404,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(1)
     });
 
-    // CreateProcessW stays honestly unsupported: the narrow form covers the
-    // re-execution shape the hosted workloads use, and the wide one's string
-    // conversion is untested surface.
-    {
+    // Both forms queue the same synthetic launch after decoding their strings.
+    for (name, read_string) in [
+        ("CreateProcessW", wide_string as LaunchStringReader),
+        ("CreateProcessA", narrow_string),
+    ] {
         let s = Arc::clone(state);
-        registry.register(KERNEL32, "CreateProcessW", move |args, cpu, memory| {
-            let info = args.get(9, memory).map_err(ExitReason::MemoryFault)?;
-            if info != 0 {
-                for field in 0..4 {
-                    memory
-                        .write_u64(info + 8 * field, 0)
-                        .map_err(ExitReason::MemoryFault)?;
-                }
-            }
-            s.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
+        registry.register(KERNEL32, name, move |args, cpu, memory| {
+            create_process(&s, args, cpu.gs_base, memory, read_string)
         });
-        registry.alias(PROCESS_THREADS_API, KERNEL32, "CreateProcessW");
-        registry.set_status(KERNEL32, "CreateProcessW", ServiceStatus::Partial);
-    }
-    // CreateProcessA creates a deferred child: the machine has no concurrent
-    // processes, so nothing runs yet - the spec waits in the state, and the
-    // child executes when the parent waits on the process handle, the point
-    // where the synchronous world can no longer proceed without it. Correct
-    // for the fire-and-collect shape every hosted consumer uses: tar's
-    // compressor family writes the archive into the pipe, closes it and only
-    // then waits, exactly like a shell pipeline stage.
-    {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, "CreateProcessA", move |args, cpu, memory| {
-            create_process_a(&s, args, cpu.gs_base, memory)
-        });
-        registry.alias(PROCESS_THREADS_API, KERNEL32, "CreateProcessA");
-        registry.set_status(KERNEL32, "CreateProcessA", ServiceStatus::Partial);
+        registry.alias(PROCESS_THREADS_API, KERNEL32, name);
+        registry.set_status(KERNEL32, name, ServiceStatus::Partial);
     }
 
     // The toolhelp snapshot of a machine with one process: the snapshot is

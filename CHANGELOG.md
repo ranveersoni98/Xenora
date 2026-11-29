@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An original PE executable and two DLLs exercise separate C++ records on two simultaneously live guest workers. Thread return and explicit exit each drive a cross-DLL FLS callback, destructor and heap release before the worker handle signals (#1395).
 - An original hosted C record processor checks the CRT environment, formatted input, exact floating-point splitting, UTC leap-day formatting and guest file ownership. The fixture also verifies malformed input and fresh-state replay (#1388).
 - Added an original Microsoft x64 C++ fixture that runs a polymorphic control and checks that dynamic type queries and casts stop at the exact unresolved runtime import before guest entry (#1380).
 - An original GNU C++ guest exercises ordered map node ownership. It checks that rejected duplicate insertion preserves the node and pointee, then verifies reinsertion, record destruction order, and clean state on replay (#1378).

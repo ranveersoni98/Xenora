@@ -1165,14 +1165,14 @@
         "WP-METAL-INTEGRATION"
       ],
       "owner": "ranveersoni98",
-      "status": "CLAIMED",
+      "status": "IMPLEMENTING",
       "evidence_class": "E",
       "ownership_state": "DeepSeek-owned",
       "counts_toward_personal_workload": true,
-      "issue": null,
+      "issue": 417,
       "pr": null,
-      "test_status": "Work package retained under revised ownership; no implementation evidence recorded here.",
-      "limitations": "Must integrate existing services rather than reimplement Catminou runtime components.",
+      "test_status": "Implementation in progress on branch xtre/graphics-startup (stacked on #1523 and #1522). Plan reuses xenora::hosted_graphics::install_metal and the existing original fixtures/pe/package-scene package instead of adding a second renderer. No graphics acceptance result is recorded yet.",
+      "limitations": "Must install the existing native Metal adapter and graphics services; no competing renderer, no Xbox graphics contract and no independent acceptance. Metal execution requires a native Apple GPU test run.",
       "assignment_side": "personal"
     },
     {
@@ -1186,14 +1186,14 @@
         "WP-XTRE-09"
       ],
       "owner": "ranveersoni98",
-      "status": "CLAIMED",
+      "status": "IMPLEMENTING",
       "evidence_class": "E",
       "ownership_state": "DeepSeek-owned",
       "counts_toward_personal_workload": true,
-      "issue": null,
+      "issue": 417,
       "pr": null,
-      "test_status": "Work package retained under revised ownership; no implementation evidence recorded here.",
-      "limitations": "Must integrate existing services rather than reimplement Catminou runtime components.",
+      "test_status": "Mapped but not implemented. The persistent guest protocol (XenoraNextEvent, XenoraPresent, XenoraFinish) currently lives inside the xenora-pe-session binary, so reuse requires extracting or exposing that protocol before XTRE can drive a persistent original application without duplicating it.",
+      "limitations": "Depends on WP-XTRE-09 and on a reusable persistent-session protocol. No persistent application acceptance result is recorded. Do not create a second session protocol.",
       "assignment_side": "personal"
     },
     {
@@ -1231,8 +1231,8 @@
       "counts_toward_personal_workload": true,
       "issue": 417,
       "pr": 1522,
-      "test_status": "PR #1522 open; five tests in crates/xtre/tests/startup_slice.rs passed locally on aarch64-apple-darwin after rebasing onto a1b69294: repeated single image, package lifecycle, invalid config, wrong exit and unresolved import.",
-      "limitations": "Not an application-wide suite; no independent acceptance, Xbox execution or persistent interactive execution.",
+      "test_status": "PR #1522 open with five startup tests. PR #1523 adds four storage tests. The xtre/graphics-startup branch is extending this into positive, negative and repeated package-scene acceptance using the existing original graphics fixture; no new result is recorded here until those tests run.",
+      "limitations": "Still not an application-wide suite. No independent acceptance, Xbox execution, commercial title or persistent interactive execution.",
       "assignment_side": "personal"
     },
     {
@@ -1587,5 +1587,68 @@
     "Ready for integration": "Implementation completed or published and awaiting merge, integration or review.",
     "Verified": "Independently verified completion; no package is promoted here without independent evidence."
   },
-  "workload_policy": "Transferred runtime work remains visible but does not count toward the maintainer’s remaining implementation workload."
+  "workload_policy": "Transferred runtime work remains visible but does not count toward the maintainer’s remaining implementation workload.",
+  "continuation": {
+    "as_of": "2026-11-29",
+    "repository": "ranveersoni98/Xenora",
+    "active_branch": "xtre/graphics-startup",
+    "branch_stack": [
+      "main",
+      "xtre/startup-path (#1522)",
+      "xtre/storage-scope (#1523)",
+      "xtre/graphics-startup"
+    ],
+    "worktrees": {
+      "/Users/ranveersoni/Developer/Xenora-xtre": "active XTRE worktree; xtre/graphics-startup stacked on xtre/storage-scope",
+      "/Users/ranveersoni/Developer/Xenora-vop1-799": "prepared PR #799 integration worktree; branch integration/vop1-cvt-799",
+      "/private/var/folders/88/c0kjkf0x5pv7r65q0_0hh04r0000gn/T/opencode/xenora-merge": "retained disposable worktree because staged user32 changes are not byte-preserved on current main"
+    },
+    "pull_requests": {
+      "1293": {
+        "state": "open",
+        "head": "e5ede5f75e9aa28bc0b5a4397ac75fc43965c9dc",
+        "note": "not merged; reconcile #1522 after it merges"
+      },
+      "1522": {
+        "state": "open",
+        "head": "ee2a098e8943968b984a6118196fb6e491a6d107",
+        "note": "startup slice; waits on review and the shared XAsync CI failure"
+      },
+      "1523": {
+        "state": "open",
+        "head": "35422d970736b5ff5e19ecc01c7a46ee559a25a8",
+        "base": "xtre/startup-path",
+        "note": "storage slice stacked on #1522"
+      },
+      "799": {
+        "state": "open",
+        "head": "670046606398525e9eca0ca4723f461ec3a1fbf8",
+        "note": "CHANGES_REQUESTED; waits on Catminou XAsync correction and reviewer approval"
+      }
+    },
+    "verification": [
+      "XTRE storage slice: 9 passed, 0 failed (5 startup + 4 storage) with LLD_LINK=/opt/homebrew/bin/lld-link on aarch64-apple-darwin.",
+      "XTRE storage slice: cargo fmt --all -- --check, git diff --check, strict workspace Clippy, both fixture checks and the semantic, coverage, status, runtime inventory, claims, dependency and campaign tracker audits passed.",
+      "PR #799 local gates previously passed on a1b69294 except the shared debug XAsync overflow reproduced on unmodified main; the native Metal gate reported 48 green groups and vop1_int_to_float 258 Metal cases in 127 programs.",
+      "No GPU test was run for the storage slice because it changes no shader or Metal code."
+    ],
+    "blockers": [
+      "xenora-loader debug overflow at crates/loader/src/services/xasync.rs:269 (attempt to add with overflow) fails the ARM64 CPU job for #799, #1522 and #1523 on unmodified main; owned by Catminou runtime lane.",
+      "katherinebytes review approval is pending for #1522 and #1523; #799 remains CHANGES_REQUESTED.",
+      "#1293 is still open, so #1522 has not been reconciled with its merged result yet.",
+      "No Xbox hardware, authenticated SDK material, commercial title or independent acceptance is available."
+    ],
+    "remaining_tasks": [
+      "WP-XTRE-09: add an explicit graphics backend choice, install the existing native Metal adapter in RuntimeSession, and run the original package-scene package through XTRE with reference and native Metal checks.",
+      "WP-XTRE-10: expose or reuse the existing persistent-session protocol rather than duplicating it, then add tracked-resource and orderly-shutdown acceptance.",
+      "WP-XTRE-12: broaden the acceptance suite with positive, negative and repeated graphics, storage and startup cases.",
+      "After #1293 merges: fetch main, reconcile #1522, rerun all applicable gates, obtain approval, merge #1522, retarget #1523 to main, validate and merge it, then reconcile #799."
+    ],
+    "next_actions": [
+      "Implement the XTRE graphics backend and package-scene acceptance on xtre/graphics-startup.",
+      "Run focused XTRE tests, formatting, strict Clippy, fixture checks and applicable audits; record exact results.",
+      "Open a stacked graphics PR and keep #1522/#1523 unchanged.",
+      "Do not merge, bypass CI, weaken tests or duplicate the persistent-session protocol."
+    ]
+  }
 }

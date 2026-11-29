@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import Foundation
 import Testing
 
 @testable import Xenora
@@ -35,5 +36,91 @@ struct CompatibilityReportTests {
         #expect(report.status == "rejected")
         #expect(summary.contains("Reason: not a PE32+ image"))
         #expect(summary.contains("static_probe_rejected"))
+    }
+
+    @Test @MainActor
+    func exportsTheReportThatWasDisplayedWhenTheSavePanelOpened() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let destination = directory.appendingPathComponent("saved compatibility.json")
+        let model = InspectionModel()
+        let displayed = try await inspectDelayedImports(with: model)
+        let replacement = Self.fixtures.appendingPathComponent("trusted-runner.exe")
+
+        model.exportCompatibilityJSON {
+            model.inspect(replacement)
+            #expect(model.fileName == replacement.lastPathComponent)
+            #expect(model.compatJSON.isEmpty)
+            return destination
+        }
+
+        #expect(try Data(contentsOf: destination) == Data(displayed.utf8))
+        #expect(model.exportError == nil)
+        try await waitForInspection(model)
+        #expect(!model.compatJSON.isEmpty)
+        #expect(model.compatJSON != displayed)
+    }
+
+    @Test @MainActor
+    func aFailedWriteIsReportedAndCanBeRetriedWithoutChangingTheReport() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let missingDirectory = directory.appendingPathComponent("missing", isDirectory: true)
+        let unavailable = missingDirectory.appendingPathComponent("compatibility.json")
+        let destination = directory.appendingPathComponent("compatibility.json")
+        let model = InspectionModel()
+        let displayed = try await inspectDelayedImports(with: model)
+        let originalStatus = model.status
+
+        model.exportCompatibilityJSON { unavailable }
+        let failure = try #require(model.exportError)
+        #expect(failure.hasPrefix("Could not export the compatibility report:"))
+        #expect(!FileManager.default.fileExists(atPath: unavailable.path))
+        #expect(model.compatJSON == displayed)
+        #expect(model.status == originalStatus)
+
+        model.exportCompatibilityJSON { nil }
+        #expect(model.exportError == failure)
+        #expect(model.compatJSON == displayed)
+        #expect(model.status == originalStatus)
+
+        model.exportCompatibilityJSON { destination }
+        #expect(model.exportError == nil)
+        #expect(try Data(contentsOf: destination) == Data(displayed.utf8))
+        #expect(model.status == originalStatus)
+    }
+
+    private static let fixtures = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("fixtures/pe", isDirectory: true)
+
+    private func temporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("compatibility export \(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        return directory
+    }
+
+    @MainActor
+    private func inspectDelayedImports(with model: InspectionModel) async throws -> String {
+        let fixture = Self.fixtures.appendingPathComponent("delay-imports.exe")
+        model.inspect(fixture)
+        try await waitForInspection(model)
+        let report = try #require(model.compat)
+        #expect(report.status == "accepted")
+        #expect(report.imports?.ordinary.total == 2)
+        #expect(report.imports?.delayed.total == 3)
+        try #require(!model.compatJSON.isEmpty)
+        return model.compatJSON
+    }
+
+    @MainActor
+    private func waitForInspection(_ model: InspectionModel) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.busy && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(!model.busy, "The file inspection did not finish")
     }
 }

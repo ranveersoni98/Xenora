@@ -380,9 +380,7 @@ impl ClockServices {
         time_address: u64,
     ) -> Result<u64, ExitReason> {
         let scratch = self.break_time(memory, teb, time_address)?;
-        if scratch == 0 {
-            return Ok(u64::from(EINVAL));
-        }
+        // A null result takes the same destination-clearing path as asctime_s.
         self.ascii_time_s(memory, teb, buffer, size, scratch)
     }
 

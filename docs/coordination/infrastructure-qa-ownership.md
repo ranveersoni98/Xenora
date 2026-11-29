@@ -56,6 +56,6 @@ production checks until that smoke evidence is recorded and reviewed.
 ## Phase II note
 
 Issue #277 holds `scripts/qa/`, `tests/qa/`, `scripts/release/`, `tests/release/` and
-`docs/testing/infrastructure/`. Ledger updates for Phase II commits are recorded in
-`docs/coordination/infrastructure-qa-ledger.md` under the #180 coordination claim until
-#180 closes, then move with the tooling owners.
+`docs/testing/infrastructure/`. The former Phase II ledger was consolidated into
+`docs/testing/historical-checkpoints.md` after its coordination evidence was
+preserved locally under the #180 claim. Ownership remains live until #180 closes.

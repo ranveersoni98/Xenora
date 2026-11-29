@@ -7784,11 +7784,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_gmtime64_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-time-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_gmtime64_s"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_localtime64",
       "kind": "name",
       "library": "api-ms-win-crt-time-l1-1-0.dll",
       "status": "implemented",
       "symbol": "_localtime64"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_localtime64_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-time-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_localtime64_s"
     },
     {
       "api_set": true,
@@ -17041,6 +17061,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "_gmtime64_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_i64toa"
     },
     {
@@ -17142,6 +17172,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_localtime64"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_localtime64_s"
     },
     {
       "data_import": false,
@@ -22255,12 +22295,9 @@
     }
   ],
   "summary": {
-    "aliases": 1024,
-    "api_set_aliases": 812,
-    "canonical_services": 1080,
-    "aliases": 1031,
-    "api_set_aliases": 817,
-    "canonical_services": 1120,
+    "aliases": 1033,
+    "api_set_aliases": 819,
+    "canonical_services": 1116,
     "data_import_services": 15,
     "duplicate_registrations": 0,
     "implemented": 264,
@@ -22272,7 +22309,7 @@
     "libraries": 32,
     "manual_services": 816,
     "ordinal_aliases": 35,
-    "partial": 856,
+    "partial": 858,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

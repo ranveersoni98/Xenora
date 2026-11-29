@@ -26,15 +26,15 @@ struct AuthoredPESessionBundleTests {
         let model = AuthoredPESessionModel(executable: runner)
         defer { model.cancel() }
 
-        let root = try pinned(executable)
-        let dll = try pinned(companion)
+        let root = AuthoredPESessionImage(url: executable)
+        let dll = AuthoredPESessionImage(url: companion)
         model.start(AuthoredPESessionConfiguration(
             executable: root,
-            companions: [AuthoredPESessionImage(url: companion, sha256: String(repeating: "0", count: 64))],
+            companions: [AuthoredPESessionImage(url: runner)],
             backend: backend
         ))
         try await reach(.failed, with: model)
-        #expect(model.statusText.contains("SHA-256"))
+        #expect(model.statusText.contains("companion DLL"))
         #expect(model.frame == nil)
 
         model.start(AuthoredPESessionConfiguration(executable: root, companions: [dll], backend: backend))
@@ -75,10 +75,6 @@ struct AuthoredPESessionBundleTests {
             }
         }
         return rgba
-    }
-
-    private func pinned(_ url: URL) throws -> AuthoredPESessionImage {
-        AuthoredPESessionImage(url: url, sha256: digest(try Data(contentsOf: url)))
     }
 
     private func digest(_ bytes: Data) -> String {

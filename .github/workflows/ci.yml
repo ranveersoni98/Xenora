@@ -55,8 +55,8 @@ jobs:
           python3 scripts/audit/runtime_inventory.py --check
           # The generated status check must not depend on the host locale encoding.
           LC_ALL=C PYTHONCOERCECLOCALE=0 PYTHONUTF8=0 python3 scripts/audit/status.py --check
-          for fixture in x2 x3 x4; do
-            python3 "experiments/x1/fixtures/$fixture.py" --check || exit 1
+          for fixture in x2 x3 x4 x5 x6; do
+            python3 "fixtures/pe/x1-legacy/$fixture.py" --check || exit 1
           done
       - name: Test agent task queue
         run: |
@@ -83,12 +83,9 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo fmt --manifest-path experiments/x1/Cargo.toml -- --check
-          cargo clippy --locked --manifest-path experiments/x1/Cargo.toml --all-targets --all-features -- -D warnings
       - name: Run CPU tests and dependency checks
         run: |
           cargo test --locked --workspace
-          cargo test --locked --manifest-path experiments/x1/Cargo.toml
           scripts/audit/dependencies.sh
           LC_ALL=C PYTHONCOERCECLOCALE=0 PYTHONUTF8=0 scripts/audit/claims.sh
       - name: Inspect native CLI

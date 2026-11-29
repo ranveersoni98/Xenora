@@ -12,18 +12,18 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1015 |
+| Canonical services | 1055 |
 | Typed registry services | 304 |
-| Manual code registrations | 711 |
-| Canonical libraries | 28 |
-| Implemented | 249 |
-| Partial | 766 |
+| Manual code registrations | 751 |
+| Canonical libraries | 29 |
+| Implemented | 257 |
+| Partial | 798 |
 | Stub | 0 |
-| Data-import services | 12 |
-| Aliases of every kind | 968 |
-| API-set aliases | 760 |
+| Data-import services | 14 |
+| Aliases of every kind | 993 |
+| API-set aliases | 784 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 78 |
+| Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 0 |
 
@@ -31,23 +31,24 @@ independent acceptance or compatibility claims.
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| <code>advapi32.dll</code> | <code>windows-system</code> | 22 | 0 | 22 | 0 | 1 | 21 | 0 | 0 |
+| <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
 | <code>api-ms-win-core-synch-l1-2-0.dll</code> | <code>windows-system</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 325 | 59 | 266 | 0 | 42 | 283 | 0 | 28 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 339 | 59 | 280 | 0 | 46 | 293 | 0 | 32 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 17 | 0 | 17 | 2 | 0 | 17 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 25 | 0 | 25 | 3 | 0 | 25 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 13 | 28 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 309 | 213 | 96 | 0 | 104 | 205 | 0 | 10 |
-| <code>user32.dll</code> | <code>other</code> | 10 | 0 | 10 | 0 | 0 | 10 | 0 | 0 |
-| <code>winhttp.dll</code> | <code>other</code> | 18 | 0 | 18 | 0 | 0 | 18 | 0 | 0 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 315 | 213 | 102 | 0 | 108 | 207 | 0 | 11 |
+| <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
+| <code>vcruntime140.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 65 | 0 | 65 | 0 | 6 | 59 | 0 | 6 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 0 | 22 | 0 | 22 | 0 | 0 | 20 |
@@ -67,9 +68,9 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 760 |
+| API-set | 784 |
 | Ordinal | 35 |
-| Other module | 173 |
+| Other module | 174 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 
@@ -84,6 +85,10 @@ before analysis; structurally valid discrepancies remain visible here.
 | Service | Status | Source |
 | --- | --- | --- |
 | <code>kernel32.dll!CreateFileA (name)</code> | implemented | manual |
+| <code>kernel32.dll!CreateHardLinkA (name)</code> | implemented | manual |
+| <code>kernel32.dll!CreateHardLinkW (name)</code> | implemented | manual |
+| <code>kernel32.dll!CreateSymbolicLinkA (name)</code> | implemented | manual |
+| <code>kernel32.dll!CreateSymbolicLinkW (name)</code> | implemented | manual |
 | <code>kernel32.dll!CreateToolhelp32Snapshot (name)</code> | implemented | manual |
 | <code>kernel32.dll!FindFirstFileExA (name)</code> | implemented | manual |
 | <code>kernel32.dll!FindFirstFileExW (name)</code> | implemented | manual |
@@ -125,6 +130,7 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>msvcrt.dll!srand (name)</code> | implemented | manual |
 | <code>msvcrt.dll!sscanf (name)</code> | implemented | manual |
 | <code>msvcrt.dll!vfprintf (name)</code> | implemented | manual |
+| <code>ucrtbase.dll!_c_exit (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_chdir (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_getcwd (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_onexit (name)</code> | implemented | manual |

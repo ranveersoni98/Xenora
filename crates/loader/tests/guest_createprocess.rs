@@ -152,6 +152,21 @@ fn an_explicit_environment_block_reaches_the_createprocess_child() {
 }
 
 #[test]
+fn a_popen_shaped_fread_capture_runs_the_deferred_child() {
+    let (result, state) = run(Some("popen"));
+    assert_eq!(
+        result.execution.exit_reason,
+        ExitReason::ProcessExit(0),
+        "output so far:\n{}",
+        output(&state)
+    );
+    assert_eq!(
+        output(&state),
+        "guest cp: popen capture intact, status 42\r\n"
+    );
+}
+
+#[test]
 fn createprocess_wide_preserves_a_quoted_unicode_argument() {
     let (result, state) = run(Some("wide"));
     assert_eq!(

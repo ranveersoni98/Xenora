@@ -23,6 +23,7 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
     let backend: AuthoredPESessionBackend
     var deterministicClock = true
     var environment: [GuestEnvironmentEntry] = []
+    var guestFileExport: ProgramGuestFileExport? = nil
 
     fileprivate var images: [AuthoredPESessionImage] { [executable] + companions }
 
@@ -41,6 +42,14 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
             result += ["--package", companion.url.path]
         }
         result += try GuestEnvironmentEntry.commandArguments(environment)
+        if let guestFileExport {
+            if let error = ProgramGuestFileExport.validationError(
+                guestPath: guestFileExport.guestPath, destination: guestFileExport.destination
+            ) {
+                throw AuthoredPESessionError(error)
+            }
+            result += ["--export-guest-file", guestFileExport.guestPath, guestFileExport.destination.path]
+        }
         if deterministicClock { result.append("--deterministic-clock") }
         return result
     }
@@ -171,6 +180,7 @@ private enum AuthoredPESessionEvent: Sendable {
 private final class SessionReadState: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var outputClosed = false
     private var shutdownDeadline: DispatchTime?
     private var exited = false
     private var status: Int32?
@@ -182,7 +192,21 @@ private final class SessionReadState: @unchecked Sendable {
     var didExit: Bool { lock.withLock { exited } }
     var exitStatus: Int32? { lock.withLock { status } }
     var shouldStopDiagnostics: Bool { lock.withLock { stoppingDiagnostics } }
-    func cancel() { lock.withLock { cancelled = true } }
+    /// Exactly one side observes the second of cancellation and output closure.
+    func cancel() -> Bool {
+        lock.withLock {
+            guard !cancelled else { return false }
+            cancelled = true
+            return outputClosed
+        }
+    }
+
+    func recordOutputClosed() -> Bool {
+        lock.withLock {
+            outputClosed = true
+            return cancelled
+        }
+    }
     func beginShutdown(by deadline: DispatchTime) { lock.withLock { shutdownDeadline = deadline } }
     func recordExit(_ status: Int32?) {
         lock.withLock {
@@ -195,8 +219,9 @@ private final class SessionReadState: @unchecked Sendable {
     func readDiagnostics() -> String { lock.withLock { diagnostics } }
 }
 
-/// All input operations belong to the model's main actor. Each read descriptor
-/// has one background owner and closes on that same thread.
+/// Input writes and Finish belong to the model's main actor. Each read
+/// descriptor has one background owner. Cancel closes the input writer
+/// only after the output reader has disconnected its pipe.
 @MainActor
 private final class AuthoredPESessionProcess {
     let events: AsyncStream<AuthoredPESessionEvent>
@@ -219,7 +244,11 @@ private final class AuthoredPESessionProcess {
         process.standardOutput = stdout
         process.standardError = stderr
 
-        let scoped = configuration.images.map(\.url).filter { $0.startAccessingSecurityScopedResource() }
+        var accessURLs = configuration.images.map(\.url)
+        if let destination = configuration.guestFileExport?.destination {
+            accessURLs.append(destination)
+        }
+        let scoped = accessURLs.filter { $0.startAccessingSecurityScopedResource() }
         let state = readState
         let exit = DispatchSemaphore(value: 0)
         process.terminationHandler = { child in
@@ -254,6 +283,11 @@ private final class AuthoredPESessionProcess {
         DispatchQueue.global(qos: .userInitiated).async {
             let problem = Self.readRecords(output, state: state, continuation: continuation)
             try? output.close()
+            if state.recordOutputClosed() {
+                // EOF on stdin requests Finish. Disconnect output first so the
+                // supervisor abandons the session instead of publishing an export.
+                try? input.close()
+            }
             let exitProblem = Self.awaitExit(
                 process, semaphore: exit, deadline: state.deadline ?? .now() + shutdownGrace
             )
@@ -280,13 +314,11 @@ private final class AuthoredPESessionProcess {
     }
 
     func cancel() {
-        readState.cancel()
-        try? input.close()
+        if readState.cancel() { try? input.close() }
     }
 
     deinit {
-        readState.cancel()
-        try? input.close()
+        if readState.cancel() { try? input.close() }
     }
 
     private nonisolated static func awaitExit(

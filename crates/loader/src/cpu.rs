@@ -226,6 +226,9 @@ pub enum ExitReason {
     Syscall(u64),
     StepLimitExceeded,
     JitCacheExhausted,
+    /// A persistent DBT cache entry failed identity, integrity, source or
+    /// portability validation. It is never retried as a cold translation.
+    PersistentCacheRejected,
     MemoryFault(MemoryError),
     IllegalInstruction(u8),
     StackUnderflow,
@@ -262,6 +265,7 @@ impl fmt::Display for ExitReason {
             Self::Syscall(nr) => write!(f, "guest executed SYSCALL ({nr})"),
             Self::StepLimitExceeded => write!(f, "execution step budget exhausted"),
             Self::JitCacheExhausted => write!(f, "native JIT code cache exhausted"),
+            Self::PersistentCacheRejected => write!(f, "persistent DBT cache entry rejected"),
             Self::MemoryFault(e) => write!(f, "memory fault: {e}"),
             Self::IllegalInstruction(op) => write!(f, "illegal or unsupported opcode: 0x{op:02x}"),
             Self::StackUnderflow => write!(f, "stack underflow"),

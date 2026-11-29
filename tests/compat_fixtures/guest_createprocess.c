@@ -40,6 +40,19 @@ static int wait_for_child(HANDLE alias) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "child-write") == 0) {
+        /* The popen capture child: writes the payload and answers 42,
+         * whatever its standard input holds, as a shell command would. */
+        int written = 0;
+        while (written < PAYLOAD_LEN) {
+            int w = _write(1, PAYLOAD + written, PAYLOAD_LEN - written);
+            if (w <= 0) {
+                return 1;
+            }
+            written += w;
+        }
+        return 42;
+    }
     const int wide_child = argc >= 2 && strcmp(argv[1], "child-wide") == 0;
     const int env_child = argc >= 2 && strcmp(argv[1], "child-env") == 0;
     if (wide_child || env_child || (argc >= 2 && strcmp(argv[1], "child") == 0)) {
@@ -88,6 +101,73 @@ int main(int argc, char **argv) {
         return 42;
     }
 
+    if (argc >= 2 && strcmp(argv[1], "popen") == 0) {
+        /* The busybox popen shape end to end: an inheritable CreatePipe
+         * pair, the write end as the child's standard output, the parent
+         * end converted with _open_osfhandle and wrapped by _fdopen, then
+         * drained through fread - the stream read, not ReadFile. */
+        HANDLE read_end, write_end;
+        SECURITY_ATTRIBUTES attributes;
+        attributes.nLength = sizeof attributes;
+        attributes.lpSecurityDescriptor = NULL;
+        attributes.bInheritHandle = TRUE;
+        if (!CreatePipe(&read_end, &write_end, &attributes, 1 << 13)) {
+            printf("guest cp: popen CreatePipe failed\n");
+            return 1;
+        }
+        SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOA startup;
+        PROCESS_INFORMATION process;
+        ZeroMemory(&startup, sizeof startup);
+        startup.cb = sizeof startup;
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        startup.hStdOutput = write_end;
+        startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        char command[520];
+        snprintf(command, sizeof command, "\"%s\" child-write", argv[0]);
+        if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                            &startup, &process)) {
+            printf("guest cp: popen CreateProcessA failed\n");
+            return 1;
+        }
+        CloseHandle(write_end);
+        int fd = _open_osfhandle((intptr_t)read_end, _O_RDONLY | _O_BINARY);
+        if (fd < 0) {
+            printf("guest cp: popen _open_osfhandle failed\n");
+            return 1;
+        }
+        FILE *capture = _fdopen(fd, "rb");
+        if (capture == NULL) {
+            printf("guest cp: popen _fdopen failed\n");
+            return 1;
+        }
+        char collected[256];
+        int total = 0;
+        for (;;) {
+            size_t got = fread(collected + total, 1, sizeof collected - total, capture);
+            if (got == 0) {
+                break;
+            }
+            total += (int)got;
+        }
+        fclose(capture);
+        DWORD code = 0;
+        if (WaitForSingleObject(process.hProcess, INFINITE) != WAIT_OBJECT_0 ||
+            !GetExitCodeProcess(process.hProcess, &code)) {
+            printf("guest cp: popen wait failed\n");
+            return 1;
+        }
+        CloseHandle(process.hProcess);
+        CloseHandle(process.hThread);
+        if (total != PAYLOAD_LEN || memcmp(collected, PAYLOAD, PAYLOAD_LEN) != 0) {
+            printf("guest cp: popen capture wrong, %d bytes\n", total);
+            return 1;
+        }
+        /* expected: "guest cp: popen capture intact, status 42\n" */
+        printf("guest cp: popen capture intact, status %u\n", (unsigned)code);
+        return code == 42 ? 0 : 1;
+    }
     const int env = argc >= 2 && strcmp(argv[1], "env") == 0;
     const int capacity = argc >= 2 && strcmp(argv[1], "capacity") == 0;
     const int bad_arguments = argc >= 2 && strcmp(argv[1], "bad-arguments") == 0;

@@ -515,6 +515,25 @@ impl CallbackTask for InvalidParameter {
     }
 }
 
+/// Invalid-parameter continuation for errno-valued secure CRT functions. The
+/// handler's own return value is irrelevant; when it returns, the CRT sets
+/// errno and returns the same error number.
+struct InvalidParameterErrno {
+    error: u32,
+}
+
+impl CallbackTask for InvalidParameterErrno {
+    fn resume(
+        &mut self,
+        _: u64,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        set_errno(memory, teb, self.error)?;
+        Ok(CallbackStep::Return(u64::from(self.error)))
+    }
+}
+
 pub(super) fn start_invalid_parameter(
     state: &Arc<ServicesState>,
     memory: &mut GuestMemory,
@@ -533,6 +552,26 @@ pub(super) fn start_invalid_parameter(
             state: Arc::clone(state),
             noreturn,
         }),
+        entry,
+        args: [0; 4],
+    })
+}
+
+/// The same global invalid-parameter dispatch, for a secure CRT service whose
+/// documented continuation is an errno value rather than plain zero/void.
+pub(super) fn start_invalid_parameter_errno(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    scratch: u64,
+    error: u32,
+) -> Result<CallbackStart, ExitReason> {
+    let entry = state.crt_startup().invalid_parameter_handler();
+    if entry == 0 {
+        return Err(InvalidParameter::terminate(state));
+    }
+    memory.write_u64(scratch, 0).map_err(fault)?;
+    Ok(CallbackStart::Call {
+        task: Box::new(InvalidParameterErrno { error }),
         entry,
         args: [0; 4],
     })

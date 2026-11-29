@@ -102,7 +102,7 @@ fn read_guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>,
             if path.is_empty() {
                 return Ok(None);
             }
-            let path = path.replace('/', "\\").to_ascii_lowercase();
+            let path = path.replace('/', "\\").to_lowercase();
             // A drive-rooted `c:\foo` is an absolute path: it anchors at
             // the volume root exactly as a leading separator does, so it
             // keeps its anchor rather than collapsing into the relative
@@ -230,7 +230,7 @@ fn read_guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String
             if path.is_empty() {
                 return Ok(None);
             }
-            let path = path.replace('/', "\\").to_ascii_lowercase();
+            let path = path.replace('/', "\\").to_lowercase();
             // A drive-rooted `c:\foo` is an absolute path: it anchors at
             // the volume root exactly as a leading separator does, so it
             // keeps its anchor rather than collapsing into the relative
@@ -2739,15 +2739,15 @@ pub(super) enum DriveEntry {
 /// handle: it takes no part in sharing, and a file it has open can be deleted
 /// or moved, after which its operations fail.
 impl super::ObjectState {
-    /// A narrow file name as the drive stores it: ASCII, either slash, any
-    /// case, with or without `C:\`. `None` for a name the drive rejects.
+    /// A narrow file name as the drive stores it: UTF-8 of the process code
+    /// page, either slash, case-folded, with or without `C:\`. `None` for a
+    /// name the drive rejects. Folding is the Unicode lowercase, the drive's
+    /// documented approximation of the case-insensitive comparison NTFS
+    /// applies across the whole range rather than the ASCII letters alone.
     pub(super) fn drive_path(name: &[u8]) -> Option<String> {
-        if !name.is_ascii() {
-            return None;
-        }
         let path = String::from_utf8_lossy(name)
             .replace('/', "\\")
-            .to_ascii_lowercase();
+            .to_lowercase();
         let path = path.strip_prefix("c:\\").unwrap_or(&path);
         // The empty string is no path at all, while a path of dot components
         // - or the root anchor itself - resolves to the root, which is valid.
@@ -3022,6 +3022,34 @@ mod tests {
             .map_region(0x1000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
             .expect("map");
         memory
+    }
+
+    /// Unicode names are the names NTFS holds: the narrow path arrives as
+    /// the UTF-8 of the process code page, and the folding is the Unicode
+    /// lowercase, so `fünf.txt` and `FÜNF.TXT` name the one file exactly as
+    /// `plain.txt` and `PLAIN.TXT` do. Before the acceptance the CRT entry
+    /// point rejected every non-ASCII name outright (#1510).
+    #[test]
+    fn unicode_names_fold_like_the_ascii_ones() {
+        assert_eq!(
+            ObjectState::drive_path("fünf.txt".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // The uppercase form folds onto the same key, accented letters
+        // included - pure ASCII folding would leave the Ü untouched.
+        assert_eq!(
+            ObjectState::drive_path("FÜNF.TXT".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // ASCII folding is unchanged.
+        assert_eq!(
+            ObjectState::drive_path(b"PLAIN.TXT"),
+            Some("plain.txt".to_owned())
+        );
+        let mut objects = ObjectState::default();
+        assert!(objects.drive_create("fünf.txt"));
+        objects.drive_write("fünf.txt", 0, "données".as_bytes());
+        assert_eq!(objects.drive_file("fünf.txt"), Some("données".as_bytes()));
     }
 
     /// Hard links share the one file under several names, exactly as the

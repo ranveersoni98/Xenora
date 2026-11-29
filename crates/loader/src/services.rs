@@ -402,6 +402,9 @@ pub(crate) struct PendingChild {
     pub argv: Vec<String>,
     process: Arc<ChildProcess>,
     standard_handles: [u64; 3],
+    /// An explicit `lpEnvironment` block, or none for the inheritance the
+    /// child state's clone of the parent's environment already provides.
+    pub environment: Option<Vec<(String, String)>>,
 }
 
 pub struct ServicesState {

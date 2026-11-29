@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- `vcruntime140.dll` exposes `wcsrchr` for guest UTF-16 strings. It returns the last matching code unit, including the terminator, and stops explicitly if the string has no terminator within the 1 MiB scan budget (#1644).
 - `vcruntime140.dll` resolves `strchr`, `strrchr` and `strstr` through the existing guest byte-string search services. An original PE checks exact imports, match positions, terminator searches and missing matches (#1630).
 - V6 vertical acceptance runs an original interactive scene for 64 inputs on the shared persistent-session ABI, on the software reference and native Metal, checking state and frames against a host model, replay, concurrent isolation, refused sessions and agreement with `xenora-pe-session`. It records that the software reference does not apply the top-left fill rule (#1631). Local Apple M4 verification only; no independent acceptance.
 - V4 vertical acceptance runs an original application through its whole XTRE lifecycle, from static compatibility report and relocation through configuration, workers, frames and teardown, with bad-configuration and refused-startup controls. It reports as blocked that `ReadFile` cannot read standard input (#1626). Local Apple M4 verification only; no independent acceptance.

@@ -15,8 +15,11 @@ use super::crt_clock::format_wide_time;
 /// The legacy CRT module that pre-UCRT mingw binaries import directly.
 const MSVCRT: &str = "msvcrt.dll";
 const UCRT: &str = "ucrtbase.dll";
+const VCRUNTIME: &str = "vcruntime140.dll";
 const UCRT_TIME_API: &str = "api-ms-win-crt-time-l1-1-0.dll";
 const UCRT_UTILITY_API: &str = "api-ms-win-crt-utility-l1-1-0.dll";
+/// A wide search may scan at most 1 MiB of guest memory, including the NUL.
+const MAX_WIDE_SEARCH_UNITS: u64 = (1 << 20) / 2;
 
 /// 100-nanosecond intervals between the Windows and the Unix epochs
 /// (Microsoft Learn, "FILETIME").
@@ -69,12 +72,39 @@ fn store_time64(
     Ok(seconds)
 }
 
+fn wide_reverse_search(
+    memory: &GuestMemory,
+    input: u64,
+    wanted: u16,
+) -> Result<u64, crate::cpu::ExitReason> {
+    let mut last = 0;
+    for index in 0..MAX_WIDE_SEARCH_UNITS {
+        let address = input
+            .checked_add(index * 2)
+            .ok_or(fault(MemoryError::Overflow))?;
+        let unit = memory.read_u16(address).map_err(fault)?;
+        if unit == wanted {
+            last = address;
+        }
+        if unit == 0 {
+            return Ok(last);
+        }
+    }
+    Err(crate::cpu::ExitReason::IllegalInstruction(0xFE))
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     // The VCRUNTIME byte-string exports use the UCRT search contracts.
     // These aliases are installed after the CRT utility registrations.
     for symbol in ["strchr", "strrchr", "strstr"] {
-        registry.alias("vcruntime140.dll", UCRT, symbol);
+        registry.alias(VCRUNTIME, UCRT, symbol);
     }
+    registry.register_with_status(
+        VCRUNTIME,
+        "wcsrchr",
+        ServiceStatus::Partial,
+        |args, _, memory| wide_reverse_search(memory, args.rcx, args.rdx as u16),
+    );
 
     // `__iob_func` answers the legacy CRT's array of three `FILE` objects,
     // materialized in the shared streams so the legacy stream services

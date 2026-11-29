@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1070 |
+| Canonical services | 1071 |
 | Typed registry services | 304 |
-| Manual code registrations | 766 |
-| Canonical libraries | 30 |
+| Manual code registrations | 767 |
+| Canonical libraries | 31 |
 | Implemented | 260 |
-| Partial | 810 |
+| Partial | 811 |
 | Stub | 0 |
 | Data-import services | 15 |
 | Aliases of every kind | 1003 |
@@ -33,6 +33,7 @@ independent acceptance or compatibility claims.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
 | <code>api-ms-win-core-synch-l1-2-0.dll</code> | <code>windows-system</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| <code>api-ms-win-crt-math-l1-1-0.dll</code> | <code>c-runtime</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |

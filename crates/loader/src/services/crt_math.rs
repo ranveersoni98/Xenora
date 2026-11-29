@@ -14,7 +14,7 @@
 //!   The C standard does not fix them to the last place, so they can differ
 //!   from the Universal CRT's by one unit in the last place.
 //!
-//! `nextafterf` sets `errno` to `ERANGE` on overflow. These services do not raise
+//! `nextafterf` and `nexttowardf` set `errno` to `ERANGE` on overflow. These services do not raise
 //! floating-point exception flags, and the guest MXCSR is not visible to a service, so
 //! `rint` and `nearbyint` round to nearest, ties to even. A NaN result keeps the
 //! first NaN argument, quieted, as SSE does; a NaN produced from non-NaN
@@ -28,7 +28,8 @@ use super::{
 };
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
-use crate::runtime::{Call, Float32, Float64, OutPtr, ServiceContext};
+use crate::memory::GuestMemory;
+use crate::runtime::{Call, Float32, Float64, OutPtr, Return, ServiceContext};
 
 type Outcome<T> = Result<T, ExitReason>;
 
@@ -51,7 +52,7 @@ fn classification(category: FpCategory) -> u64 {
     u64::from(code as u16)
 }
 
-pub(super) fn register_classification(registry: &mut ImportRegistry) {
+pub(super) fn register_math_primitives(registry: &mut ImportRegistry) {
     const MATH_API: &str = "api-ms-win-crt-math-l1-1-0.dll";
     registry.register_with_status(
         UCRT,
@@ -83,6 +84,25 @@ pub(super) fn register_classification(registry: &mut ImportRegistry) {
     for symbol in ["_fdsign", "_fdtest", "_dtest"] {
         registry.alias(MATH_API, UCRT, symbol);
     }
+    registry.register_with_status(
+        MATH_API,
+        "nexttowardf",
+        ServiceStatus::Partial,
+        |args, cpu, memory| {
+            let call = Call::new(args, cpu, memory);
+            let from = call.f32(0)?;
+            // Microsoft x64 represents long double as binary64. Narrowing this
+            // direction before the comparison can turn a real step into equality.
+            let toward = value64(call.f64(1)?);
+            let next = next_after32(memory, cpu.gs_base, value32(from), toward)?;
+            let answer = if next.is_nan() && !value32(from).is_nan() {
+                Float32((toward as f32).to_bits() | QUIET32)
+            } else {
+                result32(&[from], next)
+            };
+            Ok(answer.place(cpu))
+        },
+    );
 }
 
 /// Host functions the Rust standard library does not offer on a stable
@@ -170,25 +190,30 @@ fn remainder_exact32(x: f32, y: f32) -> f32 {
     remainder_exact(f64::from(x), f64::from(y)) as f32
 }
 
-fn next_after32(x: f32, y: f32) -> f32 {
-    if x.is_nan() || y.is_nan() {
+fn next_after32(memory: &mut GuestMemory, teb: u64, x: f32, y: f64) -> Outcome<f32> {
+    let next = if x.is_nan() || y.is_nan() {
         f32::NAN
-    } else if x == y {
+    } else if f64::from(x) == y {
         // Equality includes opposite signed zeros. The target supplies the sign.
-        y
-    } else if x < y {
+        y as f32
+    } else if f64::from(x) < y {
         x.next_up()
     } else {
         x.next_down()
+    };
+    if x.is_finite() && next.is_infinite() {
+        set_errno(memory, teb, ERANGE)?;
     }
+    Ok(next)
 }
 
 pub fn nextafterf(context: &mut ServiceContext<'_>, x: Float32, y: Float32) -> Outcome<Float32> {
-    let from = value32(x);
-    let next = next_after32(from, value32(y));
-    if from.is_finite() && next.is_infinite() {
-        set_errno(context.memory, context.teb, ERANGE)?;
-    }
+    let next = next_after32(
+        context.memory,
+        context.teb,
+        value32(x),
+        f64::from(value32(y)),
+    )?;
     Ok(result32(&[x, y], next))
 }
 

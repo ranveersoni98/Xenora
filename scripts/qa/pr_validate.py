@@ -17,7 +17,7 @@ FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ARTIFACT_SUFFIXES = (
     ".o", ".a", ".dylib", ".so", ".pyc", ".rlib", ".rmeta",
 )
-ARTIFACT_NAMES = {"__pycache__", "target", ".DS_Store"}
+ARTIFACT_NAMES = {"__pycache__", "target", "artifacts", ".DS_Store"}
 
 
 @dataclass

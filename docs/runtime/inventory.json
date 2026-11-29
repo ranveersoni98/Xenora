@@ -3474,6 +3474,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetThreadGroupAffinity",
+      "kind": "name",
+      "library": "api-ms-win-core-processtopology-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetThreadGroupAffinity"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadGroupAffinity",
+      "kind": "name",
+      "library": "api-ms-win-core-processtopology-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetThreadGroupAffinity"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "QueryPerformanceCounter",
       "kind": "name",
       "library": "api-ms-win-core-profile-l1-1-0.dll",
@@ -21159,8 +21179,8 @@
     }
   ],
   "summary": {
-    "aliases": 995,
-    "api_set_aliases": 786,
+    "aliases": 997,
+    "api_set_aliases": 788,
     "canonical_services": 1061,
     "data_import_services": 14,
     "duplicate_registrations": 0,

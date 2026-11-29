@@ -535,7 +535,7 @@ fn take_srw(
     Ok(!behind && try_acquire_srw(state, memory, address, teb, mode)?)
 }
 
-fn holds_srw(state: &ServicesState, address: u64, teb: u64, mode: SrwMode) -> bool {
+pub(super) fn holds_srw(state: &ServicesState, address: u64, teb: u64, mode: SrwMode) -> bool {
     let synch = state.synch.lock().expect("guest synchronization state");
     synch.srw.get(&address).is_some_and(|lock| match mode {
         SrwMode::Exclusive => lock.exclusive == Some(teb),
@@ -822,7 +822,7 @@ fn register_srw_and_conditions(registry: &mut ImportRegistry, state: &Arc<Servic
 /// Release the lock and sleep on a condition variable. A zero timeout releases
 /// and reacquires the lock within one service call, so no other guest thread can
 /// observe it, then reports the timeout.
-fn sleep_condition(
+pub(super) fn sleep_condition(
     state: &ServicesState,
     memory: &mut GuestMemory,
     teb: u64,
@@ -854,7 +854,7 @@ fn sleep_condition(
 
 /// Continue the condition-variable sleep this thread is blocked in, if any. It
 /// ends, woken or timed out, only with the lock held again.
-fn resume_sleep(
+pub(super) fn resume_sleep(
     state: &ServicesState,
     memory: &mut GuestMemory,
     teb: u64,

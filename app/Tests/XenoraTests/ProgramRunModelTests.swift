@@ -11,6 +11,7 @@ struct ProgramRunModelTests {
         let arguments: [String]
         let standardInput: URL?
         let guestFileExport: ProgramGuestFileExport?
+        let companionDLLs: [URL]
     }
 
     private actor InvocationLog {
@@ -43,10 +44,10 @@ struct ProgramRunModelTests {
             nextGate.continuation.finish()
         }
         let invocations = InvocationLog()
-        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport in
+        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport, companionDLLs in
             await invocations.append(Invocation(
                 url: url, trace: trace, arguments: arguments, standardInput: standardInput,
-                guestFileExport: guestFileExport
+                guestFileExport: guestFileExport, companionDLLs: companionDLLs
             ))
             switch url {
             case firstURL:
@@ -103,7 +104,7 @@ struct ProgramRunModelTests {
         #expect(model.result == nil)
         let firstInvocation = Invocation(
             url: firstURL, trace: true, arguments: ["  first argument  ", ""], standardInput: firstInput,
-            guestFileExport: firstExport
+            guestFileExport: firstExport, companionDLLs: []
         )
         #expect(await invocations.entries == [firstInvocation])
 
@@ -118,7 +119,7 @@ struct ProgramRunModelTests {
         #expect(model.result == nextOutcome)
         let nextInvocation = Invocation(
             url: nextURL, trace: false, arguments: ["edited argument", ""], standardInput: nil,
-            guestFileExport: nil
+            guestFileExport: nil, companionDLLs: []
         )
         #expect(await invocations.entries == [firstInvocation, nextInvocation])
     }
@@ -129,7 +130,7 @@ struct ProgramRunModelTests {
             exitStatus: nil, guestExitStatus: nil, standardOutput: "", standardError: "", truncated: false,
             lastStage: nil, launchError: "runner not found", hostMilliseconds: 1
         )
-        let model = ProgramRunModel(worker: { _, _, _, _, _ in failure })
+        let model = ProgramRunModel(worker: { _, _, _, _, _, _ in failure })
         for _ in 0..<2 {
             let run = try #require(model.run(url, trace: false))
             await run.value
@@ -143,10 +144,10 @@ struct ProgramRunModelTests {
         let destination = URL(fileURLWithPath: "/nonexistent/host output.bin")
         let invocations = InvocationLog()
         let successfulRun = outcome(output: "ran", status: 0)
-        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport in
+        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport, companionDLLs in
             await invocations.append(Invocation(
                 url: url, trace: trace, arguments: arguments, standardInput: standardInput,
-                guestFileExport: guestFileExport
+                guestFileExport: guestFileExport, companionDLLs: companionDLLs
             ))
             return successfulRun
         })
@@ -167,8 +168,81 @@ struct ProgramRunModelTests {
             url: program, trace: false, arguments: [], standardInput: nil,
             guestFileExport: ProgramGuestFileExport(
                 guestPath: #"c:/Guest Files/guest.bin"#, destination: destination
-            )
+            ), companionDLLs: []
         )])
+    }
+
+    @Test func snapshotsCompanionOrderAndClearsItWhenTheRootChanges() async throws {
+        let directory = try selectionDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let firstRoot = try selection("first.exe", in: directory)
+        let nextRoot = try selection("next.exe", in: directory)
+        let first = try selection("zeta.dll", in: directory)
+        let second = try selection("alpha.dll", in: directory)
+        let invocations = InvocationLog()
+        let successfulRun = outcome(output: "ran", status: 0)
+        let model = ProgramRunModel(worker: { url, trace, arguments, standardInput, guestFileExport, companionDLLs in
+            await invocations.append(Invocation(
+                url: url, trace: trace, arguments: arguments, standardInput: standardInput,
+                guestFileExport: guestFileExport, companionDLLs: companionDLLs
+            ))
+            return successfulRun
+        })
+
+        model.addCompanionDLLs([first], for: firstRoot)
+        model.addCompanionDLLs([second], for: firstRoot)
+        #expect(model.companionSelectionError == nil)
+        #expect(model.companionDLLs == [first, second])
+        let run = try #require(model.run(firstRoot, trace: false))
+        model.clear()
+        #expect(model.companionDLLs.isEmpty)
+        #expect(model.companionSelectionError == nil)
+        await run.value
+
+        let next = try #require(model.run(nextRoot, trace: false))
+        await next.value
+        let entries = await invocations.entries
+        #expect(entries.map(\.url) == [firstRoot, nextRoot])
+        #expect(entries.map(\.companionDLLs) == [[first, second], []])
+    }
+
+    @Test func rejectsCaseInsensitiveNameCollisionsWithoutMutatingPriorSelections() throws {
+        let directory = try selectionDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let program = try selection("guest.exe", in: directory)
+        let first = try selection("first/Helper.dll", in: directory)
+        let second = try selection("Second.dll", in: directory)
+        let conflicting = try selection("other/helper.DLL", in: directory)
+        let newCompanion = try selection("Third.dll", in: directory)
+        let model = ProgramRunModel()
+
+        model.addCompanionDLLs([first, second], for: program)
+        #expect(model.companionSelectionError == nil)
+        model.addCompanionDLLs([newCompanion, conflicting], for: program)
+        #expect(model.companionSelectionError != nil)
+        #expect(model.companionDLLs == [first, second])
+
+        model.removeCompanionDLL(conflicting)
+        #expect(model.companionDLLs == [first, second])
+        model.removeCompanionDLL(first)
+        #expect(model.companionDLLs == [second])
+        model.addCompanionDLLs([conflicting], for: program)
+        #expect(model.companionSelectionError == nil)
+        #expect(model.companionDLLs == [second, conflicting])
+    }
+
+    private func selectionDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        return directory.standardizedFileURL
+    }
+
+    private func selection(_ path: String, in directory: URL) throws -> URL {
+        let file = directory.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: file)
+        return file
     }
 
     private func outcome(output: String, status: Int32) -> ProgramRunResult {

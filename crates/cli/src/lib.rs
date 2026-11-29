@@ -7,3 +7,4 @@ pub mod hosted_graphics;
 
 pub mod host_output;
 pub mod persistent_session;
+pub mod startup_environment;

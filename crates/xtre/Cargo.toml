@@ -1,0 +1,13 @@
+[package]
+name = "xenora-xtre"
+description = "Unified application startup orchestration for Xenora"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xenora-loader = { path = "../loader" }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Bounded Microsoft x64 `basic_ios<char>`, standalone narrow `basic_istream`
-//! and narrow/wide `basic_iostream` lifecycles.
+//! and narrow/wide `basic_iostream` lifecycles. The standalone narrow
+//! `basic_ostream` lifecycle reuses `init` and base destruction from here.
 //!
 //! The pinned public Microsoft STL sources at commit
 //! `0cabaf3c7e0a73fe3040aabce40cd8833e80392b` define the protected default
@@ -65,8 +66,10 @@ const ISTREAM_IOS: u64 = 16;
 /// Xenora service dereferences it.
 const LOCALE_TOKEN: u64 = 1;
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
+/// Offset of the last `basic_ios` member, the fill character.
+pub(super) const BASIC_IOS_LAST_FIELD: u64 = 88;
 
-fn field(base: u64, offset: u64) -> Result<u64, ExitReason> {
+pub(super) fn field(base: u64, offset: u64) -> Result<u64, ExitReason> {
     base.checked_add(offset)
         .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))
 }
@@ -113,7 +116,7 @@ fn construct_basic_ios(memory: &mut GuestMemory, object: u64) -> Result<u64, Exi
     Ok(object)
 }
 
-fn initialize(
+pub(super) fn initialize(
     memory: &mut GuestMemory,
     object: u64,
     buffer: u64,
@@ -199,7 +202,7 @@ fn destroy_base(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason
     Ok(0)
 }
 
-fn destroy_basic_ios(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+pub(super) fn destroy_basic_ios(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
     validate(memory, object, 88)?;
     destroy_base(memory, object)
 }

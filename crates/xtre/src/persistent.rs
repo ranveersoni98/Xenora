@@ -11,9 +11,10 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+pub use xenora::persistent_session::SessionRequest;
 use xenora::persistent_session::{
     MAX_FRAMES, REPLAY_TICKS_PER_INPUT, SessionHost, SessionProtocol, SessionProtocolConfig,
-    SessionRequest, check_open_handles, new_replay_clock,
+    check_open_handles, new_replay_clock,
 };
 use xenora_loader::graphics::{FramePresentation, GraphicsBackendId};
 use xenora_loader::services::{MockClock, ServicesState};
@@ -91,6 +92,13 @@ impl PersistentInputs {
             message,
         ));
     }
+
+    fn into_source(self) -> Result<InputSource, FirstFailure> {
+        match self.failure {
+            Some(failure) => Err(failure),
+            None => Ok(InputSource::Queue(self.requests)),
+        }
+    }
 }
 
 /// One presentation captured at a persistent session's input boundary.
@@ -141,7 +149,7 @@ impl PersistentSession {
 
     /// Validate the configuration and bind the host input queue.
     pub fn new(config: ApplicationConfig, inputs: PersistentInputs) -> Result<Self, FirstFailure> {
-        Self::prepare(config, inputs, None)
+        Self::prepare(config, inputs.into_source(), None)
     }
 
     /// Use the CLI's deterministic replay clock for this session. Guest time
@@ -151,12 +159,44 @@ impl PersistentSession {
         config: ApplicationConfig,
         inputs: PersistentInputs,
     ) -> Result<Self, FirstFailure> {
-        Self::prepare(config, inputs, Some(new_replay_clock()))
+        Self::prepare(config, inputs.into_source(), Some(new_replay_clock()))
+    }
+
+    /// Choose the next request at each validated guest input boundary.
+    ///
+    /// The first call receives `None`. Each later call borrows the last
+    /// captured frame. Return `Stop` to let the guest finish, or an error to
+    /// end the launch with a diagnostic. The usual 64-input limit applies.
+    ///
+    /// The callback runs synchronously during `launch`. It should return
+    /// promptly because the guest instruction budget does not bound host code.
+    pub fn new_with_input_callback(
+        config: ApplicationConfig,
+        callback: impl FnMut(Option<&PersistentFrame>) -> Result<SessionRequest, String>
+        + Send
+        + 'static,
+    ) -> Result<Self, FirstFailure> {
+        Self::prepare(config, Ok(InputSource::Callback(Box::new(callback))), None)
+    }
+
+    /// Choose requests from captured frames while using the deterministic
+    /// replay clock. The clock advances only for accepted inputs and guest waits.
+    pub fn new_with_replay_input_callback(
+        config: ApplicationConfig,
+        callback: impl FnMut(Option<&PersistentFrame>) -> Result<SessionRequest, String>
+        + Send
+        + 'static,
+    ) -> Result<Self, FirstFailure> {
+        Self::prepare(
+            config,
+            Ok(InputSource::Callback(Box::new(callback))),
+            Some(new_replay_clock()),
+        )
     }
 
     fn prepare(
         config: ApplicationConfig,
-        inputs: PersistentInputs,
+        source: Result<InputSource, FirstFailure>,
         replay_clock: Option<Arc<MockClock>>,
     ) -> Result<Self, FirstFailure> {
         if !config.graphics.is_configured() {
@@ -166,9 +206,7 @@ impl PersistentSession {
                 "a persistent session requires the reference or metal graphics backend",
             ));
         }
-        if let Some(failure) = inputs.failure {
-            return Err(failure);
-        }
+        let source = source?;
         let (backend, backend_name) = match config.graphics {
             GraphicsBackend::Reference => (GraphicsBackendId::SoftwareReference, "reference"),
             GraphicsBackend::Metal => (GraphicsBackendId::MetalNative, "metal"),
@@ -193,7 +231,7 @@ impl PersistentSession {
             .clone();
         let frames = Arc::new(Mutex::new(Vec::new()));
         let host = MemoryHost {
-            requests: Mutex::new(inputs.requests),
+            source: Mutex::new(source),
             frames: Arc::clone(&frames),
         };
         let mut protocol = SessionProtocol::new(
@@ -266,8 +304,15 @@ pub fn run(
     PersistentSession::new(config, inputs)?.launch()
 }
 
+type InputCallback = dyn FnMut(Option<&PersistentFrame>) -> Result<SessionRequest, String> + Send;
+
+enum InputSource {
+    Queue(VecDeque<SessionRequest>),
+    Callback(Box<InputCallback>),
+}
+
 struct MemoryHost {
-    requests: Mutex<VecDeque<SessionRequest>>,
+    source: Mutex<InputSource>,
     frames: Arc<Mutex<Vec<PersistentFrame>>>,
 }
 
@@ -299,11 +344,23 @@ impl SessionHost for MemoryHost {
     }
 
     fn request(&self) -> Result<SessionRequest, String> {
-        self.requests
+        let mut source = self
+            .source
             .lock()
-            .map_err(|_| "the persistent input queue is poisoned".to_owned())?
-            .pop_front()
-            .ok_or_else(|| "the guest requested another input after the stop request".to_owned())
+            .map_err(|_| "the persistent input source is poisoned".to_owned())?;
+        match &mut *source {
+            InputSource::Queue(requests) => requests.pop_front().ok_or_else(|| {
+                "the guest requested another input after the stop request".to_owned()
+            }),
+            InputSource::Callback(callback) => {
+                let frames = self
+                    .frames
+                    .lock()
+                    .map_err(|_| "the captured frame list is poisoned".to_owned())?;
+                callback(frames.last())
+                    .map_err(|error| format!("host input callback failed: {error}"))
+            }
+        }
     }
 }
 

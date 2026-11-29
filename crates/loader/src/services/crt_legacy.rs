@@ -148,6 +148,19 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     registry.alias(UCRT_TIME_API, UCRT, "_time64");
 
     let clock_state = Arc::clone(state);
+    registry.register_with_status(
+        UCRT,
+        "_mkgmtime64",
+        ServiceStatus::Partial,
+        move |args, cpu, memory| {
+            clock_state
+                .crt_clock()
+                .compose_time(memory, cpu.gs_base, args.rcx)
+        },
+    );
+    registry.alias(UCRT_TIME_API, UCRT, "_mkgmtime64");
+
+    let clock_state = Arc::clone(state);
     registry.register_callback_task(
         UCRT,
         "_ftime64",

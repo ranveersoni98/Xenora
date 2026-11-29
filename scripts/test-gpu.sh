@@ -119,6 +119,11 @@ cargo test --locked -p xenora-acceptance --test v6_interactive --no-run
 timeout 60s cargo test --locked -p xenora-acceptance --test v6_interactive -- \
     --ignored --nocapture --test-threads=1
 
+# Vertical acceptance V7: repeated Metal workloads in one process.
+cargo test --locked -p xenora-acceptance --test v7_reliability --no-run
+timeout 120s cargo test --locked -p xenora-acceptance --test v7_reliability -- \
+    --ignored --nocapture --test-threads=1
+
 # Native Metal known answers of the independent semantic review, including SOP2 scalar ALU
 # and VOPC compares.
 cargo test --locked -p xenora-semantic-review --no-run

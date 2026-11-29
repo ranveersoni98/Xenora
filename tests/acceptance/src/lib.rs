@@ -15,6 +15,9 @@
 pub mod app;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod backend;
+pub mod bench;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod bench_metal;
 pub mod concurrency;
 pub mod cpu;
 pub mod cpu_oracle;
@@ -26,3 +29,4 @@ pub mod raster;
 pub mod record;
 pub mod reliability;
 pub mod scene;
+pub mod stats;

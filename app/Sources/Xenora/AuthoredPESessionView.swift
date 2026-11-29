@@ -20,6 +20,7 @@ struct AuthoredPESessionView: View {
     @ObservedObject var model: AuthoredPESessionModel
     @State private var selectedExecutable: URL?
     @State private var companions: [Companion] = []
+    @State private var environment: [GuestEnvironmentEntry] = []
     @State private var backend: AuthoredPESessionBackend = .reference
     @State private var pickerTarget: PickerTarget = .executable
     @State private var picking = false
@@ -45,11 +46,12 @@ struct AuthoredPESessionView: View {
     }
 
     private var configuration: AuthoredPESessionConfiguration? {
-        guard let executable else { return nil }
+        guard let executable, GuestEnvironmentEntry.validationError(environment) == nil else { return nil }
         return AuthoredPESessionConfiguration(
             executable: AuthoredPESessionImage(url: executable),
             companions: companions.map { AuthoredPESessionImage(url: $0.url) },
-            backend: backend
+            backend: backend,
+            environment: environment
         )
     }
 
@@ -161,6 +163,8 @@ struct AuthoredPESessionView: View {
                 Text("Reference").tag(AuthoredPESessionBackend.reference)
                 Text("Metal").tag(AuthoredPESessionBackend.metal)
             }
+            GuestEnvironmentEditor(entries: $environment)
+                .disabled(executable == nil)
         }
     }
 
@@ -214,6 +218,7 @@ struct AuthoredPESessionView: View {
 
     private func resetSelection() {
         companions = []
+        environment = []
         selectionError = nil
         input = ""
     }

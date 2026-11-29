@@ -78,3 +78,48 @@ fn original_guest_runs_exact_binary32_acosf_and_asinf_imports() {
         assert_eq!(state.open_handle_count(), 0, "quantum={quantum}");
     }
 }
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn signaling_nan_does_not_raise_the_host_invalid_flag() {
+    use std::arch::asm;
+    use xenora_loader::cpu::CpuState;
+    use xenora_loader::imports::Win64Args;
+    use xenora_loader::memory::GuestMemory;
+
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    let mut registry = ImportRegistry::new();
+    register_standard_services(&mut registry, state);
+    let mut memory = GuestMemory::new();
+
+    for (symbol, input, expected) in [
+        ("asinf", 0xff80_1234u32, 0xffc0_1234u32),
+        ("acosf", 0x7f80_5678, 0x7fc0_5678),
+    ] {
+        let import = registry
+            .resolve(MATH_API, &ImportName::Name(symbol.into()))
+            .unwrap();
+        let mut cpu = CpuState::new(0, 0);
+        cpu.xmm[0] = u128::from(input);
+        let args = Win64Args::new(&cpu);
+
+        let saved: u64;
+        let observed: u64;
+        // SAFETY: FPSR is writable by user code. We clear it on this host
+        // thread and restore its original value before asserting the result.
+        unsafe {
+            asm!("mrs {saved}, fpsr", "msr fpsr, xzr",
+                saved = out(reg) saved, options(nostack, preserves_flags));
+        }
+        let result = (import.handler)(&args, &mut cpu, &mut memory);
+        // SAFETY: Read the same host thread's FPSR and restore its saved value.
+        unsafe {
+            asm!("mrs {observed}, fpsr", "msr fpsr, {saved}",
+                observed = out(reg) observed, saved = in(reg) saved,
+                options(nostack, preserves_flags));
+        }
+        result.unwrap();
+        assert_eq!(cpu.xmm[0] as u32, expected, "{symbol}");
+        assert_eq!(observed & 1, 0, "{symbol} set native FPSR.IOC");
+    }
+}

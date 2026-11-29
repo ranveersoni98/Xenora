@@ -5,9 +5,11 @@
 //! An entry is trusted only when its header version, architecture and
 //! translator identity match, its SHA-256 digest covers every byte, its source
 //! bytes still match the guest bytes at the same address, and the capture
-//! recorded no host pointer in the emitted machine code. The cache never
-//! translates a failure into a silent fallback: a rejected entry is an error
-//! the caller must handle.
+//! recorded no host pointer in the emitted machine code. Before publication the
+//! caller must also re-derive the ARM64 words from the current guest source and
+//! compare them with the stored words, so an attacker who rewrites the digest
+//! cannot execute an altered translation. The cache never translates a failure
+//! into a silent fallback: a rejected entry is an error the caller must handle.
 
 use crate::cpu::ExitReason;
 use crate::jit::JitError;
@@ -52,6 +54,7 @@ pub enum CacheError {
     Format(&'static str),
     IdentityMismatch,
     SourceChanged,
+    TranslationValidation,
     HostPointers,
     StorageBound,
     UnsupportedArchitecture,
@@ -66,6 +69,10 @@ impl fmt::Display for CacheError {
             Self::Format(message) => write!(f, "DBT cache entry is malformed: {message}"),
             Self::IdentityMismatch => write!(f, "DBT cache identity does not match"),
             Self::SourceChanged => write!(f, "DBT cache guest source bytes changed"),
+            Self::TranslationValidation => write!(
+                f,
+                "DBT cache translation does not match a fresh translation of its verified source"
+            ),
             Self::HostPointers => write!(f, "DBT cache entry contains host pointers"),
             Self::StorageBound => write!(f, "DBT cache storage bound exceeded"),
             Self::UnsupportedArchitecture => write!(f, "DBT cache is ARM64 only"),
@@ -114,9 +121,9 @@ pub struct CacheIdentity {
 }
 
 fn fixed_bytes(bytes: &[u8]) -> [u8; DIGEST_LEN] {
-    let mut digest = Sha256::digest(bytes);
+    let digest = Sha256::digest(bytes);
     let mut out = [0; DIGEST_LEN];
-    out.copy_from_slice(&mut digest);
+    out.copy_from_slice(&digest);
     out
 }
 
@@ -353,8 +360,10 @@ impl CachedTranslation {
             .checked_mul(4)
             .and_then(|len| tail.get(source_len..source_len + len))
             .ok_or(CacheError::Format("native words"))?
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Ok(Self::new(start_rip, block_limit, source, native, true))
@@ -512,6 +521,14 @@ impl PersistentTranslationCache {
         Ok(Some(translation))
     }
 
+    /// Record a rejection discovered after `lookup` counted an apparent hit.
+    /// Translation validation happens in the engine because it needs the
+    /// emitter; the cache counters must still report the true outcome.
+    pub(crate) fn record_validation_rejection(&self) {
+        self.stats.rejections.fetch_add(1, Ordering::Relaxed);
+        self.stats.hits.fetch_sub(1, Ordering::Relaxed);
+    }
+
     /// Remove one stale entry explicitly, for example after modified code.
     pub fn invalidate(
         &self,
@@ -581,6 +598,7 @@ impl FileLock {
     fn new(path: &Path, exclusive: bool) -> Result<Self, CacheError> {
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(path)?;
@@ -627,6 +645,25 @@ fn read_u64(bytes: &[u8]) -> Result<u64, CacheError> {
         .and_then(|value| value.try_into().ok())
         .ok_or(CacheError::Format("u64"))?;
     Ok(u64::from_le_bytes(bytes))
+}
+
+/// Test-only attacker model: alter one native word and recompute every digest
+/// that the file format checks. Validation must still reject the entry.
+#[cfg(test)]
+pub(crate) fn tamper_native_with_valid_digests(bytes: &mut [u8]) {
+    let split = bytes.len() - DIGEST_LEN;
+    let source_len = read_u32(&bytes[HEADER_LEN + 20..HEADER_LEN + 24]).unwrap() as usize;
+    let native_len = read_u32(&bytes[HEADER_LEN + 24..HEADER_LEN + 28]).unwrap() as usize;
+    assert!(native_len > 0);
+    let native_start = HEADER_LEN + ENTRY_FIXED_LEN + source_len;
+    let native_end = native_start + native_len * 4;
+    let word_start = native_end - 4;
+    let old = u32::from_le_bytes(bytes[word_start..native_end].try_into().unwrap());
+    bytes[word_start..native_end].copy_from_slice(&(old ^ 1).to_le_bytes());
+    let native_digest = fixed_bytes(&bytes[native_start..native_end]);
+    bytes[HEADER_LEN + 60..HEADER_LEN + 92].copy_from_slice(&native_digest);
+    let file_digest = Sha256::digest(&bytes[..split]);
+    bytes[split..].copy_from_slice(&file_digest);
 }
 
 #[cfg(test)]

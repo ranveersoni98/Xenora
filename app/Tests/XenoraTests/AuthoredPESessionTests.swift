@@ -31,6 +31,23 @@ struct AuthoredPESessionTests {
         #expect(throws: AuthoredPESessionError.self) { try oversized.arguments() }
     }
 
+    @Test func startupInputOptionsPreserveFilesAndLiteralArgumentBoundaries() throws {
+        var config = configuration()
+        let defaults = try config.arguments()
+        config.standardInputFile = URL(fileURLWithPath: "/tmp/guest input.bin")
+        config.programArguments = ["two words", "", "say\"hello", "Δ🚀", "--stdin-file", "--"]
+        #expect(try config.arguments() == Array(defaults.dropLast()) + [
+            "--stdin-file", "/tmp/guest input.bin", "--deterministic-clock",
+            "--", "two words", "", "say\"hello", "Δ🚀", "--stdin-file", "--",
+        ])
+
+        config.standardInputFile = URL(string: "https://example.invalid/guest.bin")
+        #expect(throws: AuthoredPESessionError.self) { try config.arguments() }
+        config.standardInputFile = nil
+        config.programArguments = ["invalid\0argument"]
+        #expect(throws: AuthoredPESessionError.self) { try config.arguments() }
+    }
+
     @Test func environmentArgumentsPreserveExactValues() throws {
         var config = configuration()
         config.environment = [

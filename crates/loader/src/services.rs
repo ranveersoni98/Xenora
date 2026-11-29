@@ -43,6 +43,7 @@ mod graphics;
 mod heap;
 mod locale;
 pub(crate) mod modules;
+mod msvc_ios_lifecycle;
 mod msvc_stl;
 mod platform_fixture;
 mod pointer;
@@ -1006,6 +1007,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     threads::register(registry, &state);
     static_cxx::register(registry, &state);
     msvc_stl::register(registry, &state);
+    msvc_ios_lifecycle::register(registry);
     msvc_stl::register_stream_buffer_pointers(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);

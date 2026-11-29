@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Bounded Microsoft x64 `basic_ios<char>` construction and lifecycle.
+//!
+//! The pinned public Microsoft STL sources at commit
+//! `0cabaf3c7e0a73fe3040aabce40cd8833e80392b` define the protected default
+//! constructor, `init(streambuf*, bool)`, the virtual destructor and the
+//! `ios_base` fields. The supported contract uses a nonstandard stream with an
+//! empty array/callback chain. Standard-stream registration, callback
+//! invocation, sparse arrays and full locale semantics stay explicit refusals.
+//!
+//! Every handler reads only its Microsoft x64 argument registers and guest
+//! memory; none mutates CPU state, so volatile registers keep the values the
+//! guest placed there.
+
+use crate::cpu::ExitReason;
+use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
+
+const MODULE: &str = "msvcp140.dll";
+const BASIC_IOS_CTOR: &str = "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ";
+const BASIC_IOS_DTOR: &str = "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ";
+const BASIC_IOS_INIT: &str = "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z";
+const IOS_BASE_CTOR: &str = "??0ios_base@std@@IEAA@XZ";
+const IOS_BASE_DTOR: &str = "??1ios_base@std@@UEAA@XZ";
+
+/// Public x64 field offsets. The virtual-table word at offset 0 is guest
+/// owned; Xenora never writes it. A u64 write at 16 covers state and exception
+/// mask, at 24 covers flags and their reserved word, and at 88 covers fill and
+/// padding.
+const IOS_BASE_FIELDS: [u64; 8] = [8, 16, 24, 32, 40, 48, 56, 64];
+const BASIC_IOS_FIELDS: [u64; 11] = [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88];
+const FMTFLAGS_DEFAULT: u64 = 0x0201; // skipws | dec
+const PRECISION_DEFAULT: u64 = 6;
+const FILL_DEFAULT: u64 = 0x20; // widen(' ') in the synthetic C locale
+const BADBIT: u32 = 4;
+/// Opaque nonzero `_Locimp` token. It is not a Microsoft locale layout and no
+/// Xenora service dereferences it.
+const LOCALE_TOKEN: u64 = 1;
+const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
+
+fn field(base: u64, offset: u64) -> Result<u64, ExitReason> {
+    base.checked_add(offset)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))
+}
+
+/// Touch the last documented field so the complete object span is committed
+/// before any service interprets the record.
+fn validate(memory: &GuestMemory, object: u64, last: u64) -> Result<(), ExitReason> {
+    memory
+        .read_u64(field(object, last)?)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(())
+}
+
+fn clear(memory: &mut GuestMemory, object: u64, fields: &[u64]) -> Result<(), ExitReason> {
+    for offset in fields {
+        memory
+            .write_u64(field(object, *offset)?, 0)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(())
+}
+
+/// Allocate the public one-pointer `std::locale` object. Its pointer member
+/// holds a synthetic token; full locale semantics are not modelled.
+fn new_locale(memory: &mut GuestMemory) -> Result<u64, ExitReason> {
+    let address = memory
+        .map_heap_allocation(PROCESS_HEAP, 8)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(address, LOCALE_TOKEN)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(address)
+}
+
+fn construct_ios_base(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+    validate(memory, object, 64)?;
+    clear(memory, object, &IOS_BASE_FIELDS)?;
+    Ok(object)
+}
+
+fn construct_basic_ios(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+    validate(memory, object, 88)?;
+    clear(memory, object, &BASIC_IOS_FIELDS)?;
+    Ok(object)
+}
+
+fn initialize(
+    memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+    standard: bool,
+) -> Result<u64, ExitReason> {
+    // `_Addstd` would own a global standard-stream slot; Xenora's std::cout
+    // and std::clog are separate synthesized data imports, so refuse instead
+    // of aliasing two different ownership models.
+    if standard {
+        return Err(LIMIT);
+    }
+    validate(memory, object, 88)?;
+    // Allocate before mutating the object so a heap failure leaves the record
+    // unchanged.
+    let locale = new_locale(memory)?;
+    clear(memory, object, &BASIC_IOS_FIELDS)?;
+    for (offset, value) in [
+        (24, FMTFLAGS_DEFAULT),
+        (32, PRECISION_DEFAULT),
+        (64, locale),
+        (72, buffer),
+        (88, FILL_DEFAULT),
+    ] {
+        memory
+            .write_u64(field(object, offset)?, value)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if buffer == 0 {
+        // `basic_ios::init` calls `setstate(badbit)` for a null streambuf.
+        memory
+            .write_u32(field(object, 16)?, BADBIT)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(object)
+}
+
+/// `_Ios_base_dtor` calls `_Tidy()` and releases the locale. The supported
+/// contract never installs a standard-stream slot, sparse array or callback
+/// list; refusing their cleanup avoids inventing a guest callback or skipping
+/// an owned allocation.
+fn destroy_base(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+    validate(memory, object, 64)?;
+    let standard = memory
+        .read_u64(field(object, 8)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let array = memory
+        .read_u64(field(object, 48)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let callbacks = memory
+        .read_u64(field(object, 56)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let locale = memory
+        .read_u64(field(object, 64)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if standard != 0 || array != 0 || callbacks != 0 {
+        return Err(LIMIT);
+    }
+    if locale != 0 && !memory.release_heap_allocation(PROCESS_HEAP, locale) {
+        return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+            locale,
+        )));
+    }
+    Ok(0)
+}
+
+fn destroy_basic_ios(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+    validate(memory, object, 88)?;
+    destroy_base(memory, object)
+}
+
+pub(super) fn register(registry: &mut ImportRegistry) {
+    registry.register_with_status(
+        MODULE,
+        IOS_BASE_CTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| construct_ios_base(memory, args.rcx),
+    );
+    registry.register_with_status(
+        MODULE,
+        BASIC_IOS_CTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| construct_basic_ios(memory, args.rcx),
+    );
+    registry.register_with_status(
+        MODULE,
+        BASIC_IOS_INIT,
+        ServiceStatus::Partial,
+        move |args, _, memory| initialize(memory, args.rcx, args.rdx, args.r8 != 0),
+    );
+    registry.register_with_status(
+        MODULE,
+        IOS_BASE_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| destroy_base(memory, args.rcx),
+    );
+    registry.register_with_status(
+        MODULE,
+        BASIC_IOS_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| destroy_basic_ios(memory, args.rcx),
+    );
+}

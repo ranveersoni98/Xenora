@@ -15,7 +15,7 @@ mod com;
 pub mod com_fixture;
 mod compare;
 mod console;
-mod crt;
+pub(crate) mod crt;
 mod crt_arguments;
 mod crt_callbacks;
 mod crt_clock;
@@ -43,6 +43,7 @@ mod graphics;
 mod heap;
 mod locale;
 pub(crate) mod modules;
+mod msvc_ios_lifecycle;
 mod msvc_stl;
 mod platform_fixture;
 mod pointer;
@@ -77,8 +78,8 @@ use crate::memory::{
     ALLOCATION_GRANULARITY, GuestMemory, MemoryError, MemoryPermissions, ProtectionError,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 const CURRENT_PROCESS: u64 = u64::MAX;
@@ -220,14 +221,28 @@ enum GuestObject {
     ConsoleBuffer(Arc<Mutex<console::ScreenBuffer>>),
     /// A handle to the machine's one process, opened through OpenProcess.
     Process,
-    /// A spawned child, already exited in the synchronous spawn world: its
-    /// status is final, and its signal is set for good, as a terminated
-    /// process handle is on Windows. The handle value doubles as the
-    /// process id - both are unique machine-wide integers here.
-    ChildProcess {
-        status: u32,
-        signal: Arc<Mutex<events::Waitable>>,
-    },
+    ChildProcess(Arc<ChildProcess>),
+}
+
+/// Process identity, exit status and wait signal shared by every handle.
+struct ChildProcess {
+    id: u32,
+    status: AtomicU32,
+    signal: Arc<Mutex<events::Waitable>>,
+}
+
+impl ChildProcess {
+    fn status(&self) -> u32 {
+        self.status.load(Ordering::Acquire)
+    }
+
+    fn complete(&self, status: u32) {
+        self.status.store(status, Ordering::Release);
+        let mut signal = self.signal.lock().expect("child process signal");
+        if let events::Waitable::Event { signaled, .. } = &mut *signal {
+            *signaled = true;
+        }
+    }
 }
 
 /// The live views of file mappings machine-wide: guest base address to
@@ -240,6 +255,8 @@ struct ObjectState {
     active_screen_buffer: u64,
     last_handle: u64,
     handles: BTreeMap<u64, GuestObject>,
+    /// Pending launches and open handles own the process objects.
+    child_processes: BTreeMap<u32, Weak<ChildProcess>>,
     files: BTreeMap<String, Vec<u8>>,
     /// Per-file times as Windows FILETIMEs: creation, access, write. An
     /// entry appears when the file does and moves with it; a file without
@@ -252,6 +269,20 @@ struct ObjectState {
     /// Files the CRT `_wchmod` made read-only. Writes, truncation and
     /// deletion of one fail; `_wstat` and `_access` report the mode.
     readonly: BTreeSet<String>,
+    /// Hard links as alias to canonical name: every alias names a key of
+    /// `files`, and content, times, attributes and locks live only under
+    /// the canonical name, exactly as the one file behind several directory
+    /// entries does on Windows. Deleting the canonical name while aliases
+    /// survive promotes one of them, as the file dies only with its last
+    /// name.
+    hardlinks: BTreeMap<String, String>,
+    /// Symbolic links as link name to target text exactly as written:
+    /// absolute targets anchor at the volume root, relative ones resolve
+    /// against the link's parent directory at follow time, never the
+    /// working directory. Content operations follow them, operations on
+    /// the names themselves do not - the matrix Windows applies between
+    /// opening a file and unlinking it.
+    symlinks: BTreeMap<String, String>,
     /// Live views of file mappings: guest base address to (length, backing
     /// store). Machine-wide because only one process executes at a time,
     /// so the running process owns every live view.
@@ -285,15 +316,66 @@ impl ObjectState {
         false
     }
 
+    /// Release one reference to a known pipe handle. A duplicated Win32
+    /// handle has its own number but keeps the same endpoint alive.
+    pub(super) fn close_pipe_handle(&mut self, handle: u64) -> Option<GuestObject> {
+        if !self.pipe_ref_release(handle) {
+            return None;
+        }
+        let removed = self.handles.remove(&handle)?;
+        let GuestObject::Pipe { state, write } = &removed else {
+            unreachable!("close_pipe_handle requires a pipe handle");
+        };
+        if !self.handles.values().any(|object| {
+            matches!(object, GuestObject::Pipe { state: other, write: direction }
+                if write == direction && Arc::ptr_eq(state, other))
+        }) {
+            let mut pipe = state.lock().expect("pipe state");
+            if *write {
+                pipe.write_open = false;
+            } else {
+                pipe.read_open = false;
+            }
+        }
+        Some(removed)
+    }
+
     fn next_handle(&self) -> Option<u64> {
-        self.last_handle
-            .checked_add(4)
-            .filter(|_| self.handles.len() < MAX_OBJECT_HANDLES)
+        self.handle_after(1)
+    }
+
+    fn handle_after(&self, count: usize) -> Option<u64> {
+        if count > MAX_OBJECT_HANDLES.saturating_sub(self.handles.len()) {
+            return None;
+        }
+        self.last_handle.checked_add(4 * count as u64)
     }
 
     fn insert_handle(&mut self, handle: u64, object: GuestObject) {
         self.handles.insert(handle, object);
         self.last_handle = handle;
+    }
+
+    fn insert_child_process(
+        &mut self,
+        handle: u64,
+        status: u32,
+        signaled: bool,
+    ) -> Arc<ChildProcess> {
+        let child = Arc::new(ChildProcess {
+            id: handle as u32,
+            status: AtomicU32::new(status),
+            signal: Arc::new(Mutex::new(events::Waitable::Event {
+                manual_reset: true,
+                signaled,
+            })),
+        });
+        self.child_processes
+            .retain(|_, process| process.strong_count() != 0);
+        self.child_processes
+            .insert(child.id, Arc::downgrade(&child));
+        self.insert_handle(handle, GuestObject::ChildProcess(Arc::clone(&child)));
+        child
     }
 
     fn check_access(&self, handle: u64, required: u32) -> Result<(), u32> {
@@ -308,7 +390,14 @@ impl ObjectState {
     }
 }
 
-/// State container for runtime services.
+/// Launch state that owns the process until deferred execution completes.
+/// A zero standard handle selects inherited wiring.
+pub(crate) struct PendingChild {
+    pub argv: Vec<String>,
+    process: Arc<ChildProcess>,
+    standard_handles: [u64; 3],
+}
+
 pub struct ServicesState {
     pub clock: Arc<dyn Clock>,
     clock_origin: u64,
@@ -336,7 +425,6 @@ pub struct ServicesState {
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
     crt_clock: Mutex<crt_clock::ClockServices>,
-    crt_directory: Mutex<String>,
     pub(crate) threads: Mutex<threads::ThreadTable>,
     pub(crate) hooks: Arc<threads::SchedulerHooks>,
     /// Functions registered with `atexit`, run in reverse order by `_cexit`.
@@ -361,6 +449,11 @@ pub struct ServicesState {
     /// ran to completion inside the spawn, so the handle only ever waits on
     /// a status already known.
     spawn_children: Mutex<BTreeMap<u64, u32>>,
+    /// `CreateProcess` children not yet run: the machine has no concurrent
+    /// processes, so the child executes when the parent waits on it - the
+    /// point where the synchronous world can no longer proceed without it.
+    /// The spec is everything the execution needs, captured at creation.
+    pub(crate) pending_children: Mutex<BTreeMap<u32, PendingChild>>,
     /// Emulated thread-local storage: the block each guest thread owns for
     /// each thread-local variable, keyed by the guest thread and then by the
     /// address of the variable's descriptor.
@@ -449,7 +542,6 @@ impl ServicesState {
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
             crt_clock: Mutex::default(),
-            crt_directory: Mutex::new(String::new()),
             console: Mutex::default(),
             com: Mutex::default(),
             com_fixture: Mutex::default(),
@@ -460,6 +552,7 @@ impl ServicesState {
             crt_environment: Mutex::default(),
             spawn_image: Mutex::new(None),
             spawn_children: Mutex::default(),
+            pending_children: Mutex::default(),
             emutls: Mutex::default(),
             cxx_guards: Mutex::default(),
             exit_status: Mutex::default(),
@@ -568,15 +661,11 @@ impl ServicesState {
     pub(crate) fn finish_spawn_child(&self, status: u32) -> u64 {
         // The child becomes a real object-table handle: waitable, closeable
         // and re-openable through OpenProcess like any Windows process.
-        let signal = Arc::new(Mutex::new(events::Waitable::Event {
-            manual_reset: true,
-            signaled: true,
-        }));
         let mut objects = self.objects.lock().expect("guest object state");
         // At the object-table cap the fallback number keeps the CRT wait
         // working, one machine-limit over the documented count.
         let handle = objects.next_handle().unwrap_or(0x5100);
-        objects.insert_handle(handle, GuestObject::ChildProcess { status, signal });
+        objects.insert_child_process(handle, status, true);
         self.spawn_children
             .lock()
             .expect("spawn children")
@@ -624,12 +713,6 @@ impl ServicesState {
         // files the parent wrote are visible to the child and vice versa.
         Arc::new(ServicesState {
             objects: Arc::clone(&self.objects),
-            crt_directory: Mutex::new(
-                self.crt_directory
-                    .lock()
-                    .expect("current directory")
-                    .clone(),
-            ),
             environment: Mutex::new(
                 self.environment
                     .lock()
@@ -924,6 +1007,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     threads::register(registry, &state);
     static_cxx::register(registry, &state);
     msvc_stl::register(registry, &state);
+    msvc_ios_lifecycle::register(registry);
     msvc_stl::register_stream_buffer_pointers(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
@@ -1040,13 +1124,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                         write: *write,
                     },
                 ),
-                Some(GuestObject::ChildProcess { status, signal }) => (
-                    0,
-                    GuestObject::ChildProcess {
-                        status: *status,
-                        signal: Arc::clone(signal),
-                    },
-                ),
+                Some(GuestObject::ChildProcess(process)) => {
+                    (0, GuestObject::ChildProcess(Arc::clone(process)))
+                }
                 Some(
                     GuestObject::Search(_)
                     | GuestObject::FileMapping { .. }
@@ -1080,7 +1160,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             // what the handle can do, not the duplication rights. An exited
             // child's rights are as fixed: terminated processes stay waitable
             // and readable however the handle is duplicated.
-            GuestObject::Pipe { .. } | GuestObject::ChildProcess { .. } => {}
+            GuestObject::Pipe { .. } | GuestObject::ChildProcess(_) => {}
             GuestObject::Search(_)
             | GuestObject::FileMapping { .. }
             | GuestObject::Snapshot
@@ -1459,17 +1539,11 @@ pub(crate) mod handlers {
         if context.state.is_current_process(context.teb, process) {
             return Ok(context.state.process_id);
         }
-        // A spawned child's process id is the value its process handle was
-        // created with: both namespaces are machine-wide integers here.
-        let is_child = context
-            .state
-            .objects
-            .lock()
-            .expect("guest object state")
-            .handles
-            .get(&process)
-            .is_some_and(|object| matches!(object, GuestObject::ChildProcess { .. }));
-        Ok(if is_child { process as u32 } else { 0 })
+        let objects = context.state.objects.lock().expect("guest object state");
+        match objects.handles.get(&process) {
+            Some(GuestObject::ChildProcess(child)) => Ok(child.id),
+            _ => Ok(0),
+        }
     }
 
     pub fn get_current_thread(_: &mut ServiceContext<'_>) -> Outcome<u64> {
@@ -1571,7 +1645,23 @@ pub(crate) mod handlers {
     ) -> Outcome<bool> {
         let _ = size;
         if attributes != 0 {
-            return context.state.fail(context.teb, ERROR_NOT_SUPPORTED, false);
+            // The security attributes a pipe creator passes are almost always
+            // the inheritance-only shape - busybox's popen machinery always
+            // passes exactly that. The security descriptor is the only part
+            // the synthetic machine cannot honor: access control does not
+            // exist in a world of one machine. Inheritance itself needs no
+            // modeling - handles are machine-wide here, so every child names
+            // them either way.
+            let descriptor_address = attributes
+                .checked_add(8)
+                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+            let descriptor = context
+                .memory
+                .read_u64(descriptor_address)
+                .map_err(ExitReason::MemoryFault)?;
+            if descriptor != 0 {
+                return context.state.fail(context.teb, ERROR_NOT_SUPPORTED, false);
+            }
         }
         if read_end == 0 || write_end == 0 {
             return context
@@ -1585,6 +1675,7 @@ pub(crate) mod handlers {
         }
         let state_shared = std::sync::Arc::new(std::sync::Mutex::new(files::PipeState {
             write_open: true,
+            read_open: true,
             ..files::PipeState::default()
         }));
         let mut objects = context.state.objects.lock().expect("guest object state");
@@ -1632,19 +1723,9 @@ pub(crate) mod handlers {
         if matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
             return context.state.fail(context.teb, ERROR_INVALID_HANDLE, false);
         }
-        // A pipe end dies when its last reference anywhere closes: the
-        // machine-wide count stands in for the per-process handle tables.
-        // The end-of-stream marker of an anonymous pipe is its write end
-        // closing for good: reads then drain what remains and answer empty.
-        let is_pipe = matches!(objects.handles.get(&handle), Some(GuestObject::Pipe { .. }));
-        let removed = if is_pipe && !objects.pipe_ref_release(handle) {
-            None
+        let removed = if matches!(objects.handles.get(&handle), Some(GuestObject::Pipe { .. })) {
+            objects.close_pipe_handle(handle)
         } else {
-            if let Some(GuestObject::Pipe { state, write }) = objects.handles.get(&handle)
-                && *write
-            {
-                state.lock().expect("pipe state").write_open = false;
-            }
             objects.handles.remove(&handle)
         };
         if let Some(GuestObject::File(file)) = &removed
@@ -1997,10 +2078,14 @@ pub(crate) mod handlers {
     }
 
     pub fn fopen(context: &mut ServiceContext<'_>, name: u64, mode: u64) -> Outcome<u64> {
+        let default_binary = context
+            .state
+            .crt_startup()
+            .file_mode_binary(context.memory)?;
         let outcome = {
             let mut streams = context.state.crt_streams();
             let mut drive = context.state.objects.lock().expect("guest object state");
-            streams.open(context.memory, &mut drive, name, mode)
+            streams.open(context.memory, &mut drive, name, mode, default_binary)
         };
         or_errno(context, outcome)
     }
@@ -2154,10 +2239,20 @@ pub(crate) mod handlers {
         mode: i32,
     ) -> Outcome<i32> {
         let _ = mode;
+        let default_binary = context
+            .state
+            .crt_startup()
+            .file_mode_binary(context.memory)?;
         let outcome = {
             let mut streams = context.state.crt_streams();
             let mut drive = context.state.objects.lock().expect("guest object state");
-            streams.open_descriptor(context.memory, &mut drive, name, flags as u32)
+            streams.open_descriptor(
+                context.memory,
+                &mut drive,
+                name,
+                flags as u32,
+                default_binary,
+            )
         };
         or_errno(context, outcome)
     }
@@ -2270,10 +2365,14 @@ pub(crate) mod handlers {
     }
 
     pub fn _wfopen(context: &mut ServiceContext<'_>, name: u64, mode: u64) -> Outcome<u64> {
+        let default_binary = context
+            .state
+            .crt_startup()
+            .file_mode_binary(context.memory)?;
         let outcome = {
             let mut streams = context.state.crt_streams();
             let mut drive = context.state.objects.lock().expect("guest object state");
-            streams.open_wide(context.memory, &mut drive, name, mode)
+            streams.open_wide(context.memory, &mut drive, name, mode, default_binary)
         };
         or_errno(context, outcome)
     }
@@ -2421,9 +2520,10 @@ pub(crate) mod handlers {
     pub fn _mkdir(context: &mut ServiceContext<'_>, name: u64) -> Outcome<i32> {
         let bytes =
             crt_streams::c_string(context.memory, name, 260).map_err(ExitReason::MemoryFault)?;
+        let resolved = context.state.crt_streams().resolve_path(&bytes);
         let outcome = {
             let mut drive = context.state.objects.lock().expect("guest object state");
-            match ObjectState::drive_path(&bytes) {
+            match resolved {
                 Some(path) => drive
                     .drive_mkdir(&path)
                     .map(|()| 0)
@@ -2437,9 +2537,10 @@ pub(crate) mod handlers {
     pub fn _rmdir(context: &mut ServiceContext<'_>, name: u64) -> Outcome<i32> {
         let bytes =
             crt_streams::c_string(context.memory, name, 260).map_err(ExitReason::MemoryFault)?;
+        let resolved = context.state.crt_streams().resolve_path(&bytes);
         let outcome = {
             let mut drive = context.state.objects.lock().expect("guest object state");
-            match ObjectState::drive_path(&bytes) {
+            match resolved {
                 Some(path) => drive
                     .drive_rmdir(&path)
                     .map(|()| 0)
@@ -2469,10 +2570,14 @@ pub(crate) mod handlers {
 
     pub fn _creat(context: &mut ServiceContext<'_>, name: u64, mode: i32) -> Outcome<i32> {
         let _ = mode;
+        let default_binary = context
+            .state
+            .crt_startup()
+            .file_mode_binary(context.memory)?;
         let outcome = {
             let mut streams = context.state.crt_streams();
             let mut drive = context.state.objects.lock().expect("guest object state");
-            streams.create_descriptor(context.memory, &mut drive, name)
+            streams.create_descriptor(context.memory, &mut drive, name, default_binary)
         };
         or_errno(context, outcome)
     }
@@ -2548,9 +2653,14 @@ pub(crate) mod handlers {
     }
 
     /// `_get_osfhandle`. The kernel handle a descriptor wraps, or -1 with
-    /// `EBADF` — the CRT's own files have no kernel object behind them.
+    /// `EBADF` for one that is no file at all. A CRT-opened file answers
+    /// the kernel object the real CRT always has behind its descriptors,
+    /// synthesized the first time a guest asks (#1312).
     pub fn _get_osfhandle(context: &mut ServiceContext<'_>, fd: i32) -> Outcome<u64> {
-        let outcome = context.state.crt_streams().get_osfhandle(fd);
+        let outcome = {
+            let mut drive = context.state.objects.lock().expect("guest object state");
+            context.state.crt_streams().get_osfhandle(&mut drive, fd)
+        };
         or_errno(context, outcome)
     }
 
@@ -2595,10 +2705,14 @@ pub(crate) mod handlers {
         name: u64,
         mode: u64,
     ) -> Outcome<i32> {
+        let default_binary = context
+            .state
+            .crt_startup()
+            .file_mode_binary(context.memory)?;
         let outcome = {
             let mut streams = context.state.crt_streams();
             let mut drive = context.state.objects.lock().expect("guest object state");
-            streams.open_secure(context.memory, &mut drive, file, name, mode)
+            streams.open_secure(context.memory, &mut drive, file, name, mode, default_binary)
         };
         or_errno(context, outcome)
     }

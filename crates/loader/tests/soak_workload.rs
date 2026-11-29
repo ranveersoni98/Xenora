@@ -84,6 +84,8 @@ const MEMORYSTATUSEX_LEN: u32 = 64;
 const ERRNO_CELL: u64 = 4;
 
 const HEAP_BLOCK: u32 = 0x400;
+/// Heap regions commit whole pages while the heap APIs report exact sizes.
+const HEAP_COMMIT: u32 = 0x1000;
 const VIRTUAL_REGION: u32 = 0x1_0000;
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
 const MEM_RELEASE: u32 = 0x8000;
@@ -638,7 +640,7 @@ fn soak(iterations: usize, time_limit: Duration) -> Summary {
         assert!(worker_alive.mapped > start.mapped, "{at}: worker stack");
         assert_eq!(
             held.in_use,
-            start.in_use + u64::from(HEAP_BLOCK + VIRTUAL_REGION),
+            start.in_use + u64::from(HEAP_COMMIT + VIRTUAL_REGION),
             "{at}: allocations not counted exactly"
         );
         peak_in_use = peak_in_use.max(held.in_use).max(worker_alive.in_use);

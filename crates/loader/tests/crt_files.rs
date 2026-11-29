@@ -45,6 +45,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (UCRT, "_errno"),
     (UCRT, "malloc"),
     (UCRT, "free"),
+    (UCRT, "__p__fmode"),
 ];
 
 const GENERIC_READ: u64 = 0x8000_0000;
@@ -288,6 +289,11 @@ fn a_stream_whose_file_was_deleted_fails_cleanly() {
 #[test]
 fn an_fopen_that_cannot_allocate_leaves_the_drive_alone() {
     let mut guest = guest();
+    // The synthetic CRT owns `_fmode` as a lazily allocated guest cell. Real
+    // CRT data exists before the program fills the heap, so materialise it
+    // here; otherwise `fopen` faults while consulting the cell before it can
+    // report the exhausted-heap `ENOMEM` that this test is about.
+    guest.call("__p__fmode", &[]);
     write_through_win32(&mut guest, "kept.txt", b"keep me");
     // Fill the heap one byte at a time until it refuses.
     let mut blocks = Vec::new();

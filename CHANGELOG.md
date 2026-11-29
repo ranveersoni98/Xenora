@@ -6,6 +6,10 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Added
+
+- `CreateHardLinkA`/`CreateHardLinkW` create hard links in the virtual drive: several names share the one file's content, times, attributes and locks exactly as the directory entries of Windows do, writes through any name are visible through all of them, deleting one name keeps the file alive through the others with a surviving alias taking over the canonical entry, and `GetFileInformationByHandle` reports the true link count. busybox `ln` now creates working hard links, measured with the public mingw64 binary on Apple Silicon; symbolic links remain unimplemented.
+
 ### Fixed
 
 - CRT `_chmod`/`_wchmod` now accept directories, exactly as `SetFileAttributes` accepts them on Windows: the read-only mark applies to the path, which names a file or a directory but never both, and nothing the drive enforces against directories changes. busybox `cp -r` previously complained it could not preserve the permissions of every directory it copied; the copy now completes silently.

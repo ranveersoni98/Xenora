@@ -3,6 +3,11 @@
 # Build the original reopen-and-verify fixture with native clang and LLD.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+native_check_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+native_check=$native_check_dir/../../scripts/check-native-tool.sh
+if [ ! -f "$native_check" ]; then
+    native_check=$native_check_dir/../../../scripts/check-native-tool.sh
+fi
 check=false
 if [ "${1:-}" = --check ]; then
     check=true
@@ -26,11 +31,7 @@ if [ -z "${LLD_LINK:-}" ] && [ ! -x "$linker" ]; then
     linker="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
 fi
 for tool in "$clang" "$linker"; do
-    case "$(file -bL "$tool")" in
-        *arm64*) ;;
-        *) echo "Expected a native ARM64 tool: $tool" >&2; exit 1 ;;
-    esac
-    lipo "$tool" -verify_arch arm64
+    sh "$native_check" "$tool"
 done
 link() {
     case "${linker##*/}" in

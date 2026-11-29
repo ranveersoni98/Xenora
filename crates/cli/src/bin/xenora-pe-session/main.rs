@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod host_output;
+mod input;
 mod supervisor;
 mod wire;
 mod worker;
@@ -15,7 +16,7 @@ use xenora::hosted_graphics::Backend;
 use xenora::startup_environment::EnvironmentOptions;
 use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
 
-const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock]";
+const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock] [--replay <path>]";
 const DEFAULT_STEPS: usize = 2_000_000;
 const MAX_STEPS: usize = 10_000_000;
 const DEFAULT_SECONDS: u64 = 15;
@@ -45,6 +46,7 @@ struct Options {
     steps: usize,
     pixels: bool,
     deterministic_clock: bool,
+    replay: Option<PathBuf>,
     worker: bool,
 }
 
@@ -58,6 +60,7 @@ impl Options {
         let mut environment = EnvironmentOptions::default();
         let mut export = None;
         let mut backend = None;
+        let mut replay = None;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--pe") if path.is_none() => {
@@ -96,6 +99,9 @@ impl Options {
                     );
                 }
                 Some("--env") => environment.push(args.next())?,
+                Some("--replay") if replay.is_none() => {
+                    replay = Some(parse_path(args.next()).ok_or("--replay needs a path")?);
+                }
                 Some("--export-guest-file") if export.is_none() => {
                     export = Some(GuestExport::Host {
                         guest_path: export_guest_path(args.next())?,
@@ -138,6 +144,9 @@ impl Options {
         if !experimental {
             return Err("a PE session requires --experimental".into());
         }
+        if worker && replay.is_some() {
+            return Err("--replay applies to the session supervisor".into());
+        }
         environment.validate()?;
         match &export {
             Some(GuestExport::Host { .. }) if worker => {
@@ -160,7 +169,8 @@ impl Options {
             phase_limit: Duration::from_secs(seconds.unwrap_or(DEFAULT_SECONDS)),
             steps: steps.unwrap_or(DEFAULT_STEPS),
             pixels,
-            deterministic_clock,
+            deterministic_clock: deterministic_clock || replay.is_some(),
+            replay,
             worker,
         })
     }

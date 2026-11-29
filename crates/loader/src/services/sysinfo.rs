@@ -8,7 +8,8 @@
 //! own, and guest-visible values do not change from one Mac to another.
 
 use super::{ERROR_INVALID_PARAMETER, KERNEL32, ServicesState};
-use crate::cpu::ExitReason;
+use crate::cpu::{CPUID_CMPXCHG16B, CPUID_CX8, CPUID_TSC, ExitReason};
+
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{ALLOCATION_GRANULARITY, DYNAMIC_BUDGET, GuestMemory, MemoryError};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ const TIMEZONE_API: &str = "api-ms-win-core-timezone-l1-1-0.dll";
 const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
 const SYNCH_API_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
 const REALTIME_API: &str = "api-ms-win-core-realtime-l1-1-0.dll";
+const PROCESS_THREADS_API_1: &str = "api-ms-win-core-processthreads-l1-1-1.dll";
 
 const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 const PROCESSOR_AMD_X8664: u32 = 8664;
@@ -259,6 +261,7 @@ const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ALL_PROCESSOR_GROUPS: u32 = 0xffff;
 const RELATION_PROCESSOR_CORE: u32 = 0;
+const RELATION_NUMA_NODE: u32 = 1;
 const RELATION_PROCESSOR_PACKAGE: u32 = 3;
 const RELATION_ALL: u32 = 0xffff;
 const VERSION_API: &str = "api-ms-win-core-version-l1-1-0.dll";
@@ -267,6 +270,10 @@ const WIN32_NT_PLATFORM: u32 = 2;
 // body of one group affinity: 8 bytes of head, then flags, efficiency
 // class, 20 reserved bytes, the group count and one 16-byte affinity.
 const PROCESSOR_ENTRY_SIZE: u64 = 48;
+// SYSTEM_LOGICAL_PROCESSOR_INFORMATION on x64: the 8-byte processor mask,
+// 4-byte relationship, then the 16-byte union that begins on an eight-byte
+// boundary (CACHE_DESCRIPTOR is its largest member).
+const LEGACY_PROCESSOR_ENTRY_SIZE: u64 = 32;
 
 fn write_directory(
     mem: &mut GuestMemory,
@@ -531,6 +538,69 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(1)
     });
 
+    // IsProcessorFeaturePresent reports only what the guest CPUID table
+    // advertises. It never reads the Apple host: Apple Silicon is not an
+    // x86-64 processor and its features are not guest features. Constants
+    // are the PF_* values in the public processthreadsapi.h documentation.
+    registry.register(KERNEL32, "IsProcessorFeaturePresent", |args, _, _| {
+        let present = match args.rcx as u32 {
+            // PF_COMPARE_EXCHANGE_DOUBLE, PF_RDTSC and
+            // PF_COMPARE_EXCHANGE128 map to CPUID leaf 1.
+            2 => CPUID_CX8 != 0,
+            8 => CPUID_TSC != 0,
+            14 => CPUID_CMPXCHG16B != 0,
+            // The synthetic CPUID deliberately withholds SSE, SSE2 and
+            // every later SIMD feature, even where individual instructions
+            // exist. Those features are not reported as complete.
+            _ => false,
+        };
+        Ok(u64::from(present))
+    });
+
+    // The legacy topology query returns every relationship in one array;
+    // unlike the Ex form it has no relationship selector. The simulated
+    // machine has one NUMA node, one core and one package. Cache records
+    // are omitted because the fixed CPUID table publishes no cache data.
+    let s = Arc::clone(state);
+    registry.register(
+        KERNEL32,
+        "GetLogicalProcessorInformation",
+        move |args, cpu, mem| {
+            let fault = ExitReason::MemoryFault;
+            let buffer = args.rcx;
+            let size_at = args.rdx;
+            if size_at == 0 {
+                return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+            }
+            let needed = 3 * LEGACY_PROCESSOR_ENTRY_SIZE;
+            let capacity = u64::from(mem.read_u32(size_at).map_err(fault)?);
+            mem.write_u32(size_at, needed as u32).map_err(fault)?;
+            if capacity < needed {
+                return s.fail(cpu.gs_base, ERROR_INSUFFICIENT_BUFFER, 0);
+            }
+            for (index, relationship) in [
+                RELATION_NUMA_NODE,
+                RELATION_PROCESSOR_CORE,
+                RELATION_PROCESSOR_PACKAGE,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let at = buffer + index as u64 * LEGACY_PROCESSOR_ENTRY_SIZE;
+                mem.write_u64(at, 1).map_err(fault)?; // processor mask
+                mem.write_u32(at + 8, relationship).map_err(fault)?;
+                // The union's active member starts at offset 16. SMT is
+                // off for the single core; the NUMA node is node zero.
+                match relationship {
+                    RELATION_PROCESSOR_CORE => mem.write_bytes(at + 16, &[0]).map_err(fault)?,
+                    RELATION_NUMA_NODE => mem.write_u32(at + 16, 0).map_err(fault)?,
+                    _ => {}
+                }
+            }
+            Ok(1)
+        },
+    );
+
     // The processor topology: one core in one package. Numa nodes, cache
     // and group relationships are not modeled yet; asking for them alone
     // answers zero entries, documented in docs/interfaces.md.
@@ -600,7 +670,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         ("GetActiveProcessorCount", SYSINFO_API),
         ("GetProcessAffinityMask", SYSINFO_API),
         ("SetThreadAffinityMask", SYSINFO_API),
+        ("GetLogicalProcessorInformation", SYSINFO_API),
         ("GetLogicalProcessorInformationEx", SYSINFO_API),
+        ("IsProcessorFeaturePresent", PROCESS_THREADS_API_1),
     ] {
         registry.alias(api_set, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);

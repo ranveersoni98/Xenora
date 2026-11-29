@@ -12,18 +12,18 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1211 |
+| Canonical services | 1234 |
 | Typed registry services | 304 |
-| Manual code registrations | 907 |
-| Canonical libraries | 33 |
-| Implemented | 266 |
-| Partial | 945 |
+| Manual code registrations | 930 |
+| Canonical libraries | 39 |
+| Implemented | 270 |
+| Partial | 964 |
 | Stub | 0 |
 | Data-import services | 16 |
-| Aliases of every kind | 1074 |
-| API-set aliases | 860 |
+| Aliases of every kind | 1075 |
+| API-set aliases | 861 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 81 |
+| Statuses never explicitly set | 85 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 0 |
 
@@ -32,13 +32,19 @@ independent acceptance or compatibility claims.
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
+| <code>api-ms-win-core-file-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 2 |
+| <code>api-ms-win-core-localization-l1-2-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>api-ms-win-core-localization-l1-2-3.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-synch-l1-2-0.dll</code> | <code>windows-system</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| <code>api-ms-win-core-windowserrorreporting-l1-1-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-crt-locale-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-crt-math-l1-1-0.dll</code> | <code>c-runtime</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 356 | 59 | 297 | 0 | 44 | 312 | 0 | 30 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 360 | 59 | 301 | 0 | 46 | 314 | 0 | 32 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -63,7 +69,7 @@ independent acceptance or compatibility claims.
 | <code>xinput1_4.dll</code> | <code>other</code> | 8 | 0 | 8 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput9_1_0.dll</code> | <code>other</code> | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
 | <code>xinputuap.dll</code> | <code>other</code> | 7 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
-| <code>xmem.dll</code> | <code>xbox-gaming</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>xmem.dll</code> | <code>xbox-gaming</code> | 12 | 0 | 12 | 0 | 0 | 12 | 0 | 0 |
 
 The full canonical rows, including kind, data-import, source and explicit-status
 metadata, are in `inventory.json`.
@@ -72,7 +78,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 860 |
+| API-set | 861 |
 | Ordinal | 35 |
 | Other module | 179 |
 
@@ -88,6 +94,8 @@ before analysis; structurally valid discrepancies remain visible here.
 
 | Service | Status | Source |
 | --- | --- | --- |
+| <code>api-ms-win-core-file-l1-1-0.dll!GetFileTime (name)</code> | implemented | manual |
+| <code>api-ms-win-core-file-l1-1-0.dll!LocalFileTimeToFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!CreateFileA (name)</code> | implemented | manual |
 | <code>kernel32.dll!CreateHardLinkA (name)</code> | implemented | manual |
 | <code>kernel32.dll!CreateHardLinkW (name)</code> | implemented | manual |
@@ -101,11 +109,13 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!GetDriveTypeA (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetDriveTypeW (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetFileSize (name)</code> | implemented | manual |
+| <code>kernel32.dll!GetFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetLogicalDrives (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetProcessTimes (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
 | <code>kernel32.dll!IsWow64Process (name)</code> | implemented | manual |
+| <code>kernel32.dll!LocalFileTimeToFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!MapViewOfFileEx (name)</code> | implemented | manual |
 | <code>kernel32.dll!MoveFileExA (name)</code> | implemented | manual |
 | <code>kernel32.dll!MoveFileExW (name)</code> | implemented | manual |

@@ -1918,8 +1918,19 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let truncate = Arc::clone(state);
     registry.register(KERNEL32, "SetEndOfFile", move |args, cpu, _| {
+        let now = truncate
+            .objects
+            .lock()
+            .expect("guest object state")
+            .stamp_now();
         let mut objects = truncate.objects.lock().expect("guest object state");
-        let super::ObjectState { handles, files, .. } = &mut *objects;
+        let super::ObjectState {
+            handles,
+            files,
+            file_times,
+            hardlinks,
+            ..
+        } = &mut *objects;
         let Some(GuestObject::File(file)) = handles.get(&args.rcx) else {
             return truncate.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
         };
@@ -1945,6 +1956,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         } else {
             data.resize(length, 0);
         }
+        let canonical = hardlinks
+            .get(&file.path)
+            .map_or(file.path.as_str(), String::as_str);
+        let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
+        times[2] = now;
         Ok(1)
     });
 
@@ -2266,8 +2282,18 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     .map_err(ExitReason::MemoryFault)?;
                 return Ok(1);
             }
+            let now = {
+                let objects = state.objects.lock().expect("guest object state");
+                objects.stamp_now()
+            };
             let mut objects = state.objects.lock().expect("guest object state");
-            let super::ObjectState { handles, files, .. } = &mut *objects;
+            let super::ObjectState {
+                handles,
+                files,
+                file_times,
+                hardlinks,
+                ..
+            } = &mut *objects;
             let Some(GuestObject::File(file)) = handles.get_mut(&args.rcx) else {
                 return state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
             };
@@ -2327,6 +2353,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         data.resize(end, 0);
                     }
                     data[position as usize..end].copy_from_slice(&input);
+                    let canonical = hardlinks
+                        .get(&file.path)
+                        .map_or(file.path.as_str(), String::as_str);
+                    let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
+                    times[2] = now;
                     count
                 }
             } else {

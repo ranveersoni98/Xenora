@@ -62,6 +62,18 @@ Run a persistent synthetic session from the terminal:
 cargo run --locked -p xenora --bin xenora-session -- left right left
 ```
 
+To replay a sequence against an [authored PE guest](docs/runtime/authored-pe-session.md),
+save up to 64 unsigned 32-bit decimal inputs, each ending with LF or CRLF.
+The launcher reads the inputs from this file instead of standard input,
+validates them all before starting the guest, and uses a deterministic guest
+clock. An empty file finishes at the initial input boundary.
+
+```sh
+printf '10\n21\n10\n' > inputs.txt
+cargo run --locked -p xenora --bin xenora-pe-session -- \
+    --experimental --pe authored-session.exe --replay inputs.txt
+```
+
 ## Development
 
 ```sh

@@ -20,11 +20,7 @@ from typing import Any
 REGISTRY_REL = Path("crates/loader/x86/instructions.toml")
 GENERATOR_REL = Path("crates/loader/generate_x86.py")
 DBT_REL = Path("crates/loader/src/dbt.rs")
-FIXTURE_RELS = (
-    Path("crates/loader/tests/x86/integer.txt"),
-    Path("crates/loader/tests/x86/vector.txt"),
-    Path("crates/loader/tests/x86/float.txt"),
-)
+FIXTURE_DIR_REL = Path("crates/loader/tests/x86")
 
 # Documented intentional rejections (docs/cpu/instruction-registry.md).
 # Not registry forms; tracked separately so they are never counted as declared.
@@ -169,8 +165,53 @@ def parse_fixture_mnemonics(texts: list[str]) -> set[str]:
     return found
 
 
+def discover_fixture_paths(root: Path) -> list[Path]:
+    """Every checked-in `.txt` fixture list under the x86 fixture directory.
+
+    Rows are filtered by `parse_fixture_mnemonics`, so data-only files simply
+    contribute no evidence; new assembly lists need no hardcoded path here.
+    """
+    directory = root / FIXTURE_DIR_REL
+    if not directory.is_dir():
+        return []
+    return sorted(path for path in directory.glob("*.txt") if path.is_file())
+
+
 def mnemonic_covers_op(mnemonic: str, op: str) -> bool:
     if mnemonic == op:
+        return True
+    # VEX spelling: the AVX encoding of a registry operation spells the
+    # mnemonic with a leading v (vaddps exercises addps, vmovaps movaps).
+    if mnemonic.startswith("v") and mnemonic[1:] == op:
+        return True
+    # Gather spelling: the registry names the forms gatherdd..gatherqps while
+    # the assembly spells the integer-index forms with a vp prefix.
+    if mnemonic.startswith("vpgather") and mnemonic[2:] == op:
+        return True
+    # FMA spelling: vfmadd132pd is the packed-double form of fmadd132p, and
+    # vfnmadd132sd the scalar-double form of fnmadd132s. The registry op drops
+    # the trailing element-width letter the assembly keeps.
+    core = mnemonic[1:] if mnemonic.startswith("v") else ""
+    if (
+        core.startswith(("fm", "fnm"))
+        and len(mnemonic) > 2
+        and mnemonic[-1] in {"d", "s"}
+        and mnemonic[1:-1] == op
+    ):
+        return True
+    # Masked moves and variable shifts: the registry drops both the prefix
+    # variation and the trailing width letter the assembly keeps.
+    if op == "pmaskmov" and mnemonic in {
+        "vmaskmovpd",
+        "vmaskmovps",
+        "vpmaskmovd",
+        "vpmaskmovq",
+    }:
+        return True
+    if op in {"vpsllv", "vpsrlv", "vpsrav"} and mnemonic[:-1] == op and mnemonic[-1] in {
+        "d",
+        "q",
+    }:
         return True
     # Common aliases: jcc conditions, cmovcc, setcc, imul2 -> imul
     if op == "jcc" and mnemonic.startswith("j") and mnemonic not in {"jmp", "jecxz", "jrcxz"}:
@@ -205,11 +246,9 @@ def build_inventory(root: Path) -> CpuInventory:
     native_ops = sorted(parse_native_ops(dbt) & set(operations))
     shared = sorted(set(operations) - set(native_ops))
 
-    fixture_texts = []
-    for rel in FIXTURE_RELS:
-        path = root / rel
-        if path.is_file():
-            fixture_texts.append(path.read_text(encoding="utf-8"))
+    fixture_texts = [
+        path.read_text(encoding="utf-8") for path in discover_fixture_paths(root)
+    ]
     mnemonics = parse_fixture_mnemonics(fixture_texts)
     missing = sorted(
         op for op in operations

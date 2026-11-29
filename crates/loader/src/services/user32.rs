@@ -22,6 +22,15 @@ const WM_APP_LAST: u32 = 0xbfff;
 const WM_QUIT: u32 = 0x0012;
 const PM_REMOVE: u32 = 0x0001;
 const PM_NOYIELD: u32 = 0x0002;
+// WinUser.h defines the category selectors as QS flags in the high word.
+const QS_POSTMESSAGE: u32 = 0x0008;
+const QS_TIMER: u32 = 0x0010;
+const QS_HOTKEY: u32 = 0x0080;
+const PM_QS_POSTMESSAGE: u32 = (QS_POSTMESSAGE | QS_TIMER | QS_HOTKEY) << 16;
+const PM_QS_INPUT: u32 = 0x1c07_0000;
+const PM_QS_PAINT: u32 = 0x0020_0000;
+const PM_QS_SENDMESSAGE: u32 = 0x0040_0000;
+const PM_QUEUE_CATEGORIES: u32 = PM_QS_POSTMESSAGE | PM_QS_INPUT | PM_QS_PAINT | PM_QS_SENDMESSAGE;
 
 struct PostedMessage {
     hwnd: u64,
@@ -106,7 +115,7 @@ fn register_message_queues(
                 let flags = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
                 if minimum > u16::MAX as u32
                     || maximum > u16::MAX as u32
-                    || flags & !(PM_REMOVE | PM_NOYIELD) != 0
+                    || flags & !(PM_REMOVE | PM_NOYIELD | PM_QUEUE_CATEGORIES) != 0
                 {
                     return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
                 }
@@ -114,6 +123,12 @@ fn register_message_queues(
                 let mut queues = queues.lock().expect("guest message queues");
                 prune_message_queues(&state, &mut queues);
                 let queue = queues.entry(id).or_default();
+                // The synthetic queue contains only posts. An empty peek still
+                // establishes the queue for a later PostThreadMessage call.
+                let categories = flags >> 16;
+                if categories != 0 && categories & QS_POSTMESSAGE == 0 {
+                    return Ok(0);
+                }
                 let Some(index) = queue
                     .iter()
                     .position(|message| message.matches(args.rdx, minimum, maximum))
@@ -329,18 +344,18 @@ fn a_new_thread_message_queue_is_empty() {
         .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)
         .unwrap();
     for (symbol, expected) in [
-        ("PeekMessageA", 0),
+        ("PeekMessageW", 0),
         ("TranslateMessage", 0),
         ("IsWindowVisible", 0),
         ("IsIconic", 0),
     ] {
         let mut cpu = CpuState::default();
-        if matches!(symbol, "PeekMessageA" | "TranslateMessage") {
+        if matches!(symbol, "PeekMessageW" | "TranslateMessage") {
             cpu.set(Register::Rcx, 0x1300);
         }
-        if symbol == "PeekMessageA" {
+        if symbol == "PeekMessageW" {
             cpu.set(Register::Rsp, 0x2000);
-            memory.write_u64(0x2028, 0).unwrap();
+            memory.write_u64(0x2028, u64::from(PM_QS_INPUT)).unwrap();
         }
         let descriptor = registry
             .resolve(MODULE, &ImportName::Name(symbol.to_owned()))
@@ -351,6 +366,18 @@ fn a_new_thread_message_queue_is_empty() {
             "{symbol} answers honestly for a windowless machine"
         );
     }
+
+    // An empty category selection still created the current thread's queue.
+    let mut cpu = CpuState::default();
+    cpu.set(Register::Rcx, u64::from(state.thread_id));
+    cpu.set(Register::Rdx, u64::from(WM_USER));
+    let post = registry
+        .resolve(MODULE, &ImportName::Name("PostThreadMessageA".to_owned()))
+        .unwrap();
+    assert_eq!(
+        (post.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory).unwrap(),
+        1
+    );
 
     // MsgWaitForMultipleObjects: invalid counts and handles fail honestly,
     // and the wait machinery serves the object half of the contract.

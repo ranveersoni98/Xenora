@@ -14,20 +14,24 @@ use std::process::ExitCode;
 
 use xenora_acceptance::record::{Environment, Record, Status};
 use xenora_acceptance::scene::{self, Config};
-use xenora_acceptance::{backend, concurrency, cpu, interactive, lifecycle, modules};
+use xenora_acceptance::{backend, concurrency, cpu, interactive, lifecycle, modules, reliability};
 use xenora_xtre::GraphicsBackend;
 
-const USAGE: &str =
-    "usage: xenora-acceptance <v1|v2|v3|v4|v5|v6> [--report FILE] [--pe-session BINARY]";
+const USAGE: &str = "usage: xenora-acceptance <v1|v2|v3|v4|v5|v6|v7> [--report FILE]
+       [--pe-session BINARY] [--iterations N]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
     let milestone = arguments.next().unwrap_or_default();
     let (mut report, mut pe_session) = (None, None);
+    let mut iterations = 50;
     while let Some(flag) = arguments.next() {
         match (flag.as_str(), arguments.next()) {
             ("--report", Some(path)) => report = Some(path),
             ("--pe-session", Some(path)) => pe_session = Some(path),
+            ("--iterations", Some(count)) if count.parse::<usize>().is_ok() => {
+                iterations = count.parse().expect("checked above");
+            }
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -40,6 +44,11 @@ fn main() -> ExitCode {
         "v2" => modules::run_v2(),
         "v3" => concurrency::run_v3(),
         "v4" => lifecycle::run_v4(),
+        "v7" => {
+            let mut records = reliability::run_v7(&reliability::HEADLESS, iterations);
+            records.extend(reliability::run_v7(&reliability::METAL, iterations));
+            records
+        }
         "v6" => {
             let backends = [GraphicsBackend::Reference, GraphicsBackend::Metal];
             let mut records: Vec<Record> = backends

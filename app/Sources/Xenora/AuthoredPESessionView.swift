@@ -29,6 +29,8 @@ struct AuthoredPESessionView: View {
     @State private var pickerTarget: PickerTarget = .executable
     @State private var picking = false
     @State private var selectionError: String?
+    @State private var exportingFrame = false
+    @State private var frameExportError: String?
     @State private var input = ""
 
     private var executable: URL? { selectedExecutable ?? inspectedExecutable }
@@ -150,6 +152,11 @@ struct AuthoredPESessionView: View {
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
                 }
+                Button("Save frame as PNG…") { saveFrame(frame) }
+                    .disabled(exportingFrame)
+            }
+            if let frameExportError {
+                Text(frameExportError).foregroundStyle(.red)
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item],
@@ -158,6 +165,26 @@ struct AuthoredPESessionView: View {
             guard selectedExecutable == nil else { return }
             if active { model.cancel() }
             resetSelection()
+        }
+    }
+
+    private func saveFrame(_ frame: AuthoredPESessionFrame) {
+        guard !exportingFrame else { return }
+        let export = AuthoredPEFrameExport(frame: frame)
+        let panel = NSSavePanel()
+        panel.title = "Save Verified Guest Frame"
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "xenora-frame-\(frame.index).png"
+        exportingFrame = true
+        panel.begin { response in
+            defer { exportingFrame = false }
+            guard response == .OK, let destination = panel.url else { return }
+            do {
+                try export.write(to: destination)
+                frameExportError = nil
+            } catch {
+                frameExportError = "Could not save the guest frame: \(error.localizedDescription)"
+            }
         }
     }
 

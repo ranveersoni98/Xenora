@@ -2,6 +2,7 @@
 
 //! One bounded synthetic guest file, staged by the supervisor before launching the worker.
 
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Seek, Write};
 use std::os::fd::RawFd;
@@ -13,19 +14,40 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use xenora_loader::ServicesState;
 use xenora_loader::output_path::{OutputKind, validate_output_paths};
 
-use super::diagnostics::{adopt_endpoint, inherit_endpoint};
+use crate::worker_endpoint::{adopt_endpoint, inherit_endpoint};
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
-pub(super) struct SupervisorExport {
+/// An explicit export before or after the supervisor reserves its staging file.
+pub enum GuestExport {
+    Host {
+        guest_path: String,
+        destination: PathBuf,
+    },
+    Worker {
+        guest_path: String,
+        descriptor: RawFd,
+    },
+}
+
+/// Read a nonempty guest path from a command-line operand.
+pub fn export_guest_path(argument: Option<OsString>) -> Result<String, String> {
+    argument
+        .and_then(|path| path.into_string().ok())
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| "guest file path must be nonempty UTF-8".to_owned())
+}
+
+/// One sandboxed copy awaiting successful worker completion.
+pub struct SupervisorExport {
     destination: PathBuf,
     staging: PathBuf,
 }
 
 impl SupervisorExport {
     /// Reserve a private stage next to the destination and pass its open descriptor.
-    pub(super) fn attach(command: &mut Command, destination: &Path) -> io::Result<(Self, RawFd)> {
+    pub fn attach(command: &mut Command, destination: &Path) -> io::Result<(Self, RawFd)> {
         // Read the literal last component. Path::file_name skips a trailing ".".
         let leaf = destination
             .as_os_str()
@@ -85,7 +107,7 @@ impl SupervisorExport {
     }
 
     /// Publish only after the worker has exited successfully and been reaped.
-    pub(super) fn publish(self) -> io::Result<()> {
+    pub fn publish(self) -> io::Result<()> {
         let staged = self.staging.join("data");
         let metadata = fs::symlink_metadata(&staged)?;
         if !metadata.is_file() || metadata.len() > MAX_BYTES {
@@ -136,7 +158,7 @@ fn reserve_stage(parent: &Path) -> io::Result<PathBuf> {
 ///
 /// # Safety
 /// A live non-stdio descriptor must be unclaimed and owned by this worker.
-pub(super) unsafe fn from_inherited(fd: RawFd) -> io::Result<File> {
+pub unsafe fn from_inherited(fd: RawFd) -> io::Result<File> {
     // SAFETY: the caller owns the unclaimed inherited descriptor.
     let mut file =
         File::from(unsafe { adopt_endpoint(fd, "guest export descriptor must be outside stdio")? });
@@ -175,11 +197,8 @@ fn guest_file_key(path: &str) -> Option<String> {
     (!components.is_empty()).then(|| components.join("\\"))
 }
 
-pub(super) fn stage_copy(
-    mut file: File,
-    state: &ServicesState,
-    guest_path: &str,
-) -> io::Result<()> {
+/// Copy a bounded file from the synthetic guest drive into the reserved stage.
+pub fn stage_copy(mut file: File, state: &ServicesState, guest_path: &str) -> io::Result<()> {
     let contents = guest_file_key(guest_path)
         .and_then(|name| state.file_contents(&name))
         .ok_or_else(|| {

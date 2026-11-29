@@ -3891,6 +3891,11 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u32(2)?;
+        // A pipe the deferred CreateProcess child feeds cannot answer until
+        // the child has run: the synchronous world runs it exactly here.
+        if a0 >= 0 {
+            crate::services::crt::run_pending_writer_for_fd(&s, a0 as u32, memory);
+        }
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_read(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))

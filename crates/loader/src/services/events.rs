@@ -489,6 +489,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             if extended && args.get(2, mem).map_err(ExitReason::MemoryFault)? as u32 != 0 {
                 return single.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, WAIT_FAILED);
             }
+            run_pending_children_for_wait(&single, &[handle], mem);
             wait_for_objects(&single, cpu.gs_base, &[handle], false, timeout)
         });
     }
@@ -537,6 +538,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
                 *handle = mem.read_u64(slot).map_err(ExitReason::MemoryFault)?;
             }
+            run_pending_children_for_wait(&multiple, handles, mem);
             wait_for_objects(&multiple, cpu.gs_base, handles, all, timeout)
         });
     }
@@ -604,9 +606,7 @@ fn waitable_for_handle(
             }
             Ok(state)
         }
-        // A spawned child is a process that already ended: its signal is set
-        // for good, so the wait treats it like any signaled object.
-        Some(GuestObject::ChildProcess { signal, .. }) => Ok(signal),
+        Some(GuestObject::ChildProcess(process)) => Ok(&process.signal),
         Some(_) => Err(ERROR_NOT_SUPPORTED),
         None if matches!(handle, super::CURRENT_THREAD | super::CURRENT_PROCESS) => {
             Err(ERROR_NOT_SUPPORTED)
@@ -686,6 +686,30 @@ fn signal_waitable(object: &mut Waitable, access: u32, teb: u64) -> Result<bool,
             Ok(false)
         }
         Waitable::Thread { .. } => Err(ERROR_INVALID_HANDLE),
+    }
+}
+
+/// Run any deferred `CreateProcess` children the wait names before the wait
+/// resolves: the machine has no concurrent processes, so the child executes
+/// exactly here, where the synchronous world can no longer proceed without
+/// it. A parent waiting on several children runs them in handle order, as
+/// close to simultaneous as the one-processor machine comes.
+pub(super) fn run_pending_children_for_wait(
+    state: &Arc<ServicesState>,
+    handles: &[u64],
+    memory: &mut crate::memory::GuestMemory,
+) {
+    for handle in handles {
+        let process_id = {
+            let objects = state.objects.lock().expect("guest object state");
+            match objects.handles.get(handle) {
+                Some(GuestObject::ChildProcess(process)) => Some(process.id),
+                _ => None,
+            }
+        };
+        if let Some(process_id) = process_id {
+            super::crt::run_pending_child(state, process_id, memory);
+        }
     }
 }
 

@@ -1834,6 +1834,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 if writing != is_write_end {
                     return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
                 }
+                // A pipe the deferred CreateProcess child feeds cannot
+                // answer until the child has run: the synchronous world
+                // runs it exactly here, as the CRT read path does.
+                if !writing {
+                    super::crt::run_pending_writer_for_pipe(&state, &pipe_state, memory);
+                }
                 if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
                     return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
                 }
@@ -2565,7 +2571,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 /// plus which ends are still open, so a read can tell a temporary empty pipe
 /// from the end of the stream. The buffer is bounded like every guest object.
 #[derive(Default)]
-pub(super) struct PipeState {
+pub(crate) struct PipeState {
     pub buffer: std::collections::VecDeque<u8>,
     pub write_open: bool,
     /// The mirror of `write_open` on the read side: once the last reference

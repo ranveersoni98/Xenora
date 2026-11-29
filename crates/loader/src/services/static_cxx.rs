@@ -287,9 +287,8 @@ pub(super) fn register(registry: &mut ImportRegistry, crt_state: &Arc<ServicesSt
     // Windows, where the CRT keeps its own. Strings are copied into
     // CRT-owned guest memory because the CRT owns them once inserted;
     // removals leak the old copy, which no correct program can observe.
-    // What this does not yet do is rebuild the `_environ` table the
-    // startup snapshot fixed: programs reading `_environ` directly see
-    // the empty startup table, honestly documented.
+    // Insertions and removals rebuild the `_environ` table over the
+    // CRT-owned strings, as the CRT rewrites its own table on a change.
     let get_state = Arc::clone(crt_state);
     registry.register_with_status(
         UCRT,
@@ -341,10 +340,14 @@ pub(super) fn register(registry: &mut ImportRegistry, crt_state: &Arc<ServicesSt
             if name.is_empty() {
                 return invalid(memory);
             }
+            // The arguments guard orders before the CRT environment's, as at
+            // every site that needs both.
+            let mut arguments = put_state.crt_arguments();
             let mut environment = put_state.crt_environment.lock().expect("crt environment");
             if equals == text.len() - 1 {
                 // `NAME=` removes the variable.
                 environment.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+                arguments.rebuild_environment_table(memory, &environment)?;
                 return Ok(0);
             }
             // The CRT owns the string once inserted: copy it into CRT-owned
@@ -365,6 +368,10 @@ pub(super) fn register(registry: &mut ImportRegistry, crt_state: &Arc<ServicesSt
             } else {
                 environment.push((name.to_owned(), allocation));
             }
+            // The CRT's environment is the one the `_environ` table shows:
+            // every insertion rebuilds the table over the CRT-owned strings,
+            // the way the CRT rewrites its own on a change.
+            arguments.rebuild_environment_table(memory, &environment)?;
             Ok(0)
         },
     );

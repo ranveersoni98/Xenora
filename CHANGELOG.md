@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- The native app and `xenora-pe-session` now run a user-selected PE without an executable or companion SHA-256 pin (#1583). The SHA fields are gone from the app and the worker treats `--sha256` as an optional caller-side integrity check rather than an authorization gate. PE parsing, module roles, the 64 MiB input bound, import and mapping validation, session ABI checks, deadlines and explicit refusals remain. Frame SHA-256 still verifies returned pixels. No provenance prompt, Xbox hardware, game-execution or independent-acceptance claim is made.
 - The exact UCRT time API-set import `_ftime64` writes 64-bit Unix seconds and fractional milliseconds from the guest clock. The synthetic timezone is UTC. A null destination follows the guest CRT invalid-parameter path (#1559).
 - The Operation Ascension tracker records the nine runtime acceptance milestones and links original fixture results to the live service inventory (#1278). Aliases point to their canonical services, and unreviewed services carry evidence class E.
 - `CreateProcessW` accepts UTF-16 application names and command lines for deferred launches of the current guest image. It uses the same pipe redirection, process identity, and exit status as `CreateProcessA`. Xenora reads up to 4,096 UTF-16 code units per string, including the terminator, and reconstructs the child command line from the parsed arguments (#1550).

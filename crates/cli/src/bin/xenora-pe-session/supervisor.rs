@@ -36,17 +36,18 @@ impl WorkerProcess {
         command
             .args(["--experimental", "--worker", "--pe"])
             .arg(&options.executable.path)
-            .arg("--sha256")
-            .arg(options.executable.digest_hex())
             .args(["--graphics-backend", options.backend.name(), "--max-steps"])
             .arg(options.steps.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if let Some(digest) = options.executable.digest_hex() {
+            command.arg("--sha256").arg(digest);
+        }
         for companion in &options.companions {
-            command
-                .arg("--package")
-                .arg(&companion.path)
-                .arg(companion.digest_hex());
+            command.arg("--package").arg(&companion.path);
+            if let Some(digest) = companion.digest_hex() {
+                command.arg(digest);
+            }
         }
         if options.deterministic_clock {
             command.arg("--deterministic-clock");

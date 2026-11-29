@@ -12,6 +12,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- CRT `rename` now answers `EEXIST` for an existing file target, exactly as the mingw-w64 CRT answers it: busybox-w32's own `mingw_rename` reads that errno to decide the `MoveFileEx` replace fallback is worth attempting. `MoveFileEx` of either width also resolves its names against the working directory, as the kernel32 file services resolve them on Windows. busybox `sed -i` and `mv -f` now replace files in place, measured with the public mingw64 binary on Apple Silicon in the working directory and at the drive root.
 - CRT `_chmod`/`_wchmod` now accept directories, exactly as `SetFileAttributes` accepts them on Windows: the read-only mark applies to the path, which names a file or a directory but never both, and nothing the drive enforces against directories changes. busybox `cp -r` previously complained it could not preserve the permissions of every directory it copied; the copy now completes silently.
 - The synthetic `CreateProcessA` returns a guest error before reserving child handles when required pointers are null, when a startup field it reads is inaccessible, or when the process-information output is unwritable (#1426).
 - Anonymous pipe writes fail with `ERROR_BROKEN_PIPE` in Win32 and `EPIPE` in the CRT after the last read-end handle closes. Duplicated readers and writers keep their respective ends open until their final close. Pipelines whose producer is still running when the consumer exits also require interleaved child execution, which remains pending (#1471).

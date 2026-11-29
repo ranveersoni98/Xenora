@@ -2251,6 +2251,12 @@ impl StandardStreams {
                 drive.drive_rename(&from, &to);
                 Ok(0)
             }
+            // The mingw-w64 CRT answers EEXIST for an existing file target:
+            // its rename is MoveFile-based, and the error mapping of the
+            // refusal is what a guest fallback chain - busybox-w32's own
+            // mingw_rename - reads to decide that replacing through
+            // MoveFileEx is still worth attempting.
+            DriveEntry::File => Err(Failed(-1, EEXIST)),
             _ => Err(Failed(-1, EACCES)),
         })
     }

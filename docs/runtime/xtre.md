@@ -1,0 +1,108 @@
+# XTRE startup slice
+
+`xenora-xtre` is the first executable slice of the unified Xenora runtime
+orchestration layer. It composes existing loader, service, scheduler and
+synthetic Gaming Runtime components instead of reimplementing them. The name
+XTRE is introduced here as the host-side startup orchestration layer; it is not
+an Xbox runtime and does not authenticate a title.
+
+This is Windows-shaped synthetic execution on native Apple Silicon. It is not
+Xbox startup, does not load a console container, does not prove game
+compatibility and has not received independent acceptance.
+
+## Host contract
+
+A caller supplies an `ApplicationConfig`: a logical application name, the
+original PE32+ executable bytes, zero or more companion PE DLL bytes, a guest
+address layout, a step budget, an optional cooperative scheduler quantum, an
+opt-in Gaming Runtime flag and the expected process exit status. No host
+filesystem search, title metadata inference or authentication is performed.
+
+`ApplicationConfig::validate` runs before any session exists. It rejects an
+empty or path-like name, duplicate image names, non-PE bytes, a DLL supplied as
+the root executable, a companion module that is not a DLL, a package over the
+256 MiB mapped-image budget, a misaligned or overlapping guest layout, a step
+budget outside `1..=10_000_000` and a quantum outside `1..=4096`.
+
+`RuntimeSession::new` owns a fresh `ServicesState` with a deterministic clock
+and the application name as the guest command line. `launch` consumes the
+session, registers the standard service set, optionally registers the synthetic
+Gaming Runtime lifecycle, runs either the single-image startup or the explicit
+package startup, and reports the first failure or a `StartupReport`. A second
+session cannot observe the first session's handles, task queues, command line
+or Gaming Runtime state.
+
+## Observable milestones
+
+A successful report records these milestones in observed order:
+
+1. `config-validated`
+2. `services-prepared`
+3. `parsed`, `mapped`, `relocated`, `imports-bound`, `tls-completed` and
+   `entering` for a single-image launch
+4. `package-initialized` and `package-shutdown` around a multi-module launch
+5. `exited`
+
+`StartupReport::summary_json` uses stable machine-readable codes, a numeric
+exit status, open-handle count, captured standard streams and a comma-separated
+milestone list. Its human-facing `ExitReason` display text is reported
+separately in the `exited` milestone; callers must not parse that display text
+as a stable ABI.
+
+## First failures
+
+A failure carries a phase, a stable code and a message. The phases are
+`config`, `services`, `package`, `imports`, `initialization`, `execution` and
+`shutdown`. Startup stops at the first failure: it never substitutes a later
+error, never silently no-ops an unsupported service and never reports an
+unexpected exit as success. An unresolved import, a bad module detach, a
+mismatched exit status or a leftover guest handle each fail the launch.
+
+## Executable acceptance fixture
+
+`fixtures/pe/xtre-startup.cpp` is an original guest program built with the
+native ARM64 clang and `lld-link` cross toolchain by
+`fixtures/pe/build-xtre-startup.sh`. It initializes the synthetic Gaming
+Runtime twice to check idempotence, creates a manual task queue, drives the
+merged XAsync provider protocol through `Begin`, `DoWork`, completion callback,
+`GetStatus`, `GetResult` and `Cleanup`, checks the exact payload, closes its
+queue, uninitializes, reinitializes once more and exits with the first failed
+check as its status.
+
+The test suite in `crates/xtre/tests/startup_slice.rs` covers:
+
+- two repeated isolated sessions of the original PE fixture;
+- the original multi-DLL package with dependency initialization and teardown;
+- invalid configuration before a session is created;
+- an expected-exit mismatch as a structured execution failure;
+- an unresolved package export as a structured import failure.
+
+The original multi-DLL import tables declare nine imports: seven in the
+consumer and two in the chain. Eight resolve to package exports and
+`kernel32!ExitProcess` resolves to a standard host service. The single-image
+fixture declares ten `xgameruntime.dll` imports plus `ExitProcess`; all eleven
+must bind before entry.
+
+Run locally on native Apple Silicon:
+
+```sh
+fixtures/pe/build-xtre-startup.sh --check
+LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre
+```
+
+## Current boundaries
+
+- No native launcher, CLI command or app UI is wired to this crate yet.
+- Native Metal initialization and first-frame milestones are not part of this
+  slice; graphics remains a separate integration work package.
+- The persistent interactive PE session remains in `xenora-pe-session`; this
+  slice only proves bounded startup and repeated isolated launches.
+- Dynamic module load/unload and the wider C/C++ runtime work remain with their
+  existing owners. XTRE registers the available services; it does not replace
+  them.
+- The full loader robustness suite still fails in debug on the merged XAsync
+  pointer arithmetic at `crates/loader/src/services/xasync.rs:269`. That fix
+  belongs to the runtime owner's lane. The XTRE fixture uses valid guest
+  pointers and does not mask that defect.
+- No Xbox hardware execution, authenticated SDK material, commercial title,
+  independent acceptance or game compatibility is claimed.

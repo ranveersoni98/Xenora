@@ -318,6 +318,7 @@ number is reported for it.
 | Group | Metrics |
 | --- | --- |
 | `cpu` | Each V1 workload on the interpreter, cold DBT, warm DBT and warm DBT without block linking; the DBT profile's translation and dispatch time for a cold run |
+| `persistent-cache` | The branch, call and addressing workloads on a new engine with the persistent translation cache attached, over an empty and then a used directory, with the cache counters recorded |
 | `startup` | Single image, V2 multi-module package, V4 application, V3 concurrent guest |
 | `service` | A 100,000-iteration loop with a service call, with a local call and with no call; the paired cost each call adds over the empty loop |
 | `session-reference`, `session-metal` | A 64-frame V6 session and its per-frame mean |
@@ -333,9 +334,12 @@ numbers are not evidence. `scripts/test-gpu.sh` runs the Metal groups that way.
 
 The V1 workloads are only a few hundred to a few thousand guest instructions,
 so their times are microseconds and include engine overheads that a long
-program would amortise. There is no persistent translation cache yet (#1567),
-so "cold" always means an empty in-memory cache. Run on an idle machine on AC
-power before comparing commits.
+program would amortise. In the `cpu` group "cold" means an empty in-memory cache with no persistent
+cache attached. Run on an idle machine on AC power before comparing commits.
+
+There is no warm persistent-cache figure. The cache (#1567) stores only blocks
+with no host helper call and no link exit, and no V1 workload produces one
+([#1779](https://github.com/ranveersoni98/Xenora/issues/1779)). A one-instruction control shows a write and a hit.
 
 The first measurements found that a reused DBT engine runs the call-heavy
 `calls` workload slower than a new one

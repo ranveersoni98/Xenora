@@ -8,7 +8,7 @@
 //! `_environ` copy does not follow these writes, which is what Windows
 //! programs observe: only the CRT's own `_putenv` would update that copy.
 
-use super::codepages::{self, CodePage};
+use super::codepages;
 use super::{ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, KERNEL32, ServicesState};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -215,7 +215,11 @@ fn register_narrow_environment_block(registry: &mut ImportRegistry, state: &Arc<
             ServiceStatus::Partial,
             move |_, cpu, memory| {
                 let units = environment_units(&service_state);
-                let (bytes, _) = codepages::encode(CodePage::Cp437, &units, b'?');
+                let (bytes, _) = codepages::encode(
+                    codepages::resolve(437).expect("the OEM page is served"),
+                    &units,
+                    b'?',
+                );
 
                 let Some(heap) = narrow_heap(&heap, memory) else {
                     return service_state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);

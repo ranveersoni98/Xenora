@@ -2870,10 +2870,13 @@ pub(crate) mod handlers {
         let Some(page) = pages::resolve(codepage) else {
             return state.fail(teb, pages::ERROR_INVALID_PARAMETER, 0);
         };
-        // WC_ERR_INVALID_CHARS is the only flag these pages take. For UTF-8
-        // the default-character arguments must both be null, as Microsoft's
-        // page requires.
-        if flags & !0x80 != 0 {
+        // The flags these pages take: WC_ERR_INVALID_CHARS (0x80) refuses
+        // the characters the page cannot represent, and WC_NO_BEST_FIT_CHARS
+        // (0x400) declines the best-fit mappings — which the conversions
+        // never apply anyway, so the flag is accepted without an effect.
+        // For UTF-8 the default-character arguments must both be null, as
+        // Microsoft's page requires.
+        if flags & !0x480 != 0 {
             return state.fail(teb, pages::ERROR_INVALID_FLAGS, 0);
         }
         if page == pages::CodePage::Utf8 && (default_char != 0 || used_default != 0) {
@@ -2925,10 +2928,7 @@ pub(crate) mod handlers {
     pub fn is_valid_codepage(_context: &mut ServiceContext<'_>, codepage: u32) -> Outcome<bool> {
         // `CP_ACP` and `CP_OEMCP` are pseudo-values, not pages: only the
         // numbers themselves answer true.
-        Ok(matches!(
-            codepage,
-            1252 | 437 | crate::services::codepages::CP_UTF8
-        ))
+        Ok(crate::services::codepages::serves(codepage))
     }
 
     pub fn get_codepage_info(
@@ -2939,7 +2939,7 @@ pub(crate) mod handlers {
         use crate::services::codepages as pages;
         let state = context.state;
         let teb = context.teb;
-        let valid = matches!(codepage, 1252 | 437 | pages::CP_UTF8);
+        let valid = pages::serves(codepage);
         if !valid || info.0 == 0 {
             return state.fail(teb, pages::ERROR_INVALID_PARAMETER, false);
         }

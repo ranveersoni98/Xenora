@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- The single-byte Windows code pages: `MultiByteToWideChar`, `WideCharToMultiByte`, `IsValidCodePage` and `GetCPInfo` now serve the documented Windows-125x family, the ISO/IEC 8859 pages numbered 28591 through 28605, and ASCII (20127) beside the existing UTF-8, 1252 and 437, each against the documented public mapping table. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: `iconv` converts between UTF-8 and the ISO-8859/Windows-125x pages exactly, round-trips through Latin-1, and places the euro sign at 0xA4 in ISO-8859-15.
 - The exact UCRT time API-set import `_ftime64` writes 64-bit Unix seconds and fractional milliseconds from the guest clock. The synthetic timezone is UTC. A null destination follows the guest CRT invalid-parameter path (#1559).
 - The Operation Ascension tracker records the nine runtime acceptance milestones and links original fixture results to the live service inventory (#1278). Aliases point to their canonical services, and unreviewed services carry evidence class E.
 - `CreateProcessW` accepts UTF-16 application names and command lines for deferred launches of the current guest image. It uses the same pipe redirection, process identity, and exit status as `CreateProcessA`. Xenora reads up to 4,096 UTF-16 code units per string, including the terminator, and reconstructs the child command line from the parsed arguments (#1550).

@@ -39,6 +39,32 @@ __declspec(dllimport) size_t strftime(character *, size_t, const character *, co
 
 #define UNITS(array) (sizeof(array) / sizeof((array)[0]))
 
+static void check_centuries(void) {
+    const struct tm dates[] = {
+        {0, 0, 0, 31, 11, 99, 5, 364, 0},
+        {0, 0, 0, 1, 0, 100, 6, 0, 0},
+    };
+    const character format[] = {'%', 'C', '/', '%', 'y', 0};
+    const character expected[][6] = {
+        {'1', '9', '/', '9', '9', 0},
+        {'2', '0', '/', '0', '0', 0},
+    };
+    const character guard = 0x5a;
+    const size_t capacity = UNITS(expected[0]);
+    for (size_t date = 0; date < UNITS(dates); ++date) {
+        character buffer[UNITS(expected[0]) + 2];
+        for (size_t i = 0; i < UNITS(buffer); ++i)
+            buffer[i] = guard;
+        if (FORMAT_TIME(buffer + 1, capacity, format, &dates[date]) != capacity - 1)
+            ExitProcess(40);
+        for (size_t i = 0; i < capacity; ++i)
+            if (buffer[i + 1] != expected[date][i])
+                ExitProcess(41);
+        if (buffer[0] != guard || buffer[capacity + 1] != guard)
+            ExitProcess(42);
+    }
+}
+
 void entry(void) {
     const struct tm leap_day = {0, 0, 0, 29, 1, 124, 4, 59, 0};
 #if WIDE_CALENDAR
@@ -90,7 +116,10 @@ void entry(void) {
     if (wcsftime(buffer + 1, UNITS(expected), 0, &leap_day) != 0 ||
         *errno_value != 22 || invalid_calls != 3)
         ExitProcess(38);
-    if (_set_invalid_parameter_handler(previous) != invalid_parameter)
+#endif
+    check_centuries();
+#if WIDE_CALENDAR
+    if (invalid_calls != 3 || _set_invalid_parameter_handler(previous) != invalid_parameter)
         ExitProcess(39);
 #endif
     ExitProcess(0);

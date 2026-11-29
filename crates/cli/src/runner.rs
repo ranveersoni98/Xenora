@@ -24,8 +24,8 @@ use xenora_loader::startup::{
     run_synthetic_startup_with_observer,
 };
 use xenora_loader::{
-    ExitReason, ImportRegistry, PackageStartupError, ParsedPe, ProvisionedModuleStore, Register,
-    ServicesState, SystemClock, register_standard_services,
+    ExitReason, ImportRegistry, InitializationOutcome, PackageStartupError, ParsedPe,
+    ProvisionedModuleStore, Register, ServicesState, SystemClock, register_standard_services,
 };
 use xenora_metal::NativeCompute;
 use xenora_shader::{PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT};
@@ -890,6 +890,7 @@ fn run_program(
     let mut entered = false;
     let mut left_entry = false;
     let mut package_initialization_started = false;
+    let mut package_shutdown_fault = None;
     let mut failure_phase = FailurePhase::Startup;
     let execution = if !packaged {
         // The entry point runs under the deterministic cooperative scheduler,
@@ -984,6 +985,10 @@ fn run_program(
                     result.diagnostics.initialization.len()
                 );
             }
+            let shutdown = result.diagnostics.shutdown;
+            package_shutdown_fault = shutdown
+                .into_iter()
+                .find(|record| matches!(record.outcome, InitializationOutcome::Fault(_)));
             result.execution
         })
     };
@@ -1015,6 +1020,14 @@ fn run_program(
     }
     match execution.exit_reason {
         ExitReason::ProcessExit(status) => {
+            if let Some(fault) = package_shutdown_fault {
+                let message = format!(
+                    "package shutdown callback failed after guest exit status {status} in {} {:?} ({:?})",
+                    fault.file_name, fault.phase, fault.outcome
+                );
+                reporter.failed(FailurePhase::Execution, &message);
+                return Err(message.into());
+            }
             if status == 0
                 && let Some((guest_path, stage)) = guest_export
             {

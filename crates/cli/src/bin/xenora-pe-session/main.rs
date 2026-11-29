@@ -15,8 +15,9 @@ use xenora::guest_file_export::{GuestExport, export_guest_path};
 use xenora::hosted_graphics::Backend;
 use xenora::startup_environment::EnvironmentOptions;
 use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
+use xenora_loader::services::MAX_PROGRAM_ARGUMENT_BYTES;
 
-const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock] [--replay <path>]";
+const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--stdin-file <path>] [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock] [--replay <path>] [-- <guest arguments>...]";
 const DEFAULT_STEPS: usize = 2_000_000;
 const MAX_STEPS: usize = 10_000_000;
 const DEFAULT_SECONDS: u64 = 15;
@@ -40,6 +41,8 @@ struct Options {
     executable: GuestImage,
     companions: Vec<GuestImage>,
     environment: EnvironmentOptions,
+    arguments: Vec<String>,
+    standard_input: Option<PathBuf>,
     export: Option<GuestExport>,
     backend: Backend,
     phase_limit: Duration,
@@ -58,6 +61,8 @@ impl Options {
         let mut deterministic_clock = false;
         let mut companions = Vec::new();
         let mut environment = EnvironmentOptions::default();
+        let mut arguments = Vec::new();
+        let mut standard_input = None;
         let mut export = None;
         let mut backend = None;
         let mut replay = None;
@@ -99,6 +104,10 @@ impl Options {
                     );
                 }
                 Some("--env") => environment.push(args.next())?,
+                Some("--stdin-file") if standard_input.is_none() => {
+                    standard_input =
+                        Some(parse_path(args.next()).ok_or("--stdin-file needs a path")?);
+                }
                 Some("--replay") if replay.is_none() => {
                     replay = Some(parse_path(args.next()).ok_or("--replay needs a path")?);
                 }
@@ -138,6 +147,23 @@ impl Options {
                 Some("--pixels") if !pixels => pixels = true,
                 Some("--deterministic-clock") if !deterministic_clock => deterministic_clock = true,
                 Some("--worker") if !worker => worker = true,
+                Some("--") => {
+                    // Reserve at least the terminator of the executable name
+                    // before collecting the caller's arguments for the worker.
+                    let mut remaining = MAX_PROGRAM_ARGUMENT_BYTES - 1;
+                    for value in args {
+                        let value = value.into_string().map_err(|_| {
+                            "guest program arguments must be valid UTF-8".to_owned()
+                        })?;
+                        remaining = remaining.checked_sub(value.len() + 1).ok_or_else(|| {
+                            format!(
+                                "guest program arguments exceed {MAX_PROGRAM_ARGUMENT_BYTES} bytes"
+                            )
+                        })?;
+                        arguments.push(value);
+                    }
+                    break;
+                }
                 _ => return Err(format!("unknown or repeated session argument {arg:?}")),
             }
         }
@@ -164,6 +190,8 @@ impl Options {
             },
             companions,
             environment,
+            arguments,
+            standard_input,
             export,
             backend: backend.unwrap_or(Backend::Reference),
             phase_limit: Duration::from_secs(seconds.unwrap_or(DEFAULT_SECONDS)),

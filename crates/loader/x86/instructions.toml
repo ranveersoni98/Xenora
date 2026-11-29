@@ -350,8 +350,14 @@ vpermilps = { ref = "sdm VPERMILPS" }
 vpermilpd = { ref = "sdm VPERMILPD" }
 vperm2f128 = { ref = "sdm VPERM2F128" }
 
-# Floating point. Every form can raise a SIMD floating-point exception.
+# Floating point. Every form can raise a SIMD floating-point exception except
+# the legacy RCP and RSQRT approximations, whose Intel pseudocode declares no
+# SIMD exception and ignores MXCSR rounding.
 sqrtps = { faults = true, ref = "sdm SQRTPS" }
+rcpps = { faults = false, ref = "sdm RCPPS" }
+rcpss = { faults = false, ref = "sdm RCPSS" }
+rsqrtps = { faults = false, ref = "sdm RSQRTPS" }
+rsqrtss = { faults = false, ref = "sdm RSQRTSS" }
 sqrtpd = { faults = true, ref = "sdm SQRTPD" }
 sqrtss = { faults = true, ref = "sdm SQRTSS" }
 sqrtsd = { faults = true, ref = "sdm SQRTSD" }
@@ -3129,8 +3135,43 @@ enc = "rm_unread"
 size = "n"
 register_only = true
 
-# SSE and SSE2 floating-point forms. RCP and RSQRT approximations are not
-# architecturally exact and are left out.
+# SSE and SSE2 floating-point forms. The RCP and RSQRT forms are modelled as
+# round-to-nearest approximations inside the Intel-defined relative-error bound;
+# they are not bit-identical to any particular x86 implementation.
+
+[[form]]
+op = "rsqrtps"
+map = "0f"
+opcode = 0x52
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "rsqrtss"
+map = "0f"
+prefix = "f3"
+opcode = 0x52
+enc = "xmm_rm"
+size = "x"
+src = "d"
+
+[[form]]
+op = "rcpps"
+map = "0f"
+opcode = 0x53
+enc = "xmm_rm"
+size = "x"
+src = "x"
+
+[[form]]
+op = "rcpss"
+map = "0f"
+prefix = "f3"
+opcode = 0x53
+enc = "xmm_rm"
+size = "x"
+src = "d"
 
 [[form]]
 op = "sqrtps"

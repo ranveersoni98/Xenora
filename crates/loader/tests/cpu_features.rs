@@ -282,7 +282,7 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         ("CLFSH", 1, EDX, 19, &[0x0F, 0xAE, 0x3E]),      // clflush [rsi]
         ("MMX", 1, EDX, 23, &[0x0F, 0x77]),              // emms
         ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0x06]),       // fxsave [rsi]
-        ("SSE", 1, EDX, 25, &[0x0F, 0x52, 0xC1]),        // rsqrtps xmm0, xmm1
+        ("SSE", 1, EDX, 25, &[0x0F, 0x18, 0x06]),        // prefetchnta [rsi]
         ("SSE2", 1, EDX, 26, &[0x66, 0x0F, 0xF7, 0xC1]), // maskmovdqu xmm0, xmm1
         // The SSE3 horizontal and add-subtract forms now execute, so haddps
         // is no longer a refused witness here. The bit still stays clear:

@@ -305,11 +305,10 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         ("XSAVE", 1, ECX, 26, &[0x0F, 0x01, 0xD0]),             // xgetbv
         ("AVX", 1, ECX, 28, &[0xC5, 0xFC, 0x53, 0xC1]),         // vrcpps ymm0, ymm1
         ("RDRAND", 1, ECX, 30, &[0x0F, 0xC7, 0xF0]),            // rdrand eax
-        // AVX2 cross-lane permutes, broadcasts, blends, per-lane shifts, the
-        // 256-bit immediate shuffles, the byte-mask move and the byte-granular
-        // variable blend are implemented; the gather instructions and masked
-        // moves are still refused.
-        ("AVX2", 7, EBX, 5, &[0xC4, 0xE2, 0x69, 0x90, 0x04, 0x8E]), // vpgatherdd xmm0, [rsi + 4*xmm1], xmm2
+        // The gathers themselves now run; a register-encoding gather is
+        // architecturally invalid (VSIB is memory-only), an honest permanent
+        // refusal while the bit awaits independent acceptance.
+        ("AVX2", 7, EBX, 5, &[0xC4, 0xE2, 0x69, 0x90, 0xC0]), // vpgatherdd xmm0, xmm0, xmm2 (invalid)
         // All defined BMI2 forms now execute; CPUID still withholds the bit
         // pending independent acceptance. VEX.L=1 is reserved for PDEP, so the
         // 256-bit encoding is an honest refused witness.

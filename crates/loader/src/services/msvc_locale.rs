@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Bounded Microsoft x64 classic locale lifetime.
+//!
+//! The pinned public Microsoft STL sources at commit
+//! `0cabaf3c7e0a73fe3040aabce40cd8833e80392b` define the contract. In
+//! `stl/inc/xlocale` the `locale` wrapper is a single `_Locimp*`; its default
+//! constructor, copy constructor, assignment and destructor are inline and
+//! reach the runtime only through `locale::_Init(bool)` and the virtual
+//! reference-count methods on the implementation object. `stl/src/locale0.cpp`
+//! defines the exported entry points: `_Init` creates the process global
+//! locale and the classic wrapper lazily under the locale lock, shares one
+//! implementation between them with one retained reference each, and answers
+//! the implementation pointer; `_Getgloballocale` and `_Setgloballocale` are
+//! the raw global cell; `classic()` initializes lazily and answers the
+//! wrapper. `_New_Locimp` constructs implementation objects whose reference
+//! count starts at one with an empty facet vector, and `_Locimp_ctor` copies
+//! the source vector retaining each facet. `_Locimp_dtor` releases the vector
+//! facets; the object storage is the caller's.
+//!
+//! The Microsoft x64 object facts below come from the public headers and the
+//! clang `x86_64-pc-windows-msvc` emission for original callers; they are not
+//! measurements of Windows. `_Facet_base` declares the virtual destructor
+//! first, then `_Incref` and `_Decref`, so virtual-table slot 0 is the scalar
+//! deleting destructor, slot 1 `_Incref` and slot 2 `_Decref`. `_Locimp`
+//! inherits the layout of `facet`: virtual-table pointer at 0, the 32-bit
+//! reference count at 8, then `_Facetvec` at 16, `_Facetcount` at 24,
+//! `_Catmask` at 32, `_Xparent` at 36 and the `_Yarn` name at 40. `category`'s
+//! `all` is 63.
+//!
+//! Copying the classic implementation constructs the C-locale facets through
+//! `_Makeloc` in the real runtime; facet construction is separate evidence, so
+//! a copy of the classic implementation stops the guest explicitly. Named
+//! locales, facet queries, transparent locales and C locale changes remain
+//! unsupported. Guest-derived facet overrides of the reference-counting
+//! virtuals are not reachable here because nothing yet adds facets to these
+//! implementation objects.
+
+use std::sync::{Arc, Mutex};
+
+use super::msvc_ios_lifecycle::field;
+use crate::cpu::ExitReason;
+use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
+
+const MODULE: &str = "msvcp140.dll";
+/// Xenora-private module for the guest-callable virtual-table slots. The
+/// deleting destructor is reached only through the virtual table, and the
+/// reference-count slots dispatch the same accounting the direct exports of
+/// `facet` perform.
+const VTABLE_MODULE: &str = "xenora_msvcp140_vtables.dll";
+const INIT: &str = "?_Init@locale@std@@SAPEAV_Locimp@12@_N@Z";
+const GETGLOBAL: &str = "?_Getgloballocale@locale@std@@SAPEAV_Locimp@12@XZ";
+const SETGLOBAL: &str = "?_Setgloballocale@locale@std@@CAXPEAX@Z";
+const CLASSIC: &str = "?classic@locale@std@@SAAEBV12@XZ";
+const NEW_TRANSPARENT: &str = "?_New_Locimp@_Locimp@locale@std@@SAPEAV123@_N@Z";
+const NEW_COPY: &str = "?_New_Locimp@_Locimp@locale@std@@SAPEAV123@AEBV123@@Z";
+const LOCIMP_CTOR: &str = "?_Locimp_ctor@_Locimp@locale@std@@SAXPEAV123@AEBV123@@Z";
+const LOCIMP_DTOR: &str = "?_Locimp_dtor@_Locimp@locale@std@@SAXPEAV123@@Z";
+const DELETING_DTOR: &str = "??_G_Locimp@locale@std@@UEAAPEAXI@Z";
+const INCREF_SLOT: &str = "?_Incref@facet@locale@std@@UEAAXXZ";
+const DECREF_SLOT: &str = "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ";
+
+/// `_Locimp` field offsets. The reference count is a 32-bit `unsigned long`
+/// in the Microsoft ABI.
+const REFS: u64 = 8;
+const FACETVEC: u64 = 16;
+const FACETCOUNT: u64 = 24;
+const CATMASK: u64 = 32;
+const XPARENT: u64 = 36;
+const NAME: u64 = 40;
+/// Allocation size: the documented span is 48 bytes and the `_Yarn` tail is
+/// padding-only here, so 64 covers it with slack.
+const LOCIMP_SIZE: u64 = 64;
+/// `category::all`.
+const CATEGORY_ALL: u32 = 63;
+/// Deleting-destructor flag: release the storage after destruction.
+const DELETE_STORAGE: u32 = 1;
+const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
+
+/// Process-local classic locale state. One implementation object is shared
+/// between the global cell and the classic wrapper exactly as the public
+/// runtime shares it; both are created lazily on the first `_Init` or
+/// `classic()` call and live for the rest of the process.
+pub(super) struct LocaleState {
+    /// The raw global locale cell behind `_Getgloballocale`.
+    global: u64,
+    /// The classic wrapper object: one pointer-sized slot holding the shared
+    /// implementation, answering `classic()`'s reference.
+    classic_wrapper: u64,
+    /// The shared implementation object the wrapper holds (`_Clocptr`).
+    classic_locimp: u64,
+    /// Synthesized virtual table shared by every implementation object:
+    /// slot 0 deleting destructor, slot 1 `_Incref`, slot 2 `_Decref`, with a
+    /// zero type-information word before slot 0.
+    vftable: u64,
+    /// Guest entry points for the three synthesized virtual-table slots.
+    entries: [u64; 3],
+    /// Guest memory for the literal names `"C"` and `"*"`.
+    name_c: u64,
+    name_star: u64,
+}
+
+impl LocaleState {
+    const fn new() -> Self {
+        LocaleState {
+            global: 0,
+            classic_wrapper: 0,
+            classic_locimp: 0,
+            vftable: 0,
+            entries: [0; 3],
+            name_c: 0,
+            name_star: 0,
+        }
+    }
+}
+
+pub(super) type Shared = Arc<Mutex<LocaleState>>;
+
+/// Create the process-local state shared by the locale exports and the stream
+/// lifecycles that allocate and release `std::locale` wrappers.
+pub(super) fn shared_state() -> Shared {
+    Arc::new(Mutex::new(LocaleState::new()))
+}
+
+/// Read or adjust the 32-bit reference count at offset 8, the uniform facet
+/// accounting the base implementation performs.
+fn addref(memory: &mut GuestMemory, object: u64, delta: i64) -> Result<u32, ExitReason> {
+    let address = field(object, REFS)?;
+    let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    let next = previous.wrapping_add(delta as u32);
+    memory
+        .write_u32(address, next)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(next)
+}
+
+/// Construct one implementation object with the reference count at one and
+/// an empty facet vector, exactly as the `_Locimp(bool)` constructor does.
+fn new_locimp(
+    memory: &mut GuestMemory,
+    state: &mut LocaleState,
+    transparent: bool,
+) -> Result<u64, ExitReason> {
+    let object = memory
+        .map_heap_allocation(PROCESS_HEAP, LOCIMP_SIZE as usize)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(object, state.vftable)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(field(object, REFS)?, 1)
+        .map_err(ExitReason::MemoryFault)?;
+    // The vector pointer and count and the category mask are zero in the
+    // fresh object, as the constructor's initializer list leaves them.
+    memory
+        .write_u64(field(object, FACETVEC)?, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(field(object, FACETCOUNT)?, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(field(object, CATMASK)?, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u8(field(object, XPARENT)?, u8::from(transparent))
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(field(object, NAME)?, state.name_star)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(object)
+}
+
+/// `_Locimp_dtor`: release every facet the vector retains, then the vector.
+/// The object storage belongs to the caller. Nothing yet adds facets to these
+/// objects, so the loop is structural: it performs the base reference
+/// accounting directly because every facet in the bounded contract carries
+/// the unoverridden base implementation.
+fn locimp_release_facets(memory: &mut GuestMemory, object: u64) -> Result<(), ExitReason> {
+    let vec = memory
+        .read_u64(field(object, FACETVEC)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let count = memory
+        .read_u64(field(object, FACETCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    for index in 0..count {
+        let facet = memory
+            .read_u64(field(vec, index * 8)?)
+            .map_err(ExitReason::MemoryFault)?;
+        if facet != 0 && addref(memory, facet, -1)? == 0 {
+            // The retained reference was the last one; the deleting
+            // destructor would run here in the full runtime. No such facet
+            // exists in the bounded contract, so stop rather than guess.
+            return Err(LIMIT);
+        }
+    }
+    if vec != 0 && !memory.release_heap_allocation(PROCESS_HEAP, vec) {
+        return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(vec)));
+    }
+    Ok(())
+}
+
+/// `_Init` once-only construction: the shared implementation starts with the
+/// global cell's own reference, takes the "C" mask and name, then retains one
+/// more reference for the classic wrapper.
+fn initialize(
+    memory: &mut GuestMemory,
+    shared: &Shared,
+    do_incref: bool,
+) -> Result<u64, ExitReason> {
+    let mut state = shared.lock().expect("Microsoft locale lock");
+    if state.global == 0 {
+        let object = new_locimp(memory, &mut state, false)?;
+        memory
+            .write_u32(field(object, CATMASK)?, CATEGORY_ALL)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u64(field(object, NAME)?, state.name_c)
+            .map_err(ExitReason::MemoryFault)?;
+        state.global = object;
+        addref(memory, object, 1)?;
+        let wrapper = memory
+            .map_heap_allocation(PROCESS_HEAP, 8)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u64(wrapper, object)
+            .map_err(ExitReason::MemoryFault)?;
+        state.classic_wrapper = wrapper;
+        state.classic_locimp = object;
+    }
+    if do_incref {
+        addref(memory, state.global, 1)?;
+    }
+    Ok(state.global)
+}
+
+/// Allocate the public one-pointer `std::locale` object and default-construct
+/// it. The constructor reaches `_Init(true)`, so the wrapper owns one
+/// reference to the process-global implementation.
+pub(super) fn new_default_locale(
+    memory: &mut GuestMemory,
+    shared: &Shared,
+) -> Result<u64, ExitReason> {
+    let wrapper = memory
+        .map_heap_allocation(PROCESS_HEAP, 8)
+        .map_err(ExitReason::MemoryFault)?;
+    let implementation =
+        match prepare(memory, shared).and_then(|()| initialize(memory, shared, true)) {
+            Ok(implementation) => implementation,
+            Err(error) => {
+                memory.release_heap_allocation(PROCESS_HEAP, wrapper);
+                return Err(error);
+            }
+        };
+    memory
+        .write_u64(wrapper, implementation)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(wrapper)
+}
+
+/// Release one reference counted by the base `_Decref` implementation. When
+/// the count reaches zero, destroy and release the implementation exactly as
+/// `delete _Ptr->_Decref()` does for the bounded non-overridden objects here.
+fn release_locimp_reference(
+    memory: &mut GuestMemory,
+    implementation: u64,
+) -> Result<(), ExitReason> {
+    if addref(memory, implementation, -1)? == 0 {
+        locimp_release_facets(memory, implementation)?;
+        if !memory.release_heap_allocation(PROCESS_HEAP, implementation) {
+            return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+                implementation,
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Destroy and delete the one-pointer `std::locale` object owned by an
+/// `ios_base`. The implementation reference is released before the wrapper
+/// storage, matching the inline destructor followed by CRT deallocation.
+pub(super) fn delete_locale(memory: &mut GuestMemory, wrapper: u64) -> Result<(), ExitReason> {
+    let implementation = memory.read_u64(wrapper).map_err(ExitReason::MemoryFault)?;
+    if implementation != 0 {
+        release_locimp_reference(memory, implementation)?;
+    }
+    if !memory.release_heap_allocation(PROCESS_HEAP, wrapper) {
+        return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+            wrapper,
+        )));
+    }
+    Ok(())
+}
+
+/// Materialize the shared virtual table and the two literal names once per
+/// registry, before any service answers an object.
+fn prepare(memory: &mut GuestMemory, shared: &Shared) -> Result<(), ExitReason> {
+    let mut state = shared.lock().expect("Microsoft locale lock");
+    if state.vftable != 0 {
+        return Ok(());
+    }
+    let block = memory
+        .map_heap_allocation(PROCESS_HEAP, 48)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(block, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    for (index, entry) in state.entries.into_iter().enumerate() {
+        memory
+            .write_u64(block + 8 * (index as u64 + 1), entry)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    let names = memory
+        .map_heap_allocation(PROCESS_HEAP, 4)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_bytes(names, b"C\0*\0")
+        .map_err(ExitReason::MemoryFault)?;
+    state.vftable = block + 8;
+    state.name_c = names;
+    state.name_star = names + 2;
+    Ok(())
+}
+
+pub(super) fn register(registry: &mut ImportRegistry, shared: Shared) {
+    registry.register_with_status(
+        VTABLE_MODULE,
+        DELETING_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            let flags = args.rdx as u32;
+            if flags & !DELETE_STORAGE != 0 {
+                return Err(LIMIT);
+            }
+            locimp_release_facets(memory, args.rcx)?;
+            if flags & DELETE_STORAGE != 0
+                && !memory.release_heap_allocation(PROCESS_HEAP, args.rcx)
+            {
+                return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+                    args.rcx,
+                )));
+            }
+            Ok(args.rcx)
+        },
+    );
+    // The reference-count slots dispatch the same accounting the direct
+    // `facet` exports perform: increment in place, decrement answering the
+    // object when the count reaches zero.
+    registry.register_with_status(
+        VTABLE_MODULE,
+        INCREF_SLOT,
+        ServiceStatus::Partial,
+        move |args, _, memory| addref(memory, args.rcx, 1).map(|_| 0),
+    );
+    registry.register_with_status(
+        VTABLE_MODULE,
+        DECREF_SLOT,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            let next = addref(memory, args.rcx, -1)?;
+            Ok(if next == 0 { args.rcx } else { 0 })
+        },
+    );
+    let entries = [
+        registry
+            .service_index(VTABLE_MODULE, DELETING_DTOR)
+            .expect("the _Locimp deleting destructor"),
+        registry
+            .service_index(VTABLE_MODULE, INCREF_SLOT)
+            .expect("the facet increment slot"),
+        registry
+            .service_index(VTABLE_MODULE, DECREF_SLOT)
+            .expect("the facet decrement slot"),
+    ]
+    .map(|index| registry.dynamic_trampolines().expose(index));
+    shared.lock().expect("Microsoft locale lock").entries = entries;
+
+    let state = Arc::clone(&shared);
+    registry.register_with_status(
+        MODULE,
+        INIT,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            prepare(memory, &state)?;
+            initialize(memory, &state, args.rcx as u8 != 0)
+        },
+    );
+    let state = Arc::clone(&shared);
+    registry.register_with_status(
+        MODULE,
+        GETGLOBAL,
+        ServiceStatus::Partial,
+        move |_, _, memory| {
+            prepare(memory, &state)?;
+            Ok(state.lock().expect("Microsoft locale lock").global)
+        },
+    );
+    let state = Arc::clone(&shared);
+    registry.register_with_status(
+        MODULE,
+        SETGLOBAL,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            prepare(memory, &state)?;
+            state.lock().expect("Microsoft locale lock").global = args.rcx;
+            Ok(0)
+        },
+    );
+    let state = Arc::clone(&shared);
+    registry.register_with_status(
+        MODULE,
+        CLASSIC,
+        ServiceStatus::Partial,
+        move |_, _, memory| {
+            prepare(memory, &state)?;
+            initialize(memory, &state, false)?;
+            Ok(state.lock().expect("Microsoft locale lock").classic_wrapper)
+        },
+    );
+    let state = Arc::clone(&shared);
+    registry.register_with_status(
+        MODULE,
+        NEW_TRANSPARENT,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            prepare(memory, &state)?;
+            let mut guard = state.lock().expect("Microsoft locale lock");
+            new_locimp(memory, &mut guard, args.rcx as u8 != 0)
+        },
+    );
+    let state = Arc::clone(&shared);
+    registry.register_with_status(
+        MODULE,
+        NEW_COPY,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            prepare(memory, &state)?;
+            let (classic, xparent, catmask, count, name) = {
+                let guard = state.lock().expect("Microsoft locale lock");
+                let classic = guard.classic_locimp;
+                drop(guard);
+                let count = memory
+                    .read_u64(field(args.rcx, FACETCOUNT)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let catmask = memory
+                    .read_u32(field(args.rcx, CATMASK)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let xparent = memory
+                    .read_u8(field(args.rcx, XPARENT)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let name = memory
+                    .read_u64(field(args.rcx, NAME)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                (classic, xparent, catmask, count, name)
+            };
+            // Copying the classic implementation builds the C-locale facets in
+            // the real runtime; facet construction is separate evidence.
+            if args.rcx == classic && classic != 0 {
+                return Err(LIMIT);
+            }
+            let mut guard = state.lock().expect("Microsoft locale lock");
+            let object = new_locimp(memory, &mut guard, xparent != 0)?;
+            memory
+                .write_u32(field(object, CATMASK)?, catmask)
+                .map_err(ExitReason::MemoryFault)?;
+            memory
+                .write_u64(field(object, FACETCOUNT)?, count)
+                .map_err(ExitReason::MemoryFault)?;
+            // The bounded names are immutable literals in synthesized storage,
+            // so sharing the pointer copies the string exactly.
+            memory
+                .write_u64(field(object, NAME)?, name)
+                .map_err(ExitReason::MemoryFault)?;
+            locimp_copy_facets(memory, object, args.rcx)?;
+            Ok(object)
+        },
+    );
+    registry.register_with_status(
+        MODULE,
+        LOCIMP_CTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| locimp_copy_facets(memory, args.rcx, args.rdx).map(|_| 0),
+    );
+    registry.register_with_status(
+        MODULE,
+        LOCIMP_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| locimp_release_facets(memory, args.rcx).map(|_| 0),
+    );
+}
+
+/// `_Locimp_ctor` without the classic special case: copy the source vector
+/// retaining each facet through the base accounting. The caller has already
+/// placed the count on the destination; the vector is allocated here exactly
+/// as the public runtime allocates it.
+fn locimp_copy_facets(memory: &mut GuestMemory, this: u64, source: u64) -> Result<(), ExitReason> {
+    let count = memory
+        .read_u64(field(this, FACETCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if count == 0 {
+        return Ok(());
+    }
+    let vec = memory
+        .map_heap_allocation(PROCESS_HEAP, (count * 8) as usize)
+        .map_err(ExitReason::MemoryFault)?;
+    let source_vec = memory
+        .read_u64(field(source, FACETVEC)?)
+        .map_err(ExitReason::MemoryFault)?;
+    for index in 0..count {
+        let facet = memory
+            .read_u64(field(source_vec, index * 8)?)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u64(field(vec, index * 8)?, facet)
+            .map_err(ExitReason::MemoryFault)?;
+        if facet != 0 {
+            addref(memory, facet, 1)?;
+        }
+    }
+    memory
+        .write_u64(field(this, FACETVEC)?, vec)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(())
+}

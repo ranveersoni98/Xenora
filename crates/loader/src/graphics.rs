@@ -800,13 +800,18 @@ impl GraphicsContext {
         }
     }
 
-    /// Install a native Metal backend adapter.
+    /// Count live guest devices. A device cannot be destroyed while it owns
+    /// queues, allocators, command lists, resources, heaps, signatures or fences.
+    pub fn live_device_count(&self) -> usize {
+        self.devices.len()
+    }
+
     /// Live object counts for the service tests: devices, queues, allocators,
     /// command lists and resources. A creation that fails must not change them.
     #[cfg(test)]
     pub(crate) fn live_counts(&self) -> [usize; 5] {
         [
-            self.devices.len(),
+            self.live_device_count(),
             self.queues.len(),
             self.allocators.len(),
             self.command_lists.len(),
@@ -814,6 +819,7 @@ impl GraphicsContext {
         ]
     }
 
+    /// Install a native Metal backend adapter.
     pub fn set_metal_backend<F>(&mut self, renderer: F)
     where
         F: Fn(&[[f32; 4]; 3], (usize, usize), [u8; 4]) -> Result<Vec<u8>, GraphicsError>
@@ -1971,9 +1977,7 @@ impl GraphicsContext {
         let mut vertex_offset = 0usize;
         let mut vertex_stride = 0usize;
         let mut index_buffer: Option<(GraphicsHandle, usize, IndexFormat)> = None;
-        let mut rendered_output: Option<Vec<u8>> = None;
-        let mut framebuffer: Option<Vec<u8>> = None;
-        let mut framebuffer_target: Option<GraphicsHandle> = None;
+        let mut rendered_output: Option<((usize, usize), Vec<u8>)> = None;
         let mut pending_clear = false;
         let mut draw_count = 0usize;
         let mut bindings = TableBindings::default();
@@ -1995,43 +1999,45 @@ impl GraphicsContext {
                         "backend returned a frame with the wrong extent".to_string(),
                     ));
                 }
-                let needs_init = pending_clear
-                    || framebuffer_target != target_handle
-                    || framebuffer
-                        .as_ref()
-                        .map_or(true, |frame| frame.len() != total);
-                if needs_init {
-                    let mut fresh = if !pending_clear
-                        && let Some(th) = target_handle
-                        && let Some(target_res) = self.resources.get(&th)
-                        && target_res.data.len() >= total
-                    {
-                        target_res.data[..total].to_vec()
-                    } else {
-                        clear_color.repeat(viewport.0 * viewport.1)
-                    };
-                    if fresh.len() != total {
-                        fresh = clear_color.repeat(viewport.0 * viewport.1);
+                let mut frame = match rendered_output.take() {
+                    Some((extent, frame)) if !pending_clear && extent == viewport => frame,
+                    _ => clear_color.repeat(viewport.0 * viewport.1),
+                };
+                let mut target = target_handle.and_then(|handle| self.resources.get_mut(&handle));
+                let target_width = target.as_ref().and_then(|resource| {
+                    let width = resource.desc.width as usize;
+                    (resource.texture_format == Some(TextureFormat::Rgba8Unorm)
+                        && width != 0
+                        && resource.desc.height != 0)
+                        .then_some(width)
+                });
+                if let Some(resource) = &mut target {
+                    if let Some(width) = target_width {
+                        if pending_clear {
+                            for texel in resource.data.chunks_exact_mut(4) {
+                                texel.copy_from_slice(&clear_color);
+                            }
+                        } else {
+                            Self::copy_rgba_rows(&resource.data, width, &mut frame, viewport.0);
+                        }
+                    } else if !pending_clear && resource.data.len() >= total {
+                        frame.copy_from_slice(&resource.data[..total]);
                     }
-                    framebuffer = Some(fresh);
-                    framebuffer_target = target_handle;
-                    pending_clear = false;
                 }
-                let frame = framebuffer
-                    .as_mut()
-                    .expect("the framebuffer was initialised");
+                pending_clear = false;
                 for (offset, covered) in (0..total).step_by(4).zip(coverage.iter()) {
                     if *covered {
                         frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
                     }
                 }
-                if let Some(th) = target_handle
-                    && let Some(target_res) = self.resources.get_mut(&th)
-                    && target_res.data.len() >= total
-                {
-                    target_res.data[..total].copy_from_slice(frame);
+                if let Some(resource) = target {
+                    if let Some(width) = target_width {
+                        Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
+                    } else if resource.data.len() >= total {
+                        resource.data[..total].copy_from_slice(&frame);
+                    }
                 }
-                rendered_output = Some(frame.clone());
+                rendered_output = Some((viewport, frame));
             }};
         }
 
@@ -2270,15 +2276,16 @@ impl GraphicsContext {
             }
         }
 
-        let out = rendered_output.unwrap_or_else(|| {
+        // Each frame keeps the viewport of the draw that produced its pixels.
+        let ((width, height), out) = rendered_output.unwrap_or_else(|| {
             let total = viewport.0 * viewport.1;
-            clear_color.repeat(total)
+            (viewport, clear_color.repeat(total))
         });
 
         // Store into last presentation
         if let Ok(mut pres) = self.last_presentation.lock() {
-            pres.width = viewport.0;
-            pres.height = viewport.1;
+            pres.width = width;
+            pres.height = height;
             pres.pixels = out.clone();
             pres.frame_index += 1;
             pres.draw_count = draw_count;
@@ -2288,10 +2295,23 @@ impl GraphicsContext {
         Ok(ExecutionOutcome {
             backend: backend_id,
             pixels: out,
-            width: viewport.0,
-            height: viewport.1,
+            width,
+            height,
             draw_count,
         })
+    }
+
+    /// Copy the intersection of two packed RGBA images from their top left.
+    fn copy_rgba_rows(source: &[u8], source_width: usize, target: &mut [u8], target_width: usize) {
+        let source_stride = source_width * 4;
+        let target_stride = target_width * 4;
+        let copy_bytes = source_stride.min(target_stride);
+        for (source_row, target_row) in source
+            .chunks_exact(source_stride)
+            .zip(target.chunks_exact_mut(target_stride))
+        {
+            target_row[..copy_bytes].copy_from_slice(&source_row[..copy_bytes]);
+        }
     }
 
     /// Decode three indices from the bound view and apply the signed base vertex.

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
+use xenora::guest_file_export::{GuestExport, from_inherited, stage_copy};
 use xenora::hosted_graphics::{Backend, install_metal};
 use xenora::persistent_session::{
     MAX_FRAMES, MODULE, REPLAY_TICKS_PER_INPUT, SessionHost, SessionProtocol,
@@ -39,6 +40,19 @@ const LAYOUT: StartupLayout = StartupLayout {
 const MAIN_TEB: u64 = LAYOUT.tls_base + 0x10000;
 
 pub(super) fn run(options: &Options) -> Result<(), String> {
+    let guest_export = if let Some(GuestExport::Worker {
+        guest_path,
+        descriptor,
+    }) = &options.export
+    {
+        // SAFETY: the fresh worker owns this inherited non-stdio descriptor.
+        // It has not adopted any other inherited descriptors.
+        let file = unsafe { from_inherited(*descriptor) }
+            .map_err(|error| format!("cannot open guest file export channel: {error}"))?;
+        Some((guest_path.as_str(), file))
+    } else {
+        None
+    };
     let steps = options.steps;
     let image_name = file_name(&options.executable.path)?;
     let packaged = !options.companions.is_empty();
@@ -193,6 +207,10 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         check_open_handles(&services)?;
     }
     protocol.check_frame_index()?;
+    if let Some((guest_path, file)) = guest_export {
+        stage_copy(file, &services, guest_path)
+            .map_err(|error| format!("cannot stage guest file export: {error}"))?;
+    }
     send(&Reply::Done)
 }
 

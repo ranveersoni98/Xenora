@@ -12,6 +12,10 @@
 //! decoder or instruction semantics. Agreement between the two execution
 //! engines is checked as well, and is never accepted on its own.
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod backend;
 pub mod cpu;
 pub mod cpu_oracle;
+pub mod raster;
 pub mod record;
+pub mod scene;

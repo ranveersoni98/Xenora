@@ -9,8 +9,8 @@ use crate::memory::{GuestMemory, MemoryError};
 
 use super::ServicesState;
 use super::crt::{EINVAL, set_errno};
-use super::crt_callbacks::start_invalid_parameter;
-use super::crt_clock::format_wide_time;
+use super::crt_callbacks::{start_invalid_parameter, start_invalid_parameter_errno};
+use super::crt_clock::{MAX_UCRT_TIME64, SecureTimeResult, convert_time_s, format_wide_time};
 
 /// The legacy CRT module that pre-UCRT mingw binaries import directly.
 const MSVCRT: &str = "msvcrt.dll";
@@ -25,8 +25,6 @@ const MAX_WIDE_SEARCH_UNITS: u64 = (1 << 20) / 2;
 /// (Microsoft Learn, "FILETIME").
 const FILETIME_TO_UNIX: u64 = 116_444_736_000_000_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
-/// Upper bound used by the Windows SDK 10.0.22621 UCRT `_time64`.
-const MAX_UCRT_TIME64: i128 = 32_536_799_999;
 
 fn fault(error: MemoryError) -> crate::cpu::ExitReason {
     crate::cpu::ExitReason::MemoryFault(error)
@@ -137,7 +135,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, _, memory| {
             let filetime = i128::from(clock_state.clock.now_filetime());
             let seconds = (filetime - i128::from(FILETIME_TO_UNIX)) / i128::from(TICKS_PER_SECOND);
-            let timestamp = if seconds <= MAX_UCRT_TIME64 {
+            let timestamp = if seconds <= i128::from(MAX_UCRT_TIME64) {
                 seconds as i64
             } else {
                 -1
@@ -146,6 +144,29 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         },
     );
     registry.alias(UCRT_TIME_API, UCRT, "_time64");
+
+    // The secure conversions write a caller-owned `tm` rather than the
+    // non-secure functions' thread-local buffer. Null arguments need a guest
+    // callback, so these stay out of the typed service table. They are
+    // Partial because Xenora's documented local-time policy is UTC rather
+    // than the host machine's real zone and DST rules.
+    for (symbol, local_time) in [("_gmtime64_s", false), ("_localtime64_s", true)] {
+        let clock_state = Arc::clone(state);
+        registry.register_callback_task(
+            UCRT,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, teb, memory, scratch| match convert_time_s(
+                memory, teb, args.rcx, args.rdx, local_time,
+            )? {
+                SecureTimeResult::Return(value) => Ok(CallbackStart::Return(value)),
+                SecureTimeResult::InvalidParameter => {
+                    start_invalid_parameter_errno(&clock_state, memory, scratch, EINVAL)
+                }
+            },
+        );
+        registry.alias(UCRT_TIME_API, UCRT, symbol);
+    }
 
     let clock_state = Arc::clone(state);
     registry.register_with_status(

@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Build the V8 service-call loop and its local-call control. `--check`
-# rebuilds into a scratch directory and compares both images.
+# Build the V8 call loop with a service call, a local call and no call.
+# `--check` rebuilds into a scratch directory and compares the images.
 set -eu
 
 case $# in
@@ -42,3 +42,4 @@ build() {
 }
 build service-calls
 build local-calls -DLOCAL
+build empty-calls -DEMPTY -Wno-unused-function

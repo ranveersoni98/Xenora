@@ -319,7 +319,7 @@ number is reported for it.
 | --- | --- |
 | `cpu` | Each V1 workload on the interpreter, cold DBT, warm DBT and warm DBT without block linking; the DBT profile's translation and dispatch time for a cold run |
 | `startup` | Single image, V2 multi-module package, V4 application, V3 concurrent guest |
-| `service` | A loop of 100,000 service calls, the same loop calling a local function, and the paired difference per call |
+| `service` | A 100,000-iteration loop with a service call, with a local call and with no call; the paired cost each call adds over the empty loop |
 | `session-reference`, `session-metal` | A 64-frame V6 session and its per-frame mean |
 | `metal` | A 64 by 64 translated draw with readback (host and GPU time), a 4096-word translated compute dispatch (host and GPU), a texture readback |
 

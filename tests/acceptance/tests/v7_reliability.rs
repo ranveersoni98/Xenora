@@ -103,6 +103,17 @@ fn deliberate_leaks_and_drift_are_detected() {
     std::hint::black_box((held, files));
 }
 
+/// Only Metal workloads may gain a thread.
+#[test]
+fn only_metal_workloads_have_thread_slack() {
+    assert_eq!(reliability::thread_slack("none"), 0);
+    assert_eq!(reliability::thread_slack("reference"), 0);
+    assert_eq!(
+        reliability::thread_slack("metal"),
+        reliability::METAL_THREAD_SLACK
+    );
+}
+
 /// A step that then stays level is caching; a climb is a leak.
 #[test]
 fn a_plateau_passes_and_a_climb_fails() {

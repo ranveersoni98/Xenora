@@ -102,9 +102,18 @@ fn read_guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>,
             if path.is_empty() {
                 return Ok(None);
             }
-            let path = path.replace('/', "\\").to_ascii_lowercase();
-            let name = path.strip_prefix("c:\\").unwrap_or(&path);
-            return Ok(Some(name.to_owned()));
+            let path = path.replace('/', "\\").to_lowercase();
+            // A drive-rooted `c:\foo` is an absolute path: it anchors at
+            // the volume root exactly as a leading separator does, so it
+            // keeps its anchor rather than collapsing into the relative
+            // `foo` - which would resolve against the working directory and
+            // stop resolving the moment the process leaves its start
+            // directory (#1342).
+            let name = match path.strip_prefix("c:\\") {
+                Some(rest) => format!("\\{rest}"),
+                None => path,
+            };
+            return Ok(Some(name));
         }
         units.push(unit);
     }
@@ -181,11 +190,7 @@ fn valid_key(name: &str) -> bool {
 /// is the volume root. `None` when any component is not a name the drive
 /// accepts.
 fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
-    let cwd = state
-        .crt_directory
-        .lock()
-        .expect("CRT working directory")
-        .clone();
+    let cwd = state.crt_streams().working_directory();
     // A drive prefix (`c:`) anchors at the volume; what remains resolves
     // against the working directory, dot segments included.
     let stripped = name.replace('/', "\\");
@@ -225,9 +230,18 @@ fn read_guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String
             if path.is_empty() {
                 return Ok(None);
             }
-            let path = path.replace('/', "\\").to_ascii_lowercase();
-            let name = path.strip_prefix("c:\\").unwrap_or(&path);
-            return Ok(Some(name.to_owned()));
+            let path = path.replace('/', "\\").to_lowercase();
+            // A drive-rooted `c:\foo` is an absolute path: it anchors at
+            // the volume root exactly as a leading separator does, so it
+            // keeps its anchor rather than collapsing into the relative
+            // `foo` - which would resolve against the working directory and
+            // stop resolving the moment the process leaves its start
+            // directory (#1342).
+            let name = match path.strip_prefix("c:\\") {
+                Some(rest) => format!("\\{rest}"),
+                None => path,
+            };
+            return Ok(Some(name));
         }
         bytes.push(byte);
     }
@@ -248,7 +262,10 @@ fn create_directory(objects: &mut super::ObjectState, path: &str) -> Result<(), 
     if !parent.is_empty() && !objects.directories.contains(parent) {
         return Err(PATH_NOT_FOUND);
     }
-    if objects.directories.contains(path) || objects.files.contains_key(path) {
+    if objects.directories.contains(path)
+        || objects.files.contains_key(path)
+        || objects.hardlinks.contains_key(path)
+    {
         return Err(ALREADY_EXISTS);
     }
     if objects.directories.len() >= MAX_DIRECTORIES {
@@ -264,6 +281,7 @@ fn remove_directory(objects: &mut super::ObjectState, path: &str) -> Result<(), 
     }
     if objects.directories.iter().any(|key| parent(key) == path)
         || objects.files.keys().any(|key| parent(key) == path)
+        || objects.hardlinks.keys().any(|key| parent(key) == path)
     {
         return Err(DIRECTORY_NOT_EMPTY);
     }
@@ -281,10 +299,13 @@ fn move_file(objects: &mut super::ObjectState, source: &str, target: &str) -> Re
     if objects.directories.contains(source) {
         return Err(ERROR_NOT_SUPPORTED);
     }
-    if !objects.files.contains_key(source) {
+    if !objects.files.contains_key(source) && !objects.hardlinks.contains_key(source) {
         return Err(FILE_NOT_FOUND);
     }
-    if objects.files.contains_key(target) || objects.directories.contains(target) {
+    if objects.files.contains_key(target)
+        || objects.directories.contains(target)
+        || objects.hardlinks.contains_key(target)
+    {
         return Err(ALREADY_EXISTS);
     }
     if objects
@@ -294,8 +315,7 @@ fn move_file(objects: &mut super::ObjectState, source: &str, target: &str) -> Re
     {
         return Err(SHARING_VIOLATION);
     }
-    let data = objects.files.remove(source).expect("source file exists");
-    objects.files.insert(target.to_owned(), data);
+    objects.drive_rename(source, target);
     Ok(())
 }
 
@@ -320,10 +340,13 @@ fn copy_file(
     if objects.directories.contains(source) || objects.directories.contains(target) {
         return Err(ERROR_ACCESS_DENIED);
     }
-    let Some(data) = objects.files.get(source).cloned() else {
+    let canonical = objects.hardlinks.get(source).map_or(source, String::as_str);
+    let Some(data) = objects.files.get(canonical).cloned() else {
         return Err(FILE_NOT_FOUND);
     };
-    if fail_if_exists && objects.files.contains_key(target) {
+    if fail_if_exists
+        && (objects.files.contains_key(target) || objects.hardlinks.contains_key(target))
+    {
         return Err(FILE_EXISTS);
     }
     objects.files.insert(target.to_owned(), data);
@@ -474,11 +497,7 @@ fn find_first(
         return Err(INVALID_NAME);
     }
     let pattern = if pattern == "*.*" { "*" } else { pattern };
-    let cwd = state
-        .crt_directory
-        .lock()
-        .expect("CRT working directory")
-        .clone();
+    let cwd = state.crt_streams().working_directory();
     // A bare drive root (`c:` as the whole directory portion) anchors at the
     // volume root: the wildcard split consumed the separating backslash.
     let resolved = if root.len() == 2 && root.as_bytes()[1] == b':' {
@@ -509,7 +528,11 @@ fn find_first(
                 .files
                 .iter()
                 .map(|(path, data)| (path, 0x80, data.len() as u64)),
-        );
+        )
+        .chain(objects.hardlinks.iter().map(|(alias, canonical)| {
+            let size = objects.files.get(canonical).map_or(0, Vec::len) as u64;
+            (alias, 0x80, size)
+        }));
     let mut entries = Vec::new();
     for (path, attributes, size) in
         candidates.filter(|(path, _, _)| parent(path) == directory.as_str())
@@ -525,9 +548,13 @@ fn find_first(
             continue;
         }
         if wildcard_match(pattern, name) {
+            let times_key = objects
+                .hardlinks
+                .get(path.as_str())
+                .map_or(path.as_str(), String::as_str);
             let times = objects
                 .file_times
-                .get(path.as_str())
+                .get(times_key)
                 .copied()
                 .unwrap_or(EPOCH_FILETIME3);
             entries.push(SearchEntry {
@@ -784,6 +811,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             );
             return Ok(handle);
         }
+        // Opening a hard link opens the one file: the path canonicalizes
+        // here, so the sharing checks compare the file rather than the
+        // name and the handle tracks the canonical name, exactly as the
+        // object of Windows belongs to the file rather than the link.
+        let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
         let exists = objects.files.contains_key(&path);
         if exists && disposition == 1 {
             return open.fail(cpu.gs_base, FILE_EXISTS, INVALID_HANDLE);
@@ -902,6 +934,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             );
             return Ok(handle);
         }
+        // Opening a hard link opens the one file: the path canonicalizes
+        // here, so the sharing checks compare the file rather than the
+        // name and the handle tracks the canonical name, exactly as the
+        // object of Windows belongs to the file rather than the link.
+        let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
         let exists = objects.files.contains_key(&path);
         if exists && disposition == 1 {
             return open_a.fail(cpu.gs_base, FILE_EXISTS, INVALID_HANDLE);
@@ -1022,7 +1059,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         {
             return delete.fail(cpu.gs_base, SHARING_VIOLATION, 0);
         }
-        if objects.files.remove(&path).is_none() {
+        if !objects.drive_remove(&path) {
             return delete.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
         }
         Ok(1)
@@ -1038,7 +1075,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if objects.directories.contains(&path) {
             return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
         }
-        if objects.files.contains_key(&path) {
+        if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
             return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
         }
         let parent = parent(&path);
@@ -1060,7 +1097,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if objects.directories.contains(&path) {
             return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
         }
-        if objects.files.contains_key(&path) {
+        if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
             return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
         }
         let parent = parent(&path);
@@ -1111,15 +1148,29 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if args.r8 & DELAY_UNTIL_REBOOT != 0 {
             return rename_ex.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
-        let Some(source) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        // Both names resolve against the working directory, exactly as the
+        // kernel32 file services resolve them on Windows: busybox-w32's own
+        // mingw_rename falls back to MoveFileEx with what the user typed,
+        // without the CRT's own absolutizing, and sed -i depends on it.
+        let Some(raw_source) =
+            read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
         };
-        let Some(target) = guest_path_a(memory, args.rdx).map_err(ExitReason::MemoryFault)? else {
+        let Some(raw_target) =
+            read_guest_path_a(memory, args.rdx).map_err(ExitReason::MemoryFault)?
+        else {
+            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
+        };
+        let Some(source) = resolve_bare_path(&rename_ex, &raw_source) else {
+            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
+        };
+        let Some(target) = resolve_bare_path(&rename_ex, &raw_target) else {
             return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = rename_ex.objects.lock().expect("guest object state");
         if args.r8 & REPLACE_EXISTING != 0 {
-            objects.files.remove(&target);
+            objects.drive_remove(&target);
         }
         match move_file(&mut objects, &source, &target) {
             Ok(()) => Ok(1),
@@ -1136,15 +1187,25 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if args.r8 & DELAY_UNTIL_REBOOT != 0 {
             return rename_ex_w.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
-        let Some(source) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+        let Some(raw_source) =
+            read_guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)?
+        else {
             return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
         };
-        let Some(target) = guest_path(memory, args.rdx).map_err(ExitReason::MemoryFault)? else {
+        let Some(raw_target) =
+            read_guest_path(memory, args.rdx).map_err(ExitReason::MemoryFault)?
+        else {
+            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
+        };
+        let Some(source) = resolve_bare_path(&rename_ex_w, &raw_source) else {
+            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
+        };
+        let Some(target) = resolve_bare_path(&rename_ex_w, &raw_target) else {
             return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
         };
         let mut objects = rename_ex_w.objects.lock().expect("guest object state");
         if args.r8 & REPLACE_EXISTING != 0 {
-            objects.files.remove(&target);
+            objects.drive_remove(&target);
         }
         match move_file(&mut objects, &source, &target) {
             Ok(()) => Ok(1),
@@ -1343,6 +1404,64 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             match copy_file(&mut objects, &source, &target, args.r8 != 0) {
                 Ok(()) => Ok(1),
                 Err(error) => copy.fail(cpu.gs_base, error, 0),
+            }
+        });
+    }
+
+    // CreateHardLink of either width: the link names the file the target
+    // names, security attributes of the one machine unimplemented either
+    // way. Windows refuses directories here - hard links are file-only -
+    // and the one drive makes the same-volume rule vacuous.
+    for (symbol, narrow) in [("CreateHardLinkW", false), ("CreateHardLinkA", true)] {
+        let hardlink = Arc::clone(state);
+        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
+            let reader = if narrow {
+                read_guest_path_a
+            } else {
+                read_guest_path
+            };
+            // The link name comes first in the native order, exactly as
+            // busybox-w32's own link() shim passes them. Both names resolve
+            // against the working directory as the kernel32 file services
+            // resolve them, since the shell's `ln` passes what the user
+            // typed without the CRT's own absolutizing.
+            let Some(raw_link) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
+                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
+            };
+            let Some(raw_target) = reader(memory, args.rdx).map_err(ExitReason::MemoryFault)?
+            else {
+                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
+            };
+            let Some(link) = resolve_bare_path(&hardlink, &raw_link) else {
+                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
+            };
+            let Some(target) = resolve_bare_path(&hardlink, &raw_target) else {
+                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
+            };
+            if args.r8 != 0 {
+                return hardlink.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+            }
+            let mut objects = hardlink.objects.lock().expect("guest object state");
+            if objects.directories.contains(&target) {
+                return hardlink.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
+            }
+            let link_parent = parent(&link);
+            if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
+                return hardlink.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
+            }
+            if !objects.files.contains_key(&target) && !objects.hardlinks.contains_key(&target) {
+                return hardlink.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
+            }
+            if objects.files.contains_key(&link)
+                || objects.hardlinks.contains_key(&link)
+                || objects.directories.contains(&link)
+            {
+                return hardlink.fail(cpu.gs_base, ALREADY_EXISTS, 0);
+            }
+            if objects.drive_hardlink(&target, &link) {
+                Ok(1)
+            } else {
+                hardlink.fail(cpu.gs_base, FILE_NOT_FOUND, 0)
             }
         });
     }
@@ -1603,11 +1722,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let Some(name) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
                 return full.fail(cpu.gs_base, INVALID_NAME, 0);
             };
-            let cwd = full
-                .crt_directory
-                .lock()
-                .expect("CRT working directory")
-                .clone();
+            let cwd = full.crt_streams().working_directory();
             let Some(full_path) = full_name(&cwd, &name) else {
                 return full.fail(cpu.gs_base, INVALID_NAME, 0);
             };
@@ -1667,9 +1782,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let Some(data) = objects.files.get(&file.path) else {
                 return information.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
             };
+            let link_count = 1 + objects
+                .hardlinks
+                .values()
+                .filter(|canonical| canonical.as_str() == file.path)
+                .count() as u32;
             let mut bytes = [0u8; 52];
             bytes[..4].copy_from_slice(&0x80u32.to_le_bytes()); // FILE_ATTRIBUTE_NORMAL
-            bytes[28..32].copy_from_slice(&(1u32).to_le_bytes()); // one link
+            bytes[28..32].copy_from_slice(&link_count.to_le_bytes());
             bytes[32..36].copy_from_slice(&((data.len() >> 32) as u32).to_le_bytes());
             bytes[36..40].copy_from_slice(&(data.len() as u32).to_le_bytes());
             if args.rdx == 0 || memory.write_bytes(args.rdx, &bytes).is_err() {
@@ -1691,7 +1811,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             return set_attributes.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
         let objects = set_attributes.objects.lock().expect("guest object state");
-        if !objects.files.contains_key(&path) && !objects.directories.contains(&path) {
+        if !objects.files.contains_key(&path)
+            && !objects.hardlinks.contains_key(&path)
+            && !objects.directories.contains(&path)
+        {
             return set_attributes.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
         }
         Ok(1)
@@ -1706,7 +1829,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             return set_attributes_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
         let objects = set_attributes_a.objects.lock().expect("guest object state");
-        if !objects.files.contains_key(&path) && !objects.directories.contains(&path) {
+        if !objects.files.contains_key(&path)
+            && !objects.hardlinks.contains_key(&path)
+            && !objects.directories.contains(&path)
+        {
             return set_attributes_a.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
         }
         Ok(1)
@@ -1789,7 +1915,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         } else {
             format!("{directory}\\{name}")
         };
-        if !valid_component(&name) || objects.files.contains_key(&path) {
+        if !valid_component(&name)
+            || objects.files.contains_key(&path)
+            || objects.hardlinks.contains_key(&path)
+        {
             return temp.fail(cpu.gs_base, FILE_EXISTS, 0);
         }
         if objects.files.len() >= MAX_FILES {
@@ -1828,6 +1957,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 if writing != is_write_end {
                     return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
                 }
+                // A pipe the deferred CreateProcess child feeds cannot
+                // answer until the child has run: the synchronous world
+                // runs it exactly here, as the CRT read path does.
+                if !writing {
+                    super::crt::run_pending_writer_for_pipe(&state, &pipe_state, memory);
+                }
                 if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
                     return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
                 }
@@ -1836,6 +1971,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     if count == 0 {
                         0
                     } else {
+                        if !pipe.read_open {
+                            return state.fail(cpu.gs_base, 109, 0); // ERROR_BROKEN_PIPE
+                        }
                         if pipe.buffer.len() + count > MAX_BYTES {
                             return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
                         }
@@ -2038,11 +2176,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         else {
             return fail(memory, super::crt_files::EINVAL);
         };
-        let cwd = fullpath_state
-            .crt_directory
-            .lock()
-            .expect("CRT working directory")
-            .clone();
+        let cwd = fullpath_state.crt_streams().working_directory();
         let Some(resolved) = full_name(&cwd, &name) else {
             return fail(memory, super::crt_files::EINVAL);
         };
@@ -2302,7 +2436,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return compressed.fail(cpu.gs_base, INVALID_NAME, 0);
             };
             let objects = compressed.objects.lock().expect("guest object state");
-            let Some(data) = objects.files.get(&path) else {
+            let Some(data) = objects.files.get(
+                objects
+                    .hardlinks
+                    .get(&path)
+                    .map_or(path.as_str(), String::as_str),
+            ) else {
                 return compressed.fail(cpu.gs_base, FILE_NOT_FOUND, 0xFFFF_FFFF);
             };
             let length = data.len() as u64;
@@ -2385,7 +2524,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let (attributes, size) = if path.is_empty() || objects.directories.contains(&path) {
                 // The empty key is the volume root, which always is a directory.
                 (0x10u32, 0u64)
-            } else if let Some(content) = objects.files.get(&path) {
+            } else if let Some(content) = objects.files.get(
+                objects
+                    .hardlinks
+                    .get(&path)
+                    .map_or(path.as_str(), String::as_str),
+            ) {
                 (0x80u32, content.len() as u64)
             } else {
                 let parent = parent(&path);
@@ -2402,9 +2546,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             // Three FILETIMEs - creation, access, write - the times the
             // drive tracks for the file, or the fixed Unix epoch for one it
             // does not know.
+            let times_key = objects
+                .hardlinks
+                .get(&path)
+                .map_or(path.as_str(), String::as_str);
             let times = objects
                 .file_times
-                .get(&path)
+                .get(times_key)
                 .copied()
                 .unwrap_or(EPOCH_FILETIME3);
             for (slot, offset) in [4u64, 12, 20].into_iter().enumerate() {
@@ -2450,9 +2598,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             return set_file_time.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
         }
         let path = file.path.clone();
+        let times_key = objects
+            .hardlinks
+            .get(&path)
+            .map_or(path.as_str(), String::as_str)
+            .to_owned();
         let mut times = objects
             .file_times
-            .get(&path)
+            .get(&times_key)
             .copied()
             .unwrap_or(EPOCH_FILETIME3);
         let mut read_error = false;
@@ -2468,7 +2621,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if read_error {
             return set_file_time.fail(cpu.gs_base, ERROR_NOACCESS, 0);
         }
-        objects.file_times.insert(path, times);
+        objects.file_times.insert(times_key, times);
         drop(objects);
         Ok(1)
     });
@@ -2560,9 +2713,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 /// plus which ends are still open, so a read can tell a temporary empty pipe
 /// from the end of the stream. The buffer is bounded like every guest object.
 #[derive(Default)]
-pub(super) struct PipeState {
+pub(crate) struct PipeState {
     pub buffer: std::collections::VecDeque<u8>,
     pub write_open: bool,
+    /// The mirror of `write_open` on the read side: once the last reference
+    /// to the read end closes anywhere, writes fail broken instead of
+    /// buffering forever, exactly as ERROR_BROKEN_PIPE reaches a Windows
+    /// writer whose reader is gone.
+    pub read_open: bool,
 }
 
 /// What a path names on the drive, for the C runtime's file streams.
@@ -2581,15 +2739,15 @@ pub(super) enum DriveEntry {
 /// handle: it takes no part in sharing, and a file it has open can be deleted
 /// or moved, after which its operations fail.
 impl super::ObjectState {
-    /// A narrow file name as the drive stores it: ASCII, either slash, any
-    /// case, with or without `C:\`. `None` for a name the drive rejects.
+    /// A narrow file name as the drive stores it: UTF-8 of the process code
+    /// page, either slash, case-folded, with or without `C:\`. `None` for a
+    /// name the drive rejects. Folding is the Unicode lowercase, the drive's
+    /// documented approximation of the case-insensitive comparison NTFS
+    /// applies across the whole range rather than the ASCII letters alone.
     pub(super) fn drive_path(name: &[u8]) -> Option<String> {
-        if !name.is_ascii() {
-            return None;
-        }
         let path = String::from_utf8_lossy(name)
             .replace('/', "\\")
-            .to_ascii_lowercase();
+            .to_lowercase();
         let path = path.strip_prefix("c:\\").unwrap_or(&path);
         // The empty string is no path at all, while a path of dot components
         // - or the root anchor itself - resolves to the root, which is valid.
@@ -2608,7 +2766,7 @@ impl super::ObjectState {
     }
 
     pub(super) fn drive_entry(&self, path: &str) -> DriveEntry {
-        if self.files.contains_key(path) {
+        if self.files.contains_key(path) || self.hardlinks.contains_key(path) {
             DriveEntry::File
         } else if path.is_empty() || self.directories.contains(path) {
             // The empty key is the root, which always exists.
@@ -2629,7 +2787,10 @@ impl super::ObjectState {
         if !parent.is_empty() && !self.directories.contains(parent) {
             return Err(ENOENT);
         }
-        if self.directories.contains(path) || self.files.contains_key(path) {
+        if self.directories.contains(path)
+            || self.files.contains_key(path)
+            || self.hardlinks.contains_key(path)
+        {
             return Err(EEXIST);
         }
         if self.directories.len() >= MAX_DIRECTORIES {
@@ -2647,6 +2808,7 @@ impl super::ObjectState {
         }
         if self.directories.iter().any(|key| parent(key) == path)
             || self.files.keys().any(|key| parent(key) == path)
+            || self.hardlinks.keys().any(|key| parent(key) == path)
         {
             return Err(EEXIST);
         }
@@ -2665,22 +2827,29 @@ impl super::ObjectState {
     }
 
     pub(super) fn drive_file(&self, path: &str) -> Option<&[u8]> {
-        self.files.get(path).map(Vec::as_slice)
+        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        self.files.get(canonical).map(Vec::as_slice)
     }
 
     pub(super) fn drive_is_readonly(&self, path: &str) -> bool {
-        self.readonly.contains(path)
+        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        self.readonly.contains(canonical)
     }
 
     /// `_wchmod`: set or clear the read-only mark of a file the drive holds.
+    /// Directories accept the mark exactly as `SetFileAttributes` accepts it
+    /// on Windows: nothing here enforces it against directory operations,
+    /// and a path names a file or a directory but never both, so the one
+    /// mark set serves the two without confusion.
     pub(super) fn drive_chmod(&mut self, path: &str, readonly: bool) -> bool {
-        if !self.files.contains_key(path) {
+        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        if !self.files.contains_key(canonical) && !self.directories.contains(path) {
             return false;
         }
         if readonly {
-            self.readonly.insert(path.to_owned());
+            self.readonly.insert(canonical.to_owned());
         } else {
-            self.readonly.remove(path);
+            self.readonly.remove(canonical);
         }
         true
     }
@@ -2693,6 +2862,7 @@ impl super::ObjectState {
             || (!parent.is_empty() && !self.directories.contains(parent))
             || self.directories.contains(path)
             || self.files.contains_key(path)
+            || self.hardlinks.contains_key(path)
         {
             return false;
         }
@@ -2701,47 +2871,98 @@ impl super::ObjectState {
     }
 
     /// Delete a file. False when it does not exist. Streams that have it
-    /// open keep their path, so their operations fail afterwards.
+    /// open keep their path, so their operations fail afterwards. Deleting
+    /// one hard link of several only drops that name, exactly as the file
+    /// on Windows dies with its last name: when the canonical name goes
+    /// while aliases survive, one of them takes over the content.
     pub(super) fn drive_remove(&mut self, path: &str) -> bool {
-        if self.readonly.contains(path) {
+        if self.drive_is_readonly(path) {
             return false;
         }
-        if self.files.remove(path).is_some() {
-            self.file_times.remove(path);
-            true
-        } else {
-            false
+        if self.hardlinks.remove(path).is_some() {
+            return true;
         }
+        let Some(data) = self.files.remove(path) else {
+            return false;
+        };
+        self.file_times.remove(path);
+        // The first surviving alias in order becomes the canonical name,
+        // deterministic so every observer agrees which one.
+        if let Some(heir) = self
+            .hardlinks
+            .iter()
+            .filter(|(_, canonical)| canonical.as_str() == path)
+            .map(|(alias, _)| alias.clone())
+            .min()
+        {
+            self.hardlinks.remove(&heir);
+            self.files.insert(heir.clone(), data);
+            if let Some(times) = self.file_times.remove(path) {
+                self.file_times.insert(heir.clone(), times);
+            }
+            if self.readonly.remove(path) {
+                self.readonly.insert(heir.clone());
+            }
+            if let Some(locks) = self.locks.remove(path) {
+                self.locks.insert(heir.clone(), locks);
+            }
+            for canonical in self.hardlinks.values_mut() {
+                if canonical == path {
+                    *canonical = heir.clone();
+                }
+            }
+        }
+        true
     }
 
     /// Give a file a new name. The caller has checked that `from` is a file
-    /// and that `to` names nothing yet in an existing directory.
+    /// and that `to` names nothing yet in an existing directory. Renaming
+    /// one hard link moves only that name; renaming the canonical name
+    /// carries the aliases along, as they name the file rather than the
+    /// directory entry.
     pub(super) fn drive_rename(&mut self, from: &str, to: &str) {
+        if let Some(canonical) = self.hardlinks.remove(from) {
+            self.hardlinks.insert(to.to_owned(), canonical);
+            return;
+        }
         if let Some(data) = self.files.remove(from) {
             self.files.insert(to.to_owned(), data);
         }
         if let Some(times) = self.file_times.remove(from) {
             self.file_times.insert(to.to_owned(), times);
         }
+        if self.readonly.remove(from) {
+            self.readonly.insert(to.to_owned());
+        }
+        if let Some(locks) = self.locks.remove(from) {
+            self.locks.insert(to.to_owned(), locks);
+        }
+        for canonical in self.hardlinks.values_mut() {
+            if canonical == from {
+                *canonical = to.to_owned();
+            }
+        }
     }
 
     /// Empty a file. False when it does not exist.
     pub(super) fn drive_truncate(&mut self, path: &str) -> bool {
-        if self.readonly.contains(path) {
+        if self.drive_is_readonly(path) {
             return false;
         }
-        self.files.get_mut(path).map(Vec::clear).is_some()
+        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        self.files.get_mut(canonical).map(Vec::clear).is_some()
     }
 
     /// Write `bytes` at `position`, growing the file as needed. `None` when
     /// the file does not exist; `Some(false)`, with nothing written, when the
     /// write would pass the drive's size bound.
     pub(super) fn drive_write(&mut self, path: &str, position: u64, bytes: &[u8]) -> Option<bool> {
-        if self.readonly.contains(path) {
+        if self.drive_is_readonly(path) {
             return Some(false);
         }
         let used: usize = self.files.values().map(Vec::len).sum();
-        let data = self.files.get_mut(path)?;
+        let canonical = self.hardlinks.get(path).map_or(path, String::as_str);
+        let data = self.files.get_mut(canonical)?;
         let Some(end) = position
             .checked_add(bytes.len() as u64)
             .filter(|end| *end <= MAX_BYTES as u64)
@@ -2759,11 +2980,240 @@ impl super::ObjectState {
         data[start..end].copy_from_slice(bytes);
         Some(true)
     }
+
+    /// `CreateHardLink`: give the file at `target` the additional name
+    /// `link`. False when the target is no file the drive holds or the
+    /// link name is taken, the cases the caller maps to its errors. The
+    /// new name is an alias for the canonical one; linking a link links
+    /// the file, exactly as the directory entries of Windows name the
+    /// file rather than each other.
+    pub(super) fn drive_hardlink(&mut self, target: &str, link: &str) -> bool {
+        let canonical = self.hardlinks.get(target).map_or(target, String::as_str);
+        if !self.files.contains_key(canonical) {
+            return false;
+        }
+        if self.files.contains_key(link)
+            || self.directories.contains(link)
+            || self.hardlinks.contains_key(link)
+        {
+            return false;
+        }
+        self.hardlinks.insert(link.to_owned(), canonical.to_owned());
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::ObjectState;
+    use super::{read_guest_path, read_guest_path_a};
+    use crate::memory::GuestMemory;
+
+    fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
+        memory.write_bytes(address, text.as_bytes()).expect("write");
+        memory
+            .write_u8(address + text.len() as u64, 0)
+            .expect("terminator");
+    }
+
+    fn mapped_memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
+            .expect("map");
+        memory
+    }
+
+    /// Unicode names are the names NTFS holds: the narrow path arrives as
+    /// the UTF-8 of the process code page, and the folding is the Unicode
+    /// lowercase, so `fünf.txt` and `FÜNF.TXT` name the one file exactly as
+    /// `plain.txt` and `PLAIN.TXT` do. Before the acceptance the CRT entry
+    /// point rejected every non-ASCII name outright (#1510).
+    #[test]
+    fn unicode_names_fold_like_the_ascii_ones() {
+        assert_eq!(
+            ObjectState::drive_path("fünf.txt".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // The uppercase form folds onto the same key, accented letters
+        // included - pure ASCII folding would leave the Ü untouched.
+        assert_eq!(
+            ObjectState::drive_path("FÜNF.TXT".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // ASCII folding is unchanged.
+        assert_eq!(
+            ObjectState::drive_path(b"PLAIN.TXT"),
+            Some("plain.txt".to_owned())
+        );
+        let mut objects = ObjectState::default();
+        assert!(objects.drive_create("fünf.txt"));
+        objects.drive_write("fünf.txt", 0, "données".as_bytes());
+        assert_eq!(objects.drive_file("fünf.txt"), Some("données".as_bytes()));
+    }
+
+    /// Hard links share the one file under several names, exactly as the
+    /// directory entries of Windows do: content written through either name
+    /// reads back through both, deleting one name keeps the file alive
+    /// through the other - with the first surviving alias taking over the
+    /// canonical entry when the canonical name goes - and renaming a link
+    /// moves only that name.
+    #[test]
+    fn hard_links_share_one_file_under_several_names() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        objects.drive_write("d\\orig", 0, b"one");
+
+        // The link is a second name of the same file, not a copy.
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        assert_eq!(objects.drive_file("d\\alias"), Some(b"one".as_slice()));
+        // A write through either name is visible through both.
+        objects.drive_write("d\\alias", 3, b"two");
+        assert_eq!(objects.drive_file("d\\orig"), Some(b"onetwo".as_slice()));
+        objects.drive_write("d\\orig", 6, b"three");
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree".as_slice())
+        );
+
+        // Linking a link links the file rather than chaining.
+        assert!(objects.drive_hardlink("d\\alias", "d\\second"));
+        assert_eq!(
+            objects.hardlinks.get("d\\second").map(String::as_str),
+            Some("d\\orig")
+        );
+
+        // Deleting an alias only drops that name.
+        assert!(objects.drive_remove("d\\second"));
+        assert_eq!(
+            objects.drive_file("d\\orig"),
+            Some(b"onetwothree".as_slice())
+        );
+
+        // Deleting the canonical name promotes a surviving alias, and the
+        // file lives on under it.
+        assert!(objects.drive_remove("d\\orig"));
+        assert_eq!(objects.drive_file("d\\orig"), None);
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree".as_slice())
+        );
+        assert!(!objects.hardlinks.contains_key("d\\alias"));
+
+        // A further write through the survivor keeps the file growing.
+        objects.drive_write("d\\alias", 11, b"!");
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree!".as_slice())
+        );
+        // The last name dying ends the file.
+        assert!(objects.drive_remove("d\\alias"));
+        assert_eq!(objects.drive_file("d\\alias"), None);
+    }
+
+    /// Hard link naming rules: the target must be a file, the link name
+    /// must be free, and chmod through either name marks the one file.
+    #[test]
+    fn hard_link_names_follow_the_one_file_rules() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        // A missing target cannot be linked, nor can a directory.
+        assert!(!objects.drive_hardlink("d\\missing", "d\\link"));
+        assert!(objects.drive_mkdir("d\\sub").is_ok());
+        assert!(!objects.drive_hardlink("d\\sub", "d\\link"));
+        // A taken name cannot become a link.
+        assert!(objects.drive_create("d\\taken"));
+        assert!(!objects.drive_hardlink("d\\orig", "d\\taken"));
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        // The alias name is taken now: nothing else may claim it.
+        assert!(!objects.drive_hardlink("d\\taken", "d\\alias"));
+        // chmod through the alias marks the one file behind both names.
+        assert!(objects.drive_chmod("d\\alias", true));
+        assert!(objects.drive_is_readonly("d\\orig"));
+        assert_eq!(objects.drive_write("d\\orig", 0, b"x"), Some(false));
+        assert_eq!(objects.drive_write("d\\alias", 0, b"x"), Some(false));
+        // A read-only file keeps its names, exactly as Windows refuses the
+        // deletion of the file rather than of one directory entry.
+        assert!(!objects.drive_remove("d\\orig"));
+        assert!(!objects.drive_remove("d\\alias"));
+        assert!(objects.drive_chmod("d\\orig", false));
+        assert!(!objects.drive_is_readonly("d\\alias"));
+    }
+
+    /// Renaming a hard link moves only that name; renaming the canonical
+    /// name carries the aliases along to the file's new home.
+    #[test]
+    fn hard_link_renames_move_names_not_files() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        objects.drive_write("d\\orig", 0, b"data");
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        // Moving the alias leaves the canonical name and content alone.
+        objects.drive_rename("d\\alias", "d\\renamed");
+        assert_eq!(objects.drive_file("d\\orig"), Some(b"data".as_slice()));
+        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
+        assert_eq!(objects.drive_file("d\\alias"), None);
+        // Moving the canonical name carries the alias along.
+        objects.drive_rename("d\\orig", "d\\moved");
+        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
+        assert_eq!(
+            objects.hardlinks.get("d\\renamed").map(String::as_str),
+            Some("d\\moved")
+        );
+    }
+
+    /// A drive-rooted path keeps its anchor through the kernel32 path
+    /// readers exactly as it does on Windows: `c:\f` is absolute, so it
+    /// reads as the rooted `\f` rather than the relative `f` - which would
+    /// resolve against the working directory and stop resolving the moment
+    /// the process leaves its start directory. busybox-w32 stats its own
+    /// executable through this very path before every spawn, and the spawn
+    /// broke after `cd` because the absolute answer of GetModuleFileName
+    /// lost its anchor here (#1342).
+    #[test]
+    fn drive_rooted_paths_keep_their_anchor_through_the_readers() {
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "c:\\d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1000).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        narrow_at(&mut memory, 0x1100, "C:/d/f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1100).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        // A relative name keeps no anchor, so the working directory still
+        // reaches it.
+        narrow_at(&mut memory, 0x1200, "d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1200).expect("read"),
+            Some("d\\f".to_owned())
+        );
+        // An already-rooted name is unchanged, as is a drive-relative one.
+        narrow_at(&mut memory, 0x1300, "\\d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1300).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        // The wide reader canonicalises the same way.
+        let wide: Vec<u16> = "c:\\d\\f".encode_utf16().collect();
+        for (index, unit) in wide.iter().enumerate() {
+            memory
+                .write_u16(0x1400 + index as u64 * 2, *unit)
+                .expect("write");
+        }
+        memory
+            .write_u16(0x1400 + wide.len() as u64 * 2, 0)
+            .expect("terminator");
+        assert_eq!(
+            read_guest_path(&memory, 0x1400).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+    }
 
     /// The trailing separator of the Windows path grammar: `dir/` names
     /// `dir`, as the shell's mkdir -p idiom depends on when it creates

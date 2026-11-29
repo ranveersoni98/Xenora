@@ -24,9 +24,6 @@ pub const MAX_QUANTUM: usize = 4096;
 pub const MAX_STORAGE_SCOPE: usize = 64;
 /// Environment variable a guest reads to select its synthetic drive directory.
 pub const STORAGE_SCOPE_ENV: &str = "XENORA_STORAGE_SCOPE";
-const TLS_ARRAY_BYTES: u64 = 0x1000;
-const STACK_BYTES: u64 = 64 * 1024;
-
 /// Graphics backend a session asks the host to install before launch.
 ///
 /// `None` leaves the standard software context untouched. `Reference` selects
@@ -235,33 +232,42 @@ impl ApplicationConfig {
                 "must be 16-byte aligned",
             ));
         }
-        let stack_base = layout.stack_top.checked_sub(STACK_BYTES).ok_or_else(|| {
-            ConfigError::new(
-                "layout.stack_top",
-                "the guest stack underflows address zero",
-            )
-        })?;
+        let startup = layout.into_loader();
+        let executable = self.modules.is_empty().then_some(self.image.as_slice());
+        let stack = startup
+            .stack_range(executable)
+            .map_err(|error| ConfigError::new("layout.stack_top", error.to_string()))?;
         if !layout.tls_base.is_multiple_of(8) {
             return Err(ConfigError::new(
                 "layout.tls_base",
                 "must be 8-byte aligned",
             ));
         }
-        let tls_end = layout
-            .tls_base
-            .checked_add(TLS_ARRAY_BYTES)
+        let tls_array = startup
+            .tls_array_range()
             .ok_or_else(|| ConfigError::new("layout.tls_base", "the TLS array overflows"))?;
+        let teb = startup.teb_range().ok_or_else(|| {
+            ConfigError::new("layout.tls_base", "the thread environment block overflows")
+        })?;
         let image_end = layout
             .image_base
             .checked_add(DEFAULT_MAPPED_IMAGE_BUDGET)
             .ok_or_else(|| ConfigError::new("layout.image_base", "the image arena overflows"))?;
-        if overlaps(layout.image_base, image_end, stack_base, layout.stack_top)
-            || overlaps(layout.image_base, image_end, layout.tls_base, tls_end)
-        {
-            return Err(ConfigError::new(
-                "layout",
-                "the image arena must not cover the stack or TLS array",
-            ));
+        let ranges = [
+            ("image arena", layout.image_base..image_end),
+            ("stack", stack),
+            ("TLS array", tls_array),
+            ("TEB", teb),
+        ];
+        for (index, (name, range)) in ranges.iter().enumerate() {
+            for (other_name, other_range) in &ranges[index + 1..] {
+                if range.start < other_range.end && other_range.start < range.end {
+                    return Err(ConfigError::new(
+                        "layout",
+                        format!("the {name} overlaps the {other_name}"),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -316,10 +322,6 @@ fn validate_image(field: &'static str, bytes: &[u8], dll: bool) -> Result<(), Co
         ));
     }
     Ok(())
-}
-
-fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
-    a_start < b_end && b_start < a_end
 }
 
 /// The first configuration error, with the field that caused it.

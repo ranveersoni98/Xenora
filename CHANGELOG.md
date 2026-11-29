@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Added an original GNU C++ guest that checks per-thread initialization and mutation of a compiler-generated thread-local scalar across a two-worker condition-variable rendezvous, including timeout and lock reacquisition (#1445).
 - The exact `vcruntime140.dll!__C_specific_handler` import resolves to the existing partial C structured exception handler. Compiled guests verify both unwind into a catch and resumption without unwind when a filter continues execution (#1438).
 - `PropVariantClear` releases task-allocated GUID and binary BLOB payloads and resets the guest record to `VT_EMPTY` (#1429). Overlapping or unwritable descriptors leave the payload allocation intact.
 - An original hosted C text index checks C-locale transform bounds, collation, callback sorting and binary searches at two optimization levels in fresh guest states (#1425).

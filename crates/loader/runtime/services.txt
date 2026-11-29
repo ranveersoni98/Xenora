@@ -532,6 +532,7 @@ service ucrtbase.dll _close(fd: i32) -> i32
 
 service ucrtbase.dll _read(fd: i32, buffer: ptr, count: u32) -> i32
     handler _read
+    before run_pending_writer_for_fd(fd)
     status implemented
     alias api-ms-win-crt-stdio-l1-1-0.dll
     alias msvcrt.dll

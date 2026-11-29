@@ -728,6 +728,12 @@ pub(super) const VOLUME_FS: &str = "XENORA-FS";
 pub(super) const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_MORE_DATA: u32 = 234;
 
+/// The path readers strip the `C:` prefix but keep the root separator since
+/// #1342, so both spellings name the one volume.
+fn is_volume_root(path: &str) -> bool {
+    path.is_empty() || path == "\\"
+}
+
 fn write_string(
     memory: &mut GuestMemory,
     output: u64,
@@ -1413,8 +1419,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let Some(root) = root else {
                 return volume_info.fail(cpu.gs_base, INVALID_NAME, 0);
             };
-            // read_guest_path strips the c:\ prefix, so the root is empty.
-            if !root.is_empty() {
+            if !is_volume_root(&root) {
                 return volume_info.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
             }
             let serial_out = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
@@ -1464,7 +1469,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let Some(point) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
                 return mount_point.fail(cpu.gs_base, INVALID_NAME, 0);
             };
-            if !point.is_empty() {
+            if !is_volume_root(&point) {
                 return mount_point.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
             }
             if !write_string(memory, args.rdx, args.r8, VOLUME_GUID, wide) {
@@ -1779,7 +1784,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         let disk = Arc::clone(state);
         registry.register(KERNEL32, symbol, move |args, cpu, memory| {
             // A null root selects the current drive. An explicit C:\ root
-            // normalizes to an empty path in both string readers.
+            // keeps its root anchor in both string readers since #1342.
             if args.rcx != 0 {
                 let read = if narrow {
                     read_guest_path_a
@@ -1787,7 +1792,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     read_guest_path
                 };
                 match read(memory, args.rcx) {
-                    Ok(Some(root)) if root.is_empty() => {}
+                    Ok(Some(root)) if is_volume_root(&root) => {}
                     Ok(Some(_)) => return disk.fail(cpu.gs_base, PATH_NOT_FOUND, 0),
                     Ok(None) => return disk.fail(cpu.gs_base, INVALID_NAME, 0),
                     Err(_) => return disk.fail(cpu.gs_base, ERROR_NOACCESS, 0),
@@ -2841,7 +2846,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         if !file.reparse {
             return device_control.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
         }
-        let Some(target) = objects.symlinks.get(&file.path) else {
+        let Some(target) = objects.drive_readlink(&file.path) else {
             return device_control.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
         };
         let out = args.get(4, memory).map_err(ExitReason::MemoryFault)?;

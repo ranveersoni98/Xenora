@@ -651,6 +651,7 @@ remains unsupported.
 - WinHTTP HTTP-date conversion utilities (#1109): `WinHttpTimeToSystemTime` parses the exact RFC 2616 RFC1123, RFC850 and asctime forms into bounded SYSTEMTIME values, including validated leap years, computed weekdays and a year-granularity rolling fifty-year RFC850 century window driven by the service clock. `WinHttpTimeFromSystemTime` validates input calendar fields and emits the RFC1123 generation form with a null terminator. The parser deliberately remains narrower than permissive legacy implementations: lowercase or whitespace-tolerant forms, leap seconds, non-GMT zone names and years above 9999 fail honestly. Direct service tests cover all three forms, round trips, malformed inputs and invalid guest memory on Apple Silicon; independent acceptance and real Xbox compatibility are not claimed.
 
 ### Fixed
+- A Win32 file wrapped by the CRT keeps its shared file position and stays open until the last duplicated or inherited descriptor closes (#1301).
 
 - XAudio2 source voice creation now accepts the documented 16-byte PCM header at the end of readable guest memory. IEEE float still requires its 18-byte header (#1472).
 - Guest graphics readback returns `E_INVALIDARG` for a length beyond the resource and leaves the output unchanged. Valid reads copy the requested length (#1466).

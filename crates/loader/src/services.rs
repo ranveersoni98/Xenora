@@ -285,6 +285,30 @@ impl ObjectState {
         false
     }
 
+    /// Release one reference to a known pipe handle. A duplicated Win32
+    /// handle has its own number but keeps the same endpoint alive.
+    pub(super) fn close_pipe_handle(&mut self, handle: u64) -> Option<GuestObject> {
+        if !self.pipe_ref_release(handle) {
+            return None;
+        }
+        let removed = self.handles.remove(&handle)?;
+        let GuestObject::Pipe { state, write } = &removed else {
+            unreachable!("close_pipe_handle requires a pipe handle");
+        };
+        if !self.handles.values().any(|object| {
+            matches!(object, GuestObject::Pipe { state: other, write: direction }
+                if write == direction && Arc::ptr_eq(state, other))
+        }) {
+            let mut pipe = state.lock().expect("pipe state");
+            if *write {
+                pipe.write_open = false;
+            } else {
+                pipe.read_open = false;
+            }
+        }
+        Some(removed)
+    }
+
     fn next_handle(&self) -> Option<u64> {
         self.last_handle
             .checked_add(4)
@@ -1577,6 +1601,7 @@ pub(crate) mod handlers {
         }
         let state_shared = std::sync::Arc::new(std::sync::Mutex::new(files::PipeState {
             write_open: true,
+            read_open: true,
             ..files::PipeState::default()
         }));
         let mut objects = context.state.objects.lock().expect("guest object state");
@@ -1624,19 +1649,9 @@ pub(crate) mod handlers {
         if matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
             return context.state.fail(context.teb, ERROR_INVALID_HANDLE, false);
         }
-        // A pipe end dies when its last reference anywhere closes: the
-        // machine-wide count stands in for the per-process handle tables.
-        // The end-of-stream marker of an anonymous pipe is its write end
-        // closing for good: reads then drain what remains and answer empty.
-        let is_pipe = matches!(objects.handles.get(&handle), Some(GuestObject::Pipe { .. }));
-        let removed = if is_pipe && !objects.pipe_ref_release(handle) {
-            None
+        let removed = if matches!(objects.handles.get(&handle), Some(GuestObject::Pipe { .. })) {
+            objects.close_pipe_handle(handle)
         } else {
-            if let Some(GuestObject::Pipe { state, write }) = objects.handles.get(&handle)
-                && *write
-            {
-                state.lock().expect("pipe state").write_open = false;
-            }
             objects.handles.remove(&handle)
         };
         if let Some(GuestObject::File(file)) = &removed

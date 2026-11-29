@@ -18,7 +18,11 @@ message, and `WM_QUIT` bypasses the numeric bounds. A peek takes
 the oldest matching record, while `PM_REMOVE` consumes it after a successful
 copy. `PM_NOREMOVE` leaves it available. Empty peeks leave the output buffer
 intact, and an invalid destination leaves a queued message intact. Either
-removal mode can also use `PM_NOYIELD`. Category flags remain unsupported.
+removal mode can also use `PM_NOYIELD`. `PM_QS_POSTMESSAGE` selects posted
+messages and can be combined with the other documented category masks.
+Selections that exclude posted messages return an empty result because
+the synthetic queue only has posted messages. The first valid peek still
+establishes the thread's queue.
 
 Applications can synchronize the producer and consumer with the existing
 guest event services. Signal a ready event after the receiver's first

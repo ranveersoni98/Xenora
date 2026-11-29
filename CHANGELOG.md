@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- `vcruntime140.dll` exposes `__intrinsic_setjmp` and `longjmp` for AMD64 null-frame C callers (#1409). The original guest exercises nonlocal continuation and saved register state. Calls requesting unwind-backed cleanup stop with a guest unwind failure.
 - `WinHttpCrackUrl` supports `ICU_DECODE` with caller-provided component buffers (#1402). It writes one wide unit per `%xx` byte and checks each capacity against the decoded length before writing. An original AMD64 guest checks decoded and raw output and an undersized buffer failure.
 - The UCRT utility API set exposes `rand` and `srand` with deterministic per-thread state shared by `ucrtbase.dll` (#1393). The UCRT time API set exposes `_time64` with a signed 64-bit timestamp from the injected clock and an optional eight-byte guest output. Original AMD64 guests exercise the API sets, reseeding, separation from the legacy CRT and the clock boundaries.
 - An original PE executable and two DLLs exercise separate C++ records on two simultaneously live guest workers. Thread return and explicit exit each drive a cross-DLL FLS callback, destructor and heap release before the worker handle signals (#1395).

@@ -524,10 +524,12 @@ fn launch_worker(
             (Ok(Some(status)), Ok(())) => Termination::Exited(*status),
             (Ok(None), Ok(())) => Termination::Deadline,
         };
-        eprintln!(
-            "\nxenora-startup {}",
-            collector.report(termination, program).json()
-        );
+        let report = collector.report(termination, program);
+        // Keep the established startup record last: the native app validates
+        // and consumes it as the final stderr record. The additive session
+        // report is emitted immediately before it, from the same observations.
+        eprintln!("xenora-session-compat {}", report.session_json());
+        eprintln!("\nxenora-startup {}", report.json());
     }
     publication?;
     match stopped? {

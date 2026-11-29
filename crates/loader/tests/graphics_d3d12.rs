@@ -1001,3 +1001,127 @@ fn test_d3d12_indexed_draw_native_metal() {
     assert!((1..256).contains(&red), "{red} red pixels");
     println!("indexed native Metal draw: {red} of 256 pixels covered");
 }
+
+/// Two disjoint triangles in a 16x16 target. The first occupies the upper
+/// left, the second the lower right, so a draw that clears the whole target
+/// loses the first triangle.
+fn accumulation_vertices() -> [[f32; 4]; 6] {
+    use xenora_loader::graphics::GraphicsContext;
+    let clip = |x: f32, y: f32| [x / 8.0 - 1.0, 1.0 - y / 8.0, 0.5, 1.0];
+    let vertices = [
+        clip(1.0, 1.0),
+        clip(4.0, 1.0),
+        clip(1.0, 4.0),
+        clip(10.0, 10.0),
+        clip(15.0, 10.0),
+        clip(10.0, 15.0),
+    ];
+    assert_eq!(
+        GraphicsContext::execute_software_reference_draw(
+            vertices[..3].try_into().unwrap(),
+            (16, 16),
+            [0, 0, 0, 255],
+        )
+        .unwrap()
+        .chunks(4)
+        .filter(|p| *p == [255, 0, 0, 255])
+        .count(),
+        6
+    );
+    vertices
+}
+
+#[test]
+fn test_draws_accumulate_until_an_explicit_clear() {
+    use xenora_loader::memory::MemoryPermissions;
+
+    const VB_ADDR: u64 = 0x9_0000;
+    let mut ctx = GraphicsContext::new();
+    let device = ctx.create_device().unwrap();
+    let queue = ctx
+        .create_command_queue(device, CommandListType::Direct)
+        .unwrap();
+    let alloc = ctx
+        .create_command_allocator(device, CommandListType::Direct)
+        .unwrap();
+    let list = ctx
+        .create_command_list(device, alloc, CommandListType::Direct)
+        .unwrap();
+
+    let vertices = accumulation_vertices();
+    let mut vertex_bytes = Vec::new();
+    for position in vertices {
+        for value in position {
+            vertex_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let vb = {
+        let desc = ResourceDesc {
+            dimension: ResourceDimension::Buffer,
+            width: vertex_bytes.len() as u64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: false,
+        };
+        ctx.create_committed_resource(
+            device,
+            desc,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(VB_ADDR),
+        )
+        .unwrap()
+    };
+    let rt = {
+        let desc = ResourceDesc {
+            dimension: ResourceDimension::Texture2D,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: true,
+        };
+        ctx.create_committed_resource(device, desc, ResourceStates::RENDER_TARGET, None)
+            .unwrap()
+    };
+    let memory = {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(VB_ADDR, 0x1000, MemoryPermissions::READ_ONLY, &vertex_bytes)
+            .unwrap();
+        memory
+    };
+
+    ctx.cmd_set_viewport(list, 16, 16).unwrap();
+    ctx.cmd_set_render_targets(list, Some(rt), [0, 0, 0, 255])
+        .unwrap();
+    ctx.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
+    ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+    ctx.cmd_set_vertex_buffer(list, vb, 48, 16).unwrap();
+    ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+    ctx.close_command_list(list).unwrap();
+    let first = ctx.execute_command_list(queue, list, &memory).unwrap();
+    assert_eq!(first.draw_count, 2);
+    assert_eq!(first.pixels, ctx.resource_bytes(rt).unwrap());
+
+    let pixel = |pixels: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let at = (y * 16 + x) * 4;
+        pixels[at..at + 4].try_into().unwrap()
+    };
+    assert_eq!(pixel(&first.pixels, 2, 2), [255, 0, 0, 255]);
+    assert_eq!(pixel(&first.pixels, 12, 12), [255, 0, 0, 255]);
+    assert_eq!(pixel(&first.pixels, 8, 8), [0, 0, 0, 255]);
+
+    ctx.reset_command_list(list, alloc).unwrap();
+    ctx.cmd_set_viewport(list, 16, 16).unwrap();
+    ctx.cmd_set_render_targets(list, Some(rt), [7, 8, 9, 255])
+        .unwrap();
+    ctx.cmd_set_vertex_buffer(list, vb, 48, 16).unwrap();
+    ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+    ctx.close_command_list(list).unwrap();
+    let second = ctx.execute_command_list(queue, list, &memory).unwrap();
+    assert_eq!(second.draw_count, 1);
+    assert_eq!(second.pixels, ctx.resource_bytes(rt).unwrap());
+    assert_eq!(pixel(&second.pixels, 2, 2), [7, 8, 9, 255]);
+    assert_eq!(pixel(&second.pixels, 12, 12), [255, 0, 0, 255]);
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Bounded Microsoft x64 `basic_ios<char>` and `basic_iostream<char>` lifecycles.
+//! Bounded Microsoft x64 `basic_ios<char>` and narrow/wide `basic_iostream` lifecycles.
 //!
 //! The pinned public Microsoft STL sources at commit
 //! `0cabaf3c7e0a73fe3040aabce40cd8833e80392b` define the protected default
@@ -8,9 +8,11 @@
 //! `ios_base` fields. They also define `basic_iostream(streambuf*)` as
 //! `basic_istream(buffer, false)` followed by an uninitialized `basic_ostream`
 //! base; the gcount member is zeroed and the single virtual `basic_ios` base is
-//! initialized once. The supported contract uses a nonstandard stream with an
-//! empty array/callback chain. Standard-stream registration, callback
-//! invocation, sparse arrays and full locale semantics stay explicit refusals.
+//! initialized once. The element type changes the decorated symbol and the
+//! character width, not the documented x64 data-member offsets used here. The
+//! supported contract uses a nonstandard stream with an empty array/callback
+//! chain. Standard-stream registration, callback invocation, sparse arrays,
+//! wide stream operations and full locale semantics stay explicit refusals.
 //!
 //! Every handler reads only its Microsoft x64 argument registers and guest
 //! memory; none mutates CPU state, so volatile registers keep the values the
@@ -26,24 +28,27 @@ const BASIC_IOS_DTOR: &str = "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@X
 const BASIC_IOS_INIT: &str = "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z";
 const BASIC_IOSTREAM_CTOR: &str = "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z";
 const BASIC_IOSTREAM_DTOR: &str = "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ";
+const WIDE_BASIC_IOSTREAM_CTOR: &str = "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z";
+const WIDE_BASIC_IOSTREAM_DTOR: &str = "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ";
 const IOS_BASE_CTOR: &str = "??0ios_base@std@@IEAA@XZ";
 const IOS_BASE_DTOR: &str = "??1ios_base@std@@UEAA@XZ";
 
 /// Public x64 field offsets. The virtual-table word at offset 0 is guest
 /// owned; Xenora never writes it. A u64 write at 16 covers state and exception
-/// mask, at 24 covers flags and their reserved word, and at 88 covers fill and
-/// padding.
+/// mask, at 24 covers flags and their reserved word, and at 88 covers the
+/// narrow fill member and its padding. The wide lifecycle clears only the
+/// fields before 88 and writes just the two-byte fill member.
 const IOS_BASE_FIELDS: [u64; 8] = [8, 16, 24, 32, 40, 48, 56, 64];
 const BASIC_IOS_FIELDS: [u64; 11] = [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88];
 const FMTFLAGS_DEFAULT: u64 = 0x0201; // skipws | dec
 const PRECISION_DEFAULT: u64 = 6;
 const FILL_DEFAULT: u64 = 0x20; // widen(' ') in the synthetic C locale
 const BADBIT: u32 = 4;
-/// `basic_iostream<char>` x64 layout: vbtable at 0, `_Chcount` at 8, second
-/// vbtable at 16, a vtordisp word at 28, and the shared virtual `basic_ios`
-/// subobject at 32. The virtual-table, vbtable and vtordisp words remain guest
-/// owned; only the member data initialized by the Microsoft constructor is
-/// written here.
+/// Narrow and wide `basic_iostream` x64 layout: vbtable at 0, `_Chcount` at 8,
+/// second vbtable at 16, a vtordisp word at 28, and the shared virtual
+/// `basic_ios` subobject at 32. The virtual-table, vbtable and vtordisp words
+/// remain guest owned; only the member data initialized by the Microsoft
+/// constructor is written here.
 const IOSTREAM_GCOUNT: u64 = 8;
 const IOSTREAM_IOS: u64 = 32;
 /// Opaque nonzero `_Locimp` token. It is not a Microsoft locale layout and no
@@ -103,6 +108,7 @@ fn initialize(
     object: u64,
     buffer: u64,
     standard: bool,
+    wide_fill: bool,
 ) -> Result<u64, ExitReason> {
     // `_Addstd` would own a global standard-stream slot; Xenora's std::cout
     // and std::clog are separate synthesized data imports, so refuse instead
@@ -114,16 +120,35 @@ fn initialize(
     // Allocate before mutating the object so a heap failure leaves the record
     // unchanged.
     let locale = new_locale(memory)?;
-    clear(memory, object, &BASIC_IOS_FIELDS)?;
+    if wide_fill {
+        // The wide fill member is only 16 bits; do not clear its padding.
+        clear(
+            memory,
+            object,
+            &BASIC_IOS_FIELDS[..BASIC_IOS_FIELDS.len() - 1],
+        )?;
+    } else {
+        clear(memory, object, &BASIC_IOS_FIELDS)?;
+    }
     for (offset, value) in [
         (24, FMTFLAGS_DEFAULT),
         (32, PRECISION_DEFAULT),
         (64, locale),
         (72, buffer),
-        (88, FILL_DEFAULT),
     ] {
         memory
             .write_u64(field(object, offset)?, value)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if wide_fill {
+        // Windows `wchar_t` is 16 bits. Only the `wchar_t` member is written;
+        // the six trailing padding bytes stay guest owned.
+        memory
+            .write_u16(field(object, 88)?, FILL_DEFAULT as u16)
+            .map_err(ExitReason::MemoryFault)?;
+    } else {
+        memory
+            .write_u64(field(object, 88)?, FILL_DEFAULT)
             .map_err(ExitReason::MemoryFault)?;
     }
     if buffer == 0 {
@@ -172,17 +197,26 @@ fn destroy_basic_ios(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitR
 /// `basic_iostream(buffer)` initializes the `basic_istream` `_Chcount` member
 /// and the one shared `basic_ios` base through `basic_ios::init(buffer, false)`.
 /// The second `basic_ostream` base is explicitly uninitialized by the source
-/// constructor and adds no fields. Virtual tables stay guest owned.
+/// constructor and adds no fields. The narrow and wide forms share these x64
+/// offsets; the wide form writes only the 16-bit fill member. Virtual tables
+/// stay guest owned.
 fn construct_basic_iostream(
     memory: &mut GuestMemory,
     object: u64,
     buffer: u64,
+    wide_fill: bool,
 ) -> Result<u64, ExitReason> {
     validate(memory, object, IOSTREAM_IOS + 88)?;
     memory
         .write_u64(field(object, IOSTREAM_GCOUNT)?, 0)
         .map_err(ExitReason::MemoryFault)?;
-    initialize(memory, field(object, IOSTREAM_IOS)?, buffer, false)?;
+    initialize(
+        memory,
+        field(object, IOSTREAM_IOS)?,
+        buffer,
+        false,
+        wide_fill,
+    )?;
     Ok(object)
 }
 
@@ -211,7 +245,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         MODULE,
         BASIC_IOS_INIT,
         ServiceStatus::Partial,
-        move |args, _, memory| initialize(memory, args.rcx, args.rdx, args.r8 != 0),
+        move |args, _, memory| initialize(memory, args.rcx, args.rdx, args.r8 != 0, false),
     );
     registry.register_with_status(
         MODULE,
@@ -229,11 +263,23 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         MODULE,
         BASIC_IOSTREAM_CTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx),
+        move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, false),
     );
     registry.register_with_status(
         MODULE,
         BASIC_IOSTREAM_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| destroy_basic_iostream(memory, args.rcx),
+    );
+    registry.register_with_status(
+        MODULE,
+        WIDE_BASIC_IOSTREAM_CTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, true),
+    );
+    registry.register_with_status(
+        MODULE,
+        WIDE_BASIC_IOSTREAM_DTOR,
         ServiceStatus::Partial,
         move |args, _, memory| destroy_basic_iostream(memory, args.rcx),
     );

@@ -17,6 +17,8 @@ use xenora_loader::imports::ImportRegistry;
 use xenora_loader::runtime::OutPtr;
 use xenora_loader::services::{MockClock, ServicesState};
 
+pub mod replay;
+
 /// The guest-visible module name reserved for the session ABI.
 pub const MODULE: &str = "xenora-session-v1.dll";
 /// The largest number of inputs one persistent session accepts.

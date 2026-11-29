@@ -200,6 +200,17 @@ private enum AuthoredPESessionEvent: Sendable {
     case exited(reaped: Bool, status: Int32?, problem: String?, diagnostics: String)
 }
 
+nonisolated func pollAuthoredSessionOutput(
+    hasExited: () -> Bool,
+    poll: () -> Int32
+) -> (available: Int32, drained: Bool) {
+    // The launcher can write and exit between a timeout and its inspection.
+    // Only an empty poll started after observing exit proves the pipe is drained.
+    let exitedBeforePoll = hasExited()
+    let available = poll()
+    return (available, available == 0 && exitedBeforePoll)
+}
+
 private final class SessionReadState: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
@@ -396,8 +407,11 @@ private final class AuthoredPESessionProcess {
                 if let deadline = state.deadline, DispatchTime.now() >= deadline {
                     throw AuthoredPESessionError("The session output did not close before the shutdown deadline.")
                 }
-                let available = Darwin.poll(&watched, 1, 100)
-                if available == 0 && state.didExit {
+                let (available, drained) = pollAuthoredSessionOutput(
+                    hasExited: { state.didExit },
+                    poll: { Darwin.poll(&watched, 1, 100) }
+                )
+                if drained {
                     try transcript.end()
                     return nil
                 }

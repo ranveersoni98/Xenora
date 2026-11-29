@@ -887,12 +887,12 @@
       "priority": "P2",
       "dependencies": [],
       "owner": "ranveersoni98",
-      "status": "CLAIMED",
-      "evidence_class": "E",
+      "status": "MERGED",
+      "evidence_class": "D",
       "issue": 410,
-      "pr": null,
-      "test_status": "Claim recorded; no implementation evidence in tracker.",
-      "limitations": "Coordinate with diagnostics and app owners before editing shared files.",
+      "pr": 1548,
+      "test_status": "Merged at 990a76a2 with version-1 report tests and original JSON snapshots shared across CLI, C bridge and app surfaces.",
+      "limitations": "Static inspection of documented executable inputs. Runtime publication, attach and unload are separate.",
       "ownership_state": "DeepSeek-owned",
       "counts_toward_personal_workload": true,
       "assignment_side": "personal"
@@ -1516,12 +1516,12 @@
       "priority": "P1",
       "dependencies": [],
       "owner": "catminou4",
-      "status": "RESEARCHING",
-      "evidence_class": "E",
+      "status": "MERGED",
+      "evidence_class": "D",
       "issue": 1273,
-      "pr": null,
-      "test_status": "An original guest isolates one fclose(stdin) refusal. A separate applet investigation has narrowed the distinct BusyBox exit failure.",
-      "limitations": "A close candidate would invalidate a parent-owned regular Win32 handle in one inherited case. Shared runtime test and catalog coordination remains open.",
+      "pr": 1288,
+      "test_status": "Issue #1273 closed after the standard-stream close fix in #1288, commit dc96d1da. Exact 332f9381 passes the original ARM64 fclose_of_a_standard_stream_closes_the_descriptor_once test. The BusyBox pipeline result is from the PR author’s published run.",
+      "limitations": "The independent Xenora test covers one-time closure of the standard descriptor. The historical BusyBox pipeline remains author evidence.",
       "ownership_state": "Catminou-owned",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
@@ -2441,7 +2441,7 @@
       "issue": 1299,
       "pr": null,
       "test_status": "A clean native ARM64 rebuild of signed feb3afa2 and a second independent exact-binary replay each pass six tests. They cover direct and Win32 wait/wake interoperation, guest-clock deadline behavior, and explicit refusal without a scheduler. Reconciled on 332f9381 with the shared native compiler check. The source-built loader suite passes two tests in two independent ARM64 replays. A separately generated live inventory records exactly three new partial named services and no alias changes.",
-      "limitations": "PR #1291 merged. Open #1546 still modifies the shared inventory reports. The runtime, test and fixture changes are reconciled locally, with generated reports retained outside tracked files pending coordination.",
+      "limitations": "PRs #1291 and #1546 merged. Active issue #1497 still includes the tracked inventory files. The runtime, original fixture and test are signed locally at 5e2c82cf, with candidate inventory kept outside tracked files.",
       "ownership_state": "Awaiting external dependency",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
@@ -2458,7 +2458,7 @@
       "issue": 1313,
       "pr": null,
       "test_status": "A clean ARM64 rebuild and second independent exact-binary replay of signed 79b2dccf each pass four tests. The original Win64 PE verifies double results in XMM0, origin on fresh instances, a 100 ns tick and an injected 0.125 second interval. A separate omp_get_num_threads image is refused before entry. The candidate reconciled on 332f9381 is signed at a0eeb65c. Both independent ARM64 replays pass two guest VCOMP timing and two neighboring clock tests. A separate live inventory adds exactly two partial functions and leaves the 993 aliases unchanged.",
-      "limitations": "The independently reproduced candidate remains local pending the shared inventory work. The injected clock provides deterministic timing. Windows timer parity and OpenMP team management are outside the witness.",
+      "limitations": "The independently reproduced candidate remains local while #1497 includes the shared inventory files. The injected clock is deterministic. Windows timer parity and OpenMP team management remain outside this witness.",
       "ownership_state": "Awaiting external dependency",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
@@ -2782,11 +2782,45 @@
       "evidence_class": "D",
       "issue": 1556,
       "pr": 1558,
-      "test_status": "PR #1558 at a5d8cf83. The original guest exits 48 before the fix and zero after it. Six focused native tests pass without skips. Two non-author ARM64 replays check the exact UCRT import and the source-built guest.",
+      "test_status": "PR #1558 at a5d8cf83. The original guest exits 48 before the fix and zero after it. Six focused native tests pass without skips. Two non-author ARM64 replays check the exact UCRT import and the source-built guest. The ARM64 CI workspace job passes 2,622 tests with 65 ignored and zero failures at GitHub merge revision e371132d.",
       "limitations": "Narrow _ctime64_s API-set path, including exact UTC epoch output and bounded writes. Windows local zones, wide calendar behavior and invalid-parameter dispatch remain outside this test.",
       "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-1560",
+      "subsystem": "Runtime",
+      "description": "Preserve the previous process environment value after an oversized wide replacement",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": "catminou4",
+      "status": "PR_OPEN",
+      "evidence_class": "D",
+      "issue": 1560,
+      "pr": 1563,
+      "test_status": "PR #1563 at f5036eee. The exact guest import-table regression observes a successful oversized replacement upstream, then a refusal and preserved prior value with the patch. Eight focused tests pass with zero skips and two independent ARM64 replays confirm the regression.",
+      "limitations": "Covers the wide setter with ASCII UTF-16 test values, accepted near-limit replacement and null deletion. Exact Windows last-error behavior remains outside the test.",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": false,
+      "assignment_side": "external"
+    },
+    {
+      "id": "WP-1539",
+      "subsystem": "Runtime",
+      "description": "Bind the Microsoft x64 wide basic_iostream constructor and destructor",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": "ranveersoni98",
+      "status": "MERGED",
+      "evidence_class": "D",
+      "issue": 1539,
+      "pr": 1546,
+      "test_status": "Merged at dabc9439 with original source-built Win64 tests and two named partial entries in the live inventory.",
+      "limitations": "Bounded wide basic_iostream lifecycle and the documented x64 layout. General wide stream I/O and Microsoft environment parity remain separate.",
+      "ownership_state": "DeepSeek-owned",
+      "counts_toward_personal_workload": true,
+      "assignment_side": "personal"
     }
   ],
   "ownership_states": {
@@ -3040,7 +3074,7 @@
       "id": "R9",
       "status": "BLOCKED",
       "goal": "Runtime integration readiness for the Xenora Title Runtime Environment",
-      "evidence": "On exact 332f9381, XTRE uses the existing runtime for startup and explicit multi-DLL packages (#1522), logical storage isolation (#1523), graphics startup (#1524), and a bounded persistent loop sharing the CLI session ABI (#1528). The CLI session input boundary is merged by #1538. One independent exact-revision Apple Silicon run of CARGO_BUILD_JOBS=2 cargo test --offline --locked --target aarch64-apple-darwin -p xenora-xtre passed 16 tests, with 0 failures and 2 opt-in native Metal cases skipped by default. An independent replay of both retained test binaries passed the graphics startup and persistent-session Metal cases sequentially on M1 Max after the sandboxed attempt found no Metal device and permission-reviewed native access was granted. The pass count comprises 5 startup, 4 storage, 4 graphics (Reference and configuration/refusal controls), and 3 persistent-session tests. The three documented fixture builds match the checked-in images byte for byte. The persistent suite builds its authored package from source. Merged PR #1344 supplies another explicit-package teardown witness for the existing runtime API. Merged PR #1360 and merged PR #1370 add explicit-package TLS rollback and GNU unwind evidence for the current runtime boundary. Merged PR #1416 verifies that CLI provisioning leaves the DLL unavailable to LoadLibraryA and GetModuleHandleA. Explicit packaging of the same provider executes process attach before the export returns 42. The dynamic-loading handoff is recorded in issue #923. The original dynamic-load consumer at exact clean a1b69294 exits 21 at LoadLibraryA with absent, provisioned, good explicit, missing-export explicit, and fresh explicit inputs. The explicit good attach reports three initializations before entry. An explicit DllMain FALSE stops at imports_bound with worker status 125, before guest entry. Two native runs were reported to #923. The existing consumer is a phase control for later owner integration. PR #930 provides the merged load-preparation layer and #954 provides the dynamic registry. Package.rs already executes explicit TLS and DLL attach, after which the separate #918 prototype was withdrawn. A local attach component on a1b69294 now executes genuine TLS and DllMain calls with prepared images and native ARM64 DBT. Two independent replays reproduce the four tests, including provider-before-consumer order and immediate refusal with observed guest writes. Open #1552 at 467abcefffa944a5c28ff1ac7cc0bdb6110271cc fixes a host preparation retry after TLS failure. Two regressions failed before the fix and all 27 focused tests pass after it. Two independent ARM64 binary replays corroborate the targeted evidence.",
+      "evidence": "On exact 332f9381, XTRE uses the existing runtime for startup and explicit multi-DLL packages (#1522), logical storage isolation (#1523), graphics startup (#1524), and a bounded persistent loop sharing the CLI session ABI (#1528). The CLI session input boundary is merged by #1538. One independent exact-revision Apple Silicon run of CARGO_BUILD_JOBS=2 cargo test --offline --locked --target aarch64-apple-darwin -p xenora-xtre passed 16 tests, with 0 failures and 2 opt-in native Metal cases skipped by default. An independent replay of both retained test binaries passed the graphics startup and persistent-session Metal cases sequentially on M1 Max after the sandboxed attempt found no Metal device and permission-reviewed native access was granted. The pass count comprises 5 startup, 4 storage, 4 graphics (Reference and configuration/refusal controls), and 3 persistent-session tests. The three documented fixture builds match the checked-in images byte for byte. The persistent suite builds its authored package from source. Merged PR #1344 supplies another explicit-package teardown witness for the existing runtime API. Merged PR #1360 and merged PR #1370 add explicit-package TLS rollback and GNU unwind evidence for the current runtime boundary. Merged PR #1416 verifies that CLI provisioning leaves the DLL unavailable to LoadLibraryA and GetModuleHandleA. Explicit packaging of the same provider executes process attach before the export returns 42. The dynamic-loading handoff is recorded in issue #923. The original dynamic-load consumer at exact clean a1b69294 exits 21 at LoadLibraryA with absent, provisioned, good explicit, missing-export explicit, and fresh explicit inputs. The explicit good attach reports three initializations before entry. An explicit DllMain FALSE stops at imports_bound with worker status 125, before guest entry. Two native runs were reported to #923. The existing consumer is a phase control for later owner integration. PR #930 provides the merged load-preparation layer and #954 provides the dynamic registry. Package.rs already executes explicit TLS and DLL attach, after which the separate #918 prototype was withdrawn. A local attach component on a1b69294 now executes genuine TLS and DllMain calls with prepared images and native ARM64 DBT. Two independent replays reproduce the four tests, including provider-before-consumer order and immediate refusal with observed guest writes. Open #1552 at 467abcefffa944a5c28ff1ac7cc0bdb6110271cc fixes a host preparation retry after TLS failure. Two regressions failed before the fix and all 27 focused tests pass after it. Two independent ARM64 binary replays corroborate the targeted evidence. Upstream #1548 adds a versioned static compatibility report shared through the CLI, C bridge and native app. This supplies input diagnostics as part of DeepSeek’s app ownership. Dynamic lifecycle evidence remains open in #923.",
       "remaining": "The process must receive the provisioned module store and expose the active binder to dynamic imports. Catminou4 owns #923. Guest LoadLibrary publication, failure recovery and unload through XTRE remain open, so R9 remains blocked.",
       "sources": [
         "https://github.com/ranveersoni98/Xenora/pull/1260",
@@ -3065,7 +3099,8 @@
         "https://github.com/ranveersoni98/Xenora/blob/332f93819ec8f98316312cf6fb8c5357f4ba51b6/docs/runtime/xtre.md",
         "https://github.com/ranveersoni98/Xenora/blob/332f93819ec8f98316312cf6fb8c5357f4ba51b6/crates/xtre/src/session.rs",
         "https://github.com/ranveersoni98/Xenora/issues/1521",
-        "https://github.com/ranveersoni98/Xenora/pull/1552"
+        "https://github.com/ranveersoni98/Xenora/pull/1552",
+        "https://github.com/ranveersoni98/Xenora/pull/1548"
       ]
     }
   ],
@@ -3371,6 +3406,15 @@
       "evidence": "Open PR #1558 routes invalid source times to the existing checked formatter. Its original API-set guest verifies EINVAL, destination clearing and zero-capacity preservation under the Xenora narrow UTC contract.",
       "source": "https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/ctime-s-ctime32-s-ctime64-s-wctime-s-wctime32-s-wctime64-s?view=msvc-170#error-conditions",
       "witness": "PR #1558 at a5d8cf83, cargo test --offline --locked --target aarch64-apple-darwin -p xenora-loader --test runtime_crt_clock"
+    },
+    {
+      "library": "kernel32.dll",
+      "kind": "name",
+      "symbol": "SetEnvironmentVariableW",
+      "evidence_class": "D",
+      "evidence": "Open PR #1563 counts UTF-16 units before replacing the process value. The test refuses 32,768 units, preserves the previous value, takes a 32,760-unit replacement and deletes through the null value.",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-setenvironmentvariablew",
+      "witness": "PR #1563 at f5036eee, cargo test --offline --locked --target aarch64-apple-darwin -p xenora-loader --test runtime_environment"
     }
   ],
   "continuation": {

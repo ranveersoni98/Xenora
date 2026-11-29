@@ -116,11 +116,14 @@ pub(super) struct StandardStreams {
 struct Input {
     bytes: Vec<u8>,
     position: usize,
+    /// A byte retained by stdio ahead of the underlying input cursor.
+    pushback: Option<u8>,
+    /// True after the FILE stream itself has read a byte.
+    read_from_stdio: bool,
     /// The C orientation, as on the file streams: 0 unoriented, 1 byte,
     /// 2 wide.
     orientation: u8,
-    /// The end-of-file indicator: set when a read meets the end, cleared by
-    /// nothing here because there is no `rewind` or `clearerr` yet.
+    /// The end-of-file indicator set when a read meets the end.
     eof: bool,
 }
 
@@ -137,6 +140,28 @@ impl Input {
         out
     }
 
+    fn take_stdio(&mut self, limit: usize) -> Vec<u8> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let bytes = match self.pushback.take() {
+            Some(byte) if limit == 1 => vec![byte],
+            Some(byte) => {
+                let mut bytes = vec![byte];
+                bytes.extend(self.take(limit - 1));
+                bytes
+            }
+            None => self.take(limit),
+        };
+        self.read_from_stdio |= !bytes.is_empty();
+        bytes
+    }
+
+    fn reset_pushback(&mut self) {
+        self.pushback = None;
+        self.read_from_stdio = false;
+    }
+
     fn orient(&mut self, wide: bool) -> bool {
         let wanted = if wide { 2 } else { 1 };
         if self.orientation == 0 {
@@ -148,6 +173,12 @@ impl Input {
     /// One character, or none at the end. Meeting the end sets the
     /// indicator, even when characters came before it in the same read.
     fn character(&mut self) -> Option<u8> {
+        let byte = self.pushback.take().or_else(|| self.raw_character());
+        self.read_from_stdio |= byte.is_some();
+        byte
+    }
+
+    fn raw_character(&mut self) -> Option<u8> {
         match self.bytes.get(self.position) {
             Some(&byte) => {
                 self.position += 1;
@@ -157,6 +188,28 @@ impl Input {
                 self.eof = true;
                 None
             }
+        }
+    }
+}
+
+/// A formatted read commits the cursor and pushback together after the
+/// scanner finishes its guest writes.
+struct InputScan<'a> {
+    bytes: &'a [u8],
+    position: usize,
+    pushback: Option<u8>,
+}
+
+impl super::crt_scan::Source for InputScan<'_> {
+    fn peek(&mut self) -> Result<Option<u8>, MemoryError> {
+        Ok(self
+            .pushback
+            .or_else(|| self.bytes.get(self.position).copied()))
+    }
+
+    fn take(&mut self) {
+        if self.pushback.take().is_none() {
+            self.position += 1;
         }
     }
 }
@@ -624,9 +677,9 @@ impl StandardStreams {
             opened: self.opened.inherit_for_spawn(),
             input: Input {
                 bytes: self.input.bytes[self.input.position..].to_vec(),
-                position: 0,
                 orientation: self.input.orientation,
                 eof: self.input.eof,
+                ..Input::default()
             },
             cwd: self.cwd.clone(),
             ..StandardStreams::default()
@@ -983,7 +1036,7 @@ impl StandardStreams {
         if self.opened.has_descriptor(0) {
             return self.opened.descriptor_read(drive, 0, count);
         }
-        Ok(self.input.take(count))
+        Ok(self.input.take_stdio(count))
     }
 
     pub(super) fn read_items(
@@ -1103,14 +1156,16 @@ impl StandardStreams {
                     return Ok(Err(Failed(EOF, EBADF)));
                 }
                 // The hosted input has already had its CRLFs translated.
-                let mut source = Bytes {
+                let mut source = InputScan {
                     bytes: &self.input.bytes,
-                    at: self.input.position,
-                    text: false,
+                    position: self.input.position,
+                    pushback: self.input.pushback,
                 };
                 let pending = request.scan(memory, &mut source, arguments);
                 let scanned = pending.finish(memory)?;
-                self.input.position = source.at;
+                self.input.position = source.position;
+                self.input.pushback = source.pushback;
+                self.input.read_from_stdio |= scanned.consumed != 0;
                 self.input.eof |= scanned.met_end;
                 scanned
             }
@@ -1296,17 +1351,16 @@ impl StandardStreams {
         // standard stream itself, which closes as on Windows - the CRT does
         // not reserve them - and every later operation on it fails with
         // EBADF. A second close has nothing to close and fails.
-        if fd < 3 && !self.opened.has_descriptor(fd as u32) {
-            let mark = &mut self.opened.closed[fd as usize];
-            if *mark {
-                return Ok(Err(Failed(-1, EBADF)));
-            }
-            *mark = true;
-            return Ok(Ok(0));
-        }
-        let closed = self.opened.descriptor_close(memory, drive, fd as u32);
+        let closed = if fd < 3 && !self.opened.has_descriptor(fd as u32) {
+            !self.opened.closed[fd as usize]
+        } else {
+            self.opened.descriptor_close(memory, drive, fd as u32)
+        };
         if closed && fd < 3 {
             self.opened.closed[fd as usize] = true;
+            if fd == 0 {
+                self.input.reset_pushback();
+            }
         }
         Ok(if closed {
             Ok(0)
@@ -1619,11 +1673,15 @@ impl StandardStreams {
         if fd < 0 || target < 0 {
             return Ok(Err(Failed(-1, EBADF)));
         }
-        Ok(self
+        let result = self
             .opened
             .descriptor_duplicate2(memory, drive, fd as u32, target as u32)
             .map(|fd| fd as i32)
-            .map_err(|errno| Failed(-1, errno)))
+            .map_err(|errno| Failed(-1, errno));
+        if result.is_ok() && target == 0 && fd != target {
+            self.input.reset_pushback();
+        }
+        Ok(result)
     }
 
     /// `_setmode` (#459): the text or binary translation of the descriptor's
@@ -1689,6 +1747,22 @@ impl StandardStreams {
             return Ok(Ok(-1));
         }
         let byte = c as u8;
+        if self
+            .stream(file)
+            .is_ok_and(|stream| stream == Stream::Input)
+        {
+            if self.opened.closed[0] || self.opened.has_descriptor(0) || self.input.orientation == 2
+            {
+                return Ok(Err(Failed(-1, EBADF)));
+            }
+            if !self.input.read_from_stdio || self.input.pushback.is_some() {
+                return Ok(Ok(-1));
+            }
+            self.input.orient(false);
+            self.input.pushback = Some(byte);
+            self.input.eof = false;
+            return Ok(Ok(i32::from(byte)));
+        }
         Ok(match self.opened.ungetc_byte(file, byte) {
             std::result::Result::Ok(()) => Ok(i32::from(byte)),
             std::result::Result::Err(errno) => Err(Failed(-1, errno)),
@@ -1923,9 +1997,8 @@ impl StandardStreams {
         let orientation = self.input.orientation;
         self.input = Input {
             bytes: translated,
-            position: 0,
-            eof: false,
             orientation,
+            ..Input::default()
         };
     }
 
@@ -1947,7 +2020,7 @@ impl StandardStreams {
     pub(super) fn console_line(&mut self, limit: usize) -> Vec<u8> {
         let mut line = Vec::new();
         while line.len() + 1 < limit {
-            match self.input.character() {
+            match self.input.raw_character() {
                 Some(b'\n') => {
                     line.push(b'\r');
                     line.push(b'\n');

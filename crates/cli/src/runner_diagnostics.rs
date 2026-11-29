@@ -2,12 +2,13 @@
 
 use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write as _};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 
+use xenora::worker_endpoint::{adopt_endpoint, inherit_endpoint};
 use xenora_loader::startup::StartupEvent;
 use xenora_loader::{
     SessionCompatibilityInput, SessionOutcome as LoaderSessionOutcome, SessionOutcomeKind,
@@ -22,60 +23,6 @@ const VERIFIED: u8 = 2;
 const GUEST_EXIT: u8 = 3;
 const FAILURE: u8 = 4;
 const DEADLINE: u8 = 5;
-
-// POSIX <unistd.h>. Duplicating onto a distinct descriptor clears its
-// close-on-exec flag. Duplicating onto itself only checks that it is open.
-unsafe extern "C" {
-    fn dup2(source: RawFd, destination: RawFd) -> RawFd;
-}
-
-/// Keep an endpoint owned by the command and inherit it at a distinct descriptor.
-pub(super) fn inherit_endpoint(
-    command: &mut Command,
-    endpoint: OwnedFd,
-    invalid_stdio: &'static str,
-) -> io::Result<RawFd> {
-    let reserved = endpoint.try_clone()?;
-    let fd = reserved.as_raw_fd();
-    if endpoint.as_raw_fd() <= 2 || fd <= 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, invalid_stdio));
-    }
-
-    // SAFETY: both descriptors are owned by the closure and the only operation
-    // before exec is the async-signal-safe dup2 of one live descriptor onto another.
-    unsafe {
-        command.pre_exec(move || {
-            if dup2(endpoint.as_raw_fd(), reserved.as_raw_fd()) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    Ok(fd)
-}
-
-/// Adopt an exec-inherited endpoint and keep a close-on-exec duplicate.
-///
-/// # Safety
-/// A live non-stdio descriptor must be unclaimed and owned by the caller.
-pub(super) unsafe fn adopt_endpoint(fd: RawFd, invalid_stdio: &'static str) -> io::Result<OwnedFd> {
-    validate_endpoint(fd, invalid_stdio)?;
-    // SAFETY: the descriptor is live and the caller owns it.
-    let inherited = unsafe { OwnedFd::from_raw_fd(fd) };
-    inherited.try_clone()
-}
-
-/// Check a worker descriptor before any endpoint adoption can allocate a new one.
-pub(super) fn validate_endpoint(fd: RawFd, invalid_stdio: &'static str) -> io::Result<()> {
-    if fd <= 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, invalid_stdio));
-    }
-    // SAFETY: same-descriptor dup2 only checks whether the descriptor is live.
-    if unsafe { dup2(fd, fd) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

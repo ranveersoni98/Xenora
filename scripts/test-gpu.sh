@@ -104,6 +104,11 @@ cargo test --locked -p xenora-xtre --test graphics_startup --no-run
 timeout 30s cargo test --locked -p xenora-xtre --test graphics_startup -- \
     --ignored --nocapture --test-threads=1
 
+# XTRE persistent authored session on the existing native Metal adapter.
+cargo test --locked -p xenora-xtre --test persistent_session --no-run
+timeout 30s cargo test --locked -p xenora-xtre --test persistent_session -- \
+    --ignored --nocapture --test-threads=1
+
 # Native Metal known answers of the independent semantic review, including SOP2 scalar ALU
 # and VOPC compares.
 cargo test --locked -p xenora-semantic-review --no-run

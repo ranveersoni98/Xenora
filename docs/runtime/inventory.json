@@ -18260,6 +18260,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "WinHttpSetStatusCallback"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "winhttp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "WinHttpSetTimeouts"
     },
     {
@@ -20466,15 +20476,15 @@
   "summary": {
     "aliases": 970,
     "api_set_aliases": 762,
-    "canonical_services": 1020,
+    "canonical_services": 1021,
     "data_import_services": 13,
     "duplicate_registrations": 0,
     "implemented": 249,
     "implicit_status_services": 78,
     "libraries": 28,
-    "manual_services": 716,
+    "manual_services": 717,
     "ordinal_aliases": 35,
-    "partial": 771,
+    "partial": 772,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

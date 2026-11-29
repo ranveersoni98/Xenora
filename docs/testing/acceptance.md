@@ -25,6 +25,7 @@ cargo run --release -p xenora-acceptance -- v5 --report artifacts/acceptance/v5.
 cargo build --release -p xenora --bin xenora-pe-session
 cargo run --release -p xenora-acceptance -- v6 --report artifacts/acceptance/v6.jsonl \
     --pe-session target/release/xenora-pe-session
+cargo run --release -p xenora-acceptance -- v7 --iterations 200 --report artifacts/acceptance/v7.jsonl
 ```
 
 V5's Metal cases are ignored in the ordinary suite. `scripts/test-gpu.sh` runs
@@ -266,3 +267,37 @@ Physical keyboards and controllers, the native macOS app window and its
 presentation, more than one triangle per frame, and textured frames on the
 hosted Metal adapter. The host cannot count live graphics objects; the guest
 requires every destroy, including the device, to succeed.
+
+## V7: reliability
+
+V7 repeats the milestone workloads in one process: CPU (V1), modules (V2),
+concurrency (V3), lifecycle (V4), the reference scene (V5) and reference
+interactive sessions (V6), then the Metal scene, Metal sessions and Metal
+backend cases. Each iteration includes those milestones' own failure cases:
+faults, unsupported instructions, refused packages and startups, missing
+imports, refused graphics calls and interrupted sessions.
+
+A soak passes only if
+
+- every iteration passes (blocked cases stay blocked) and reproduces the first
+  iteration's results exactly;
+- the process's physical footprint, and the Metal device's allocated size, do
+  not keep climbing after warm-up: a leak is growth above 16 MiB that is still
+  above 256 KiB per iteration in the later half; and
+- host threads and file descriptors end no higher than after warm-up, except
+  that a Metal workload may end with up to two more threads.
+
+A one-off rise that stays level is treated as allocator or driver caching.
+
+The thread allowance comes from an observed nondeterminism: in some
+200-iteration runs on an Apple M4 the process went from 5 to 6 host threads
+once, at a different point each time, and stayed at 6 through the remaining
+Metal workloads; in other runs it stayed at 5. Footprint, descriptors, Metal
+allocation and every result were unaffected.
+Controls with a deliberate memory, descriptor and thread leak, and a workload
+whose output changes once, must each be reported.
+
+`cargo test` runs 8 iterations; `scripts/test-gpu.sh` adds the Metal soak. The
+runner's `--iterations` sets longer soaks. The figures are whole-process, so a
+leak smaller than the limits passes, and guest allocations and live graphics
+objects are not counted by the host.

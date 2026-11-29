@@ -21,6 +21,8 @@ pub mod cpu_oracle;
 pub mod interactive;
 pub mod lifecycle;
 pub mod modules;
+pub mod process;
 pub mod raster;
 pub mod record;
+pub mod reliability;
 pub mod scene;

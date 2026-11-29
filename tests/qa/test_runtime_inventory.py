@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import json
 import unittest
 from pathlib import Path
 
-from qa.runtime_inventory import build_runtime_inventory, compact_runtime, parse_services_text
+from qa.runtime_inventory import (
+    build_runtime_inventory,
+    compact_runtime,
+    dumps_runtime,
+    parse_services_text,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -30,6 +36,8 @@ service ucrtbase.dll _read(fd: i32, buffer: ptr, count: u32) -> i32
     test read_reports_bad_descriptors
 """
 
+NO_BEFORE_SAMPLE = SAMPLE.replace("    before run_pending_writer_for_fd(fd)\n", "")
+
 
 class RuntimeInventory(unittest.TestCase):
     def test_parse_separates_aliases(self):
@@ -43,6 +51,32 @@ class RuntimeInventory(unittest.TestCase):
     def test_parse_still_rejects_unknown_fields(self):
         with self.assertRaisesRegex(ValueError, "unknown field 'after'"):
             parse_services_text(SAMPLE + "    after unknown_hook(fd)\n")
+
+    def test_malformed_and_unsupported_before_hooks_are_rejected(self):
+        for field, expected in (
+            ("before run_pending_writer_for_fd\n", "invalid before hook"),
+            ("before run_pending_writer_for_fd(fd\n", "invalid before hook"),
+            ("before unknown_hook(fd)\n", "unknown before hook"),
+            ("before run_pending_writer_for_fd(buffer)\n", "unknown before hook"),
+        ):
+            with self.subTest(field=field.strip()):
+                with self.assertRaisesRegex(ValueError, expected):
+                    parse_services_text(NO_BEFORE_SAMPLE + "    " + field)
+
+    def test_duplicate_before_hook_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "duplicate field 'before'"):
+            parse_services_text(SAMPLE + "    before run_pending_writer_for_fd(fd)\n")
+
+    def test_json_keeps_additive_before_metadata(self):
+        inv = build_runtime_inventory(ROOT)
+        data = json.loads(dumps_runtime(inv))
+        self.assertEqual(data["service_count"], inv.service_count)
+        self.assertEqual(len(data["services"]), inv.service_count)
+        self.assertTrue(all("before" in service for service in data["services"]))
+        self.assertEqual(
+            [s["before"] for s in data["services"] if s["before"]],
+            ["run_pending_writer_for_fd(fd)"],
+        )
 
     def test_live_registry(self):
         inv = build_runtime_inventory(ROOT)

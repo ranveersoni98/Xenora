@@ -1041,9 +1041,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_stl::register(registry, &state);
     msvc_lockit::register(registry, &state);
     msvc_ctype::register(registry);
-    msvc_ios_lifecycle::register(registry);
-    msvc_locale::register(registry);
-    msvc_ostream_lifecycle::register(registry);
+    let msvc_locale = msvc_locale::shared_state();
+    msvc_ios_lifecycle::register(registry, Arc::clone(&msvc_locale));
+    msvc_locale::register(registry, Arc::clone(&msvc_locale));
+    msvc_ostream_lifecycle::register(registry, msvc_locale);
     msvc_stl::register_stream_buffer_pointers(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);

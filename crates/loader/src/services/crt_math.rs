@@ -20,9 +20,15 @@
 //! first NaN argument, quieted, as SSE does; a NaN produced from non-NaN
 //! arguments is the x86 default NaN, which is negative.
 
-use super::{crt::set_errno, crt_files::ERANGE};
+use std::num::FpCategory;
+
+use super::{
+    crt::{UCRT, set_errno},
+    crt_files::ERANGE,
+};
 use crate::cpu::ExitReason;
-use crate::runtime::{Float32, Float64, OutPtr, ServiceContext};
+use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::runtime::{Call, Float32, Float64, OutPtr, ServiceContext};
 
 type Outcome<T> = Result<T, ExitReason>;
 
@@ -31,6 +37,53 @@ const DEFAULT_NAN32: u32 = 0xFFC0_0000;
 const QUIET64: u64 = 1 << 51;
 const QUIET32: u32 = 1 << 22;
 const SIGN64: u64 = 1 << 63;
+
+// UCRT math.h classification constants. The test functions return a Win64
+// short, so only the low 16 bits of RAX carry the result.
+fn classification(category: FpCategory) -> u64 {
+    let code: i16 = match category {
+        FpCategory::Subnormal => -2,
+        FpCategory::Normal => -1,
+        FpCategory::Zero => 0,
+        FpCategory::Infinite => 1,
+        FpCategory::Nan => 2,
+    };
+    u64::from(code as u16)
+}
+
+pub(super) fn register_classification(registry: &mut ImportRegistry) {
+    const MATH_API: &str = "api-ms-win-crt-math-l1-1-0.dll";
+    registry.register_with_status(
+        UCRT,
+        "_fdsign",
+        ServiceStatus::Implemented,
+        |args, cpu, memory| {
+            let bits = Call::new(args, cpu, memory).f32(0)?.0;
+            Ok(u64::from((bits >> 16) & 0x8000))
+        },
+    );
+    registry.register_with_status(
+        UCRT,
+        "_fdtest",
+        ServiceStatus::Implemented,
+        |args, _, memory| {
+            let bits = memory.read_u32(args.rcx).map_err(ExitReason::MemoryFault)?;
+            Ok(classification(f32::from_bits(bits).classify()))
+        },
+    );
+    registry.register_with_status(
+        UCRT,
+        "_dtest",
+        ServiceStatus::Implemented,
+        |args, _, memory| {
+            let bits = memory.read_u64(args.rcx).map_err(ExitReason::MemoryFault)?;
+            Ok(classification(f64::from_bits(bits).classify()))
+        },
+    );
+    for symbol in ["_fdsign", "_fdtest", "_dtest"] {
+        registry.alias(MATH_API, UCRT, symbol);
+    }
+}
 
 /// Host functions the Rust standard library does not offer on a stable
 /// toolchain. On macOS they come from libSystem, which is native ARM64.

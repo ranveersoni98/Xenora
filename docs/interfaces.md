@@ -603,6 +603,59 @@ only: no wide stream insertion or extraction, Microsoft headers or binaries,
 locale facets, C++ unwinding, Xbox execution or independent acceptance is
 claimed.
 
+### Microsoft `basic_ostream<char>` construction and destruction (#1377)
+
+`msvcp140.dll` resolves the exact public x64 narrow
+[`basic_ostream<char>(basic_streambuf<char>*, bool)`](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/__msvc_ostream.hpp)
+constructor, its virtual destructor, the compiler-generated virtual-base
+destructor (`??_D`) and the class's vbtable data import (`??_8`). The pinned
+public source declares `basic_ostream` with a virtual `basic_ios` base and no
+data members of its own, defines the constructor as one
+`basic_ios::init(buffer, isstd)` call, and defines the destructor as empty.
+The complete x64 object is therefore a vbtable pointer at 0 and the virtual
+base at 8, 104 bytes in all.
+
+Unlike the guest-owned table words of the input-stream services above, these
+services follow what a compiled caller expects, as clang's
+`x86_64-pc-windows-msvc` target emits it for original callers:
+
+- The constructor receives a hidden fourth argument (R9D). When it is nonzero
+  the constructor builds the most derived object, so it stores the shared
+  vbtable `{0, 8}` and the virtual base's virtual-table pointer itself. When it
+  is zero, a derived class has already built the virtual base; the base is
+  found through the derived class's vbtable and only its virtual-table word is
+  set, before the derived constructor replaces it. Only the low byte of the
+  `bool` and the low 32 bits of the hidden flag are read.
+- `~basic_ostream` receives `this` at the virtual base, as every virtual
+  destructor of this class does, and only restores its virtual-table word.
+  `??_D` takes the complete object and destroys the virtual base, which releases
+  the locale `init` allocated.
+- The synthesized virtual table has one slot, the deleting destructor reached
+  by `delete` and by explicit destructor calls. Flag 0 destroys in place and
+  flag 1 also releases the CRT heap block, as the runtime's own `operator
+  delete` would. The slot lives in the Xenora-private
+  `xenora_msvcp140_vtables.dll` module because callers never import it by name.
+
+Standard-stream registration (`isstd == true`), array deletion and other
+deleting-destructor flags, sparse arrays and callbacks stop the guest before
+any mutation. The tables live in guest heap memory, and the type-information
+word before the virtual table is zero, so `typeid` and `dynamic_cast` on these
+objects are unsupported.
+
+Original C++ guests declare the stream classes without member bodies, so the
+compiler itself chooses every runtime call. Builds at -O1 and -O0 cover the
+locally emitted and the imported virtual-base destructor. They check every
+initialized word, the vbtable data import, `write` and `flush` through the
+stream-buffer services, automatic, heap, placement and derived objects, virtual
+deletion through `basic_ostream*` and `ios_base*`, storage reuse, locale and
+storage release, and a package where one DLL constructs the stream and another
+writes through it and deletes it. Raw controls cover memory faults and each
+refusal, and the service-level witness checks Win64 nonvolatile-register
+preservation. This is local evidence on Apple Silicon for the narrow
+constructor and destructors only: no Microsoft headers or binaries, MSVC-built
+callers, wide output streams, formatted insertion, C++ unwinding, Xbox
+execution or independent acceptance is claimed.
+
 ### Microsoft STL initialization count (#1163)
 
 `msvcp140.dll` exposes the Microsoft x64 decorated `ios_base::Init` count,

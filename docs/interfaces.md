@@ -506,6 +506,26 @@ unwinding.
  semantics, C++ exception unwinding, Xbox execution or independent acceptance
  is claimed.
 
+### Microsoft `basic_iostream<char>` construction (#1533)
+
+`msvcp140.dll` resolves the exact public x64 `basic_iostream<char>` constructor
+taking a `basic_streambuf<char>*` and its virtual destructor. The pinned public
+[Microsoft STL istream header](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/istream)
+defines the constructor as `basic_istream(buffer, false)` followed by an
+uninitialized `basic_ostream` base. Xenora therefore zeroes `_Chcount`, calls
+the already bounded `basic_ios::init(buffer, false)` once through the single
+virtual base, and leaves the guest-owned virtual-table, vbtable and vtordisp
+words unchanged. Destruction releases the synthetic locale allocated by
+`init`; a standard-stream slot, sparse array or callback list is refused.
+
+Original freestanding guests compiled for the Microsoft x64 ABI verify both a
+present and a null stream buffer, `_Chcount`, every initialized field, storage
+reuse, locale ownership, invalid object pointers and the two refusal paths.
+The service-level witness checks Win64 nonvolatile-register preservation. This
+is local evidence for the narrow constructor and destructor only: no Microsoft
+headers or binaries, wide streams, stream operations, full locale semantics,
+C++ unwinding, Xbox execution or independent acceptance is claimed.
+
 ### Microsoft STL initialization count (#1163)
 
 `msvcp140.dll` exposes the Microsoft x64 decorated `ios_base::Init` count,

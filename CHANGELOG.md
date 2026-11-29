@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Guest processes can create and reopen named semaphores with the ANSI and wide Win32 APIs. Handles to the same name share the permit count and the name retires when the final handle closes. The `api-ms-win-core-synch-l1-2-1.dll!CreateSemaphoreW` import reaches the same implementation (#1347).
 - An original PE executable and its provider DLL exercise explicit event closure and process-exit cleanup through the package loader. A fresh run verifies independent state after a deliberate nonzero exit (#1338).
 - An original Microsoft x64 EXE and two DLLs verify independent static thread-local indices and storage on the initial thread. The regression checks cross-DLL writes, detects an altered template, and checks clean initialization in a fresh package run (#1337).
 - The synthetic C runtime supports the documented `strftime` format codes `%D`, `%F`, `%R`, `%T`, `%n`, and `%t` (#1326).

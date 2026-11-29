@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1024 |
+| Canonical services | 1026 |
 | Typed registry services | 304 |
-| Manual code registrations | 720 |
+| Manual code registrations | 722 |
 | Canonical libraries | 28 |
 | Implemented | 250 |
-| Partial | 774 |
+| Partial | 776 |
 | Stub | 0 |
 | Data-import services | 14 |
-| Aliases of every kind | 972 |
-| API-set aliases | 764 |
+| Aliases of every kind | 973 |
+| API-set aliases | 765 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 79 |
 | Duplicate canonical registrations | 0 |
@@ -36,7 +36,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 326 | 59 | 267 | 0 | 42 | 284 | 0 | 28 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 328 | 59 | 269 | 0 | 42 | 286 | 0 | 28 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -67,7 +67,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 764 |
+| API-set | 765 |
 | Ordinal | 35 |
 | Other module | 173 |
 

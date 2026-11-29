@@ -16,6 +16,7 @@
 
 static const char input_path[] = "hosted-crt-input.bin";
 static const char report_path[] = "hosted-crt-report.bin";
+static const char eof_tail_path[] = "hosted-crt-eof-tail.bin";
 static const char label_key[] = "XENORA_HOSTED_CRT_LABEL";
 static int seeded;
 static int commit_report;
@@ -134,19 +135,71 @@ static int write_wide_report(const char *text, size_t length, int check_wide_eof
         result = 45;
     else if (fputs("wrong orientation\n", file) != EOF)
         result = 46;
-    else if (_fseeki64(file, 0, SEEK_SET) != 0)
-        result = 47;
-    else if (fgetws(readback, 96, file) != readback ||
-             memcmp(wide, readback, (length + 1) * sizeof *wide) != 0)
-        result = 48;
-    else {
-        clearerr(file);
-        if (fgetws(readback, 96, file) != NULL)
+    if (!result) {
+        clearerr(file); // The rejected byte write sets the error indicator.
+        if (_fseeki64(file, 0, SEEK_SET) != 0)
+            result = 47;
+        else if (fgetws(readback, 96, file) != readback ||
+                 memcmp(wide, readback, (length + 1) * sizeof *wide) != 0)
+            result = 48;
+        else if (check_wide_eof && (feof(file) || ferror(file)))
+            result = 53;
+        else if (fgetws(readback, 96, file) != NULL)
             result = 49;
         else if (check_wide_eof && (!feof(file) || ferror(file)))
             result = 50;
+        else if (check_wide_eof) {
+            clearerr(file);
+            if (feof(file) || ferror(file) ||
+                fgetws(readback, 96, file) != NULL || !feof(file) || ferror(file))
+                result = 54;
+            else if (_fseeki64(file, 0, SEEK_SET) != 0 || feof(file) ||
+                     fgetws(readback, 96, file) != readback ||
+                     memcmp(wide, readback, (length + 1) * sizeof *wide) != 0)
+                result = 55;
+        }
     }
     return fclose(file) != 0 ? 51 : result;
+}
+
+static int check_wide_eof_boundary(const char *tail) {
+    if (!append_file(eof_tail_path, "wb", tail))
+        return 56;
+    FILE *file = fopen(eof_tail_path, "r");
+    if (!file)
+        return 57;
+    const wchar_t expected[] = L"abc";
+    wchar_t buffer[5];
+    buffer[4] = L'?';
+    int result = 0;
+    if (fgetws(buffer, 0, file) != NULL || fgetws(NULL, 5, file) != NULL ||
+        feof(file) || ferror(file))
+        result = 58;
+    else if (fgetws(buffer, 4, file) != buffer ||
+             memcmp(expected, buffer, sizeof expected) != 0 ||
+             buffer[4] != L'?' || feof(file) || ferror(file))
+        result = 59;
+    else if (fgetws(buffer, 5, file) != NULL || !feof(file) || ferror(file))
+        result = 60;
+    else if (_fseeki64(file, 0, SEEK_SET) != 0 || feof(file) ||
+             fgetws(buffer, 5, file) != buffer ||
+             memcmp(expected, buffer, sizeof expected) != 0 || !feof(file) || ferror(file))
+        result = 61;
+    if (fclose(file) != 0)
+        return 62;
+    if (!result) {
+        file = fopen(eof_tail_path, "r");
+        if (!file)
+            return 63;
+        char narrow[2];
+        if (fgets(narrow, sizeof narrow, file) != narrow || narrow[0] != 'a' ||
+            fgetws(buffer, 5, file) != NULL || feof(file) || ferror(file) ||
+            fgets(narrow, sizeof narrow, file) != narrow || narrow[0] != 'b')
+            result = 64;
+        if (fclose(file) != 0)
+            return 62;
+    }
+    return remove(eof_tail_path) != 0 ? 65 : result;
 }
 
 static int make_report(unsigned epoch, double amount, const char *label, int check_wide_eof) {
@@ -240,6 +293,15 @@ int main(int argc, char **argv) {
     }
     if (result)
         return result;
+    if (wide_eof) {
+        // Exercise physical EOF and the logical end of a text stream.
+        const int physical_end = check_wide_eof_boundary("abc");
+        if (physical_end)
+            return physical_end;
+        const int text_end = check_wide_eof_boundary("abc\x1a" "ignored");
+        if (text_end)
+            return text_end;
+    }
     commit_report = 1;
     puts(wide_eof ? "report: wide-eof" : "report: valid");
     return 0;

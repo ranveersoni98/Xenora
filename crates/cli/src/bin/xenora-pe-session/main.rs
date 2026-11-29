@@ -13,29 +13,29 @@ use std::time::Duration;
 use xenora::hosted_graphics::Backend;
 use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
 
-const USAGE: &str = "usage: xenora-pe-session --pe <executable> --sha256 <64 hex digits> --experimental [--package <dll> <64 hex digits>]... [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock]";
+const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock]";
 const DEFAULT_STEPS: usize = 2_000_000;
 const MAX_STEPS: usize = 10_000_000;
 const DEFAULT_SECONDS: u64 = 15;
 const MAX_SECONDS: u64 = 60;
 
-struct PinnedImage {
+struct GuestImage {
     path: PathBuf,
-    digest: [u8; 32],
+    /// Optional caller-supplied integrity pin. It is never an authorization gate:
+    /// PE structure, imports, bounds and explicit refusals are always checked.
+    digest: Option<[u8; 32]>,
 }
 
-impl PinnedImage {
-    fn digest_hex(&self) -> String {
+impl GuestImage {
+    fn digest_hex(&self) -> Option<String> {
         self.digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+            .map(|digest| digest.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 }
 
 struct Options {
-    executable: PinnedImage,
-    companions: Vec<PinnedImage>,
+    executable: GuestImage,
+    companions: Vec<GuestImage>,
     backend: Backend,
     phase_limit: Duration,
     steps: usize,
@@ -46,7 +46,7 @@ struct Options {
 
 impl Options {
     fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
         let (mut path, mut digest, mut seconds, mut steps) = (None, None, None, None);
         let (mut experimental, mut pixels, mut worker) = (false, false, false);
         let mut deterministic_clock = false;
@@ -72,11 +72,15 @@ impl Options {
                         ));
                     }
                     let path = parse_path(args.next()).ok_or("--package needs a DLL path")?;
-                    let digest = args
-                        .next()
-                        .and_then(|value| parse_digest(value.to_str()?))
-                        .ok_or("--package needs 64 hexadecimal digits after its DLL path")?;
-                    companions.push(PinnedImage { path, digest });
+                    let digest = match args.peek().and_then(|value| value.to_str()) {
+                        Some(text) if !text.starts_with("--") => Some(
+                            args.next()
+                                .and_then(|value| parse_digest(value.to_str()?))
+                                .ok_or("--package pin needs 64 hexadecimal digits")?,
+                        ),
+                        _ => None,
+                    };
+                    companions.push(GuestImage { path, digest });
                 }
                 Some("--graphics-backend") if backend.is_none() => {
                     backend = Some(
@@ -112,9 +116,9 @@ impl Options {
             return Err("a PE session requires --experimental".into());
         }
         Ok(Self {
-            executable: PinnedImage {
+            executable: GuestImage {
                 path: path.ok_or("missing --pe path")?,
-                digest: digest.ok_or("missing --sha256 digest")?,
+                digest,
             },
             companions,
             backend: backend.unwrap_or(Backend::Reference),

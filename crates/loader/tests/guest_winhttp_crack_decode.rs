@@ -8,12 +8,13 @@ use xenora_loader::probe::{ProbeConfig, probe_pe_bytes};
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
 use xenora_loader::startup::{StartupLayout, run_synthetic_startup};
 
-const PE: &[u8] =
+const DECODE_PE: &[u8] =
     include_bytes!("../../../fixtures/pe/winhttp-crack-decode/winhttp-crack-decode.exe");
+const ESCAPE_PE: &[u8] =
+    include_bytes!("../../../fixtures/pe/winhttp-crack-decode/winhttp-crack-escape.exe");
 
-#[test]
-fn original_guest_decodes_url_components_through_winhttp() {
-    let report = probe_pe_bytes(PE, &ProbeConfig::default()).unwrap();
+fn check_guest(pe: &[u8], flag: &str) {
+    let report = probe_pe_bytes(pe, &ProbeConfig::default()).unwrap();
     assert_eq!(report.import_error, None);
     let symbol = ImportName::Name("WinHttpCrackUrl".into());
     let mut imports = report
@@ -31,10 +32,20 @@ fn original_guest_decodes_url_components_through_winhttp() {
         stack_top: 0x2_0001_0000,
         tls_base: 0x3_0000_0000,
     };
-    let result = run_synthetic_startup(PE, layout, registry, 100_000).unwrap();
+    let result = run_synthetic_startup(pe, layout, registry, 100_000).unwrap();
     assert_eq!(
         result.execution.exit_reason,
         ExitReason::ProcessExit(0),
-        "200 means ICU_DECODE is unsupported, 201 means its first call otherwise failed, and other nonzero codes identify a source line"
+        "200 means {flag} is unsupported, 201 means its first call otherwise failed, and other nonzero codes identify a source line"
     );
+}
+
+#[test]
+fn original_guest_decodes_url_components_through_winhttp() {
+    check_guest(DECODE_PE, "ICU_DECODE");
+}
+
+#[test]
+fn original_guest_escapes_url_components_through_winhttp() {
+    check_guest(ESCAPE_PE, "ICU_ESCAPE");
 }

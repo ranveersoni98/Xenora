@@ -24,6 +24,7 @@ const PASSWORD: u64 = 56;
 const PATH: u64 = 72;
 const EXTRA: u64 = 88;
 const ICU_DECODE: u64 = 0x1000_0000;
+const ICU_ESCAPE: u64 = 0x8000_0000;
 
 fn setup() -> Guest {
     let mut guest = Guest::new(IMPORTS, &[]);
@@ -181,6 +182,106 @@ fn requested_view_with_decode_is_rejected_before_any_copied_output() {
 }
 
 #[test]
+fn escape_keeps_authority_and_can_fold_extra_text_into_the_path() {
+    let mut guest = setup();
+    let count = put_url(&mut guest, "http://[::1]/a%41/🦀?q=<>");
+    for (flags, text) in [
+        (ICU_ESCAPE, "/a%2541/%F0%9F%A6%80?q=%3C%3E"),
+        (ICU_DECODE | ICU_ESCAPE, "/aA/%F0%9F%A6%80?q=%3C%3E"),
+    ] {
+        output(&mut guest, HOST, BUFFER, 6);
+        output(&mut guest, PATH, BUFFER + 64, text.len() as u32 + 1);
+        output(&mut guest, EXTRA, u64::MAX, 0);
+
+        assert_eq!(
+            guest.call("WinHttpCrackUrl", &[URL, count, flags, OUTPUT]),
+            1
+        );
+        for (field, address, part) in [(HOST, BUFFER, "[::1]"), (PATH, BUFFER + 64, text)] {
+            let bytes: Vec<_> = part
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert_eq!(guest.u32_at(OUTPUT + field + 8), part.len() as u32);
+            assert_eq!(contents(&guest, address, bytes.len()), bytes);
+        }
+        assert_eq!(guest.u64_at(OUTPUT + EXTRA), u64::MAX);
+        assert_eq!(guest.u32_at(OUTPUT + EXTRA + 8), 0);
+    }
+}
+
+#[test]
+fn escape_accepts_spaces_in_path_and_extra_but_keeps_strict_authority() {
+    let mut guest = setup();
+    put_url(&mut guest, "http://example.test/a b?q=c d");
+    output(&mut guest, PATH, BUFFER, 7);
+    output(&mut guest, EXTRA, BUFFER + 32, 9);
+    let fields = contents(&guest, OUTPUT, STRUCT_SIZE);
+
+    for flags in [0, ICU_DECODE] {
+        assert_eq!(guest.call("WinHttpCrackUrl", &[URL, 0, flags, OUTPUT]), 0);
+        assert_eq!(guest.error(), 12005);
+        assert_eq!(contents(&guest, OUTPUT, STRUCT_SIZE), fields);
+    }
+
+    assert_eq!(
+        guest.call("WinHttpCrackUrl", &[URL, 0, ICU_ESCAPE, OUTPUT]),
+        1
+    );
+    for (field, address, text) in [(PATH, BUFFER, "/a%20b"), (EXTRA, BUFFER + 32, "?q=c%20d")] {
+        let bytes: Vec<_> = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(guest.u32_at(OUTPUT + field + 8), text.len() as u32);
+        assert_eq!(contents(&guest, address, bytes.len()), bytes);
+    }
+
+    for url in [
+        "http://example .test/path",
+        "http://u ser@example.test/path",
+        "http://example.test/path\nline",
+        "http://example.test\\path",
+    ] {
+        let count = put_url(&mut guest, url);
+        assert_eq!(
+            guest.call("WinHttpCrackUrl", &[URL, count, ICU_ESCAPE, OUTPUT]),
+            0
+        );
+        assert_eq!(guest.error(), 12005, "{url:?}");
+    }
+}
+
+#[test]
+fn escape_rejects_requested_views_but_terminates_empty_copies() {
+    let mut guest = setup();
+    put_url(&mut guest, "http://example.test");
+    output(&mut guest, PATH, BUFFER, 1);
+    output(&mut guest, EXTRA, 0, 1);
+    guest.memory.write_u32(BUFFER, 0x5a5a_5a5a).unwrap();
+    let fields = contents(&guest, OUTPUT, STRUCT_SIZE);
+
+    assert_eq!(
+        guest.call("WinHttpCrackUrl", &[URL, 0, ICU_ESCAPE, OUTPUT]),
+        0
+    );
+    assert_eq!(guest.error(), 87);
+    assert_eq!(contents(&guest, OUTPUT, STRUCT_SIZE), fields);
+    assert_eq!(guest.u32_at(BUFFER), 0x5a5a_5a5a);
+
+    output(&mut guest, EXTRA, BUFFER + 2, 1);
+    assert_eq!(
+        guest.call("WinHttpCrackUrl", &[URL, 0, ICU_ESCAPE, OUTPUT]),
+        1
+    );
+    assert_eq!(guest.u32_at(OUTPUT + PATH + 8), 0);
+    assert_eq!(guest.u32_at(OUTPUT + EXTRA + 8), 0);
+    assert_eq!(guest.u32_at(BUFFER), 0);
+}
+
+#[test]
 fn empty_components_are_deterministic_and_ipv6_authority_stays_in_the_input() {
     let mut guest = setup();
     put_url(&mut guest, "https://[::1]:8443");
@@ -226,7 +327,7 @@ fn unsupported_scheme_invalid_url_and_guest_pointer_failures_are_explicit() {
         ("ftp://example.test/a", 0, 12006),
         ("https://alice:secret@example.test/a", 0x4000, 12005),
         ("https://example.test:65536/a", 0, 12005),
-        ("https://example.test/a", 0x8000_0000, 50),
+        ("https://example.test/a", 0x2000_0000, 50),
     ] {
         put_url(&mut guest, text);
         let before = contents(&guest, OUTPUT, STRUCT_SIZE);

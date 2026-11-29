@@ -25,6 +25,8 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
     var environment: [GuestEnvironmentEntry] = []
     var guestFileExport: ProgramGuestFileExport? = nil
     var replayInputFile: URL? = nil
+    var programArguments: [String] = []
+    var standardInputFile: URL? = nil
 
     fileprivate var images: [AuthoredPESessionImage] { [executable] + companions }
 
@@ -57,7 +59,21 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
             }
             result += ["--replay", replayInputFile.path]
         }
+        if let standardInputFile {
+            guard standardInputFile.isFileURL, !standardInputFile.path.isEmpty,
+                  !standardInputFile.path.utf8.contains(0) else {
+                throw AuthoredPESessionError("Choose a local guest standard input file.")
+            }
+            result += ["--stdin-file", standardInputFile.path]
+        }
         if deterministicClock { result.append("--deterministic-clock") }
+        if !programArguments.isEmpty {
+            guard programArguments.allSatisfy({ !$0.utf8.contains(0) }) else {
+                throw AuthoredPESessionError("Guest program arguments cannot contain NUL characters.")
+            }
+            result += ["--"]
+            result += programArguments
+        }
         return result
     }
 }
@@ -261,6 +277,9 @@ private final class AuthoredPESessionProcess {
         }
         if let replayInputFile = configuration.replayInputFile {
             accessURLs.append(replayInputFile)
+        }
+        if let standardInputFile = configuration.standardInputFile {
+            accessURLs.append(standardInputFile)
         }
         let scoped = accessURLs.filter { $0.startAccessingSecurityScopedResource() }
         let state = readState

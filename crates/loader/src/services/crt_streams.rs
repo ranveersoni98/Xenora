@@ -3083,7 +3083,7 @@ mod tests {
         let twice = streams
             .close(&mut memory, &mut drive, stdin)
             .expect("no stop");
-        assert!(matches!(twice, Err(_)));
+        assert!(twice.is_err());
     }
 
     /// A spawned child inherits a position snapshot of each file-backed

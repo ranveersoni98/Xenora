@@ -90,6 +90,8 @@ build extra_present_entry authored-session-extra-present
 build leak_entry authored-session-leak
 build retained_device_entry authored-session-retained-device
 build late_device_entry authored-session-late-device
+build small_trailing_viewport_entry authored-session-small-trailing-viewport
+build equal_area_trailing_viewport_entry authored-session-equal-area-trailing-viewport
 build stall_frame_entry authored-session-stall-frame
 build deterministic_clock_entry authored-session-deterministic-clock
 build large_frame_entry authored-session-large-frame

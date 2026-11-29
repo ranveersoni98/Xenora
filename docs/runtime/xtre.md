@@ -85,6 +85,11 @@ persistent runners use the same validation as XTRE and install the entries
 before guest initialization. The command-line launchers also use the host
 command line, so its argument size limits apply.
 
+In Xenora.app, open **Guest environment** in **Run Program** and add the
+variables for that launch. A row with a name and an empty value supplies an
+empty guest variable. The launch captures the rows with the other program
+inputs. Selecting a different executable clears those inputs.
+
 ## Observable milestones
 
 A successful report records these milestones in observed order:

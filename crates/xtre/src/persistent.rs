@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 pub use xenora::persistent_session::SessionRequest;
+use xenora::persistent_session::replay::parse_plan;
 use xenora::persistent_session::{
     MAX_FRAMES, REPLAY_TICKS_PER_INPUT, SessionHost, SessionProtocol, SessionProtocolConfig,
     check_open_handles, new_replay_clock,
@@ -160,6 +161,22 @@ impl PersistentSession {
         inputs: PersistentInputs,
     ) -> Result<Self, FirstFailure> {
         Self::prepare(config, inputs.into_source(), Some(new_replay_clock()))
+    }
+
+    /// Validate a saved app or CLI replay plan before constructing a session.
+    ///
+    /// Records are unsigned decimal inputs ending in LF or CRLF. The plan
+    /// accepts up to 64 inputs and an empty plan stops immediately. A valid plan
+    /// uses the deterministic replay clock and requests Stop after its last
+    /// input. An invalid plan returns a configuration failure with a diagnostic.
+    pub fn new_with_replay_plan(
+        config: ApplicationConfig,
+        bytes: &[u8],
+    ) -> Result<Self, FirstFailure> {
+        let values = parse_plan(bytes).map_err(|message| {
+            FirstFailure::new(FailurePhase::Config, "persistent-replay-plan", message)
+        })?;
+        Self::new_with_replay_clock(config, PersistentInputs::new().inputs(values).stop())
     }
 
     /// Choose the next request at each validated guest input boundary.

@@ -38,6 +38,8 @@ fn stdin_pushback_is_shared_by_stdio_readers() {
             ("exact fread", &b"eab"[..]),
             ("short fread", &b"sab"[..]),
             ("short fread with pushback", &b"pab"[..]),
+            ("zero read through stdin descriptor", &b"za"[..]),
+            ("zero read through duplicated stdin descriptor", &b"da"[..]),
         ] {
             let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
             state.set_standard_input(input);

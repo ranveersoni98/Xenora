@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Universal CRT `_c_exit()` returns to the guest with pending exit callbacks and open descriptors intact (#1292). An original AMD64 PE verifies the runtime API-set import on Apple Silicon.
 - A separate synthetic `std::clog` import routes bounded writes to guest standard error, keeps its state independent of `std::cout`, and participates in the final `ios_base::Init` flush. A source-built Microsoft x64 ABI fixture locally verifies routing, state isolation, and refusal of oversized writes on Apple Silicon (#1282).
 - Added a source-built GNU C++ package that verifies scalar thread-local storage across an EXE and DLL, then checks that the compiler-emitted destructor import is refused before guest entry (#1507).
 - Guests can call `_get_wide_winmain_command_line` through UCRT or its runtime API set to pass the UTF-16 argument tail to `wWinMain` on startup (#1442).

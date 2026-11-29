@@ -2,9 +2,9 @@
 
 //! One isolated application startup session.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use xenora::startup_environment::install_startup_environment;
 use xenora_loader::imports::ImportRegistry;
 use xenora_loader::module_graph::PackageModule;
 use xenora_loader::module_layout::ModuleLayoutArena;
@@ -26,10 +26,6 @@ use crate::config::{
     ApplicationConfig, GraphicsBackend, MAX_STANDARD_INPUT_BYTES, STORAGE_SCOPE_ENV, StartupInputs,
 };
 use crate::diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
-
-const MAX_STARTUP_ENVIRONMENT_ENTRIES: usize = 256;
-const MAX_STARTUP_ENVIRONMENT_FIELD_UNITS: usize = 32_767;
-const MAX_STARTUP_ENVIRONMENT_BLOCK_UNITS: usize = 512 * 1024;
 
 /// Optional guest-ABI behaviour layered onto one launch.
 ///
@@ -187,54 +183,9 @@ impl RuntimeSession {
         self,
         variables: &[(&str, &str)],
     ) -> Result<Self, FirstFailure> {
-        if variables.is_empty() {
-            return Ok(self);
-        }
-        let invalid =
-            |message| FirstFailure::new(FailurePhase::Config, "startup-environment", message);
-        if variables.len() > MAX_STARTUP_ENVIRONMENT_ENTRIES {
-            return Err(invalid("too many supplied environment entries"));
-        }
-        let mut lengths: BTreeMap<_, _> = self
-            .state
-            .environment_block_entries()
-            .into_iter()
-            .map(|(name, value)| {
-                let units = name.encode_utf16().count() + value.encode_utf16().count() + 2;
-                (name.to_ascii_lowercase(), units)
-            })
-            .collect();
-        for &(name, value) in variables {
-            let limit = MAX_STARTUP_ENVIRONMENT_FIELD_UNITS;
-            let name_units = name.encode_utf16().take(limit + 1).count();
-            let value_units = value.encode_utf16().take(limit + 1).count();
-            if name_units > limit || value_units > limit {
-                return Err(invalid(
-                    "environment name or value exceeds 32,767 UTF-16 units",
-                ));
-            }
-            if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
-                return Err(invalid("invalid environment name or value"));
-            }
-            if name.eq_ignore_ascii_case(STORAGE_SCOPE_ENV) {
-                return Err(invalid(
-                    "XENORA_STORAGE_SCOPE is set through ApplicationConfig",
-                ));
-            }
-            lengths.insert(name.to_ascii_lowercase(), name_units + value_units + 2);
-        }
-        if lengths.len() > MAX_STARTUP_ENVIRONMENT_ENTRIES {
-            return Err(invalid(
-                "too many environment entries after applying the batch",
-            ));
-        }
-        // Each entry includes its '=' and NUL. The block ends with another NUL.
-        if lengths.values().sum::<usize>() + 1 > MAX_STARTUP_ENVIRONMENT_BLOCK_UNITS {
-            return Err(invalid("environment block exceeds the 1 MiB limit"));
-        }
-        for &(name, value) in variables {
-            self.state.set_environment_variable(name, Some(value));
-        }
+        install_startup_environment(&self.state, variables, Some(STORAGE_SCOPE_ENV)).map_err(
+            |message| FirstFailure::new(FailurePhase::Config, "startup-environment", message),
+        )?;
         Ok(self)
     }
 

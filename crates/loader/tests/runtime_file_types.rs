@@ -579,6 +579,25 @@ fn crt_working_directory_resolution_and_validation() {
     assert_eq!(&verify[..3], b"c:\\");
 }
 
+/// A null `_getcwd` buffer allocates exactly the answer, the contract
+/// busybox-w32's ash leans on when it tracks the working directory.
+#[test]
+fn crt_getcwd_null_buffer_allocates() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    // The root answer is `c:\` - three bytes and a terminator.
+    let allocated = guest.call("_getcwd", &[0, 0]);
+    assert_ne!(allocated, 0);
+    let mut verify = [0u8; 8];
+    guest.memory.read_bytes(allocated, &mut verify).unwrap();
+    assert_eq!(&verify[..4], b"c:\\\0");
+    // The size argument is no constraint on the allocating form.
+    let again = guest.call("_getcwd", &[0, 1]);
+    assert_ne!(again, 0);
+    let mut verify = [0u8; 8];
+    guest.memory.read_bytes(again, &mut verify).unwrap();
+    assert_eq!(&verify[..4], b"c:\\\0");
+}
+
 /// The kernel32 path services resolve anchored absolute paths without
 /// acquiring a second working-directory prefix: the regression form of the
 /// reader stripping the root anchor before the resolution ran.

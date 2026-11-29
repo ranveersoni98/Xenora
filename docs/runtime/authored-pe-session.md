@@ -118,6 +118,10 @@ An export that has already been published after Finish remains available.
 The app uses the bundled ARM64 `xenora-pe-session` runner and the
 deterministic guest clock by default.
 
+Use **Save frame as PNG…** to save the verified frame at its original pixel
+size. The export keeps the frame that was displayed when you opened Save,
+even if the session presents another frame before you choose the destination.
+
 The result shows the executable path and graphics backend from its launch.
 Expand **Run companion DLLs** to see each companion's path. These details
 stay with the status and any displayed frame when you edit the setup for

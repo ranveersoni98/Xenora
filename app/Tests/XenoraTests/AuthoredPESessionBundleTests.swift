@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import CoreGraphics
 import CryptoKit
 import Foundation
+import ImageIO
 import Testing
 @testable import Xenora
 
@@ -99,6 +101,62 @@ struct AuthoredPESessionBundleTests {
         try await reach(.cancelled, with: model)
         #expect(!FileManager.default.fileExists(atPath: cancelled.path))
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == [destination.lastPathComponent])
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["XENORA_PE_SESSION_TEST_DIRECTORY"] != nil))
+    func bundledRunnerExportsTheSelectedFrameAfterTheGuestPresentsAnother() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let fixtures = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION_TEST_DIRECTORY"]))
+        let runner = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION"]))
+        let model = AuthoredPESessionModel(executable: runner)
+        defer { model.cancel() }
+        model.start(AuthoredPESessionConfiguration(
+            executable: AuthoredPESessionImage(url: fixtures.appendingPathComponent("authored-session-package.exe")),
+            companions: [AuthoredPESessionImage(url: fixtures.appendingPathComponent("xenora-authored-companion.dll"))],
+            backend: .reference
+        ))
+        try await reach(.ready, with: model)
+        model.send(10)
+        try await reach(.ready, with: model)
+        let first = try #require(model.frame)
+        try #require(first.index == 1)
+        let export = AuthoredPEFrameExport(frame: first)
+
+        model.send(21)
+        try await reach(.ready, with: model)
+        let second = try #require(model.frame)
+        try #require(second.index == 2 && second.rgba == expectedPixels(index: 2, input: 21, blue: 0x5f))
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Xenora session frame \(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let unavailable = directory.appendingPathComponent("missing/frame.png")
+        #expect(throws: (any Error).self) { try export.write(to: unavailable) }
+        #expect(!FileManager.default.fileExists(atPath: unavailable.path))
+
+        let destination = directory.appendingPathComponent("first frame.png")
+        try export.write(to: destination)
+        let source = try #require(CGImageSourceCreateWithURL(destination as CFURL, nil))
+        #expect(CGImageSourceGetType(source) as String? == "public.png")
+        #expect(CGImageSourceGetCount(source) == 1)
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        try #require(image.width == 4 && image.height == 3)
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        var pixels = [UInt8](repeating: 0, count: 48)
+        let decoded = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: 4, height: 3, bitsPerComponent: 8, bytesPerRow: 16,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 4, height: 3))
+            return true
+        }
+        try #require(decoded)
+        #expect(Data(pixels) == expectedPixels(index: 1, input: 10, blue: 0x4a))
+        model.finish()
+        try await reach(.finished, with: model)
     }
 
     private func replay(backend: AuthoredPESessionBackend) async throws {

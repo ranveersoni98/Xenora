@@ -73,6 +73,13 @@ advance this clock. Host idle time and Stop add no time. The launcher still
 uses real wall time for phase deadlines. The default uses the system clock.
 This mode stabilizes programs whose timing comes from the guest clock.
 
+Use repeated `--env NAME=VALUE` flags to pass explicit Win32 environment
+variables before the first guest initializer, including in deterministic
+mode. `--env NAME=` supplies an empty value, and the last value for a name
+wins under ASCII case-insensitive comparison. The launcher starts each
+session without the host environment. The [XTRE environment limits](xtre.md#host-contract)
+also apply.
+
 ## Xenora.app
 
 Open **Authored PE Session** in the main window. Select the authored EXE

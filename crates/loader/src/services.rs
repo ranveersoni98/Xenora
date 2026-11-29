@@ -58,6 +58,7 @@ mod static_cxx;
 mod synch;
 pub mod sysinfo;
 mod task_fixture;
+mod threadpool;
 pub(crate) mod threads;
 mod user32;
 mod winhttp;
@@ -494,6 +495,7 @@ pub struct ServicesState {
     xasync_changed: Condvar,
     gdk_queue_changed: Condvar,
     winsock_changed: Condvar,
+    threadpool: Mutex<threadpool::ThreadpoolState>,
     pub next_alloc_addr: AtomicU64,
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
     /// The XAudio2 objects of the guest process.
@@ -514,6 +516,12 @@ struct ConsoleState {
     /// The console title as wide characters, empty until set. The narrow
     /// forms convert with the console code page, which is UTF-8.
     title: Vec<u16>,
+}
+
+impl ServicesState {
+    pub(crate) fn threadpool(&self) -> &Mutex<threadpool::ThreadpoolState> {
+        &self.threadpool
+    }
 }
 
 impl ConsoleState {
@@ -593,6 +601,7 @@ impl ServicesState {
             xasync_changed: Condvar::new(),
             gdk_queue_changed: Condvar::new(),
             winsock_changed: Condvar::new(),
+            threadpool: Mutex::default(),
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             xaudio2: Mutex::default(),
@@ -1480,6 +1489,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     xasync::register(registry, &state);
     startup_info::register(registry, &state);
     process::register(registry, &state);
+    threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
     modules::register(registry, &state);
 }

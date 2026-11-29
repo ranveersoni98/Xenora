@@ -76,7 +76,9 @@ pub(super) struct Mode {
     existing: bool,
     /// The file's contents are destroyed on opening.
     truncate: bool,
-    text: bool,
+    /// Visible inside the services tree for `_fdopen`, which wires the
+    /// translation the mode selects onto the pipe-backed stream it builds.
+    pub(super) text: bool,
 }
 
 /// `r`, `w` or `a` first, then `+`, `b` and `t` in any order, each at most
@@ -134,6 +136,18 @@ fn orient(stream: &mut FileStream, wide: bool) -> bool {
     stream.orientation == wanted
 }
 
+/// The pipe end a `_fdopen` stream wraps when the descriptor it took was a
+/// kernel pipe handle: the shared pipe state, the handle the stream owns and
+/// closes with itself, and which end it is. A pipe-backed stream has no drive
+/// file: reads drain the pipe, writes feed it, and there is no position to
+/// seek, exactly as a pipe on Windows has none.
+#[derive(Clone)]
+struct PipeBacking {
+    state: std::sync::Arc<std::sync::Mutex<crate::services::files::PipeState>>,
+    handle: u64,
+    write: bool,
+}
+
 #[derive(Clone)]
 struct FileStream {
     path: String,
@@ -172,6 +186,8 @@ struct FileStream {
     /// exactly as it shares the position, and closing the last descriptor
     /// of the stream releases them without any table to sweep.
     locks: Vec<(u64, u64)>,
+    /// The pipe end the stream wraps, when `_fdopen` took a pipe descriptor.
+    pipe: Option<PipeBacking>,
 }
 
 /// A file descriptor, as `_open` and `_fileno` hand out. 0, 1 and 2 are
@@ -373,6 +389,7 @@ impl FileStreams {
                 pushback: Vec::new(),
                 osfhandle: None,
                 locks: Vec::new(),
+                pipe: None,
             },
         );
         Ok(file)
@@ -391,6 +408,11 @@ impl FileStreams {
         };
         if stream.temporary {
             drive.drive_remove(&stream.path);
+        }
+        if let Some(backing) = &stream.pipe {
+            // The stream owned the kernel handle exactly as the descriptor
+            // did: closing it is the close of one pipe reference.
+            let _ = drive.close_pipe_handle(backing.handle);
         }
         self.drop_descriptors_of(file);
         memory.release_heap_allocation(PROCESS_HEAP, file);
@@ -444,6 +466,7 @@ impl FileStreams {
                 pushback: Vec::new(),
                 osfhandle: None,
                 locks: Vec::new(),
+                pipe: None,
             },
         );
         Ok(file)
@@ -472,6 +495,23 @@ impl FileStreams {
     /// The write itself, the orientation already taken care of.
     fn write_bytes(&mut self, drive: &mut ObjectState, file: u64, bytes: &[u8]) -> Result<(), u32> {
         let stream = self.open.get_mut(&file).ok_or(EBADF)?;
+        if let Some(backing) = &stream.pipe {
+            if !backing.write {
+                stream.error = true;
+                return Err(EACCES);
+            }
+            let mut pipe = backing.state.lock().expect("pipe state");
+            if !pipe.read_open {
+                stream.error = true;
+                return Err(EPIPE);
+            }
+            if pipe.buffer.len() + bytes.len() > PIPE_CAP {
+                stream.error = true;
+                return Err(ENOSPC);
+            }
+            pipe.buffer.extend(bytes);
+            return Ok(());
+        }
         if is_nul_path(&stream.path) {
             // The NUL device discards and reports the write exactly as a file
             // would, position advancing with nothing stored.
@@ -668,6 +708,25 @@ impl FileStreams {
         if !stream.readable {
             return Err(EBADF);
         }
+        let mut bytes = Vec::new();
+        // Bytes ungetc pushed come first, the last pushed first, and the
+        // position climbs back over them as they are consumed.
+        while bytes.len() < limit && !stream.pushback.is_empty() {
+            bytes.push(stream.pushback.pop().expect("pushback byte"));
+        }
+        if let Some(backing) = &stream.pipe {
+            if backing.write {
+                return Err(EACCES);
+            }
+            let mut pipe = backing.state.lock().expect("pipe state");
+            while bytes.len() < limit {
+                let Some(byte) = pipe.buffer.pop_front() else {
+                    break;
+                };
+                bytes.push(byte);
+            }
+            return Ok(bytes);
+        }
         // The NUL device reads end of file from an empty backing, after any
         // pushed-back bytes exactly as a file does.
         let device = is_nul_path(&stream.path);
@@ -678,12 +737,6 @@ impl FileStreams {
         };
         let mut at = usize::try_from(stream.position).map_or(data.len(), |at| at.min(data.len()));
         let start = at;
-        let mut bytes = Vec::new();
-        // Bytes ungetc pushed come first, the last pushed first, and the
-        // position climbs back over them as they are consumed.
-        while bytes.len() < limit && !stream.pushback.is_empty() {
-            bytes.push(stream.pushback.pop().expect("pushback byte"));
-        }
         while bytes.len() < limit && at < data.len() {
             let mut byte = data[at];
             if stream.text {
@@ -702,6 +755,30 @@ impl FileStreams {
         // past the end reads nothing and leaves it there, as POSIX leaves it.
         stream.position += (at - start) as u64;
         Ok(bytes)
+    }
+
+    /// The pipe backing of a `_fdopen` pipe stream, for the deferred-child
+    /// trigger: the shared state and the end's direction.
+    pub(super) fn stream_pipe(
+        &self,
+        file: u64,
+    ) -> Option<(
+        std::sync::Arc<std::sync::Mutex<crate::services::files::PipeState>>,
+        bool,
+    )> {
+        let backing = &self.open.get(&file)?.pipe;
+        backing
+            .as_ref()
+            .map(|backing| (std::sync::Arc::clone(&backing.state), backing.write))
+    }
+
+    /// The descriptor a `Shared` entry points at its stream through, for
+    /// the trigger resolving a descriptor to the pipe it drains.
+    pub(super) fn shared_file_of(&self, fd: u32) -> Option<u64> {
+        match self.descriptors.get(&fd) {
+            Some(Descriptor::Shared(file)) => Some(*file),
+            _ => None,
+        }
     }
 
     /// Whether a descriptor number is open, for `_isatty`.
@@ -975,23 +1052,69 @@ impl FileStreams {
     /// exactly the arrangement `_fileno` starts from. Closing the stream then
     /// takes the descriptor with it, as the CRT's `fclose` does. A descriptor
     /// of a standard stream cannot move: `EINVAL`, Xenora's choice.
-    pub(super) fn fdopen_stream(&mut self, memory: &mut GuestMemory, fd: u32) -> Result<u64, u32> {
+    pub(super) fn fdopen_stream(
+        &mut self,
+        memory: &mut GuestMemory,
+        drive: &ObjectState,
+        fd: u32,
+        text: bool,
+    ) -> Result<u64, u32> {
         let fd = self.descriptor_terminal(fd)?;
-        match self.descriptors.get(&fd) {
-            Some(Descriptor::Owned(_)) => {}
+        let pipe = match self.descriptors.get(&fd) {
+            Some(Descriptor::Owned(_)) => None,
+            // A kernel pipe handle the descriptor took with `_open_osfhandle`
+            // becomes a pipe-backed stream: the CRT wraps any open descriptor
+            // the same way, as the lowio layer is handle-based on Windows.
+            Some(Descriptor::Handle(handle)) => match drive.handles.get(handle) {
+                Some(GuestObject::Pipe { state, write }) => Some(PipeBacking {
+                    state: std::sync::Arc::clone(state),
+                    handle: *handle,
+                    write: *write,
+                }),
+                _ => return Err(EINVAL),
+            },
             _ => return Err(EINVAL),
-        }
+        };
         if self.open.len() >= MAX_OPEN_STREAMS {
             return Err(EMFILE);
         }
         let file = memory
             .map_heap_allocation(PROCESS_HEAP, 8)
             .map_err(|_| ENOMEM)?;
-        let Some(Descriptor::Owned(stream)) = self.descriptors.remove(&fd) else {
-            memory.release_heap_allocation(PROCESS_HEAP, file);
-            return Err(EINVAL);
-        };
-        self.open.insert(file, stream);
+        match self.descriptors.remove(&fd) {
+            Some(Descriptor::Owned(stream)) => {
+                self.open.insert(file, stream);
+            }
+            Some(Descriptor::Handle(_)) if pipe.is_some() => {
+                let backing = pipe.expect("pipe backing checked above");
+                // The stream owns the kernel handle now: it leaves the
+                // descriptor table exactly as the owned state does, and the
+                // close of either the stream or the descriptor retires it.
+                self.open.insert(
+                    file,
+                    FileStream {
+                        path: String::new(),
+                        position: 0,
+                        readable: !backing.write,
+                        writable: backing.write,
+                        append: false,
+                        text,
+                        temporary: false,
+                        eof: false,
+                        error: false,
+                        orientation: 0,
+                        pushback: Vec::new(),
+                        osfhandle: None,
+                        locks: Vec::new(),
+                        pipe: Some(backing),
+                    },
+                );
+            }
+            _ => {
+                memory.release_heap_allocation(PROCESS_HEAP, file);
+                return Err(EINVAL);
+            }
+        }
         self.descriptors.insert(fd, Descriptor::Shared(file));
         Ok(file)
     }
@@ -1291,6 +1414,7 @@ impl FileStreams {
             pushback: Vec::new(),
             osfhandle: None,
             locks: Vec::new(),
+            pipe: None,
         };
         if append && let Some(data) = drive.drive_file(&stream.path) {
             stream.position = data.len() as u64;
@@ -1681,7 +1805,11 @@ impl FileStreams {
             // table's to destroy.
             Some(Descriptor::Standard(_)) => true,
             Some(Descriptor::Shared(file)) => {
-                self.open.remove(&file);
+                if let Some(stream) = self.open.remove(&file)
+                    && let Some(backing) = &stream.pipe
+                {
+                    let _ = drive.close_pipe_handle(backing.handle);
+                }
                 memory.release_heap_allocation(PROCESS_HEAP, file);
                 true
             }

@@ -334,6 +334,38 @@ attribute bit, is truncated, or uses the earlier virtual-address descriptor form
 is reported in `delay_import_error` and in the Markdown report, together with
 the entries read before it.
 
+### Static compatibility reports (#410)
+
+`xenora inspect <path> --format compat-json` and the additive C function
+`xenora_compat_report_executable` produce one versioned JSON object with
+`schema_version: 1`. The interface is versioned additively: it reuses the
+existing `ProbeReport`, `ParsedPe`, import table and coverage labels, starts no
+second PE parser, and changes neither the text `xenora inspect` output nor the
+existing Swift ABI. The native app decodes the same JSON, presents the same
+counts and findings, and can copy or export the object. No output includes the
+supplied absolute path by default.
+
+The accepted record carries the file size and SHA-256, PE metadata, sections,
+strict `ParsedPe::parse` validation, independent ordinary and delayed import
+counts, import-table truncation flags, relocation types, TLS callback count and
+bounded decoder counts. Ordinary and delayed totals stay apart; name and
+ordinal counts and the `implemented`, `partial`, `stub`, `missing` and
+`unsupported` coverage labels are distinct. A strict-loader veto is a blocking
+finding even while the read-only inventory remains available. Every finding is
+labelled a static potential blocker, including the first unsupported decode
+record: that record is not an observed execution order or the first runtime
+failure. A rejected file produces a schema-v1 JSON record with status
+`rejected`, not a bare error string.
+
+The golden files `fixtures/golden/compat-report-delay-imports.json` and
+`fixtures/golden/compat-report-rejected.json` pin the schema. The original
+`fixtures/pe/delay-imports.exe` witness checks AMD64 metadata, strict rejection
+of a truncated image, two ordinary and three delayed slots, named and ordinal
+imports and missing coverage. An original compiler-built fixture checks a
+static first-unsupported decode finding; a coverage record checks the five
+status labels. These are read-only static facts, not compatibility percentages,
+game execution or independent acceptance.
+
 ### Microsoft atomic-wait deadlines (#1163)
 
 `msvcp140_atomic_wait.dll` exposes deadline creation and remaining-time

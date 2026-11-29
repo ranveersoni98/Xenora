@@ -23,6 +23,7 @@ exact revision and known limitations.
 
 ### Fixed
 - The Ascension tracker preserves verified work during GitHub synchronization and excludes completed or superseded packages from remaining implementation counts (#1278).
+- Guest file streams now set `feof` when `fgetws` encounters the end of input, including the text-mode `Ctrl+Z` marker. The hosted C fixture checks the indicator, exact-capacity reads, and reset after `clearerr` and seek (#1494).
 
 - XTRE validates the stack, thread-local storage array, and thread environment block before preparing a guest session. Single-image validation respects the PE stack reserve, and package validation uses the loader's fixed stack (#1564).
 - The CRT `_getcwd` honours the allocating form of a null buffer: the answer lands in a fresh heap allocation exactly the size of the answer, the contract of mingw-w64 `_getcwd` and what busybox-w32's ash leans on through `getcwd(NULL, 0)` when it tracks the working directory. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: `pwd` and `$PWD` track changes of directory, `cd -` round-trips through `OLDPWD`, and the logical path of a directory symlink shows after entering it.

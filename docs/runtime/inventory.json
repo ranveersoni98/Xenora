@@ -14360,6 +14360,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
+    },
+    {
+      "data_import": true,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
     },
     {
@@ -20476,15 +20486,15 @@
   "summary": {
     "aliases": 970,
     "api_set_aliases": 762,
-    "canonical_services": 1021,
-    "data_import_services": 13,
+    "canonical_services": 1022,
+    "data_import_services": 14,
     "duplicate_registrations": 0,
     "implemented": 249,
     "implicit_status_services": 78,
     "libraries": 28,
-    "manual_services": 717,
+    "manual_services": 718,
     "ordinal_aliases": 35,
-    "partial": 772,
+    "partial": 773,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

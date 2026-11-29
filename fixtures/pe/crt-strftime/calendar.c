@@ -138,6 +138,44 @@ static void check_twelve_hour_clock(void) {
     }
 }
 
+static void check_padding_modifier(void) {
+    const struct tm time = {0, 2, 1, 2, 0, 103, 4, 1, 0};
+    static const struct {
+        const character *format;
+        const character *expected;
+    } cases[] = {
+        {CALENDAR_TEXT("%#d|%#e|%#H|%#I|%#j|%#m|%#M|%#S|%#U|%#V|%#W|%#y|%#Y"),
+         CALENDAR_TEXT("2|2|1|1|2|1|2|0|0|1|0|3|2003")},
+        {CALENDAR_TEXT("%#a|%#A|%#b|%#B|%#g|%#G|%#h|%#n|%#p|%#t|%#u|%#w|%#X|%#z|%#Z|%#%"),
+         CALENDAR_TEXT("Thu|Thursday|Jan|January|03|2003|Jan|\n|AM|\t|4|4|01:02:00|+0000|UTC|%")},
+#if !WIDE_CALENDAR
+        {CALENDAR_TEXT("%#Q|%#"), CALENDAR_TEXT("%#Q|%#")},
+#endif
+    };
+    const character guard = 0x5a;
+    for (size_t index = 0; index < UNITS(cases); ++index) {
+        character buffer[96];
+        size_t length = 0;
+        while (cases[index].expected[length] != 0)
+            ++length;
+        for (size_t unit = 0; unit < UNITS(buffer); ++unit)
+            buffer[unit] = guard;
+        if (FORMAT_TIME(buffer + 1, length + 1, cases[index].format, &time) != length)
+            ExitProcess(51);
+        for (size_t unit = 0; unit <= length; ++unit)
+            if (buffer[unit + 1] != cases[index].expected[unit])
+                ExitProcess(52);
+        if (buffer[0] != guard || buffer[length + 2] != guard)
+            ExitProcess(53);
+
+        for (size_t unit = 0; unit < UNITS(buffer); ++unit)
+            buffer[unit] = guard;
+        if (FORMAT_TIME(buffer + 1, length, cases[index].format, &time) != 0 ||
+            buffer[0] != guard || buffer[length + 1] != guard || buffer[length + 2] != guard)
+            ExitProcess(54);
+    }
+}
+
 void entry(void) {
     const struct tm leap_day = {0, 0, 0, 29, 1, 124, 4, 59, 0};
 #if WIDE_CALENDAR
@@ -193,9 +231,20 @@ void entry(void) {
     check_centuries();
     check_iso_weeks();
     check_twelve_hour_clock();
+    check_padding_modifier();
 #if WIDE_CALENDAR
-    if (invalid_calls != 3 || _set_invalid_parameter_handler(previous) != invalid_parameter)
+    if (invalid_calls != 3)
         ExitProcess(39);
+    *errno_value = 0;
+    if (wcsftime(buffer + 1, UNITS(expected), L"%#Q", &leap_day) != 0 ||
+        *errno_value != 22 || invalid_calls != 4)
+        ExitProcess(55);
+    *errno_value = 0;
+    if (wcsftime(buffer + 1, UNITS(expected), L"%#", &leap_day) != 0 ||
+        *errno_value != 22 || invalid_calls != 5)
+        ExitProcess(56);
+    if (_set_invalid_parameter_handler(previous) != invalid_parameter)
+        ExitProcess(57);
 #endif
     ExitProcess(0);
 }

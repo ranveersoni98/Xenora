@@ -963,6 +963,7 @@ remains unsupported.
 
 ### Removed
 
+- Consolidated the unused standalone `scripts/qa/repo_health.py` helper into the advisory PR artifact check. That helper had no CLI, CI, documentation or production consumer and was exercised only by its own test; the tracked build-artifact and generated-artifact checks it offered are now covered by `check_artifacts`, with the equivalent assertions retained in the active PR-validation test. No CI gate, test assertion or golden vector was weakened.
 - Removed the superseded Phase 01 continuation prompt and redundant planning instructions. Candidate verification records remain in the assurance documentation.
 
 - Removed the speculative seven-phase roadmap from the README.

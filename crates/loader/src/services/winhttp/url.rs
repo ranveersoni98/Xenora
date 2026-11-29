@@ -368,10 +368,11 @@ fn crack(
     flags: u32,
     output: u64,
 ) -> Result<(), u32> {
-    if flags & !(ICU_DECODE | ICU_REJECT_USERPWD) != 0 {
+    if flags & !(ICU_DECODE | ICU_ESCAPE | ICU_REJECT_USERPWD) != 0 {
         return Err(ERROR_NOT_SUPPORTED);
     }
     let decode = flags & ICU_DECODE != 0;
+    let escape_tail = flags & ICU_ESCAPE != 0;
     if output == 0 {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -384,7 +385,12 @@ fn crack(
     }
 
     let url = read_input(memory, url_address, count)?;
-    let parsed = parser::parse(&url, flags & ICU_REJECT_USERPWD != 0)?;
+    let reject_userpwd = flags & ICU_REJECT_USERPWD != 0;
+    let parsed = if escape_tail {
+        parser::parse_for_escape(&url, reject_userpwd)
+    } else {
+        parser::parse(&url, reject_userpwd)
+    }?;
     let input_span = byte_span(url_address, (url.len() + usize::from(count == 0)) * 2)?;
     let output_span = byte_span(output, STRUCT_SIZE)?;
     // Views refer to the live source bytes. Preserve those bytes and keep
@@ -413,15 +419,19 @@ fn crack(
             continue;
         }
         let source = range.as_ref().map_or(&[][..], |range| &url[range.clone()]);
-        let part = if decode {
-            if pointer == 0 {
-                // A borrowed output has no storage for the transformed text.
-                return Err(ERROR_INVALID_PARAMETER);
-            }
+        if pointer == 0 && (decode || escape_tail) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let mut part = if decode {
             Cow::Owned(decode_component(source))
         } else {
             Cow::Borrowed(source)
         };
+        if escape_tail && matches!(field, PATH | EXTRA) {
+            // When both flags are set, Xenora decodes the original component
+            // once before applying its URL escape rules.
+            part = Cow::Owned(escape(&part)?);
+        }
         if pointer == 0 {
             let view = range
                 .filter(|range| !range.is_empty())

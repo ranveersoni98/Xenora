@@ -24,6 +24,7 @@ pub struct Service {
     pub parameters: Vec<Parameter>,
     pub result: String,
     pub handler: String,
+    pub before: Option<String>,
     pub status: String,
     pub aliases: Vec<String>,
     pub failure: String,
@@ -35,6 +36,25 @@ fn is_identifier(text: &str) -> bool {
     !text.is_empty()
         && !text.as_bytes()[0].is_ascii_digit()
         && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A pre-handler hook is `name(parameter)`. Only the catalogued hooks are
+/// accepted; their generated statements keep the typed adapter reproducible.
+fn before_hook(spec: &str, parameters: &[Parameter]) -> Option<(String, usize)> {
+    let (name, argument) = spec.split_once('(')?;
+    let argument = argument.strip_suffix(')')?;
+    let index = parameters.iter().position(|p| p.name == argument)?;
+    Some((name.to_owned(), index))
+}
+
+fn validate_before(spec: &str, parameters: &[Parameter]) -> Result<(), String> {
+    let Some((name, index)) = before_hook(spec, parameters) else {
+        return Err(format!("invalid before hook {spec:?}"));
+    };
+    match (name.as_str(), parameters[index].kind.as_str()) {
+        ("run_pending_writer_for_fd", "i32") => Ok(()),
+        _ => Err(format!("unknown before hook {spec:?}")),
+    }
 }
 
 /// Adapter expression reading parameter `index`, or `None` for an unknown type.
@@ -107,6 +127,7 @@ pub fn parse_with_test_suites(
         }
         match keyword {
             "handler" => service.handler = rest.to_owned(),
+            "before" => service.before = Some(rest.to_owned()),
             "status" => service.status = rest.to_owned(),
             "alias" => service.aliases.push(rest.to_owned()),
             "ordinal" => {
@@ -151,6 +172,7 @@ fn parse_signature(text: &str) -> Result<Service, String> {
         parameters,
         result: result.trim().to_owned(),
         handler: String::new(),
+        before: None,
         status: String::new(),
         aliases: Vec::new(),
         failure: String::new(),
@@ -189,6 +211,11 @@ fn validate(
         }
         if !is_identifier(&service.handler) {
             return fail("missing or invalid handler".into());
+        }
+        if let Some(before) = &service.before
+            && let Err(message) = validate_before(before, &service.parameters)
+        {
+            return fail(format!("invalid before field: {message}"));
         }
         if service.parameters.len() > MAX_PARAMETERS {
             return fail("too many parameters".into());
@@ -332,6 +359,24 @@ pub fn generate_rust(services: &[Service]) -> String {
             let read = reader(&parameter.kind, index).unwrap_or_default();
             let _ = writeln!(out, "        let a{index} = {read};");
         }
+        if let Some(before) = &service.before {
+            let (name, index) = before_hook(before, &service.parameters)
+                .expect("before hook was validated during parsing");
+            match name.as_str() {
+                "run_pending_writer_for_fd" => {
+                    out.push_str(
+                        "        // A pipe the deferred CreateProcess child feeds cannot answer until\n\
+                         \x20       // the child has run: the synchronous world runs it exactly here.\n",
+                    );
+                    let _ = writeln!(
+                        out,
+                        "        if a{index} >= 0 {{\n            \
+                         crate::services::crt::run_pending_writer_for_fd(&s, a{index} as u32, memory);\n        }}"
+                    );
+                }
+                _ => unreachable!("before hook was validated during parsing"),
+            }
+        }
         // The declared type is stated so that a handler returning another one
         // does not compile.
         let binding = match service.result.as_str() {
@@ -448,6 +493,39 @@ mod tests {
             assert!(rust.contains(expected), "{expected}");
         }
         assert!(generate_report(&services).contains("| Unique handler implementations | 1 |"));
+    }
+
+    #[test]
+    fn catalogued_before_hooks_are_generated_and_validated() {
+        let text = entry(
+            "ucrtbase.dll F(fd: i32) -> i32",
+            "before run_pending_writer_for_fd(fd)",
+        );
+        let services = parse(&text, TESTS).unwrap();
+        let rust = generate_rust(&services);
+        assert!(rust.contains("if a0 >= 0 {"), "{rust}");
+        assert!(
+            rust.contains("crate::services::crt::run_pending_writer_for_fd(&s, a0 as u32, memory)"),
+            "{rust}"
+        );
+        rejects(
+            &entry("ucrtbase.dll F(fd: i32) -> i32", "before unknown_hook(fd)"),
+            "unknown before hook",
+        );
+        rejects(
+            &entry(
+                "ucrtbase.dll F(fd: u32) -> i32",
+                "before run_pending_writer_for_fd(fd)",
+            ),
+            "unknown before hook",
+        );
+        rejects(
+            &entry(
+                "ucrtbase.dll F(fd: i32) -> i32",
+                "before run_pending_writer_for_fd(other)",
+            ),
+            "invalid before hook",
+        );
     }
 
     #[test]

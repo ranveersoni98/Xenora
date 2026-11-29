@@ -64,6 +64,7 @@ exact revision and known limitations.
 - `CreateHardLinkA`/`CreateHardLinkW` create hard links in the virtual drive: several names share the one file's content, times, attributes and locks exactly as the directory entries of Windows do, writes through any name are visible through all of them, deleting one name keeps the file alive through the others with a surviving alias taking over the canonical entry, and `GetFileInformationByHandle` reports the true link count. busybox `ln` now creates working hard links, measured with the public mingw64 binary on Apple Silicon.
 
 ### Fixed
+- A short `fread` from captured standard input sets `feof` immediately, including when the read consumes a byte saved by `ungetc`. Exact-length and zero-length reads leave the EOF indicator unchanged (#1721).
 - `ungetc` on captured standard input retains one byte for the next byte-oriented stdio read and clears EOF. Raw descriptor and console reads use the underlying input cursor (#1672).
 - Narrow CRT `scanf` stops at an incomplete fixed-width character field and returns the number of completed assignments. It leaves the incomplete field’s destination untouched (#1657).
 - The CRT `scanf` destination-width fixture uses the shared Apple Silicon tool check. Its builder accepts native `arm64e` Clang and uses the argument order required by Xcode 26.6's `lipo` (#1696).

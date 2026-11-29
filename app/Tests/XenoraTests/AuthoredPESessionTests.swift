@@ -31,6 +31,21 @@ struct AuthoredPESessionTests {
         #expect(throws: AuthoredPESessionError.self) { try oversized.arguments() }
     }
 
+    @Test func environmentArgumentsPreserveExactValues() throws {
+        var config = configuration()
+        config.environment = [
+            GuestEnvironmentEntry(name: "GuestUnicode", value: "Δ🚀 = true"),
+            GuestEnvironmentEntry(name: "GUEST_EMPTY", value: ""),
+        ]
+        let arguments = try config.arguments()
+        #expect(Array(arguments.suffix(5)) == [
+            "--env", "GuestUnicode=Δ🚀 = true", "--env", "GUEST_EMPTY=", "--deterministic-clock",
+        ])
+
+        config.environment.append(GuestEnvironmentEntry(name: "INVALID=NAME", value: "rejected"))
+        #expect(throws: (any Error).self) { try config.arguments() }
+    }
+
     @Test func transcriptAcceptsSplitAndCoalescedRecords() throws {
         var transcript = AuthoredPESessionTranscript()
         var records: [AuthoredPESessionRecord] = []
@@ -126,12 +141,14 @@ struct AuthoredPESessionTests {
         let first = AuthoredPESessionConfiguration(
             executable: executable,
             companions: [AuthoredPESessionImage(url: companion)],
-            backend: .reference
+            backend: .reference,
+            environment: [GuestEnvironmentEntry(name: "MODE", value: "first")]
         )
         let next = AuthoredPESessionConfiguration(
             executable: executable,
             companions: [AuthoredPESessionImage(url: companion)],
-            backend: .metal
+            backend: .metal,
+            environment: [GuestEnvironmentEntry(name: "MODE", value: "next")]
         )
         model.start(first)
         try await wait(for: .ready, in: model)

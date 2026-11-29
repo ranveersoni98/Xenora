@@ -82,10 +82,10 @@ also apply.
 
 ## Xenora.app
 
-Open **Authored PE Session** in the main window. Select the authored EXE
-and provide its SHA-256. Add each companion DLL with its own SHA-256, then
-select Reference or Metal and start the session. The selected files remain
-associated with that session until it ends.
+Open **Authored PE Session** in the main window. Select the authored EXE,
+add any companion DLLs, and select Reference or Metal. Use **Guest
+environment** to set explicit variables before starting the session.
+Each launch captures those variables with its selected files and backend.
 
 Send one unsigned 32-bit input when the session is ready. The app checks
 the size and SHA-256 of each RGBA frame before displaying it. **Finish session**
@@ -94,10 +94,10 @@ successful exit. **Cancel session** ends an active session without confirming
 completion. The app uses the bundled ARM64 `xenora-pe-session` runner and
 the deterministic guest clock by default.
 
-The result shows the executable path, supplied SHA-256 and graphics backend
-from its launch. Expand **Run companion DLLs** to see each companion's path
-and supplied SHA-256. These details stay with the status and any displayed
-frame when you edit the setup for the next run.
+The result shows the executable path and graphics backend from its launch.
+Expand **Run companion DLLs** to see each companion's path. These details
+stay with the status and any displayed frame when you edit the setup for
+the next run.
 
 ## Guest contract
 

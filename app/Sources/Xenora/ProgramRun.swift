@@ -223,6 +223,7 @@ enum ProgramRunner {
     static func arguments(for file: URL, trace: Bool, programArguments: [String],
                           guestFileExport: ProgramGuestFileExport? = nil, companionDLLs: [URL] = [],
                           graphicsBackend: AuthoredPESessionBackend = .reference,
+                          guestEnvironmentArguments: [String] = [],
                           reportStartup: Bool = false) -> [String] {
         var arguments = ["run", "--experimental"]
         if trace { arguments.append("--trace") }
@@ -237,6 +238,7 @@ enum ProgramRunner {
         if let guestFileExport {
             arguments += ["--export-guest-file", guestFileExport.guestPath, guestFileExport.destination.path]
         }
+        arguments += guestEnvironmentArguments
         if !programArguments.isEmpty {
             arguments.append("--")
             arguments += programArguments
@@ -257,11 +259,12 @@ enum ProgramRunner {
                     standardInput: URL? = nil,
                     guestFileExport: ProgramGuestFileExport? = nil, companionDLLs: [URL] = [],
                     graphicsBackend: AuthoredPESessionBackend = .reference,
+                    guestEnvironment: [GuestEnvironmentEntry] = [],
                     environment: [String: String] = ProcessInfo.processInfo.environment) -> ProgramRunResult {
         let override = workerOverride(in: environment)
         return run(file, trace: trace, programArguments: programArguments, standardInput: standardInput,
                    guestFileExport: guestFileExport, companionDLLs: companionDLLs,
-                   graphicsBackend: graphicsBackend,
+                   graphicsBackend: graphicsBackend, guestEnvironment: guestEnvironment,
                    worker: override ?? bundledWorkerURL(),
                    reportStartup: override == nil)
     }
@@ -270,6 +273,7 @@ enum ProgramRunner {
     static func run(_ file: URL, trace: Bool, programArguments: [String] = [],
                     standardInput: URL? = nil, guestFileExport: ProgramGuestFileExport? = nil,
                     companionDLLs: [URL] = [], graphicsBackend: AuthoredPESessionBackend = .reference,
+                    guestEnvironment: [GuestEnvironmentEntry] = [],
                     worker: URL?, reportStartup: Bool = true,
                     backstop: TimeInterval = backstopSeconds) -> ProgramRunResult {
         let started = Date()
@@ -288,6 +292,12 @@ enum ProgramRunner {
         }
         if let error = companionValidationError(executable: file, companionDLLs: companionDLLs) {
             return failed(error)
+        }
+        let guestEnvironmentArguments: [String]
+        do {
+            guestEnvironmentArguments = try GuestEnvironmentEntry.commandArguments(guestEnvironment)
+        } catch {
+            return failed(error.localizedDescription)
         }
         let scoped = file.startAccessingSecurityScopedResource()
         defer { if scoped { file.stopAccessingSecurityScopedResource() } }
@@ -316,7 +326,9 @@ enum ProgramRunner {
         process.executableURL = worker
         process.arguments = arguments(for: file, trace: trace, programArguments: programArguments,
                                       guestFileExport: guestFileExport, companionDLLs: companionDLLs,
-                                      graphicsBackend: graphicsBackend, reportStartup: reportStartup)
+                                      graphicsBackend: graphicsBackend,
+                                      guestEnvironmentArguments: guestEnvironmentArguments,
+                                      reportStartup: reportStartup)
         process.standardInput = input ?? FileHandle.nullDevice
         let captured: RunnerOutput
         do {
@@ -545,7 +557,7 @@ struct ProgramArgument: Identifiable {
 @MainActor
 final class ProgramRunModel: ObservableObject {
     typealias Worker = @Sendable (
-        URL, Bool, [String], URL?, ProgramGuestFileExport?, [URL], AuthoredPESessionBackend
+        URL, Bool, [String], URL?, ProgramGuestFileExport?, [URL], AuthoredPESessionBackend, [GuestEnvironmentEntry]
     ) async -> ProgramRunResult
 
     static let shared = ProgramRunModel()
@@ -553,6 +565,7 @@ final class ProgramRunModel: ObservableObject {
     @Published private(set) var result: ProgramRunResult?
     @Published private(set) var fileName: String?
     @Published var arguments: [ProgramArgument] = []
+    @Published var guestEnvironment: [GuestEnvironmentEntry] = []
     @Published var standardInput: URL?
     @Published var guestFilePath = ""
     @Published var guestFileDestination: URL?
@@ -562,17 +575,21 @@ final class ProgramRunModel: ObservableObject {
     private let worker: Worker
     private(set) var latestRequest: UInt64 = 0
 
-    init(worker: @escaping Worker = { url, trace, arguments, standardInput, guestFileExport, companionDLLs, backend in
+    init(worker: @escaping Worker = { url, trace, arguments, standardInput, guestFileExport, companionDLLs, backend, guestEnvironment in
         await Task.detached {
             ProgramRunner.run(url, trace: trace, programArguments: arguments, standardInput: standardInput,
                               guestFileExport: guestFileExport, companionDLLs: companionDLLs,
-                              graphicsBackend: backend)
+                              graphicsBackend: backend, guestEnvironment: guestEnvironment)
         }.value
     }) {
         self.worker = worker
     }
 
     var workerArguments: [String] { arguments.map(\.value) }
+
+    var guestEnvironmentError: String? {
+        GuestEnvironmentEntry.validationError(guestEnvironment)
+    }
 
     var guestFileExportError: String? {
         guard !guestFilePath.isEmpty || guestFileDestination != nil else { return nil }
@@ -614,13 +631,14 @@ final class ProgramRunModel: ObservableObject {
 
     @discardableResult
     func run(_ url: URL, trace: Bool) -> Task<Void, Never>? {
-        guard !running, guestFileExportError == nil else { return nil }
+        guard !running, guestFileExportError == nil, guestEnvironmentError == nil else { return nil }
         latestRequest &+= 1
         let request = latestRequest
         fileName = url.lastPathComponent
         result = nil
         running = true
         let arguments = workerArguments
+        let guestEnvironment = self.guestEnvironment
         let standardInput = self.standardInput
         let companionDLLs = self.companionDLLs
         let graphicsBackend = self.graphicsBackend
@@ -629,7 +647,7 @@ final class ProgramRunModel: ObservableObject {
         }
         return Task {
             let outcome = await worker(
-                url, trace, arguments, standardInput, guestFileExport, companionDLLs, graphicsBackend
+                url, trace, arguments, standardInput, guestFileExport, companionDLLs, graphicsBackend, guestEnvironment
             )
             if request == latestRequest {
                 result = outcome
@@ -646,6 +664,7 @@ final class ProgramRunModel: ObservableObject {
         standardInput = nil
         companionDLLs = []
         companionSelectionError = nil
+        guestEnvironment = []
         clearGuestFileExport()
     }
 }
@@ -720,6 +739,8 @@ struct ProgramRunView: View {
         Section("Run executable (experimental)") {
             companionEditor
             argumentEditor
+            GuestEnvironmentEditor(entries: $model.guestEnvironment)
+                .disabled(url == nil || model.running)
             standardInputEditor
             guestFileExportEditor
             Picker("Graphics backend", selection: $model.graphicsBackend) {
@@ -730,7 +751,7 @@ struct ProgramRunView: View {
             Button(runButtonTitle) {
                 if let url { model.run(url, trace: hud.enabled) }
             }
-            .disabled(url == nil || model.running || model.guestFileExportError != nil)
+            .disabled(url == nil || model.running || model.guestFileExportError != nil || model.guestEnvironmentError != nil)
             .keyboardShortcut("r")
             if url == nil {
                 Text("Open an executable above to run it.").foregroundStyle(.secondary)

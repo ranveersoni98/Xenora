@@ -17,6 +17,32 @@ struct AuthoredPESessionBundleTests {
         try await replay(backend: .metal)
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["XENORA_PE_SESSION_TEST_DIRECTORY"] != nil))
+    func bundledRunnerInstallsExplicitEnvironmentBeforeGuestExecution() async throws {
+        let runner = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["XENORA_PE_SESSION"]))
+        let executable = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("fixtures/pe/xtre-startup-environment/xtre-startup-environment-persistent.exe")
+        let model = AuthoredPESessionModel(executable: runner)
+        defer { model.cancel() }
+
+        model.start(AuthoredPESessionConfiguration(
+            executable: AuthoredPESessionImage(url: executable),
+            companions: [],
+            backend: .reference,
+            environment: [
+                GuestEnvironmentEntry(name: "XtRe_UnIcOdE", value: "Δ🚀"),
+                GuestEnvironmentEntry(name: "XTRE_EMPTY", value: ""),
+                GuestEnvironmentEntry(name: "XENORA_STORAGE_SCOPE", value: "env-scope"),
+            ]
+        ))
+        try await reach(.ready, with: model)
+        model.finish()
+        try await reach(.finished, with: model)
+        #expect(model.frames == 0 && model.frame == nil)
+    }
+
     private func replay(backend: AuthoredPESessionBackend) async throws {
         let environment = ProcessInfo.processInfo.environment
         let directory = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION_TEST_DIRECTORY"]))

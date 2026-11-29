@@ -5074,6 +5074,36 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_dtest",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "_dtest"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_fdsign",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "_fdsign"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_fdtest",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "_fdtest"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "acos",
       "kind": "name",
       "library": "api-ms-win-crt-math-l1-1-0.dll",
@@ -15872,6 +15902,16 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_dtest"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
@@ -15936,6 +15976,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_fdopen"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_fdsign"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_fdtest"
     },
     {
       "data_import": false,
@@ -21269,15 +21329,15 @@
     }
   ],
   "summary": {
-    "aliases": 1000,
-    "api_set_aliases": 788,
-    "canonical_services": 1067,
+    "aliases": 1003,
+    "api_set_aliases": 791,
+    "canonical_services": 1070,
     "data_import_services": 15,
     "duplicate_registrations": 0,
-    "implemented": 257,
+    "implemented": 260,
     "implicit_status_services": 83,
     "libraries": 30,
-    "manual_services": 763,
+    "manual_services": 766,
     "ordinal_aliases": 35,
     "partial": 810,
     "structural_consistency_findings": 0,

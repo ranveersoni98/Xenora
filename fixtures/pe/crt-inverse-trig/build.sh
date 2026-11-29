@@ -54,7 +54,7 @@ import_library() {
 
 math=api-ms-win-crt-math-l1-1-0
 import_library "$math" acosf asinf
-import_library kernel32 ExitProcess
+import_library kernel32 ExitProcess CreateThread WaitForSingleObject GetExitCodeThread CloseHandle
 import_library ucrtbase _errno
 
 arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \

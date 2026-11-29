@@ -14705,6 +14705,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??0Init@ios_base@std@@QEAA@XZ"
     },
     {
@@ -14746,6 +14756,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ"
     },
     {
       "data_import": false,
@@ -21121,15 +21141,15 @@
   "summary": {
     "aliases": 994,
     "api_set_aliases": 785,
-    "canonical_services": 1058,
+    "canonical_services": 1060,
     "data_import_services": 14,
     "duplicate_registrations": 0,
     "implemented": 257,
     "implicit_status_services": 83,
     "libraries": 29,
-    "manual_services": 754,
+    "manual_services": 756,
     "ordinal_aliases": 35,
-    "partial": 801,
+    "partial": 803,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

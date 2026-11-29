@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Original freestanding PE guest for bounded wide printf buffer sizing.
+// Original freestanding PE guest for wide printf buffer and argument sizing.
 typedef unsigned short u16;
 typedef unsigned long long u64;
 
 #define IMPORT __declspec(dllimport)
 #define OUTPUT_CAP (1024 * 1024)
 #define STANDARD_SNPRINTF_BEHAVIOR 2
+#define LEGACY_WIDE_SPECIFIERS 4
 
 IMPORT int __stdio_common_vswprintf(u64 options, u16 *buffer, u64 count,
                                     const u16 *format, void *locale, __builtin_ms_va_list args);
@@ -18,13 +19,17 @@ IMPORT __declspec(noreturn) void ExitProcess(unsigned int status);
 static u16 wide[OUTPUT_CAP + 2];
 static char narrow[OUTPUT_CAP + 2];
 
-static int format(u16 *out, u64 count, const u16 *spec, ...) {
+static int format_with_options(u64 options, u16 *out, u64 count, const u16 *spec, ...) {
     __builtin_ms_va_list args;
     __builtin_ms_va_start(args, spec);
-    int result = __stdio_common_vswprintf(STANDARD_SNPRINTF_BEHAVIOR, out, count, spec, 0, args);
+    int result = __stdio_common_vswprintf(options, out, count, spec, 0, args);
     __builtin_ms_va_end(args);
     return result;
 }
+
+#define format(...) format_with_options(STANDARD_SNPRINTF_BEHAVIOR, __VA_ARGS__)
+#define legacy_format(...) \
+    format_with_options(STANDARD_SNPRINTF_BEHAVIOR | LEGACY_WIDE_SPECIFIERS, __VA_ARGS__)
 
 void entry(void) {
     // The unrelated memset service bounds one call to one MiB of bytes.
@@ -77,6 +82,30 @@ void entry(void) {
         ExitProcess(7);
     if (!VirtualFree(page, 0, 0x8000))
         ExitProcess(8);
+
+    const u16 text[] = {0x03a9, 0x2665, 0};
+    out[0] = 0x5678;
+    if (legacy_format(out + 1, 3, L"%lC%wC", 0x03a9, 0x2665) != 2 ||
+        out[1] != text[0] || out[2] != text[1] || out[3] != 0)
+        ExitProcess(9);
+    if (legacy_format(out + 1, 3, L"%.1lS%.1wS", text, text + 1) != 2 ||
+        out[1] != text[0] || out[2] != text[1] || out[3] != 0)
+        ExitProcess(10);
+    if (legacy_format(out + 1, 3, L"%lc%.1ls", 0x2665, text) != 2 ||
+        out[1] != text[1] || out[2] != text[0] || out[3] != 0)
+        ExitProcess(11);
+    if (legacy_format(out + 1, 3, L"%llC", 'A') != -1 ||
+        legacy_format(out + 1, 3, L"%hhS", "AB") != -1 ||
+        out[1] != text[1] || out[2] != text[0] || out[3] != 0)
+        ExitProcess(12);
+    if (legacy_format(out + 1, 3, L"%hC%C", 'A', 'B') != 2 ||
+        out[1] != 'A' || out[2] != 'B' || out[3] != 0)
+        ExitProcess(13);
+    if (legacy_format(out + 1, 3, L"%.1hS%.1S", "AB", "CD") != 2 ||
+        out[1] != 'A' || out[2] != 'C' || out[3] != 0)
+        ExitProcess(14);
+    if (out[0] != 0x5678 || out[4] != 0x1234)
+        ExitProcess(15);
     ExitProcess(0);
 #endif
 }

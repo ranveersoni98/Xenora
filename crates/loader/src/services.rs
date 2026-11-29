@@ -2580,7 +2580,8 @@ pub(crate) mod handlers {
     pub fn _fdopen(context: &mut ServiceContext<'_>, fd: i32, mode: u64) -> Outcome<u64> {
         let outcome = {
             let mut streams = context.state.crt_streams();
-            streams.fdopen_stream(context.memory, fd, mode)
+            let drive = context.state.objects.lock().expect("guest object state");
+            streams.fdopen_stream(context.memory, &drive, fd, mode)
         };
         or_errno(context, outcome)
     }

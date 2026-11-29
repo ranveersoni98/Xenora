@@ -12,8 +12,8 @@
 //! at commit 0cabaf3c7e0a73fe3040aabce40cd8833e80392b:
 //! <https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/ios>
 //! and <https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/xiosbase>.
-//! The synthetic locale token, heap bookkeeping and local execution results
-//! are Xenora facts, not claims about a Windows or Xbox host.
+//! The shared classic-locale objects, heap bookkeeping and local execution
+//! results are Xenora facts, not claims about a Windows or Xbox host.
 
 mod support;
 

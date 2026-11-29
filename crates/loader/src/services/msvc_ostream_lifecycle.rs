@@ -11,17 +11,22 @@
 //!
 //! The ABI facts below come from the Microsoft x64 C++ ABI as clang's
 //! `x86_64-pc-windows-msvc` target emits it for original callers; they are not
-//! measurements of Windows. The complete object is a vbtable pointer at 0 and
-//! the virtual `basic_ios` base at 8, 104 bytes in all. Because the class has a
-//! virtual base, every constructor call carries a hidden `int` after the
-//! declared parameters (R9 here): nonzero when this constructor builds the most
-//! derived object and so owns the vbtable pointer, the virtual base and the
-//! final virtual-table word. A derived class passes zero after building the
-//! virtual base itself. `~basic_ostream` is virtual and receives `this` at the
-//! virtual `basic_ios` subobject that holds the virtual-table pointer. Compiled
-//! callers destroy a complete object through the `??_D` virtual-base
-//! destructor, and `delete` through virtual-table slot 0 with the deleting flag
-//! in EDX.
+//! measurements of Windows. The public declaration is under
+//! `#pragma vtordisp(push, 2)`. The complete object is therefore a vbtable
+//! pointer at 0, four alignment bytes at 8, the hidden vtordisp construction
+//! displacement at 12, and the virtual `basic_ios` base at 16, 112 bytes in
+//! all. Because the class has a virtual base, every constructor call carries a
+//! hidden `int` after the declared parameters (R9 here): nonzero when this
+//! constructor builds the most derived object and so owns the vbtable pointer,
+//! the virtual base and the final virtual-table word. A derived class passes
+//! zero after building the virtual base itself. The constructor writes the
+//! vtordisp word immediately before that base as the caller vbtable's base
+//! displacement minus the 16-byte displacement of this complete class; a
+//! further-derived constructor later replaces it with its own displacement.
+//! `~basic_ostream` is virtual and receives `this` at the virtual `basic_ios`
+//! subobject that holds the virtual-table pointer. Compiled callers destroy a
+//! complete object through the `??_D` virtual-base destructor, and `delete`
+//! through virtual-table slot 0 with the deleting flag in EDX.
 //!
 //! The vbtable and the one-slot virtual table are synthesized once per registry
 //! in guest heap memory. Their run-time type information word is zero, so
@@ -32,6 +37,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::msvc_ios_lifecycle::{BASIC_IOS_LAST_FIELD, destroy_basic_ios, field, initialize};
+use super::msvc_locale::Shared as LocaleShared;
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
@@ -48,7 +54,9 @@ const VBTABLE: &str = "??_8?$basic_ostream@DU?$char_traits@D@std@@@std@@7B@";
 const DELETING_DTOR: &str = "??_G?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z";
 
 /// Offset of the virtual `basic_ios` base in a complete `basic_ostream<char>`.
-const IOS: u64 = 8;
+const IOS: u64 = 16;
+/// Offset of the hidden vtordisp word immediately before the virtual base.
+const VTORDISP_BEFORE_IOS: u64 = 4;
 /// Deleting-destructor flag: release the storage after destruction.
 const DELETE_STORAGE: u32 = 1;
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
@@ -59,7 +67,7 @@ struct Tables {
     /// Virtual-table address: slot 0 is the deleting destructor. The word
     /// before it, where the ABI keeps the type-information locator, is zero.
     vftable: u64,
-    /// vbtable: `{0, IOS}` as two `i32` entries.
+    /// vbtable: `{0, 16}` as two `i32` entries.
     vbtable: u64,
 }
 
@@ -92,16 +100,17 @@ fn construct(
     buffer: u64,
     standard: bool,
     most_derived: bool,
+    locale_state: &LocaleShared,
 ) -> Result<u64, ExitReason> {
     // `_Addstd` would claim a global standard-stream slot that Xenora's
     // synthesized standard streams do not own; refuse before any mutation.
     if standard {
         return Err(LIMIT);
     }
-    let ios = if most_derived {
+    let (ios, displacement) = if most_derived {
         // The whole complete object must be mapped before the first write.
         memory.read_u64(object).map_err(ExitReason::MemoryFault)?;
-        field(object, IOS)?
+        (field(object, IOS)?, IOS as i32)
     } else {
         // The derived class already stored its own vbtable and built the
         // virtual base; find that base through the vbtable it chose.
@@ -109,13 +118,21 @@ fn construct(
         let displacement = memory
             .read_u32(field(vbtable, 4)?)
             .map_err(ExitReason::MemoryFault)? as i32;
-        object
-            .checked_add_signed(i64::from(displacement))
-            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?
+        (
+            object
+                .checked_add_signed(i64::from(displacement))
+                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?,
+            displacement,
+        )
     };
-    // `init` validates the base span and allocates the locale before it
+    let vtordisp = ios
+        .checked_sub(VTORDISP_BEFORE_IOS)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    // Validate the vtordisp word before `init` mutates the base. `init` then
+    // validates the rest of the base span and allocates the locale before it
     // writes anything, so a fault or heap failure leaves the object as it was.
-    initialize(memory, ios, buffer, false, false)?;
+    memory.read_u32(vtordisp).map_err(ExitReason::MemoryFault)?;
+    initialize(memory, ios, buffer, false, false, locale_state)?;
     if most_derived {
         memory
             .write_u64(object, tables.vbtable)
@@ -123,6 +140,13 @@ fn construct(
     }
     memory
         .write_u64(ios, tables.vftable)
+        .map_err(ExitReason::MemoryFault)?;
+    // While this class is being constructed the construction displacement is
+    // the caller-selected virtual-base displacement minus this complete
+    // class's own 16-byte displacement. For a complete basic_ostream that is
+    // zero; a further-derived constructor overwrites it afterwards.
+    memory
+        .write_u32(vtordisp, displacement.wrapping_sub(IOS as i32) as u32)
         .map_err(ExitReason::MemoryFault)?;
     Ok(object)
 }
@@ -168,7 +192,7 @@ fn delete(memory: &mut GuestMemory, ios: u64, flags: u32) -> Result<u64, ExitRea
     Ok(object)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
+pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared) {
     registry.register_with_status(
         VTABLE_MODULE,
         DELETING_DTOR,
@@ -186,6 +210,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         tables(&shared, memory, entry).map(|tables| tables.vbtable)
     });
     let shared = Arc::clone(&slot);
+    let locales = Arc::clone(&locale_state);
     registry.register_with_status(
         MODULE,
         CTOR,
@@ -201,6 +226,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                 args.rdx,
                 args.r8 as u8 != 0,
                 args.r9 as u32 != 0,
+                &locales,
             )
         },
     );

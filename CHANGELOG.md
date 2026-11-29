@@ -591,6 +591,7 @@ remains unsupported.
 
 ### Fixed
 
+- The import metadata generator skips unsupported C prototypes instead of guessing Win64 argument types. Header ingestion preserves reviewed signatures and can report skipped source lines (#1458).
 - `GetTokenInformation(TokenUser)` returns the complete AMD64 header with zero attributes and the synthetic SID after it. Short buffers receive the required size without changing the token data buffer (#1456).
 - Invalid XAudio2 `GetState` flags or output pointers no longer advance the synthetic audio clock or consume queued audio (#1394).
 - The kernel32 path readers keep the anchor of a drive-rooted path: `c:\f` reads as the rooted `\f` rather than the relative `f`, so an absolute path no longer collapses into a working-directory-relative one at the point the guest passes it. `GetModuleFileName` answers the absolute drive form of the process image exactly as Windows always does, instead of the bare file name. Measured end-to-end on the public mingw64 BusyBox binary: the shell re-execution stats its own image through this path before every spawn, so spawning a command after `cd` failed with `unable to spawn shell` wherever the start directory did not hold the binary; commands now spawn after directory changes at any depth, and the tar extraction round trip keeps passing (#1342). Local verification only.

@@ -884,11 +884,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetDiskFreeSpaceExW",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetDiskFreeSpaceExW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetDiskFreeSpaceW",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "GetDiskFreeSpaceW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetFileAttributesA",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetFileAttributesA"
     },
     {
       "api_set": true,
@@ -1229,6 +1249,16 @@
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "WriteFile"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "MoveFileExW",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l2-1-0.dll",
+      "status": "implemented",
+      "symbol": "MoveFileExW"
     },
     {
       "api_set": true,
@@ -3304,6 +3334,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "IsProcessorFeaturePresent",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "IsProcessorFeaturePresent"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetProcessPriorityBoost",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-2.dll",
@@ -4304,6 +4344,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetLogicalProcessorInformation",
+      "kind": "name",
+      "library": "api-ms-win-core-sysinfo-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetLogicalProcessorInformation"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetLogicalProcessorInformationEx",
       "kind": "name",
       "library": "api-ms-win-core-sysinfo-l1-1-0.dll",
@@ -5079,6 +5129,16 @@
       "library": "api-ms-win-crt-math-l1-1-0.dll",
       "status": "implemented",
       "symbol": "_dtest"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_fdopen",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_fdopen"
     },
     {
       "api_set": true,
@@ -10143,13 +10203,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetDiskFreeSpaceExW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetDriveTypeA"
       },
       {
@@ -10158,13 +10211,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "GetDriveTypeW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetFileAttributesA"
       },
       {
         "kind": "name",
@@ -12163,8 +12209,8 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetDiskFreeSpaceExW"
     },
     {
@@ -12273,8 +12319,8 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetFileAttributesA"
     },
     {
@@ -12426,6 +12472,16 @@
       "status": "implemented",
       "status_explicit": false,
       "symbol": "GetLogicalDrives"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetLogicalProcessorInformation"
     },
     {
       "data_import": false,
@@ -13136,6 +13192,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "IsDebuggerPresent"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IsProcessorFeaturePresent"
     },
     {
       "data_import": false,
@@ -21399,17 +21465,17 @@
     }
   ],
   "summary": {
-    "aliases": 1006,
-    "api_set_aliases": 794,
-    "canonical_services": 1074,
+    "aliases": 1012,
+    "api_set_aliases": 800,
+    "canonical_services": 1076,
     "data_import_services": 15,
     "duplicate_registrations": 0,
-    "implemented": 260,
-    "implicit_status_services": 83,
+    "implemented": 258,
+    "implicit_status_services": 81,
     "libraries": 31,
-    "manual_services": 770,
+    "manual_services": 772,
     "ordinal_aliases": 35,
-    "partial": 814,
+    "partial": 818,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

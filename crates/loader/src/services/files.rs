@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FILE_API: &str = "api-ms-win-core-file-l1-1-0.dll";
+const FILE_API_2: &str = "api-ms-win-core-file-l2-1-0.dll";
 const CRT_FILESYSTEM_API: &str = "api-ms-win-crt-filesystem-l1-1-0.dll";
 const INVALID_HANDLE: u64 = u64::MAX;
 const READ: u32 = 0x8000_0000;
@@ -3039,6 +3040,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "SetFileApisToOEM",
         "GetDiskFreeSpaceA",
         "GetDiskFreeSpaceW",
+        "GetDiskFreeSpaceExW",
+        "GetFileAttributesA",
         "LockFile",
         "UnlockFile",
         "LockFileEx",
@@ -3067,6 +3070,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.alias(FILE_API, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
+    registry.alias(FILE_API_2, KERNEL32, "MoveFileExW");
 }
 
 /// The shared state of one anonymous pipe: the bytes written and not yet read,

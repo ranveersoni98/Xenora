@@ -17,10 +17,13 @@ use xenora_loader::services::{MockClock, ServicesState};
 
 const KERNEL32: &str = "kernel32.dll";
 const SYSINFO: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
+const PROCESS_THREADS_1: &str = "api-ms-win-core-processthreads-l1-1-1.dll";
 
 const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "GetLastError"),
     (SYSINFO, "GetSystemInfo"),
+    (SYSINFO, "GetLogicalProcessorInformation"),
+    (PROCESS_THREADS_1, "IsProcessorFeaturePresent"),
     ("api-ms-win-core-sysinfo-l1-2-0.dll", "GetNativeSystemInfo"),
     (SYSINFO, "GlobalMemoryStatusEx"),
     (SYSINFO, "GetSystemTime"),
@@ -103,6 +106,60 @@ fn system_info_reports_the_simulated_guest_machine() {
     let host = HostCapabilities::detect();
     assert!(host.page_size.is_some() && host.logical_processors.is_some());
     assert_eq!(guest.u32_at(info + 4), 4096);
+}
+
+#[test]
+fn processor_features_follow_the_guest_cpuid_table() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    // PF_COMPARE_EXCHANGE_DOUBLE (2), PF_RDTSC (8) and
+    // PF_COMPARE_EXCHANGE128 (14) are the CPUID bits the synthetic guest
+    // advertises. The answer is independent of the Apple host.
+    for feature in [2, 8, 14] {
+        assert_eq!(
+            guest.call("IsProcessorFeaturePresent", &[feature]),
+            1,
+            "feature {feature}"
+        );
+    }
+    // SSE, SSE2, AVX and AVX2 are deliberately not advertised by CPUID;
+    // an unknown feature must also answer false rather than read the host.
+    for feature in [6, 10, 39, 40, 9999] {
+        assert_eq!(
+            guest.call("IsProcessorFeaturePresent", &[feature]),
+            0,
+            "feature {feature}"
+        );
+    }
+}
+
+#[test]
+fn legacy_processor_topology_reports_one_node_core_and_package() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let size = SCRATCH;
+    guest.memory.write_u32(size, 0).unwrap();
+    assert_eq!(guest.call("GetLogicalProcessorInformation", &[0, size]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), 122);
+    assert_eq!(guest.u32_at(size), 96); // three 32-byte x64 records
+
+    let buffer = SCRATCH + 0x100;
+    guest.memory.write_u32(size, 96).unwrap();
+    assert_eq!(
+        guest.call("GetLogicalProcessorInformation", &[buffer, size]),
+        1
+    );
+    assert_eq!(guest.u32_at(size), 96);
+    for (index, relationship) in [1u32, 0, 3].into_iter().enumerate() {
+        let record = buffer + index as u64 * 32;
+        assert_eq!(guest.u64_at(record), 1); // processor 0
+        assert_eq!(guest.u32_at(record + 8), relationship);
+    }
+    assert_eq!(guest.u32_at(buffer + 16), 0); // NUMA node zero
+    let mut flags = [1u8];
+    guest
+        .memory
+        .read_bytes(buffer + 32 + 16, &mut flags)
+        .unwrap();
+    assert_eq!(flags[0], 0); // core has no SMT sibling
 }
 
 #[test]

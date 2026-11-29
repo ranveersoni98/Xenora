@@ -626,6 +626,15 @@ than inventing reserve or free-state bookkeeping the memory model does not
 record. A short output buffer receives only the requested prefix and the
 return value is the number of bytes copied.
 
+`VirtualQueryEx` uses the same committed-region result for the
+`GetCurrentProcess` pseudo-handle. The process handle is validated before
+writing the output. Invalid, closed or non-process handles return
+`ERROR_INVALID_HANDLE`. Ordinary process handles return
+`ERROR_NOT_SUPPORTED` because the runtime does not track their granted
+query rights or retain a child's address space. The canonical Win32 entry
+and the `api-ms-win-core-memory-l1-1-0.dll` binding share this implementation.
+[Microsoft VirtualQueryEx](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex)
+
 `VirtualProtect` supports the non-executable base protections Xenora already
 models: `PAGE_NOACCESS`, `PAGE_READONLY` and `PAGE_READWRITE`. The affected
 range is rounded to whole pages as documented, including a two-byte range
@@ -791,10 +800,13 @@ together, so both names resolve in each.
 them. Nothing was compared with Windows.
 
 The UCRT and `api-ms-win-crt-runtime-l1-1-0.dll` provide
-`_get_narrow_winmain_command_line`. It returns a pointer into the same
-allocation as `GetCommandLineA`, beginning after the executable name and
-its separator. The tail preserves the serialized quoting and UTF-8 bytes.
-It points at the terminating NUL when there are no arguments.
+`_get_narrow_winmain_command_line` and `_get_wide_winmain_command_line`.
+Each returns a pointer into the corresponding `GetCommandLineA` or
+`GetCommandLineW` allocation after the executable name and its separator.
+The tails preserve the serialized quoting and the original UTF-8 bytes or
+UTF-16 code units. The pointer addresses the terminating NUL when there
+are no arguments. The helpers have partial status for the synthetic
+startup environment.
 
 ### XInput controller state
 
@@ -1411,14 +1423,36 @@ configured User-Agent, Accept and Referer values. A request accepts zero
 flags or `WINHTTP_FLAG_SECURE`. The latter records that HTTPS was requested.
 Sending that request fails with `ERROR_NOT_SUPPORTED` before network use.
 
+`WinHttpSetStatusCallback` installs a guest function for handle creation and
+closing. A successful call returns the previous pointer, or zero if none
+was installed. A null pointer removes the callback. A new handle inherits
+its parent's callback and mask. Later changes apply to the selected handle.
+Unsupported notification bits for a non-null callback or a nonzero reserved
+argument fail with `ERROR_INVALID_PARAMETER` and return the invalid callback
+sentinel. A non-null callback must point to executable guest memory.
+
+Xenora delivers these notifications synchronously. Creation supplies the
+parent handle and its current context, with the new handle in the payload.
+Closing supplies the explicitly closed handle, its nonzero context and the
+same handle in the payload. The payload points to an eight-byte guest
+`HINTERNET` valid during the callback. The handle table is unlocked during
+guest execution. An admitted `WinHttpSendRequest` with a nonzero context
+sets the request's callback context.
+
 `WinHttpAddRequestHeaders` updates a live request before sending begins. It
 copies a counted or null-terminated UTF-16 header block and accepts CRLF between
 fields, with an optional trailing CRLF. Add, add-if-new, replace, remove and
 comma or semicolon coalescing operate on case-insensitive field names.
-Replacement and coalescing affect the first match. Each update is atomic and
-the configured collection is bounded at 256 fields, 64 KiB serialized and
-8 KiB per field line. Indexed updates, conflicting modifiers and changes to
-transport-managed framing fields fail explicitly.
+Coalescing and unindexed replacement affect the first match. Replacement
+can select a later zero-based occurrence of that name in wire order using
+the low eight modifier bits. An empty value removes the selected
+occurrence. A missing nonzero occurrence fails with
+`ERROR_WINHTTP_HEADER_NOT_FOUND` even with ADD. The index-zero ADD
+fallback still appends a nonempty value when the field is absent.
+Each update is atomic. The configured collection is bounded at 256 fields,
+64 KiB serialized and 8 KiB per field line. Index bits on other operations,
+reserved bits, conflicting modifiers and changes to transport-managed
+framing fields fail explicitly.
 
 `WinHttpSendRequest` performs one synchronous cleartext HTTP/1.1 exchange.
 The request includes configured fields followed by the call's additional
@@ -1512,14 +1546,11 @@ independent handles may proceed independently. Closing a handle while another
 thread is using it remains caller misuse, but the implementation retains the
 in-flight object rather than corrupting the table.
 
-`WinHttpCloseHandle` closes exactly one session, connection or request handle
-and makes later use of that value fail. Closing a parent does not rewrite an
-existing child object: children carry immutable snapshots of the state they
-need. This is Xenora's object-lifetime policy for the synchronous subset;
-Microsoft's public documentation requires applications to close handles and
-not reuse them but does not give a complete parent-close cascade contract.
-Handles are process-local opaque values and are also discarded when the guest
-process exits.
+`WinHttpCloseHandle` closes exactly one session, connection or request handle.
+Operations on that value or its descendants fail with `ERROR_INVALID_HANDLE`.
+Descendants retain their copied state until explicitly closed, including the
+context for their terminal notification. Guest process exit discards the
+remaining process-local handles.
 
 `WinHttpQueryHeaders` also answers `WINHTTP_QUERY_RAW_HEADERS_CRLF` with the
 exact wire text of the final response head: the status line and every header

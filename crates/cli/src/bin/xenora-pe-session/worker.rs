@@ -89,6 +89,7 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         None => Arc::new(SystemClock),
     };
     let services = Arc::new(ServicesState::new(clock));
+    options.environment.install(&services)?;
     services
         .set_program_arguments(&[image_name])
         .map_err(|error| format!("could not set guest program arguments: {error}"))?;

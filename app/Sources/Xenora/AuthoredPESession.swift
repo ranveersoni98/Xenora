@@ -521,7 +521,7 @@ final class AuthoredPESessionModel: ObservableObject {
     private var shouldRecordReplay: Bool { launchConfiguration?.deterministicClock == true && !isReplay }
 
     var canCancel: Bool {
-        process != nil && !cancelled && !(isReplay && receivedDone)
+        process != nil && !cancelled && !receivedDone
     }
 
     func cancel() {
@@ -557,12 +557,10 @@ final class AuthoredPESessionModel: ObservableObject {
                     ? "Frame limit reached. Finish the session to verify guest cleanup."
                     : "Frame \(frames) verified. Ready for input."
                 setPhase(.ready, status)
-            case .done where phase == .replaying:
+            case .done where phase == .replaying || phase == .stopping:
                 receivedDone = true
-                process?.beginShutdown()
-                setPhase(.stopping, "Waiting for the replay launcher to exit…")
-            case .done where phase == .stopping:
-                receivedDone = true
+                if phase == .replaying { process?.beginShutdown() }
+                setPhase(.stopping, "Waiting for the session launcher to exit…")
             default:
                 abort("The session returned a record outside the expected phase.")
             }

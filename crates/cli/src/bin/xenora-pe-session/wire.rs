@@ -4,7 +4,7 @@
 
 use std::io::{self, Read, Write};
 
-pub(super) const MAX_FRAMES: usize = 64;
+pub(super) const MAX_FRAMES: usize = xenora::persistent_session::MAX_FRAMES as usize;
 const MAX_DIMENSION: u32 = 256;
 
 #[derive(Clone, Copy)]

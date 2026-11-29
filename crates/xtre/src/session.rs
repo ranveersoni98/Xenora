@@ -14,11 +14,16 @@ use xenora_loader::package::{
 };
 use xenora_loader::pe::DEFAULT_MAPPED_IMAGE_BUDGET;
 use xenora_loader::services::gaming_runtime::register_synthetic_lifecycle;
-use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
+use xenora_loader::services::{
+    MAX_PROGRAM_ARGUMENT_BYTES, MockClock, ProgramArgumentsError, ServicesState,
+    register_standard_services,
+};
 use xenora_loader::startup::{StartupEvent, run_synthetic_startup_scheduled_with_budget};
 use xenora_loader::{Clock, ExitReason};
 
-use crate::config::{ApplicationConfig, GraphicsBackend, STORAGE_SCOPE_ENV};
+use crate::config::{
+    ApplicationConfig, GraphicsBackend, MAX_STANDARD_INPUT_BYTES, STORAGE_SCOPE_ENV, StartupInputs,
+};
 use crate::diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
 
 /// Optional guest-ABI behaviour layered onto one launch.
@@ -133,6 +138,35 @@ impl RuntimeSession {
     /// must pin or inspect the same machine the guest will run on.
     pub fn state(&self) -> Arc<ServicesState> {
         Arc::clone(&self.state)
+    }
+
+    /// Supply startup arguments and stdin before launching the guest. The
+    /// logical executable name stays first and the same validation applies
+    /// to single-image and package startup.
+    pub fn with_startup_inputs(self, inputs: &StartupInputs) -> Result<Self, FirstFailure> {
+        if inputs.standard_input.len() > MAX_STANDARD_INPUT_BYTES {
+            return Err(FirstFailure::new(
+                FailurePhase::Config,
+                "standard-input",
+                format!("standard input exceeds the {MAX_STANDARD_INPUT_BYTES} byte limit"),
+            ));
+        }
+
+        let invalid_arguments = |error: ProgramArgumentsError| {
+            FirstFailure::new(FailurePhase::Config, "program-arguments", error.to_string())
+        };
+        // Each argument uses at least one byte for its terminator, including argv[0].
+        if inputs.arguments.len() >= MAX_PROGRAM_ARGUMENT_BYTES {
+            return Err(invalid_arguments(ProgramArgumentsError::TooLong));
+        }
+        let arguments: Vec<_> = std::iter::once(self.config.name.as_str())
+            .chain(inputs.arguments.iter().map(String::as_str))
+            .collect();
+        self.state
+            .set_program_arguments(&arguments)
+            .map_err(invalid_arguments)?;
+        self.state.set_standard_input(&inputs.standard_input);
+        Ok(self)
     }
 
     /// Compose the registry and run one application to its first observable

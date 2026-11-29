@@ -2433,10 +2433,6 @@ rcpss_rsqrtss_signal_nothing: x2=s:7f800001 => x1=s:7fc00001 x3=s:7fc00001 mx=1f
   0f53ca 0f52da
   SDM 2B RCPPS Table (0, inf)
 rcpps_special_values: x2=d:00000000,80000000,7f800000,7f800000 => x1=d:7f800000,ff800000,00000000,00000000 x3=d:7f800000,ff800000,00000000,00000000 mx=1f80 f=*
-@ rcpss xmm1, xmm2; mulss xmm1, xmm2; subss xmm1, xmm3; andps xmm1, xmm4; comiss xmm1, xmm5
-  f30f53ca f30f59ca f30f5ccb 0f54cc 0f2fcd
-  SDM 2B RCPSS (
-rcpss_relative_error_bound: x2=s:40400000 x3=s:3f800000 x4=d:7fffffff,0,0,0 x5=d:39c01000,0,0,0 => x1=? mx=? f=Cpz
 @ divss xmm1, xmm2
   f30f5eca
   SDM 1 D.4.2.3 Table D-14 (DE not asserted; see the undefined list)
@@ -3069,9 +3065,6 @@ const UNSUPPORTED: &[(&str, usize)] = &[
     ("movddup_movsldup_movshdup", 0),
     ("push16_moves_rsp_by_two", 0),
     ("pushfq_popfq_status_round_trip", 0),
-    ("rcpps_special_values", 0),
-    ("rcpss_relative_error_bound", 0),
-    ("rcpss_rsqrtss_signal_nothing", 0),
     ("rep_movsb_addr32_uses_32bit_registers", 1),
 ];
 

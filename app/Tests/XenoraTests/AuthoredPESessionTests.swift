@@ -238,6 +238,22 @@ struct AuthoredPESessionTests {
         #expect(empty.available == 0 && empty.drained)
     }
 
+    @Test func aPendingExitSignalDoesNotMakeALateExitSuccessful() throws {
+        let deadline = DispatchTime(uptimeNanoseconds: 100_000_000)
+        let onTime = DispatchTime(uptimeNanoseconds: 90_000_000)
+        let late = DispatchTime(uptimeNanoseconds: 110_000_000)
+        let result = DispatchSemaphore(value: 0)
+        result.signal()
+        try #require(DispatchTime.now() > deadline)
+        try #require(result.wait(timeout: deadline) == .success)
+
+        let timeout = "The session launcher did not exit before the shutdown deadline."
+        #expect(authoredSessionExitProblem(observedAt: onTime, deadline: deadline) == nil)
+        #expect(authoredSessionExitProblem(observedAt: deadline, deadline: deadline) == timeout)
+        #expect(authoredSessionExitProblem(observedAt: late, deadline: deadline) == timeout)
+        #expect(authoredSessionExitProblem(observedAt: nil, deadline: deadline) != nil)
+    }
+
     @Test func transcriptAcceptsSplitAndCoalescedRecords() throws {
         var transcript = AuthoredPESessionTranscript()
         var records: [AuthoredPESessionRecord] = []

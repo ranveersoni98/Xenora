@@ -11,9 +11,8 @@
 //! calendar and floating-point values, stream orientation, and independent
 //! worker errno. Exit handlers commit the report and remove the input.
 //! Malformed or missing input still runs both handlers and leaves no report.
-//! The separate `wide-eof` guest mode also requires the stream to set `feof`
-//! after an exhausted wide read. The current failure there exits with 50
-//! ([issue #1494](https://github.com/ranveersoni98/Xenora/issues/1494)).
+//! The `wide-eof` mode checks the stream indicators across exhausted wide
+//! reads, successful positioning, and requests that stop before EOF.
 
 use std::path::Path;
 use std::process::Command;
@@ -27,6 +26,7 @@ use xenora_loader::{
 
 const INPUT: &str = "C:\\hosted-crt-input.bin";
 const REPORT: &str = "C:\\hosted-crt-report.bin";
+const EOF_TAIL: &str = "C:\\hosted-crt-eof-tail.bin";
 const REPORT_BYTES: &[u8] = b"C-ledger|2024-02-29 00:00:00|17|0.25\ncommit\n";
 
 #[test]
@@ -74,6 +74,7 @@ fn hosted_crt_report_checks_supported_runtime_families() {
             ("valid", 0, Some(REPORT_BYTES)),
             ("malformed", 22, None),
             ("missing", 23, None),
+            ("wide-eof", 0, Some(REPORT_BYTES)),
             ("valid", 0, Some(REPORT_BYTES)),
         ] {
             let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
@@ -110,6 +111,7 @@ fn hosted_crt_report_checks_supported_runtime_families() {
             );
             assert!(state.standard_error().is_empty(), "{name} {mode}");
             assert_eq!(state.file_contents(INPUT), None, "{name} {mode}");
+            assert_eq!(state.file_contents(EOF_TAIL), None, "{name} {mode}");
             assert_eq!(
                 state.file_contents(REPORT).as_deref(),
                 expected_report,

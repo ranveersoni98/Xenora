@@ -7877,6 +7877,39 @@ fn fgets_reads_stdin_through_the_rewired_descriptor() {
     assert_ne!(guest.call("feof", &[stdin]), 0);
 }
 
+/// The close-then-open redirection idiom, exactly as busybox `tsort` runs
+/// it for its file argument: close descriptor 0, then open the file and
+/// have the allocation land on the freed number. The reopened slot answers
+/// the stream layer again - the CRT's lowio slot is simply live once a new
+/// descriptor occupies it, and the closed mark of the standard stream does
+/// not follow it. The regression form is `tsort FILE` answering nothing
+/// while the same input on stdin sorted fine.
+#[test]
+fn a_file_opened_onto_a_closed_standard_descriptor_feeds_stdin() {
+    let (mut guest, [stdin, _out, _err]) = stdio_guest();
+    let buf = TEXT + 0x4000;
+    guest.memory.write_bytes(NAME, b"tsortlike.bin\0").unwrap();
+    // Seed the file before the dance, through an ordinary descriptor.
+    let seed = guest.call("_open", &[NAME, 2 | 0x100 | 0x200 | 0x8000, 0]) & 0xFFFF_FFFF;
+    assert!((3..0x8000).contains(&seed), "{seed:x}");
+    guest.memory.write_bytes(buf, b"alpha\n").unwrap();
+    assert_eq!(guest.call("_write", &[seed, buf, 6]) & 0xFFFF_FFFF, 6);
+    assert_eq!(guest.call("_close", &[seed]) & 0xFFFF_FFFF, 0);
+    // The idiom itself: stdin closes, then the open lands on the freed 0.
+    assert_eq!(guest.call("_close", &[0]) & 0xFFFF_FFFF, 0);
+    let fd = guest.call("_open", &[NAME, 0x8000, 0]) & 0xFFFF_FFFF;
+    assert_eq!(fd, 0, "the allocation takes the freed standard number");
+    // The stream layer reads it as stdin: the line arrives whole.
+    assert_eq!(guest.call("fgets", &[buf, 16, stdin]), buf);
+    let mut line = [0u8; 6];
+    guest.memory.read_bytes(buf, &mut line).unwrap();
+    assert_eq!(&line, b"alpha\n");
+    // And closing it ends the slot dead again: the standard stream does
+    // not come back underneath a closed reallocation.
+    assert_eq!(guest.call("_close", &[0]) & 0xFFFF_FFFF, 0);
+    assert_eq!(guest.call("fgets", &[buf, 16, stdin]), 0);
+}
+
 /// The exact sequence a shell runs for output redirection: save stdout,
 /// rewire it onto the file, close the file's own descriptor, then write
 /// through stdout. The close of the original hands the stream to the

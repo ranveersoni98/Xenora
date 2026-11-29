@@ -567,6 +567,7 @@ remains unsupported.
 - The synthetic XAudio2 clock carries fractional frames between state queries, so slow voices make progress and fractional sample rates do not drift (#1428).
 - XAsync reports overflowing guest addresses as guest memory faults. `XAsyncBegin` validates the complete block header and writes provider data before publishing the operation (#1285).
 
+- `RaiseException` now delivers zero exception parameters to the guest filter when the optional argument array is null, even if the supplied count is nonzero. An original compiled C fixture exercises both null-array cases and a populated-array control on Apple Silicon (#1339).
 - The macOS Authored PE Session panel keeps the launched executable, companion DLL paths and pins, and graphics backend with the result, including while you edit the next run's setup (#1333).
 - A packaged PE that exits from a TLS callback reports the guest exit status and the last completed package stage (#1334). Loader diagnostics retain the actual callback index and prior initialization records.
 - `xenora-pe-session` stops the guest when the macOS output consumer disconnects during a frame, startup, or shutdown (#1329). Actual worker stalls still use the configured phase deadline.

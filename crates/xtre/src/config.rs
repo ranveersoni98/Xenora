@@ -20,6 +20,8 @@ pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_STEP_BUDGET: usize = 10_000_000;
 /// Largest cooperative scheduler quantum accepted by this layer.
 pub const MAX_QUANTUM: usize = 4096;
+/// Largest raw standard input accepted at startup, matching the CLI limit.
+pub const MAX_STANDARD_INPUT_BYTES: usize = 1 << 20;
 /// Largest logical storage-scope name accepted by this layer.
 pub const MAX_STORAGE_SCOPE: usize = 64;
 /// Environment variable a guest reads to select its synthetic drive directory.
@@ -93,6 +95,15 @@ impl GuestLayout {
 pub struct ModuleImage {
     pub file_name: String,
     pub bytes: Vec<u8>,
+}
+
+/// Host-provided arguments and standard input for a single guest launch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupInputs {
+    /// Literal arguments after the logical executable name in `argv[0]`.
+    pub arguments: Vec<String>,
+    /// Input bytes before the runtime translates CRLF pairs to LF.
+    pub standard_input: Vec<u8>,
 }
 
 /// A validated description of one application to start.

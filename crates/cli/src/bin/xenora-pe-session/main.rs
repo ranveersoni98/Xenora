@@ -10,11 +10,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use xenora::guest_file_export::{GuestExport, export_guest_path};
 use xenora::hosted_graphics::Backend;
 use xenora::startup_environment::EnvironmentOptions;
 use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
 
-const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock]";
+const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock]";
 const DEFAULT_STEPS: usize = 2_000_000;
 const MAX_STEPS: usize = 10_000_000;
 const DEFAULT_SECONDS: u64 = 15;
@@ -38,6 +39,7 @@ struct Options {
     executable: GuestImage,
     companions: Vec<GuestImage>,
     environment: EnvironmentOptions,
+    export: Option<GuestExport>,
     backend: Backend,
     phase_limit: Duration,
     steps: usize,
@@ -54,6 +56,7 @@ impl Options {
         let mut deterministic_clock = false;
         let mut companions = Vec::new();
         let mut environment = EnvironmentOptions::default();
+        let mut export = None;
         let mut backend = None;
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -93,6 +96,22 @@ impl Options {
                     );
                 }
                 Some("--env") => environment.push(args.next())?,
+                Some("--export-guest-file") if export.is_none() => {
+                    export = Some(GuestExport::Host {
+                        guest_path: export_guest_path(args.next())?,
+                        destination: parse_path(args.next()).ok_or("missing host export path")?,
+                    });
+                }
+                Some("--guest-file-export-worker") if export.is_none() => {
+                    export = Some(GuestExport::Worker {
+                        guest_path: export_guest_path(args.next())?,
+                        descriptor: args
+                            .next()
+                            .and_then(|value| value.to_str()?.parse().ok())
+                            .filter(|&fd| fd > 2)
+                            .ok_or("invalid guest file export descriptor")?,
+                    });
+                }
                 Some("--phase-seconds") if seconds.is_none() => {
                     seconds = Some(
                         args.next()
@@ -120,6 +139,15 @@ impl Options {
             return Err("a PE session requires --experimental".into());
         }
         environment.validate()?;
+        match &export {
+            Some(GuestExport::Host { .. }) if worker => {
+                return Err("--export-guest-file applies to the session supervisor".into());
+            }
+            Some(GuestExport::Worker { .. }) if !worker => {
+                return Err("guest file export descriptors apply to the session worker".into());
+            }
+            _ => {}
+        }
         Ok(Self {
             executable: GuestImage {
                 path: path.ok_or("missing --pe path")?,
@@ -127,6 +155,7 @@ impl Options {
             },
             companions,
             environment,
+            export,
             backend: backend.unwrap_or(Backend::Reference),
             phase_limit: Duration::from_secs(seconds.unwrap_or(DEFAULT_SECONDS)),
             steps: steps.unwrap_or(DEFAULT_STEPS),

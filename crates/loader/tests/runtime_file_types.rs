@@ -746,6 +746,32 @@ fn kernel32_anchored_paths_resolve_without_double_prefix() {
     );
 }
 
+/// Resolving dot components must not erase an empty component: only a single
+/// leading separator is the drive-root anchor. The other kernel32 entrances
+/// share this resolver, so `CreateDirectoryA` is enough to pin the shape.
+#[test]
+fn kernel32_paths_reject_empty_components_without_losing_the_root_anchor() {
+    const PATH: u64 = SCRATCH + 0x580;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    narrow_at(&mut guest, PATH, "valid");
+    assert_eq!(guest.call("CreateDirectoryA", &[PATH, 0]), 1);
+    for bad in [
+        "valid\\\\inner",    // interior double separator
+        "\\valid\\\\inner",  // anchored interior double separator
+        "\\\\server\\share", // UNC prefix leaves a second empty component
+        "valid\\",           // trailing separator names no object
+    ] {
+        narrow_at(&mut guest, PATH, bad);
+        assert_eq!(guest.call("CreateDirectoryA", &[PATH, 0]), 0, "{bad:?}");
+    }
+    // The one allowed leading separator still anchors at the drive root.
+    narrow_at(&mut guest, PATH, "\\valid");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
+}
+
 /// The string search family: substring scans, span counts, the stateful
 /// tokenizer and case-insensitive comparison, reached through the legacy
 /// msvcrt.dll aliases.

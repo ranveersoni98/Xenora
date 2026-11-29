@@ -18,7 +18,7 @@ use xenora::persistent_session::{
 use xenora_loader::graphics::{FramePresentation, GraphicsBackendId};
 use xenora_loader::services::{MockClock, ServicesState};
 
-use crate::config::{ApplicationConfig, GraphicsBackend};
+use crate::config::{ApplicationConfig, GraphicsBackend, StartupInputs};
 use crate::diagnostics::{FailurePhase, FirstFailure, StartupReport};
 use crate::session::{LaunchHook, RuntimeSession};
 
@@ -215,6 +215,12 @@ impl PersistentSession {
             protocol,
             frames,
         })
+    }
+
+    /// Supply the same startup inputs as an ordinary runtime session.
+    pub fn with_startup_inputs(mut self, inputs: &StartupInputs) -> Result<Self, FirstFailure> {
+        self.inner = self.inner.with_startup_inputs(inputs)?;
+        Ok(self)
     }
 
     /// Run the guest until it consumes the stop request, then check that it

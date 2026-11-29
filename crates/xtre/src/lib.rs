@@ -17,8 +17,8 @@ pub mod persistent;
 pub mod session;
 
 pub use config::{
-    ApplicationConfig, ConfigError, GraphicsBackend, GuestLayout, MAX_STORAGE_SCOPE, ModuleImage,
-    STORAGE_SCOPE_ENV,
+    ApplicationConfig, ConfigError, GraphicsBackend, GuestLayout, MAX_STANDARD_INPUT_BYTES,
+    MAX_STORAGE_SCOPE, ModuleImage, STORAGE_SCOPE_ENV, StartupInputs,
 };
 pub use diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
 pub use persistent::{PersistentFrame, PersistentInputs, PersistentReport, PersistentSession};

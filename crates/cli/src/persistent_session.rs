@@ -401,8 +401,10 @@ mod tests {
                 &ImportName::Name("XenoraSessionNextInput".to_owned()),
             )
             .expect("the NextInput service");
-        let mut cpu = CpuState::default();
-        cpu.gs_base = TEB;
+        let mut cpu = CpuState {
+            gs_base: TEB,
+            ..Default::default()
+        };
         cpu.set(Register::Rcx, address);
         (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, memory)
     }

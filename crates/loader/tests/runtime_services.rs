@@ -3896,6 +3896,55 @@ fn the_environment_table_is_empty_and_ends_with_a_null_pointer() {
     assert_eq!(guest_arguments(&mut other), (1, vec![Vec::new()], 0));
 }
 
+/// `_initialize_narrow_environment` snapshots the process environment block,
+/// as the CRT does at startup: variables set before the call reach `_environ`
+/// as `NAME=value` strings behind the pointer table, in the block's order.
+#[test]
+fn the_environment_table_snapshots_the_process_environment() {
+    let mut guest = Guest::new();
+    guest.state.set_environment_variable("alpha", Some("one"));
+    guest.state.set_environment_variable("Beta", Some("two"));
+    assert_eq!(guest.call("_initialize_narrow_environment", &[]), 0);
+    let environ = guest.call("__p__environ", &[]);
+    let table = guest.memory.read_u64(environ).unwrap();
+    let first = guest.memory.read_u64(table).unwrap();
+    let second = guest.memory.read_u64(table + 8).unwrap();
+    assert_ne!((first, second), (0, 0));
+    assert_eq!(guest.memory.read_u64(table + 16).unwrap(), 0);
+    let read = |guest: &Guest, at: u64| {
+        let mut bytes = Vec::new();
+        let mut cursor = at;
+        loop {
+            let mut cell = [0u8; 1];
+            guest.memory.read_bytes(cursor, &mut cell).unwrap();
+            let byte = cell[0];
+            if byte == 0 {
+                break String::from_utf8(bytes).unwrap();
+            }
+            bytes.push(byte);
+            cursor += 1;
+        }
+    };
+    let entries: Vec<String> = [first, second].iter().map(|at| read(&guest, *at)).collect();
+    // The block order follows the upper-cased names, as the narrow
+    // environment block service documents it.
+    assert_eq!(entries, ["alpha=one", "Beta=two"]);
+
+    // The startup snapshot seeds the CRT's own environment, as the CRT
+    // copies the process block at startup: `getenv` resolves the variables
+    // against it, answering a pointer to the value inside the CRT-owned
+    // `NAME=value` string.
+    let mut probe = Guest::new();
+    probe.state.set_environment_variable("gamma", Some("three"));
+    assert_eq!(probe.call("_initialize_narrow_environment", &[]), 0);
+    probe.memory.write_bytes(SCRATCH, b"gamma\0").unwrap();
+    let answer = probe.call("getenv", &[SCRATCH]);
+    assert_ne!(answer, 0);
+    assert_eq!(guest_string(&probe.memory, answer), b"three");
+    probe.memory.write_bytes(SCRATCH, b"absent\0").unwrap();
+    assert_eq!(probe.call("getenv", &[SCRATCH]), 0);
+}
+
 /// The module and symbol pairs a program built with mingw-w64 14.0.0 (UCRT)
 /// imports these five services by, read from such a program's import table.
 #[test]

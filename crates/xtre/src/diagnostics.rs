@@ -6,6 +6,8 @@ use std::fmt;
 
 use xenora_loader::ExitReason;
 
+use crate::config::GraphicsBackend;
+
 /// The phase that first rejected an application startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailurePhase {
@@ -87,6 +89,9 @@ pub enum Milestone {
     StorageScopePrepared {
         scope: String,
     },
+    GraphicsPrepared {
+        backend: &'static str,
+    },
     Parsed {
         sections: usize,
         entry_rva: u32,
@@ -125,6 +130,7 @@ impl Milestone {
             Self::ConfigValidated { .. } => "config-validated",
             Self::ServicesPrepared { .. } => "services-prepared",
             Self::StorageScopePrepared { .. } => "storage-scope-prepared",
+            Self::GraphicsPrepared { .. } => "graphics-prepared",
             Self::Parsed { .. } => "parsed",
             Self::Mapped { .. } => "mapped",
             Self::Relocated { .. } => "relocated",
@@ -145,6 +151,7 @@ pub struct StartupReport {
     pub modules: usize,
     pub gaming_runtime: bool,
     pub storage_scope: Option<String>,
+    pub graphics_backend: GraphicsBackend,
     pub milestones: Vec<Milestone>,
     pub bound_imports: usize,
     pub tls_callbacks: usize,
@@ -171,12 +178,14 @@ impl StartupReport {
             .join(",");
         format!(
             "{{\"application\":{},\"modules\":{},\"gaming_runtime\":{},\"storage_scope\":{},\
-             \"bound_imports\":{},\"tls_callbacks\":{},\"instructions\":{},\"exit_reason\":{},\
-             \"exit_status\":{},\"open_handles\":{},\"stdout\":{},\"stderr\":{},\"milestones\":{}}}",
+             \"graphics_backend\":{},\"bound_imports\":{},\"tls_callbacks\":{},\
+             \"instructions\":{},\"exit_reason\":{},\"exit_status\":{},\"open_handles\":{},\
+             \"stdout\":{},\"stderr\":{},\"milestones\":{}}}",
             json_string(&self.application),
             self.modules,
             self.gaming_runtime,
             OptionStringJson(self.storage_scope.as_deref()),
+            json_string(self.graphics_backend.name()),
             self.bound_imports,
             self.tls_callbacks,
             self.instructions_executed,

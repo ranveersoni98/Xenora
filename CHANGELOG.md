@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An original PE executable and its provider DLL exercise explicit event closure and process-exit cleanup through the package loader. A fresh run verifies independent state after a deliberate nonzero exit (#1338).
 - An original Microsoft x64 EXE and two DLLs verify independent static thread-local indices and storage on the initial thread. The regression checks cross-DLL writes, detects an altered template, and checks clean initialization in a fresh package run (#1337).
 - The synthetic C runtime supports the documented `strftime` format codes `%D`, `%F`, `%R`, `%T`, `%n`, and `%t` (#1326).
 - An original Microsoft x64 codecvt package fixture verifies that an executable and two DLLs share each synthetic locale ID cell while keeping the four specialization cells distinct. It checks writes across modules, fresh state, and startup refusal for an unsupported specialization (#1325).

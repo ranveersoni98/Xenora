@@ -101,6 +101,43 @@ static void check_iso_weeks(void) {
     }
 }
 
+static void check_twelve_hour_clock(void) {
+    static const struct {
+        int hour;
+        const character *expected;
+    } cases[] = {
+        {0, CALENDAR_TEXT("12:01:02 AM")},
+        {1, CALENDAR_TEXT("01:01:02 AM")},
+        {11, CALENDAR_TEXT("11:01:02 AM")},
+        {12, CALENDAR_TEXT("12:01:02 PM")},
+        {13, CALENDAR_TEXT("01:01:02 PM")},
+        {23, CALENDAR_TEXT("11:01:02 PM")},
+    };
+    const character format[] = CALENDAR_TEXT("%r");
+    const size_t capacity = UNITS(CALENDAR_TEXT("12:01:02 AM"));
+    const character guard = 0x5a;
+    struct tm time = {2, 1, 0, 29, 1, 124, 4, 59, 0};
+    for (size_t index = 0; index < UNITS(cases); ++index) {
+        character buffer[UNITS(CALENDAR_TEXT("12:01:02 AM")) + 2];
+        time.tm_hour = cases[index].hour;
+        for (size_t unit = 0; unit < UNITS(buffer); ++unit)
+            buffer[unit] = guard;
+        if (FORMAT_TIME(buffer + 1, capacity, format, &time) != capacity - 1)
+            ExitProcess(47);
+        for (size_t unit = 0; unit < capacity; ++unit)
+            if (buffer[unit + 1] != cases[index].expected[unit])
+                ExitProcess(48);
+        if (buffer[0] != guard || buffer[capacity + 1] != guard)
+            ExitProcess(49);
+
+        for (size_t unit = 0; unit < UNITS(buffer); ++unit)
+            buffer[unit] = guard;
+        if (FORMAT_TIME(buffer + 1, capacity - 1, format, &time) != 0 ||
+            buffer[0] != guard || buffer[capacity] != guard || buffer[capacity + 1] != guard)
+            ExitProcess(50);
+    }
+}
+
 void entry(void) {
     const struct tm leap_day = {0, 0, 0, 29, 1, 124, 4, 59, 0};
 #if WIDE_CALENDAR
@@ -155,6 +192,7 @@ void entry(void) {
 #endif
     check_centuries();
     check_iso_weeks();
+    check_twelve_hour_clock();
 #if WIDE_CALENDAR
     if (invalid_calls != 3 || _set_invalid_parameter_handler(previous) != invalid_parameter)
         ExitProcess(39);

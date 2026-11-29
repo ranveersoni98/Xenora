@@ -528,6 +528,11 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool
     let weekday = usize::try_from(tm.wday).unwrap_or(0).min(6);
     let month = usize::try_from(tm.mon).unwrap_or(0).min(11);
     let year = i64::from(tm.year) + 1900;
+    let hour_12 = match tm.hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    let period = if tm.hour < 12 { "AM" } else { "PM" };
     match conversion {
         b'a' => out.push_str(WEEKDAYS[weekday]),
         b'A' => out.push_str(WEEKDAYS_LONG[weekday]),
@@ -550,14 +555,15 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool
             }
         }
         b'H' => out.push_str(&format!("{:02}", tm.hour)),
-        b'I' => {
-            let hour = if tm.hour % 12 == 0 { 12 } else { tm.hour % 12 };
-            out.push_str(&format!("{hour:02}"));
-        }
+        b'I' => out.push_str(&format!("{hour_12:02}")),
         b'j' => out.push_str(&format!("{:03}", tm.yday + 1)),
         b'm' => out.push_str(&format!("{:02}", tm.mon + 1)),
         b'M' => out.push_str(&format!("{:02}", tm.min)),
-        b'p' => out.push_str(if tm.hour < 12 { "AM" } else { "PM" }),
+        b'p' => out.push_str(period),
+        b'r' => out.push_str(&format!(
+            "{hour_12:02}:{:02}:{:02} {period}",
+            tm.min, tm.sec
+        )),
         b'R' => out.push_str(&format!("{:02}:{:02}", tm.hour, tm.min)),
         b'S' => out.push_str(&format!("{:02}", tm.sec)),
         b'U' => out.push_str(&format!("{:02}", week_of_year(tm, 0))),

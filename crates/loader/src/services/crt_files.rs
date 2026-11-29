@@ -540,18 +540,15 @@ impl FileStreams {
     }
 
     /// `fgetws` on a file stream: bytes read as `fgets` reads them, every
-    /// one zero-extended to its wide character. `None` is end of file with
-    /// nothing read; the inner `Ok(false)` is an orientation conflict.
+    /// one zero-extended to its wide character. `None` indicates an empty
+    /// read at end of file or an orientation conflict.
     pub(super) fn read_wide_line(
         &mut self,
         drive: &ObjectState,
         file: u64,
         limit: usize,
     ) -> Result<Option<Vec<u16>>, u32> {
-        // Orient before delegating, so a conflict does not consume input.
         let stream = self.open.get_mut(&file).ok_or(EBADF)?;
-        // An orientation conflict reads nothing, exactly what end of file
-        // reads: `fgetws` answers null to both.
         if !orient(stream, true) {
             return Ok(None);
         }
@@ -565,10 +562,14 @@ impl FileStreams {
             return Ok((!ended).then(Vec::new));
         }
         let mut line = Vec::new();
-        while line.len() < limit && at < data.len() {
-            let mut byte = data[at];
+        while line.len() < limit {
+            let Some(mut byte) = data.get(at).copied() else {
+                stream.eof = true;
+                break;
+            };
             if stream.text {
                 if byte == CTRL_Z {
+                    stream.eof = true;
                     break;
                 }
                 if byte == b'\r' && data.get(at + 1) == Some(&b'\n') {

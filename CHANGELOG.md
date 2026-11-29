@@ -588,6 +588,7 @@ remains unsupported.
 - The synthetic XAudio2 clock carries fractional frames between state queries, so slow voices make progress and fractional sample rates do not drift (#1428).
 - XAsync reports overflowing guest addresses as guest memory faults. `XAsyncBegin` validates the complete block header and writes provider data before publishing the operation (#1285).
 
+- Escaped percent signs now count toward Xenora’s output limit in both narrow and wide CRT formatting. Original compiled guests check sizing at the limit and refusal one unit above it on Apple Silicon (#1379).
 - `ExpandEnvironmentStringsA` now matches UTF-8 names and writes UTF-8 values using the process code page. The wide form recognizes UTF-16 surrogate pairs in names. An original compiled guest checks both forms and their buffer counts on Apple Silicon (#1363).
 - `RaiseException` now delivers zero exception parameters to the guest filter when the optional argument array is null, even if the supplied count is nonzero. An original compiled C fixture exercises both null-array cases and a populated-array control on Apple Silicon (#1339).
 - The macOS Authored PE Session panel keeps the launched executable, companion DLL paths and pins, and graphics backend with the result, including while you edit the next run's setup (#1333).

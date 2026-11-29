@@ -67,6 +67,7 @@
 //! None of this has been compared with Windows.
 
 use super::crt_files::EINVAL;
+use super::crt_float::{BINARY32, BINARY64, hexadecimal_bits};
 use super::crt_streams::{Failed, Outcome, c_string};
 use crate::cpu::ExitReason;
 use crate::memory::{GuestMemory, MemoryError};
@@ -744,90 +745,6 @@ fn integer<S: Source, T: Target>(
     let address = target.argument()?;
     target.store(address, value.to_le_bytes()[..bytes].to_vec());
     Ok(Ok(CONVERTED))
-}
-
-/// A binary floating-point format of IEEE 754: its width, its precision in
-/// bits, counting the implicit one, and its exponent range.
-#[derive(Clone, Copy)]
-struct Binary {
-    width: u32,
-    precision: i64,
-    min_exponent: i64,
-    max_exponent: i64,
-}
-
-const BINARY32: Binary = Binary {
-    width: 32,
-    precision: 24,
-    min_exponent: -126,
-    max_exponent: 127,
-};
-const BINARY64: Binary = Binary {
-    width: 64,
-    precision: 53,
-    min_exponent: -1022,
-    max_exponent: 1023,
-};
-
-impl Binary {
-    fn sign(self) -> u64 {
-        1 << (self.width - 1)
-    }
-
-    fn infinity(self) -> u64 {
-        ((2 * self.max_exponent + 1) as u64) << (self.precision - 1)
-    }
-
-    /// The default quiet NaN: all exponent bits and the top fraction bit.
-    fn nan(self) -> u64 {
-        self.infinity() | 1 << (self.precision - 2)
-    }
-}
-
-/// The bits of `digits` (hexadecimal digit values) with the last
-/// `fraction_digits` after the point, times two to the `exponent`, rounded
-/// to nearest with ties to even.
-fn hexadecimal_bits(digits: &[u8], fraction_digits: usize, exponent: i64, format: Binary) -> u64 {
-    let Some(first) = digits.iter().position(|&digit| digit != 0) else {
-        return 0;
-    };
-    let significant = &digits[first..];
-    let kept = significant.len().min(16);
-    let mut mantissa = 0u64;
-    for &digit in &significant[..kept] {
-        mantissa = mantissa << 4 | u64::from(digit);
-    }
-    // The digits that did not fit only matter as a sticky bit below the
-    // last kept one.
-    let sticky = significant[kept..].iter().any(|&digit| digit != 0);
-    let dropped = (significant.len() - kept) as i64;
-    // The value is mantissa * 2^scale.
-    let scale = exponent
-        .saturating_sub(4 * fraction_digits as i64)
-        .saturating_add(4 * dropped);
-    let zeros = mantissa.leading_zeros();
-    let mantissa = mantissa << zeros;
-    // With the top bit at 63, the unbiased exponent of the leading one.
-    let leading = scale.saturating_sub(i64::from(zeros)).saturating_add(63);
-    if leading > format.max_exponent {
-        return format.infinity();
-    }
-    let below = format.min_exponent.saturating_sub(leading).max(0);
-    let exponent = leading.max(format.min_exponent);
-    let shift = (64 - format.precision).saturating_add(below);
-    if shift > 64 {
-        // Less than half the smallest subnormal.
-        return 0;
-    }
-    let wide = u128::from(mantissa);
-    let quotient = (wide >> shift) as u64;
-    let rest = wide & ((1u128 << shift) - 1);
-    let half = 1u128 << (shift - 1);
-    let up = rest > half || (rest == half && (sticky || quotient & 1 == 1));
-    let bias = format.max_exponent;
-    // Adding the rounded significand, implicit one included, carries into
-    // the exponent field when rounding overflows it, up to infinity.
-    (((exponent + bias - 1) as u64) << (format.precision - 1)) + quotient + u64::from(up)
 }
 
 enum FloatItem {

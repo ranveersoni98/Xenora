@@ -5104,6 +5104,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strtod",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "strtod"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "strtol",
       "kind": "name",
       "library": "api-ms-win-crt-convert-l1-1-0.dll",
@@ -19939,6 +19949,16 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "strtod"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": false,
       "symbol": "strtok"
@@ -22872,7 +22892,7 @@
     "duplicate_registrations": 0,
     "implemented": 264,
     "implicit_status_services": 81,
-    "libraries": 31,
+    "libraries": 32,
     "manual_services": 819,
     "ordinal_aliases": 35,
     "partial": 865,

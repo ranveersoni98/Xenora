@@ -1904,22 +1904,33 @@ fn read_crt_string(memory: &GuestMemory, address: u64, limit: u64) -> Result<Str
 pub(super) fn register_directories(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let getcwd = Arc::clone(state);
     registry.register(UCRT, "_getcwd", move |args, cpu, memory| {
-        if args.rcx == 0 {
-            set_errno(memory, cpu.gs_base, EINVAL)?;
-            return Ok(0);
-        }
         let form = windows_form(&getcwd.crt_streams().working_directory());
-        if args.rdx < form.len() as u64 + 1 {
-            set_errno(memory, cpu.gs_base, ERANGE)?;
-            return Ok(0);
-        }
+        let needed = form.len() as u64 + 1;
+        // A null buffer allocates exactly what the answer needs, the
+        // allocation contract of mingw-w64 `_getcwd` - and what busybox-w32's
+        // ash leans on through `getcwd(NULL, 0)` when it tracks PWD.
+        let buffer = if args.rcx == 0 {
+            match memory.map_heap_allocation(crate::memory::PROCESS_HEAP, needed as usize) {
+                Ok(address) if address != 0 => address,
+                _ => {
+                    set_errno(memory, cpu.gs_base, ENOMEM)?;
+                    return Ok(0);
+                }
+            }
+        } else {
+            if args.rdx < needed {
+                set_errno(memory, cpu.gs_base, ERANGE)?;
+                return Ok(0);
+            }
+            args.rcx
+        };
         memory
-            .write_bytes(args.rcx, form.as_bytes())
+            .write_bytes(buffer, form.as_bytes())
             .map_err(ExitReason::MemoryFault)?;
         memory
-            .write_u8(args.rcx + form.len() as u64, 0)
+            .write_u8(buffer + form.len() as u64, 0)
             .map_err(ExitReason::MemoryFault)?;
-        Ok(args.rcx)
+        Ok(buffer)
     });
 
     let chdir = Arc::clone(state);

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use xenora_loader::ExitReason;
 use xenora_loader::graphics::{FramePresentation, GraphicsBackendId};
 use xenora_loader::imports::ImportRegistry;
+use xenora_loader::runtime::OutPtr;
 use xenora_loader::services::{MockClock, ServicesState};
 
 /// The guest-visible module name reserved for the session ABI.
@@ -117,6 +118,13 @@ impl<H: SessionHost> SessionProtocol<H> {
                         "XenoraSessionNextInput called out of sequence",
                     )?;
                     session.check_frame_index(&presentation)?;
+                    let output = OutPtr::<4>(args.rcx);
+                    if args.rcx == 0 {
+                        return Err("invalid NextInput output address: null pointer".to_owned());
+                    }
+                    output
+                        .check_write(memory)
+                        .map_err(|error| format!("invalid NextInput output address: {error}"))?;
                     host.ready()?;
                     match host.request()? {
                         SessionRequest::Input(input) => {
@@ -126,7 +134,7 @@ impl<H: SessionHost> SessionProtocol<H> {
                                     config.max_frames
                                 ));
                             }
-                            memory.write_u32(args.rcx, input).map_err(|error| {
+                            output.store(memory, input.to_le_bytes()).map_err(|error| {
                                 format!("invalid NextInput output address: {error}")
                             })?;
                             if let (Some(clock), Some(ticks)) = (&clock, config.ticks_per_input) {
@@ -318,4 +326,141 @@ fn invoke(
         session.failure.get_or_insert(message);
         ExitReason::ServiceAbiViolation
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use xenora_loader::{
+        CpuState, ExitReason, GuestMemory, ImportRegistry, MemoryPermissions, Register, Win64Args,
+        graphics::{FramePresentation, GraphicsBackendId},
+        import_table::ImportName,
+        services::MockClock,
+    };
+
+    use super::{
+        MODULE, ServicesState, SessionHost, SessionProtocol, SessionProtocolConfig, SessionRequest,
+    };
+
+    const TEB: u64 = 0x2000_0000;
+    const OUTPUT: u64 = 0x1000;
+
+    struct CountingHost {
+        ready: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl SessionHost for CountingHost {
+        fn ready(&self) -> Result<(), String> {
+            self.ready.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn frame(&self, _: &FramePresentation) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn request(&self) -> Result<SessionRequest, String> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            Ok(SessionRequest::Input(7))
+        }
+    }
+
+    fn bound_protocol(
+        ready: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+    ) -> SessionProtocol<CountingHost> {
+        let protocol = SessionProtocol::new(
+            Arc::new(Mutex::new(FramePresentation::default())),
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+            CountingHost { ready, requests },
+            SessionProtocolConfig {
+                backend: GraphicsBackendId::SoftwareReference,
+                backend_name: "reference",
+                max_frames: 1,
+                ticks_per_input: None,
+            },
+        );
+        protocol.set_entry_teb(Some(TEB));
+        protocol
+    }
+
+    fn call_next_input(
+        protocol: &SessionProtocol<CountingHost>,
+        memory: &mut GuestMemory,
+        address: u64,
+    ) -> Result<u64, ExitReason> {
+        let mut imports = ImportRegistry::new();
+        protocol.register(&mut imports);
+        let descriptor = imports
+            .resolve(
+                MODULE,
+                &ImportName::Name("XenoraSessionNextInput".to_owned()),
+            )
+            .expect("the NextInput service");
+        let mut cpu = CpuState::default();
+        cpu.gs_base = TEB;
+        cpu.set(Register::Rcx, address);
+        (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, memory)
+    }
+
+    #[test]
+    fn invalid_next_input_destinations_fail_before_the_host_boundary() {
+        for (address, region, expected) in [
+            (0, None, "null pointer"),
+            (
+                OUTPUT + 0xffe,
+                Some((OUTPUT, 0x1000, MemoryPermissions::READ_WRITE)),
+                "unmapped guest address",
+            ),
+            (
+                OUTPUT,
+                Some((OUTPUT, 0x1000, MemoryPermissions::READ_ONLY)),
+                "permission violation",
+            ),
+        ] {
+            let ready = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let protocol = bound_protocol(Arc::clone(&ready), Arc::clone(&requests));
+            let mut memory = GuestMemory::new();
+            if let Some((base, size, permissions)) = region {
+                memory
+                    .map_region(base, size, permissions)
+                    .expect("map the guest output span");
+            }
+
+            assert_eq!(
+                call_next_input(&protocol, &mut memory, address),
+                Err(ExitReason::ServiceAbiViolation)
+            );
+            let failure = protocol.failure().expect("the first ABI failure");
+            assert!(
+                failure.contains("invalid NextInput output address"),
+                "{failure}"
+            );
+            assert!(failure.contains(expected), "{failure}");
+            assert_eq!(ready.load(Ordering::SeqCst), 0);
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn a_valid_next_input_destination_reaches_the_request_boundary() {
+        let ready = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let protocol = bound_protocol(Arc::clone(&ready), Arc::clone(&requests));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(OUTPUT, 0x1000, MemoryPermissions::READ_WRITE)
+            .expect("map the guest output span");
+
+        assert_eq!(call_next_input(&protocol, &mut memory, OUTPUT), Ok(1));
+        assert_eq!(ready.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(memory.read_u32(OUTPUT), Ok(7));
+        assert!(protocol.failure().is_none());
+    }
 }

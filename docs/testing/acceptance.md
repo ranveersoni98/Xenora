@@ -226,12 +226,18 @@ has no pixel centre on an edge, so it does not exercise edges shared between
 triangles; native Metal can leave a seam there
 ([#1777](https://github.com/ranveersoni98/Xenora/issues/1777)).
 
+Two further cases split a 16 by 16 square along a diagonal through sixteen
+pixel centres and draw both halves in one list, in each order, on the software
+reference and on the hosted Metal backend. Every pixel must be covered whatever
+the fill rule. They are driven through the host graphics context, not a guest.
+
 ### Blocked V5 cases
 
 | Cases | Issue |
 | --- | --- |
 | `frame/textured`, `frame/textured-indexed32`, hosted Metal | [#1613](https://github.com/ranveersoni98/Xenora/issues/1613): the hosted adapter has no textured renderer |
 | `session`, every runtime | [#1614](https://github.com/ranveersoni98/Xenora/issues/1614): a device with a descriptor heap or root signature cannot be destroyed |
+| `shared-edge/lower-then-upper`, Metal | [#1777](https://github.com/ranveersoni98/Xenora/issues/1777): sixteen uncovered pixels on the shared diagonal |
 
 ### Not covered by V5
 

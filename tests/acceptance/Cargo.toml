@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 sha2 = "0.10"
+xenora = { path = "../../crates/cli" }
 xenora-loader = { path = "../../crates/loader" }
 xenora-shader = { path = "../../crates/shader" }
 xenora-xtre = { path = "../../crates/xtre" }

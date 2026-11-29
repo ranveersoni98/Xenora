@@ -18,7 +18,7 @@ The static PE probe, the interpreter and the native ARM64 dynamic binary transla
 4. Add assembly text to `crates/loader/tests/x86/assemble.py`, run it with `generate`, and extend the reference in `tests/x86_integer.rs` or `tests/x86_vector.rs`. A declared form without a fixture fails `every_declared_form_is_executed_by_a_fixture`.
 5. Lower it natively only if the ARM64 result and flags match. The same tests require native forms never to call the helper, and helper forms always to.
 
-A declared form is decodable, not implemented. Count a form as supported only when the tests above cover it.
+A declared form is decodable, not implemented. Count a form as supported only when the tests above cover it. The ARM64 fixture-verification CI job re-runs `assemble.py --check`, so a checked-in fixture cannot drift silently from the public LLVM assembler output.
 
 ## Independence
 

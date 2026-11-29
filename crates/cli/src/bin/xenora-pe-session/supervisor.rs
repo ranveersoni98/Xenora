@@ -5,6 +5,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
+use xenora::guest_file_export::{GuestExport, SupervisorExport};
+
 use super::Options;
 use super::host_output::{self, HostOutput, Report};
 use super::wire::{self, MAX_FRAMES, Reply, Request};
@@ -27,6 +29,7 @@ impl From<io::Error> for Failure {
 struct WorkerProcess {
     child: Child,
     requests: ChildStdin,
+    export: Option<SupervisorExport>,
     replies: Receiver<io::Result<Option<Reply>>>,
 }
 
@@ -53,13 +56,30 @@ impl WorkerProcess {
             command.arg("--deterministic-clock");
         }
         options.environment.forward(&mut command);
-        let mut child = command.spawn()?;
+        let export = if let Some(GuestExport::Host {
+            guest_path,
+            destination,
+        }) = &options.export
+        {
+            let (export, fd) = SupervisorExport::attach(&mut command, destination)?;
+            command
+                .arg("--guest-file-export-worker")
+                .arg(guest_path)
+                .arg(fd.to_string());
+            Some(export)
+        } else {
+            None
+        };
+        let child = command.spawn();
+        drop(command);
+        let mut child = child?;
         let requests = child.stdin.take().expect("worker stdin was piped");
         let stdout = child.stdout.take().expect("worker stdout was piped");
         let (send, replies) = sync_channel(1);
         let worker = Self {
             child,
             requests,
+            export,
             replies,
         };
         std::thread::Builder::new().spawn(move || {
@@ -212,6 +232,13 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
         if matches!(request, Request::Stop) {
             wire::write_request(&mut worker.requests, request)?;
             worker.finish(deadline)?;
+            if let Some(export) = worker.export.take() {
+                host_output::check_connection()?;
+                if Instant::now() >= deadline {
+                    return Err(Failure::Deadline("shutdown"));
+                }
+                export.publish()?;
+            }
             output.publish(Report::Done(frames), deadline, "shutdown")?;
             return Ok(());
         }

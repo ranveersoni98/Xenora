@@ -397,12 +397,9 @@ impl ClockServices {
         self.ascii_time_s(memory, teb, buffer, size, scratch)
     }
 
-    /// `strftime` for the C locale, the only locale the emulator has. The
-    /// conversions are the ones the Microsoft page documents; an unknown
-    /// conversion is copied verbatim, as the CRT does for the characters it
-    /// does not know. Returns the length without the terminator, or 0 when
-    /// the result does not fit — the contents are then indeterminate, which
-    /// here means empty.
+    /// Formats the supported C-locale conversions and copies unknown
+    /// conversions verbatim. Returns the length without the terminator, or
+    /// 0 with no output write when the result does not fit.
     pub(super) fn format_time(
         &mut self,
         memory: &mut GuestMemory,
@@ -473,10 +470,15 @@ pub(super) fn format_wide_time(
             wide.push(unit);
             continue;
         }
-        let Some(conversion) = units.next().and_then(|unit| u8::try_from(unit).ok()) else {
+        let mut conversion = units.next();
+        let alternate = conversion == Some(u16::from(b'#'));
+        if alternate {
+            conversion = units.next();
+        }
+        let Some(conversion) = conversion.and_then(|unit| u8::try_from(unit).ok()) else {
             return Ok(None);
         };
-        if !append_strftime_conversion(&mut text, conversion, &tm) {
+        if !append_strftime_conversion(&mut text, conversion, alternate, &tm) {
             return Ok(None);
         }
         wide.extend(text.encode_utf16());
@@ -507,24 +509,68 @@ fn render_strftime(format: &[u8], tm: &Tm) -> Vec<u8> {
             index += 1;
             continue;
         }
+        let start = index;
         index += 1;
         if index >= format.len() {
             break;
         }
-        let conversion = format[index];
-        index += 1;
-        if !append_strftime_conversion(&mut out, conversion, tm) {
-            bytes.extend_from_slice(&[b'%', conversion]);
-            continue;
+        let alternate = format[index] == b'#';
+        index += usize::from(alternate);
+        if let Some(&conversion) = format.get(index) {
+            index += 1;
+            if append_strftime_conversion(&mut out, conversion, alternate, tm) {
+                bytes.extend_from_slice(out.as_bytes());
+                out.clear();
+                continue;
+            }
         }
-        bytes.extend_from_slice(out.as_bytes());
-        out.clear();
+        bytes.extend_from_slice(&format[start..index]);
     }
     bytes
 }
 
 /// Appends one of the supported synthetic C-locale calendar conversions.
-fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool {
+fn append_strftime_conversion(out: &mut String, conversion: u8, alternate: bool, tm: &Tm) -> bool {
+    // The supported Microsoft # forms either drop scalar padding or use
+    // the ordinary representation. Long dates and alternate composites
+    // need separate representations.
+    if alternate
+        && !matches!(
+            conversion,
+            b'd' | b'e'
+                | b'H'
+                | b'I'
+                | b'j'
+                | b'm'
+                | b'M'
+                | b'S'
+                | b'U'
+                | b'V'
+                | b'W'
+                | b'y'
+                | b'Y'
+                | b'a'
+                | b'A'
+                | b'b'
+                | b'B'
+                | b'g'
+                | b'G'
+                | b'h'
+                | b'n'
+                | b'p'
+                | b't'
+                | b'u'
+                | b'w'
+                | b'X'
+                | b'z'
+                | b'Z'
+                | b'%'
+        )
+    {
+        return false;
+    }
+    let width = if alternate { 0 } else { 2 };
+    let day_of_year_width = if alternate { 0 } else { 3 };
     let weekday = usize::try_from(tm.wday).unwrap_or(0).min(6);
     let month = usize::try_from(tm.mon).unwrap_or(0).min(11);
     let year = i64::from(tm.year) + 1900;
@@ -543,33 +589,33 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool
             "{} {} {:2} {:02}:{:02}:{:02} {}",
             WEEKDAYS[weekday], MONTHS[month], tm.mday, tm.hour, tm.min, tm.sec, year
         )),
-        b'd' => out.push_str(&format!("{:02}", tm.mday)),
-        b'e' => out.push_str(&format!("{:2}", tm.mday)),
+        b'd' => out.push_str(&format!("{:0width$}", tm.mday)),
+        b'e' => out.push_str(&format!("{:width$}", tm.mday)),
         b'F' => out.push_str(&format!("{year}-{:02}-{:02}", tm.mon + 1, tm.mday)),
         b'G' | b'g' | b'V' => {
             let (iso_year, iso_week) = iso_week_date(tm);
             match conversion {
                 b'G' => out.push_str(&format!("{iso_year:04}")),
                 b'g' => out.push_str(&format!("{:02}", iso_year.rem_euclid(100))),
-                _ => out.push_str(&format!("{iso_week:02}")),
+                _ => out.push_str(&format!("{iso_week:0width$}")),
             }
         }
-        b'H' => out.push_str(&format!("{:02}", tm.hour)),
-        b'I' => out.push_str(&format!("{hour_12:02}")),
-        b'j' => out.push_str(&format!("{:03}", tm.yday + 1)),
-        b'm' => out.push_str(&format!("{:02}", tm.mon + 1)),
-        b'M' => out.push_str(&format!("{:02}", tm.min)),
+        b'H' => out.push_str(&format!("{:0width$}", tm.hour)),
+        b'I' => out.push_str(&format!("{hour_12:0width$}")),
+        b'j' => out.push_str(&format!("{:0day_of_year_width$}", tm.yday + 1)),
+        b'm' => out.push_str(&format!("{:0width$}", tm.mon + 1)),
+        b'M' => out.push_str(&format!("{:0width$}", tm.min)),
         b'p' => out.push_str(period),
         b'r' => out.push_str(&format!(
             "{hour_12:02}:{:02}:{:02} {period}",
             tm.min, tm.sec
         )),
         b'R' => out.push_str(&format!("{:02}:{:02}", tm.hour, tm.min)),
-        b'S' => out.push_str(&format!("{:02}", tm.sec)),
-        b'U' => out.push_str(&format!("{:02}", week_of_year(tm, 0))),
+        b'S' => out.push_str(&format!("{:0width$}", tm.sec)),
+        b'U' => out.push_str(&format!("{:0width$}", week_of_year(tm, 0))),
         b'u' => out.push_str(&format!("{}", iso_weekday(tm))),
         b'w' => out.push_str(&format!("{weekday}")),
-        b'W' => out.push_str(&format!("{:02}", week_of_year(tm, 1))),
+        b'W' => out.push_str(&format!("{:0width$}", week_of_year(tm, 1))),
         b'D' | b'x' => out.push_str(&format!(
             "{:02}/{:02}/{:02}",
             tm.mon + 1,
@@ -577,7 +623,7 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool
             year % 100
         )),
         b'T' | b'X' => out.push_str(&format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)),
-        b'y' => out.push_str(&format!("{:02}", year % 100)),
+        b'y' => out.push_str(&format!("{:0width$}", year % 100)),
         b'Y' => out.push_str(&format!("{year}")),
         b'z' => out.push_str("+0000"),
         b'Z' => out.push_str("UTC"),

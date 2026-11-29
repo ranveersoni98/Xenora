@@ -222,12 +222,16 @@ enum ProgramRunner {
     /// its startup stages are the statistics it has.
     static func arguments(for file: URL, trace: Bool, programArguments: [String],
                           guestFileExport: ProgramGuestFileExport? = nil, companionDLLs: [URL] = [],
+                          graphicsBackend: AuthoredPESessionBackend = .reference,
                           reportStartup: Bool = false) -> [String] {
         var arguments = ["run", "--experimental"]
         if trace { arguments.append("--trace") }
         arguments += ["--pe", file.path]
         for companion in companionDLLs {
             arguments += ["--package", companion.path]
+        }
+        if graphicsBackend == .metal {
+            arguments += ["--graphics-backend", graphicsBackend.rawValue]
         }
         if reportStartup { arguments.append("--startup-report") }
         if let guestFileExport {
@@ -252,10 +256,12 @@ enum ProgramRunner {
     static func run(_ file: URL, trace: Bool, programArguments: [String] = [],
                     standardInput: URL? = nil,
                     guestFileExport: ProgramGuestFileExport? = nil, companionDLLs: [URL] = [],
+                    graphicsBackend: AuthoredPESessionBackend = .reference,
                     environment: [String: String] = ProcessInfo.processInfo.environment) -> ProgramRunResult {
         let override = workerOverride(in: environment)
         return run(file, trace: trace, programArguments: programArguments, standardInput: standardInput,
                    guestFileExport: guestFileExport, companionDLLs: companionDLLs,
+                   graphicsBackend: graphicsBackend,
                    worker: override ?? bundledWorkerURL(),
                    reportStartup: override == nil)
     }
@@ -263,7 +269,8 @@ enum ProgramRunner {
     /// Run an explicitly selected worker. Tests can supply a report-capable runner.
     static func run(_ file: URL, trace: Bool, programArguments: [String] = [],
                     standardInput: URL? = nil, guestFileExport: ProgramGuestFileExport? = nil,
-                    companionDLLs: [URL] = [], worker: URL?, reportStartup: Bool = true,
+                    companionDLLs: [URL] = [], graphicsBackend: AuthoredPESessionBackend = .reference,
+                    worker: URL?, reportStartup: Bool = true,
                     backstop: TimeInterval = backstopSeconds) -> ProgramRunResult {
         let started = Date()
         func failed(_ reason: String) -> ProgramRunResult {
@@ -309,7 +316,7 @@ enum ProgramRunner {
         process.executableURL = worker
         process.arguments = arguments(for: file, trace: trace, programArguments: programArguments,
                                       guestFileExport: guestFileExport, companionDLLs: companionDLLs,
-                                      reportStartup: reportStartup)
+                                      graphicsBackend: graphicsBackend, reportStartup: reportStartup)
         process.standardInput = input ?? FileHandle.nullDevice
         let captured: RunnerOutput
         do {
@@ -537,7 +544,9 @@ struct ProgramArgument: Identifiable {
 /// Owns one worker slot and publishes results for the current selection.
 @MainActor
 final class ProgramRunModel: ObservableObject {
-    typealias Worker = @Sendable (URL, Bool, [String], URL?, ProgramGuestFileExport?, [URL]) async -> ProgramRunResult
+    typealias Worker = @Sendable (
+        URL, Bool, [String], URL?, ProgramGuestFileExport?, [URL], AuthoredPESessionBackend
+    ) async -> ProgramRunResult
 
     static let shared = ProgramRunModel()
     @Published private(set) var running = false
@@ -547,15 +556,17 @@ final class ProgramRunModel: ObservableObject {
     @Published var standardInput: URL?
     @Published var guestFilePath = ""
     @Published var guestFileDestination: URL?
+    @Published var graphicsBackend: AuthoredPESessionBackend = .reference
     @Published private(set) var companionDLLs: [URL] = []
     @Published private(set) var companionSelectionError: String?
     private let worker: Worker
     private(set) var latestRequest: UInt64 = 0
 
-    init(worker: @escaping Worker = { url, trace, arguments, standardInput, guestFileExport, companionDLLs in
+    init(worker: @escaping Worker = { url, trace, arguments, standardInput, guestFileExport, companionDLLs, backend in
         await Task.detached {
             ProgramRunner.run(url, trace: trace, programArguments: arguments, standardInput: standardInput,
-                              guestFileExport: guestFileExport, companionDLLs: companionDLLs)
+                              guestFileExport: guestFileExport, companionDLLs: companionDLLs,
+                              graphicsBackend: backend)
         }.value
     }) {
         self.worker = worker
@@ -612,11 +623,14 @@ final class ProgramRunModel: ObservableObject {
         let arguments = workerArguments
         let standardInput = self.standardInput
         let companionDLLs = self.companionDLLs
+        let graphicsBackend = self.graphicsBackend
         let guestFileExport = guestFileDestination.map {
             ProgramGuestFileExport(guestPath: guestFilePath, destination: $0)
         }
         return Task {
-            let outcome = await worker(url, trace, arguments, standardInput, guestFileExport, companionDLLs)
+            let outcome = await worker(
+                url, trace, arguments, standardInput, guestFileExport, companionDLLs, graphicsBackend
+            )
             if request == latestRequest {
                 result = outcome
             }
@@ -708,6 +722,11 @@ struct ProgramRunView: View {
             argumentEditor
             standardInputEditor
             guestFileExportEditor
+            Picker("Graphics backend", selection: $model.graphicsBackend) {
+                Text("Reference").tag(AuthoredPESessionBackend.reference)
+                Text("Metal").tag(AuthoredPESessionBackend.metal)
+            }
+            .disabled(url == nil || model.running)
             Button(runButtonTitle) {
                 if let url { model.run(url, trace: hud.enabled) }
             }
@@ -723,7 +742,7 @@ struct ProgramRunView: View {
                     MetalHudOverlay(lines: [
                         String(format: "host wall %.1f ms", result.hostMilliseconds),
                         "last stage \(result.lastStage ?? "none traced")",
-                        "no Metal frame: program runs have no draw path yet",
+                        "No live frame preview for program runs",
                     ])
                 }
                 if let session = result.sessionCompatibility {

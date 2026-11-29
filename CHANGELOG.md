@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An original hosted C guest verifies that synchronous _spawnve inherits the parent CRT environment or uses an explicit replacement vector. The fixture checks the child CRT and Win32 views, parent isolation and fresh launches (#1684).
 - The CRT math API set exposes `nexttowardf`. It steps to the adjacent binary32 value toward a Microsoft binary64 direction and sets `ERANGE` on overflow. Guest floating-point exception flags remain unsupported (#1668).
 - `ucrtbase.dll` and the CRT math API set expose `_fdsign`, `_fdtest` and `_dtest`. The functions read the sign and classify IEEE floating-point values without modifying the guest inputs (#1661).
 - V7 vertical acceptance soaks the V1 to V6 workloads, requiring identical results and bounded footprint, threads, descriptors and Metal allocation, with deliberate-leak controls. A local 200-iteration release run on Apple M4 passed; no independent acceptance.

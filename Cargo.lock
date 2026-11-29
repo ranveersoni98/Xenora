@@ -262,5 +262,6 @@ version = "0.1.0"
 name = "xenora-xtre"
 version = "0.1.0"
 dependencies = [
+ "xenora",
  "xenora-loader",
 ]

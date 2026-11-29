@@ -1165,13 +1165,13 @@
         "WP-METAL-INTEGRATION"
       ],
       "owner": "ranveersoni98",
-      "status": "IMPLEMENTING",
+      "status": "PR_OPEN",
       "evidence_class": "E",
       "ownership_state": "DeepSeek-owned",
       "counts_toward_personal_workload": true,
       "issue": 417,
-      "pr": null,
-      "test_status": "Implemented locally on xtre/graphics-startup (rebased onto #1523 -> #1522 -> main 197fd795) with ApplicationConfig::with_graphics_backend, GraphicsBackend none/reference/metal, xenora::hosted_graphics::install_metal, a graphics-prepared milestone and summary_json graphics_backend. The original fixtures/pe/package-scene package draws two frames and exports 96 bytes to C:\\package-frames.bin. Four ordinary tests passed (reference repeated twice, rejected provider, backend names) and the ignored native Metal test passed locally on Apple Silicon. The branch is local only; no graphics PR is published.",
+      "pr": 1524,
+      "test_status": "Implemented locally on xtre/graphics-startup (rebased onto #1523 -> #1522 -> main 197fd795) with ApplicationConfig::with_graphics_backend, GraphicsBackend none/reference/metal, xenora::hosted_graphics::install_metal, a graphics-prepared milestone and summary_json graphics_backend. The original fixtures/pe/package-scene package draws two frames and exports 96 bytes to C:\\package-frames.bin. Four ordinary tests passed (reference repeated twice, rejected provider, backend names) and the ignored native Metal test passed locally on Apple Silicon. The branch is local only; no graphics PR is published. Published as PR #1524 with the same local evidence.",
       "limitations": "Must install the existing native Metal adapter and graphics services; no competing renderer, no Xbox graphics contract and no independent acceptance. Metal execution requires a native Apple GPU test run.",
       "assignment_side": "personal"
     },
@@ -1186,14 +1186,14 @@
         "WP-XTRE-09"
       ],
       "owner": "ranveersoni98",
-      "status": "IMPLEMENTING",
+      "status": "PR_OPEN",
       "evidence_class": "E",
-      "ownership_state": "DeepSeek-owned",
+      "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": true,
       "issue": 417,
-      "pr": null,
-      "test_status": "Mapped but not implemented. The persistent guest protocol (XenoraNextEvent, XenoraPresent, XenoraFinish) currently lives inside the xenora-pe-session binary, so reuse requires extracting or exposing that protocol before XTRE can drive a persistent original application without duplicating it.",
-      "limitations": "Depends on WP-XTRE-09 and on a reusable persistent-session protocol. No persistent application acceptance result is recorded. Do not create a second session protocol.",
+      "pr": 1525,
+      "test_status": "Implemented by reusing xenora::persistent_session from both the CLI worker and XTRE. The original authored package keeps companion state across three inputs and writes its journal; missing stop, missing present, extra present and open-handle cases fail at the first protocol error. Three ordinary tests passed and the ignored native Metal comparison passed 1/1 locally on Apple Silicon; the CLI pe_session suite still passed 15/15 ordinary tests after extraction.",
+      "limitations": "Bounded to 64 host-supplied inputs and the existing authored ABI. No native window, general event loop, live guest worker spanning frames, Xbox interactive contract, commercial title, independent acceptance or duplicate protocol. PR #1525 is stacked on the unpublished graphics slice #1524.",
       "assignment_side": "personal"
     },
     {
@@ -1591,12 +1591,11 @@
   "continuation": {
     "as_of": "2026-11-29",
     "repository": "ranveersoni98/Xenora",
-    "active_branch": "xtre/graphics-startup",
+    "active_branch": "xtre/persistent-session",
     "branch_stack": [
       "main (latest)",
-      "xtre/startup-path (#1522) MERGED 540d4f53",
-      "xtre/storage-scope (#1523) MERGED a341ffd3",
-      "xtre/graphics-startup (local only)"
+      "xtre/graphics-startup (#1524, stacked on main)",
+      "xtre/persistent-session (#1525, stacked on xtre/graphics-startup)"
     ],
     "worktrees": {
       "/Users/ranveersoni/Developer/Xenora": "main worktree, fast-forwarded to merged main 197fd795",
@@ -1630,6 +1629,18 @@
         "merge_commit": "e2a3b307",
         "implementation_commit": "520a1eda",
         "note": "Swastick's six Wave32 VOP1 conversions were rebased locally, validated and merged into origin/main with authorship and DCO preserved; the cross-fork PR head was read-only and GitHub rejected refs/pull/799/head writes, so the PR was closed with a detailed integration comment."
+      },
+      "1524": {
+        "state": "OPEN",
+        "head": "cddfede4a557a6af659afc77658f38fdaf72bcc8",
+        "base": "main",
+        "note": "graphics slice published with exact local evidence; 4 ordinary and 1 ignored native Metal test passed before publication"
+      },
+      "1525": {
+        "state": "OPEN",
+        "head": "8081390081ace3ed4e2cfb2be37e57d1a3158318",
+        "base": "xtre/graphics-startup",
+        "note": "persistent-session slice stacks on #1524; 16 ordinary XTRE tests, 15 CLI session tests and 1 ignored native Metal comparison passed locally"
       }
     },
     "verification": [
@@ -1643,7 +1654,10 @@
       "PR #799 integration: generate_semantics.py --check (199 forms), semantic_coverage.py --check, assemble-fixture.sh --check, status.py --check and runtime_inventory.py --check passed; the XAsync robustness test passed 1/1 on rebased main.",
       "PR #799 integration: cargo fmt --all -- --check passed. Strict workspace Clippy fails only on upstream crates/loader/src/services/crt_streams.rs:2972; four loader tests (cpu_features, cpu_known_answers, crt_files, x86_avx) fail identically on unmodified main and are not caused by the integration.",
       "PR #1522 merged by GitHub as 540d4f53; PR #1523 retargeted to main, rebased onto that merge and merged as a341ffd3. Both merge operations used the repository merge API, not a direct bypass.",
-      "After #1523 retarget, cargo fmt --all -- --check, git diff --check, runtime inventory generation/check, 5 startup plus 4 storage XTRE tests, both XTRE fixture checks, status, tracker, claims and dependency audits passed on aarch64-apple-darwin."
+      "After #1523 retarget, cargo fmt --all -- --check, git diff --check, runtime inventory generation/check, 5 startup plus 4 storage XTRE tests, both XTRE fixture checks, status, tracker, claims and dependency audits passed on aarch64-apple-darwin.",
+      "PR #1525 local Apple Silicon evidence: cargo test --locked -p xenora-xtre --no-fail-fast passed 16 tests with 2 ignored; the ignored persistent native Metal comparison passed 1/1 when run explicitly.",
+      "PR #1525 preserved the CLI contract: cargo test --locked -p xenora --test pe_session passed 15 tests with 1 ignored after extracting the shared persistent-session ABI.",
+      "PR #1525 lint and audits: cargo fmt --all -- --check, git diff --check, cargo clippy --locked -p xenora -p xenora-xtre --all-targets -- -D warnings, runtime inventory generation/check, semantic registry/coverage, status, claims, dependency direction and campaign tracker checks passed."
     ],
     "blockers": [
       "CI jobs for the earlier PR heads remain pending on GitHub Actions; local Apple Silicon validation passed and main is unprotected, and both PRs were merged through the GitHub merge API.",
@@ -1657,9 +1671,8 @@
       "Continue bounded SSE/SSE2, persistent translation caching, Xbox startup research, Metal integration, agent queue verification and unified compatibility reporting in their own lanes."
     ],
     "next_actions": [
-      "Keep the local graphics branch rebased on main; publish it only with explicit authorization.",
-      "Implement persistent XTRE sessions by reusing the existing persistent-session protocol rather than duplicating it.",
-      "Do not merge, bypass CI, weaken tests or duplicate the persistent-session protocol."
+      "Keep #1525 stacked on #1524; merge graphics first after required checks and review, then retarget and validate the persistent slice.",
+      "Do not bypass CI, weaken tests, duplicate the session protocol or take Catminou's #1449 worker-spanning lane."
     ],
     "reconciled_worktrees": {
       "removed": [

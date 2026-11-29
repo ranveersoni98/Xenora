@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Added an original Microsoft x64 C++ fixture that runs a polymorphic control and checks that dynamic type queries and casts stop at the exact unresolved runtime import before guest entry (#1380).
 - An original GNU C++ guest exercises ordered map node ownership. It checks that rejected duplicate insertion preserves the node and pointee, then verifies reinsertion, record destruction order, and clean state on replay (#1378).
 - An original PE executable and two DLLs exercise the opt-in COM factory, server locking, same-thread interface ownership and independent STA and MTA cleanup in one package. The fixture also checks unload eligibility and refusal when the opt-in service is absent (#1372).
 - Movable local-memory objects now have stable handles across lock, resize, discard and rehydration. The existing heap API-set `LocalFree` binding releases them, and an original guest PE checks relocation, failed-resize rollback and stale-handle errors (#1366).

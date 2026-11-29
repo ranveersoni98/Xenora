@@ -68,6 +68,7 @@ exact revision and known limitations.
 - File times now follow the drive's clock: creation stamps the file, every write and truncation moves the write time, and `GetFileInformationByHandle` reports the tracked times instead of zeros. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: `find -newer` answers correctly, and make's incremental semantics work - a second `make` reports nothing to be done and editing a dependency rebuilds exactly the affected target.
 - The C-locale `strftime` and `wcsftime` formatters emit the two-digit century for `%C`. The shared guest fixture checks the 1999 to 2000 boundary for both widths (#1605).
 - The Ascension tracker preserves verified work during GitHub synchronization and excludes completed or superseded packages from remaining implementation counts (#1278).
+- The macOS inspector exports the compatibility report that was visible when Save opened and displays destination write errors so the export can be retried (#1697).
 - Guest file streams now set `feof` when `fgetws` encounters the end of input, including the text-mode `Ctrl+Z` marker. The hosted C fixture checks the indicator, exact-capacity reads, and reset after `clearerr` and seek (#1494).
 - Removed the obsolete CRT input helper left by the stdin redirection change so the loader builds with strict Clippy again (#1590).
 - Wide CRT `printf` formatting uses UTF-16 arguments for `%lC`, `%wC`, `%lS` and `%wS`. Original PE controls check non-ASCII output, explicit precision and exact buffer capacity (#1662).

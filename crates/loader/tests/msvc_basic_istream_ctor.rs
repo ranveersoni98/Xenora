@@ -34,7 +34,7 @@ use xenora_loader::startup::{StartupLayout, run_synthetic_startup};
 const MSVCP: &str = "msvcp140.dll";
 const KERNEL32: &str = "kernel32.dll";
 const CTOR: &str = "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z";
-const DTOR: &str = "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ";
+const DTOR: &str = "??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ";
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
 
 const IMPORTS: &[(&str, &str)] = &[

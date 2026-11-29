@@ -56,9 +56,10 @@ import_library() {
 utility=api-ms-win-crt-utility-l1-1-0
 time=api-ms-win-crt-time-l1-1-0
 import_library "$utility" rand srand
-import_library "$time" _time64
+import_library "$time" _time64 _ftime64
 import_library msvcrt 'legacy_rand == rand' 'legacy_srand == srand'
-import_library ucrtbase 'ucrt_rand == rand' 'ucrt_srand == srand' 'ucrt_time64 == _time64' _write
+import_library ucrtbase 'ucrt_rand == rand' 'ucrt_srand == srand' 'ucrt_time64 == _time64' _write \
+    _errno _set_invalid_parameter_handler
 import_library kernel32 CloseHandle CreateThread ExitProcess WaitForSingleObject
 
 arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
@@ -77,3 +78,22 @@ for mode in rng time; do
         install -m 0644 "$name.exe" "$here/$name.exe"
     fi
 done
+
+build_ftime() {
+    mode=$1
+    name=$2
+    shift 2
+    arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
+        -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
+        "$@" -c "$here/ftime.c" -o ftime.obj
+    link "/entry:${mode}_entry" /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+        "/out:$name.exe" ftime.obj kernel32.lib "$time.lib" ucrtbase.lib
+    if "$check"; then
+        cmp "$name.exe" "$here/$name.exe"
+    else
+        install -m 0644 "$name.exe" "$here/$name.exe"
+    fi
+}
+
+build_ftime ftime ucrt-utility-ftime
+build_ftime ftime_default ucrt-utility-ftime-default -DDEFAULT_INVALID

@@ -12,6 +12,10 @@ use xenora_loader::startup::{
 
 const RNG: &[u8] = include_bytes!("../../../fixtures/pe/ucrt-utility-time/ucrt-utility-rng.exe");
 const TIME: &[u8] = include_bytes!("../../../fixtures/pe/ucrt-utility-time/ucrt-utility-time.exe");
+const FTIME: &[u8] =
+    include_bytes!("../../../fixtures/pe/ucrt-utility-time/ucrt-utility-ftime.exe");
+const FTIME_DEFAULT: &[u8] =
+    include_bytes!("../../../fixtures/pe/ucrt-utility-time/ucrt-utility-ftime-default.exe");
 const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 const SECOND: u64 = 10_000_000;
 const SDK_LAST_SECOND: u64 = 32_536_799_999;
@@ -114,4 +118,47 @@ fn original_guest_checks_ucrt_time64_width_optional_output_and_limits() {
         );
         assert_eq!(state.standard_output(), expected.to_le_bytes(), "{label}");
     }
+}
+
+#[test]
+fn original_guest_checks_ucrt_ftime64_layout_clock_and_returning_invalid_parameter_handler() {
+    assert_imports(FTIME, "_ftime64", vec!["api-ms-win-crt-time-l1-1-0.dll"]);
+    for (filetime, seconds, milliseconds) in [
+        (UNIX_EPOCH + SECOND - 1, 0i64, 999u16),
+        (
+            UNIX_EPOCH + 4_294_967_419 * SECOND + 1_237_654,
+            4_294_967_419,
+            123,
+        ),
+    ] {
+        let (state, registry) = runtime(filetime);
+        let result = run_synthetic_startup(FTIME, LAYOUT, registry, 100_000).unwrap();
+        assert_eq!(
+            result.execution.exit_reason,
+            ExitReason::ProcessExit(0),
+            "filetime {filetime:#x}, a nonzero guest exit code identifies the fixture source line"
+        );
+        let mut expected = [0xa5; 32];
+        expected[..8].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        expected[8..16].copy_from_slice(&seconds.to_le_bytes());
+        expected[16..18].copy_from_slice(&milliseconds.to_le_bytes());
+        expected[18..22].fill(0); // Synthetic UTC timezone and DST flags.
+        expected[24..].copy_from_slice(&0xfedc_ba98_7654_3210u64.to_le_bytes());
+        assert_eq!(state.standard_output(), expected, "filetime {filetime:#x}");
+    }
+}
+
+#[test]
+fn original_guest_checks_ucrt_ftime64_default_invalid_parameter_exit() {
+    assert_imports(
+        FTIME_DEFAULT,
+        "_ftime64",
+        vec!["api-ms-win-crt-time-l1-1-0.dll"],
+    );
+    let (_, registry) = runtime(UNIX_EPOCH);
+    let result = run_synthetic_startup(FTIME_DEFAULT, LAYOUT, registry, 100_000).unwrap();
+    assert_eq!(
+        result.execution.exit_reason,
+        ExitReason::ProcessExit(0xc000_0417)
+    );
 }

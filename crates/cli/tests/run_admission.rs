@@ -8,6 +8,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
+use xenora_loader::module_store::{MAX_PROVISIONED_MODULES, MAX_PROVISIONED_TOTAL_BYTES};
 
 const NOT_REGULAR: &str = "execution denied: a program must be a regular file";
 
@@ -77,6 +79,191 @@ fn failure_report(output: &Output) -> &str {
     assert!(reports.next().is_none(), "{stderr}");
     assert!(report.contains(r#""protocol":"complete""#), "{report}");
     report
+}
+
+fn module_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/pe/multidll")
+        .join(name)
+}
+
+fn assert_module_admission_failure(output: &Output, reason: &str) {
+    let report = failure_report(output);
+    assert!(
+        report.contains(r#""events":[],"last_completed_stage":null"#),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#""kind":"known_failure","phase":"admission"#),
+        "{report}"
+    );
+    assert!(report.contains(reason), "{report}");
+}
+
+#[test]
+fn module_counts_are_checked_before_paths_are_opened() {
+    let scratch = Scratch::new();
+    let root = module_fixture("multidll-consumer.exe");
+    let missing = scratch.0.join("missing.dll");
+    let math = module_fixture("xenora_math.dll");
+
+    let max_companions = MAX_PACKAGE_MODULES - 1;
+    let mut companions = ["--package", math.to_str().unwrap()].repeat(max_companions);
+    companions.extend(["--package", missing.to_str().unwrap()]);
+    assert_module_admission_failure(
+        &scratch.run(&root, &companions),
+        &format!("{max_companions} companions"),
+    );
+
+    let mut provisioned = Vec::new();
+    for index in 0..=MAX_PROVISIONED_MODULES {
+        let path = if index == MAX_PROVISIONED_MODULES {
+            &missing
+        } else {
+            &math
+        };
+        provisioned.push("--module".to_owned());
+        provisioned.push(format!("provider-{index}.dll={}", path.display()));
+    }
+    let arguments: Vec<_> = provisioned.iter().map(String::as_str).collect();
+    assert_module_admission_failure(
+        &scratch.run(&root, &arguments),
+        &format!("{MAX_PROVISIONED_MODULES} provisioned modules"),
+    );
+}
+
+#[test]
+fn module_identity_refusals_are_reported_as_admission() {
+    let scratch = Scratch::new();
+    let root = module_fixture("multidll-consumer.exe");
+    let math = module_fixture("xenora_math.dll");
+    let path = math.to_str().unwrap();
+    let service = format!("kernel32.dll={path}");
+    let first = format!("runtime_provider.dll={path}");
+    let duplicate = format!("RUNTIME_PROVIDER.DLL={path}");
+    let reserved = format!("XENORA_MATH.DLL={path}");
+    let alias = scratch.0.join("XENORA_MATH.DLL");
+    symlink(&math, &alias).unwrap();
+
+    for (arguments, reason) in [
+        (&["--module", &service][..], "collides with service module"),
+        (&["--module", &first, "--module", &duplicate], "collides"),
+        (&["--package", path, "--module", &reserved], "collides"),
+        (
+            &["--package", path, "--package", alias.to_str().unwrap()],
+            "named more than once",
+        ),
+    ] {
+        assert_module_admission_failure(&scratch.run(&root, arguments), reason);
+    }
+}
+
+#[test]
+fn invalid_companion_image_is_an_admission_failure() {
+    let scratch = Scratch::new();
+    let root = module_fixture("multidll-consumer.exe");
+    let empty = scratch.0.join("empty.dll");
+    File::create(&empty).unwrap();
+    assert_module_admission_failure(
+        &scratch.run(&root, &["--package", empty.to_str().unwrap()]),
+        "not a supported PE32+ image",
+    );
+    let math = module_fixture("xenora_math.dll");
+    let output = scratch.run(&empty, &["--package", math.to_str().unwrap()]);
+    let report = failure_report(&output);
+    assert!(
+        report.contains(r#""kind":"known_failure","phase":"startup"#),
+        "{report}"
+    );
+    assert!(report.contains("package index 0"), "{report}");
+}
+
+#[test]
+fn module_snapshot_reads_use_the_remaining_byte_budget() {
+    let scratch = Scratch::new();
+    let root = module_fixture("multidll-consumer.exe");
+    let math = module_fixture("xenora_math.dll");
+    let remaining = MAX_PROVISIONED_TOTAL_BYTES - fs::metadata(&math).unwrap().len();
+    let padded = scratch.0.join("padded.dll");
+    fs::copy(&math, &padded).unwrap();
+    File::options()
+        .write(true)
+        .open(&padded)
+        .unwrap()
+        .set_len(remaining + 1)
+        .unwrap();
+
+    let first = format!("first.dll={}", math.display());
+    let second = format!("second.dll={}", padded.display());
+    let expected = format!("exceeds the {remaining} byte budget");
+    assert_module_admission_failure(
+        &scratch.run(&root, &["--module", &first, "--module", &second]),
+        &expected,
+    );
+    assert_module_admission_failure(
+        &scratch.run(
+            &root,
+            &[
+                "--package",
+                math.to_str().unwrap(),
+                "--package",
+                padded.to_str().unwrap(),
+            ],
+        ),
+        &expected,
+    );
+    let per_image = fs::metadata(&root)
+        .unwrap()
+        .len()
+        .max(fs::metadata(&math).unwrap().len());
+    let per_image_arg = per_image.to_string();
+    assert_module_admission_failure(
+        &scratch.run(
+            &root,
+            &[
+                "--max-executable-bytes",
+                &per_image_arg,
+                "--module",
+                &second,
+            ],
+        ),
+        &format!("exceeds the {per_image} byte budget"),
+    );
+}
+
+#[test]
+fn valid_companions_and_a_provisioned_image_reach_guest_exit() {
+    let scratch = Scratch::new();
+    let root = module_fixture("multidll-consumer.exe");
+    let math = module_fixture("xenora_math.dll");
+    let chain = module_fixture("xenora_chain.dll");
+    let provisioned = format!("separate.dll={}", math.display());
+    let output = scratch.run(
+        &root,
+        &[
+            "--trace",
+            "--module",
+            &provisioned,
+            "--package",
+            chain.to_str().unwrap(),
+            "--package",
+            math.to_str().unwrap(),
+        ],
+    );
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(70), "{stderr}");
+    assert!(
+        stderr.contains("trace provisioned-modules=1 store-bytes="),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(r#""last_completed_stage":"entry_returned""#),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(r#""kind":"guest_exit","guest_status":70"#),
+        "{stderr}"
+    );
 }
 
 #[test]

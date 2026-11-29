@@ -2643,8 +2643,9 @@ The original `fixtures/pe/xtre-storage.cpp` is built by
 a sixteen-byte journal through `ucrtbase.dll` file services, and exits with the
 first failed check. The host verifies the journal through the session's
 `ServicesState` and checks that a second session cannot see the first session's
-directory. Three tests in `crates/xtre/tests/storage_scope.rs` cover two
-isolated scopes, a missing scope and invalid scope names. The fixture declares
+directory. Four tests in `crates/xtre/tests/storage_scope.rs` cover two
+isolated scopes, the maximum scope length, a missing scope and invalid scope
+names. The fixture declares
 seven imports: `GetEnvironmentVariableA` and `ExitProcess` from `kernel32.dll`,
 plus `_mkdir`, `_open`, `_write`, `_read` and `_close` from `ucrtbase.dll`.
 

@@ -93,11 +93,11 @@ must bind before entry.
 `fixtures/pe/build-xtre-storage.sh`. It reads `XENORA_STORAGE_SCOPE`, creates
 `C:\xtre-storage-<scope>`, writes and rereads a sixteen-byte journal through
 the UCRT file services, and exits with the first failed check. The host
-verifies the journal through the session's `ServicesState`. The three tests in
-`crates/xtre/tests/storage_scope.rs` cover two isolated scopes, a missing scope
-and invalid scope names. Its seven imports are `GetEnvironmentVariableA` and
-`ExitProcess` from `kernel32.dll`, plus `_mkdir`, `_open`, `_write`, `_read`
-and `_close` from `ucrtbase.dll`.
+verifies the journal through the session's `ServicesState`. The four tests in
+`crates/xtre/tests/storage_scope.rs` cover two isolated scopes, the maximum
+scope length, a missing scope and invalid scope names. Its seven imports are
+`GetEnvironmentVariableA` and `ExitProcess` from `kernel32.dll`, plus `_mkdir`,
+`_open`, `_write`, `_read` and `_close` from `ucrtbase.dll`.
 
 Run locally on native Apple Silicon:
 

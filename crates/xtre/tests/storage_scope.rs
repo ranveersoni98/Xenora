@@ -10,7 +10,8 @@
 
 use xenora_loader::ExitReason;
 use xenora_xtre::{
-    ApplicationConfig, FailurePhase, Milestone, RuntimeSession, STORAGE_SCOPE_ENV, run,
+    ApplicationConfig, FailurePhase, MAX_STORAGE_SCOPE, Milestone, RuntimeSession,
+    STORAGE_SCOPE_ENV, run,
 };
 
 const STORAGE: &[u8] = include_bytes!("../../../fixtures/pe/xtre-storage.exe");
@@ -86,6 +87,20 @@ fn scoped_storage_is_written_read_back_and_isolated_between_sessions() {
         alpha_state.file_contents(&journal_path("alpha")).as_deref(),
         Some(JOURNAL),
         "the first session's drive must not change"
+    );
+}
+
+#[test]
+fn the_maximum_length_scope_is_accepted_and_used() {
+    let scope = "a".repeat(MAX_STORAGE_SCOPE);
+    let session = RuntimeSession::new(storage_config(Some(&scope))).expect("maximum-length scope");
+    let state = session.state();
+    let report = session.launch().expect("maximum-length scope launch");
+
+    assert_eq!(report.storage_scope.as_deref(), Some(scope.as_str()));
+    assert_eq!(
+        state.file_contents(&journal_path(&scope)).as_deref(),
+        Some(JOURNAL)
     );
 }
 

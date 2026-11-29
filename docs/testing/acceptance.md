@@ -18,6 +18,14 @@ The same workloads write machine-readable evidence:
 
 ```sh
 cargo run --release -p xenora-acceptance -- v1 --report artifacts/acceptance/v1.jsonl
+cargo run --release -p xenora-acceptance -- v5 --report artifacts/acceptance/v5.jsonl
+```
+
+V5's Metal cases are ignored in the ordinary suite. `scripts/test-gpu.sh` runs
+them, or run them directly on Apple Silicon:
+
+```sh
+cargo test --locked -p xenora-acceptance --test v5_graphics -- --include-ignored --test-threads=1
 ```
 
 Each line is one JSON object with the milestone, fixture, case, engine, runtime
@@ -89,3 +97,50 @@ and lld-link.
 
 Exceptions, threads, imports, x87 and MMX, self-modifying code and comparison
 with physical x86 hardware.
+
+## V5: native graphics frame
+
+[`fixtures/pe/acceptance-scene`](../../fixtures/pe/acceptance-scene) is an
+original guest that creates buffers, a texture, descriptor tables, a fence and
+a 64 by 64 render target, then renders six frames and exports their pixels:
+a flat draw, a 16-bit indexed draw, a textured draw, a 32-bit indexed textured
+draw, two draws in one list, and the first frame again after fourteen calls the
+runtime must refuse.
+
+The guest never inspects a pixel.
+[`raster.rs`](../../tests/acceptance/src/raster.rs) computes each expected
+frame from integer edge functions in quarter-pixel units and rejects a fixture
+in which a pixel centre lies on an edge, so no tie rule is assumed. Frames must
+match exactly.
+
+| Runtime | What it shows |
+| --- | --- |
+| XTRE, software reference | Guest command path and the oracle, in ordinary CI |
+| XTRE, hosted Metal adapter | The adapter the CLI and XTRE ship; translated flat stages |
+| XTRE, plus an acceptance textured adapter | The guest path with the translated `image_sample_lz` stage; not a shipped path |
+
+Each configuration runs twice and must repeat every pixel. Fence completion,
+frame information, refused calls, open handles and destroy results are checked.
+
+Three further cases call the Metal backend directly, because no guest export
+reaches these features: a three-triangle depth-tested scene with its stored
+depth values, an opaque, additive and source-alpha blended scene (within 1 per
+channel), and the translated gfx1030 `add` compute shader producing a texture
+that the translated pixel stage then samples. They are backend evidence, not
+application evidence.
+
+### Blocked V5 cases
+
+| Cases | Issue |
+| --- | --- |
+| `frame/two-draws`, every runtime | [#1612](https://github.com/ranveersoni98/Xenora/issues/1612): each draw replaces the target |
+| `frame/textured`, `frame/textured-indexed32`, hosted Metal | [#1613](https://github.com/ranveersoni98/Xenora/issues/1613): the hosted adapter has no textured renderer |
+| `session`, every runtime | [#1614](https://github.com/ranveersoni98/Xenora/issues/1614): a device with a descriptor heap or root signature cannot be destroyed |
+
+### Not covered by V5
+
+The guest command path has no constant buffers, depth, blending, compute
+dispatch, linear filtering or targets larger than 64 by 64, and draws one
+triangle at a time, so no guest scene exercises them. The host cannot count
+live graphics objects; leak evidence comes from the guest's destroy results.
+Windows presentation and the native app window are not involved.

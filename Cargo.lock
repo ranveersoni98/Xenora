@@ -169,6 +169,10 @@ version = "0.1.0"
 dependencies = [
  "sha2",
  "xenora-loader",
+ "xenora-metal",
+ "xenora-shader",
+ "xenora-texture",
+ "xenora-xtre",
 ]
 
 [[package]]

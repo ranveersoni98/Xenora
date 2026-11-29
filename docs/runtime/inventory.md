@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1115 |
+| Canonical services | 1123 |
 | Typed registry services | 304 |
-| Manual code registrations | 811 |
-| Canonical libraries | 32 |
+| Manual code registrations | 819 |
+| Canonical libraries | 31 |
 | Implemented | 258 |
-| Partial | 857 |
+| Partial | 865 |
 | Stub | 0 |
 | Data-import services | 15 |
 | Aliases of every kind | 1032 |
@@ -42,12 +42,14 @@ independent acceptance or compatibility claims.
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 61 | 0 | 61 | 4 | 0 | 61 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 74 | 0 | 74 | 4 | 0 | 74 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 67 | 0 | 67 | 4 | 6 | 61 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 13 | 28 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>ucrtbase.dll</code> | <code>c-runtime</code> | 326 | 213 | 113 | 0 | 111 | 215 | 0 | 11 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 327 | 213 | 114 | 0 | 111 | 216 | 0 | 11 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -72,6 +74,8 @@ metadata, are in `inventory.json`.
 | Alias kind | Count |
 | --- | --- |
 | API-set | 818 |
+| API-set | 817 |
+| API-set | 819 |
 | Ordinal | 35 |
 | Other module | 179 |
 

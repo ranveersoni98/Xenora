@@ -24,7 +24,7 @@ pub(super) const EVENT_ALL_ACCESS: u32 = 0x001f_0003;
 const WAIT_OBJECT_0: u64 = 0;
 pub(super) const INFINITE: u32 = u32::MAX;
 pub(super) const TICKS_PER_MILLI: u64 = 10_000;
-const WAIT_TIMEOUT: u64 = 258;
+pub(super) const WAIT_TIMEOUT: u64 = 258;
 pub(super) const WAIT_FAILED: u64 = u32::MAX as u64;
 const WAIT_ABANDONED_0: u64 = 0x80;
 

@@ -12,7 +12,7 @@ struct AuthoredPESessionView: View {
     }
 
     private enum PickerTarget {
-        case executable, companions
+        case executable, companions, replay
     }
 
     private static let maxCompanions = 255
@@ -22,6 +22,7 @@ struct AuthoredPESessionView: View {
     @State private var selectedExecutable: URL?
     @State private var companions: [Companion] = []
     @State private var environment: [GuestEnvironmentEntry] = []
+    @State private var replayInputFile: URL?
     @State private var guestFilePath = ""
     @State private var guestFileDestination: URL?
     @State private var exportSelection: UUID?
@@ -37,7 +38,7 @@ struct AuthoredPESessionView: View {
 
     private var active: Bool {
         switch model.phase {
-        case .starting, .ready, .rendering, .stopping: true
+        case .starting, .ready, .rendering, .replaying, .stopping: true
         case .idle, .finished, .failed, .cancelled: false
         }
     }
@@ -66,7 +67,8 @@ struct AuthoredPESessionView: View {
             environment: environment,
             guestFileExport: guestFileDestination.map {
                 ProgramGuestFileExport(guestPath: guestFilePath, destination: $0)
-            }
+            },
+            replayInputFile: replayInputFile
         )
     }
 
@@ -84,12 +86,12 @@ struct AuthoredPESessionView: View {
             }
 
             HStack {
-                Button("Start session") { start() }
+                Button(replayInputFile == nil ? "Start session" : "Start replay") { start() }
                     .disabled(active || configuration == nil)
                 Button("Finish session") { model.finish() }
                     .disabled(!ready)
                 Button("Cancel session", role: .cancel) { model.cancel() }
-                    .disabled(!active)
+                    .disabled(!model.canCancel)
             }
 
             HStack {
@@ -110,6 +112,15 @@ struct AuthoredPESessionView: View {
                         .textSelection(.enabled)
                 }
                 LabeledContent("Run graphics backend", value: launch.backend == .metal ? "Metal" : "Reference")
+                if let replay = launch.replayInputFile {
+                    LabeledContent("Run replay file") {
+                        Text(verbatim: replay.path)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(replay.path)
+                            .textSelection(.enabled)
+                    }
+                }
                 if !launch.companions.isEmpty {
                     DisclosureGroup("Run companion DLLs (\(launch.companions.count))") {
                         ForEach(launch.companions.indices, id: \.self) { index in
@@ -212,6 +223,18 @@ struct AuthoredPESessionView: View {
                 Text("Reference").tag(AuthoredPESessionBackend.reference)
                 Text("Metal").tag(AuthoredPESessionBackend.metal)
             }
+            LabeledContent("Replay input file") {
+                HStack {
+                    Text(replayInputFile?.lastPathComponent ?? "Manual input")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("Choose replay file…") { choose(.replay) }
+                    if replayInputFile != nil {
+                        Button("Clear replay") { replayInputFile = nil }
+                    }
+                }
+            }
+            .disabled(executable == nil)
             GuestEnvironmentEditor(entries: $environment)
                 .disabled(executable == nil)
             guestFileExportEditor
@@ -279,6 +302,8 @@ struct AuthoredPESessionView: View {
                 if !sameExecutable { resetSelection() }
             case .companions:
                 addCompanions(urls)
+            case .replay:
+                if let url = urls.first { replayInputFile = url }
             }
         case .failure(let error):
             if (error as? CocoaError)?.code != .userCancelled {
@@ -312,6 +337,7 @@ struct AuthoredPESessionView: View {
     private func resetSelection() {
         companions = []
         environment = []
+        replayInputFile = nil
         clearGuestFileExport()
         selectionError = nil
         input = ""

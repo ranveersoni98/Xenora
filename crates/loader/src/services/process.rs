@@ -143,10 +143,8 @@ fn wide_string(memory: &GuestMemory, address: u64) -> Result<String, u32> {
     Err(ERROR_INVALID_PARAMETER)
 }
 
-/// The environment block of a `CreateProcess` call: `NAME=value` strings in
-/// the width of the call, one after another, the end marked by an empty one.
-/// Reads at most 32,768 bytes of block, the order of the documented system
-/// maximum for a process environment; anything longer is honestly invalid.
+/// Reads `NAME=value` strings in the encoding selected by the creation
+/// flags. An empty string ends the block. Xenora reads at most 32,768 bytes.
 fn read_environment_block(
     memory: &GuestMemory,
     address: u64,
@@ -206,9 +204,9 @@ fn create_process(
     teb: u64,
     memory: &mut GuestMemory,
     read_string: LaunchStringReader,
-    wide: bool,
 ) -> Result<u64, ExitReason> {
     use super::PendingChild;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
     const STARTF_USESTDHANDLES: u32 = 0x100;
     let application = match read_string(memory, args.rcx) {
         Ok(text) => text,
@@ -273,14 +271,15 @@ fn create_process(
     }
 
     // An explicit environment block is the child's whole environment, as
-    // CreateProcess documents it: `NAME=value` entries in the width of the
-    // call, terminated by one empty entry. A null pointer inherits the
-    // parent's block at execution instead. The block is bounded exactly as
-    // the system's own environment blocks are.
+    // CreateProcess documents it: `NAME=value` entries terminated by one
+    // empty entry. The creation flags select the encoding independently of
+    // the command-line encoding. A null pointer preserves inheritance.
     let environment_pointer = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
     let mut environment = None;
     if environment_pointer != 0 {
-        match read_environment_block(memory, environment_pointer, wide) {
+        let flags = args.get(5, memory).map_err(ExitReason::MemoryFault)? as u32;
+        let unicode = flags & CREATE_UNICODE_ENVIRONMENT != 0;
+        match read_environment_block(memory, environment_pointer, unicode) {
             Ok(entries) => environment = Some(entries),
             Err(error) => return state.fail(teb, error, 0),
         }
@@ -472,13 +471,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     });
 
     // Both forms queue the same synthetic launch after decoding their strings.
-    for (name, read_string, wide) in [
-        ("CreateProcessW", wide_string as LaunchStringReader, true),
-        ("CreateProcessA", narrow_string, false),
+    for (name, read_string) in [
+        ("CreateProcessW", wide_string as LaunchStringReader),
+        ("CreateProcessA", narrow_string),
     ] {
         let s = Arc::clone(state);
         registry.register(KERNEL32, name, move |args, cpu, memory| {
-            create_process(&s, args, cpu.gs_base, memory, read_string, wide)
+            create_process(&s, args, cpu.gs_base, memory, read_string)
         });
         registry.alias(PROCESS_THREADS_API, KERNEL32, name);
         registry.set_status(KERNEL32, name, ServiceStatus::Partial);
@@ -674,7 +673,7 @@ mod tests {
 
     #[test]
     fn the_environment_block_reader_parses_the_narrow_form() {
-        let memory = memory_with(b"ONE=first TWO=second part  ");
+        let memory = memory_with(b"ONE=first\0TWO=second part\0\0");
         assert_eq!(
             read_environment_block(&memory, 0x1000, false).expect("parse"),
             vec![
@@ -683,7 +682,7 @@ mod tests {
             ]
         );
         // An empty block carries no entries at all.
-        let memory = memory_with(b" ");
+        let memory = memory_with(b"\0");
         assert!(
             read_environment_block(&memory, 0x1000, false)
                 .expect("parse")
@@ -691,7 +690,7 @@ mod tests {
         );
         // A malformed entry without `=` is skipped, as the CRT's own scan
         // of the block treats it, and entries after it still parse.
-        let memory = memory_with(b"NOEQUALS AFTER=yes  ");
+        let memory = memory_with(b"NOEQUALS\0AFTER=yes\0\0");
         assert_eq!(
             read_environment_block(&memory, 0x1000, false).expect("parse"),
             vec![("AFTER".to_owned(), "yes".to_owned())]
@@ -715,9 +714,9 @@ mod tests {
         memory
             .map_region(0x1000, 0x4000, MemoryPermissions::READ_WRITE)
             .unwrap();
-        memory.write_bytes(0x1100, b"guest.exe ").unwrap();
-        memory.write_bytes(0x1200, b"guest.exe child ").unwrap();
-        memory.write_bytes(0x1300, b"AAA=one BBB=two  ").unwrap();
+        memory.write_bytes(0x1100, b"guest.exe\0").unwrap();
+        memory.write_bytes(0x1200, b"guest.exe child\0").unwrap();
+        memory.write_bytes(0x1300, b"AAA=one\0BBB=two\0\0").unwrap();
         let call = |memory: &mut GuestMemory, args: &[u64]| {
             let mut cpu = CpuState::default();
             for (reg, &value) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]

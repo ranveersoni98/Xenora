@@ -15,7 +15,10 @@ use frame_loop::FrameLoop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use xenora_loader::startup::{StartupLayout, run_synthetic_startup};
-use xenora_loader::{ExitReason, ImportRegistry, ParsedPe, ProbeConfig, Register, probe_pe_bytes};
+use xenora_loader::{
+    ExitReason, ImportRegistry, ParsedPe, ProbeConfig, Register, compat_report_error_json,
+    compat_report_json, probe_pe_bytes,
+};
 use xenora_metal::{MetalRgba8Texture, MetalRgba8TextureDesc, NativeCompute, Rgba8MipLevel};
 use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
 
@@ -2206,6 +2209,54 @@ pub unsafe extern "C" fn xenora_inspect_executable(
     })
 }
 
+/// Produce the additive versioned static compatibility report as JSON.
+///
+/// # Safety
+/// `bytes` must be valid for `length` reads; `out_report` must be valid for
+/// `capacity` writes; `out_required` must be valid for one `u64` write.
+/// `XENORA_OK` means a report was produced; its `status` field says
+/// whether the PE was accepted or rejected. `XENORA_PE_ERROR` is not returned
+/// here because rejection is part of the structured report.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xenora_compat_report_executable(
+    bytes: *const u8,
+    length: u64,
+    out_report: *mut std::ffi::c_char,
+    capacity: u64,
+    out_required: *mut u64,
+) -> i32 {
+    guarded(|| {
+        if bytes.is_null() || out_report.is_null() || out_required.is_null() {
+            return XENORA_INVALID_ARGUMENT;
+        }
+        if length > XENORA_MAX_INSPECT_BYTES {
+            return XENORA_LIMIT_EXCEEDED;
+        }
+        // SAFETY: non-null, and the caller guarantees `length` readable bytes.
+        let input = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+        let (status, text) = match catch_unwind(AssertUnwindSafe(|| compat_report_json(input))) {
+            Ok(Ok(json)) => (XENORA_OK, json),
+            Ok(Err(err)) => (XENORA_OK, compat_report_error_json(&err.to_string())),
+            Err(_) => (
+                XENORA_INTERNAL_ERROR,
+                compat_report_error_json("Xenora's static compatibility probe failed"),
+            ),
+        };
+        let required = text.len() as u64 + 1;
+        // SAFETY: non-null, checked above.
+        unsafe { out_required.write(required) };
+        if capacity < required {
+            return XENORA_BUFFER_TOO_SMALL;
+        }
+        // SAFETY: `capacity >= required`, checked above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), out_report.cast::<u8>(), text.len());
+            out_report.add(text.len()).write(0);
+        }
+        status
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2607,6 +2658,83 @@ mod tests {
             .to_owned();
         assert_eq!(text.len() as u64 + 1, required);
         (status, text)
+    }
+
+    fn compat_bytes(bytes: &[u8]) -> (i32, String) {
+        let mut required = 0;
+        let mut buf = vec![0 as std::ffi::c_char; 1];
+        let status = unsafe {
+            xenora_compat_report_executable(
+                bytes.as_ptr(),
+                bytes.len() as u64,
+                buf.as_mut_ptr(),
+                1,
+                &mut required,
+            )
+        };
+        assert_eq!(status, XENORA_BUFFER_TOO_SMALL);
+        assert_eq!(buf[0], 0, "nothing written when the buffer is too small");
+        buf.resize(required as usize, 0);
+        let status = unsafe {
+            xenora_compat_report_executable(
+                bytes.as_ptr(),
+                bytes.len() as u64,
+                buf.as_mut_ptr(),
+                required,
+                &mut required,
+            )
+        };
+        let text = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(text.len() as u64 + 1, required);
+        (status, text)
+    }
+
+    #[test]
+    fn compat_report_is_versioned_static_and_copyable() {
+        let (status, json) = compat_bytes(FIXTURE);
+        assert_eq!(status, XENORA_OK);
+        assert!(json.starts_with("{\"schema_version\":1,"), "{json}");
+        assert!(json.contains("\"status\":\"accepted\""), "{json}");
+        assert!(json.contains("\"scope\":\"static_only\""), "{json}");
+        assert!(
+            json.contains("\"loader_validation\":\"accepted\""),
+            "{json}"
+        );
+        assert!(json.contains("static potential blockers"), "{json}");
+        assert!(!json.contains("/Users/"), "{json}");
+    }
+
+    #[test]
+    fn compat_report_rejects_bad_bytes_as_structured_json() {
+        let (status, json) = compat_bytes(b"not a pe file");
+        assert_eq!(status, XENORA_OK, "a report was still produced");
+        assert!(json.contains("\"status\":\"rejected\""), "{json}");
+        assert!(
+            json.contains("\"code\":\"static_probe_rejected\""),
+            "{json}"
+        );
+
+        let (mut req, mut c) = (0u64, 0 as std::ffi::c_char);
+        let one = [0u8];
+        assert_eq!(
+            unsafe {
+                xenora_compat_report_executable(
+                    one.as_ptr(),
+                    XENORA_MAX_INSPECT_BYTES + 1,
+                    &mut c,
+                    1,
+                    &mut req,
+                )
+            },
+            XENORA_LIMIT_EXCEEDED
+        );
+        assert_eq!(
+            unsafe { xenora_compat_report_executable(std::ptr::null(), 0, &mut c, 1, &mut req) },
+            XENORA_INVALID_ARGUMENT
+        );
     }
 
     #[test]

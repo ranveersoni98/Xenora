@@ -17,6 +17,18 @@ use crate::memory::GuestMemory;
 use std::sync::Arc;
 
 const PROCESS_THREADS_API: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
+/// API sets listed for `FlushProcessWriteBuffers` on its Microsoft Learn page.
+const FLUSH_WRITE_BUFFERS_APIS: [&str; 9] = [
+    PROCESS_THREADS_API,
+    "api-ms-win-core-processthreads-l1-1-1.dll",
+    "api-ms-win-core-processthreads-l1-1-2.dll",
+    "api-ms-win-core-processthreads-l1-1-3.dll",
+    "api-ms-win-core-processthreads-l1-1-4.dll",
+    "api-ms-win-core-processthreads-l1-1-5.dll",
+    "api-ms-win-core-processthreads-l1-1-6.dll",
+    "api-ms-win-core-processthreads-l1-1-7.dll",
+    "api-ms-win-core-processthreads-l1-1-8.dll",
+];
 const UCRT: &str = "ucrtbase.dll";
 const CRT_RUNTIME_API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
 /// The exit code `abort` ends the process with (Microsoft Learn, "abort").
@@ -434,6 +446,24 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     registry.alias(PROCESS_THREADS_API, KERNEL32, "ExitProcess");
     registry.set_status(KERNEL32, "ExitProcess", ServiceStatus::Partial);
 
+    // Microsoft asks for the write queues of processors running the process
+    // and guarantees visibility between them. The cooperative guest scheduler
+    // has no simultaneous processors and the host has no processor queue to
+    // flush, so Xenora orders host-visible guest memory accesses with a
+    // sequential-consistency fence and records the request in a generation
+    // counter. It is partial, not an interprocessor-interrupt model or a claim
+    // of hardware memory ordering.
+    let barrier = Arc::clone(state);
+    registry.register(KERNEL32, "FlushProcessWriteBuffers", move |_, _, _| {
+        barrier.flush_process_write_buffers();
+        Ok(0)
+    });
+    for api_set in FLUSH_WRITE_BUFFERS_APIS {
+        registry.alias(api_set, KERNEL32, "FlushProcessWriteBuffers");
+    }
+    registry.alias("kernelbase.dll", KERNEL32, "FlushProcessWriteBuffers");
+    registry.set_status(KERNEL32, "FlushProcessWriteBuffers", ServiceStatus::Partial);
+
     // TerminateProcess on the current-process pseudo-handle ends the guest with
     // that status, as ExitProcess does, and does not return. There is no other
     // process object, so any other handle fails with ERROR_INVALID_HANDLE. It is
@@ -659,7 +689,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_command_line, read_environment_block};
+    use super::{
+        FLUSH_WRITE_BUFFERS_APIS, KERNEL32, parse_command_line, read_environment_block, register,
+    };
+    use crate::cpu::CpuState;
+    use crate::import_table::ImportName;
+    use crate::imports::{ImportRegistry, Win64Args};
     use crate::memory::GuestMemory;
 
     fn memory_with(block: &[u8]) -> GuestMemory {
@@ -801,9 +836,36 @@ mod tests {
             ]
         );
     }
+    use crate::services::{MockClock, ServicesState};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     fn parsed(line: &str) -> Vec<String> {
         parse_command_line(line)
+    }
+
+    #[test]
+    fn flush_process_write_buffers_records_each_synthetic_barrier() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register(&mut registry, &state);
+        assert_eq!(state.process_barrier_epoch.load(Ordering::SeqCst), 0);
+
+        for module in [KERNEL32, FLUSH_WRITE_BUFFERS_APIS[8]] {
+            let service = registry
+                .resolve(
+                    module,
+                    &ImportName::Name("FlushProcessWriteBuffers".to_owned()),
+                )
+                .unwrap();
+            let mut cpu = CpuState::default();
+            let mut memory = GuestMemory::new();
+            assert_eq!(
+                (service.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory).unwrap(),
+                0
+            );
+        }
+        assert_eq!(state.process_barrier_epoch.load(Ordering::SeqCst), 2);
     }
 
     /// The examples of the documented rules (Microsoft Learn, "Parsing C++

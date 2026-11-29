@@ -27,6 +27,86 @@ struct ProgramRunnerTests {
         ])
     }
 
+    @Test func packagePathsPrecedeOpaqueGuestArguments() {
+        let program = URL(fileURLWithPath: "/temporary files/package guest.exe")
+        let first = URL(fileURLWithPath: #"/temporary files/math "provider".dll"#)
+        let second = URL(fileURLWithPath: "/temporary files/chain provider.dll")
+        let guestArguments = ["--package", #""guest value""#, "two words", ""]
+
+        #expect(ProgramRunner.arguments(
+            for: program, trace: false, programArguments: guestArguments,
+            companionDLLs: [first, second]
+        ) == [
+            "run", "--experimental", "--pe", program.path,
+            "--package", first.path, "--package", second.path, "--",
+        ] + guestArguments)
+        #expect(ProgramRunner.arguments(
+            for: program, trace: false, programArguments: guestArguments, companionDLLs: []
+        ) == ["run", "--experimental", "--pe", program.path, "--"] + guestArguments)
+    }
+
+    @Test func packageValidationUsesTheWorkersNameAndCountLimits() {
+        let program = URL(fileURLWithPath: "/fixtures/Guest.exe")
+        let valid = URL(fileURLWithPath: "/provider path/data file.dll")
+        let duplicateRoot = URL(fileURLWithPath: "/other/guest.EXE")
+        let invalid = URL(fileURLWithPath: "/fixtures/café.dll")
+
+        #expect(ProgramRunner.companionValidationError(executable: program, companionDLLs: [valid]) == nil)
+        #expect(ProgramRunner.companionValidationError(executable: program, companionDLLs: [duplicateRoot]) != nil)
+        #expect(ProgramRunner.companionValidationError(executable: program, companionDLLs: [invalid]) != nil)
+        #expect(ProgramRunner.companionValidationError(executable: invalid, companionDLLs: [valid]) != nil)
+        #expect(ProgramRunner.companionValidationError(executable: invalid, companionDLLs: []) == nil)
+
+        let libraries = (0..<256).map { URL(fileURLWithPath: "/fixtures/library-\($0).dll") }
+        #expect(ProgramRunner.companionValidationError(executable: program, companionDLLs: Array(libraries.dropLast())) == nil)
+        #expect(ProgramRunner.companionValidationError(executable: program, companionDLLs: libraries) != nil)
+    }
+
+    private static let repository = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // XenoraTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // app
+        .deletingLastPathComponent()
+
+    private static let packageTestWorker: URL? = {
+        if let override = ProcessInfo.processInfo.environment["XENORA_PROGRAM_PACKAGE_TEST_WORKER"] {
+            return URL(fileURLWithPath: override)
+        }
+        let bundled = repository.appendingPathComponent("build/Xenora.app/Contents/MacOS/xenora-cli")
+        return FileManager.default.isExecutableFile(atPath: bundled.path) ? bundled : nil
+    }()
+
+    @Test(.enabled(if: ProgramRunnerTests.packageTestWorker != nil))
+    func theNativeRunnerLoadsBothOriginalCompanionDLLs() throws {
+        let worker = try #require(Self.packageTestWorker)
+        let source = Self.repository.appendingPathComponent("fixtures/pe/multidll", isDirectory: true)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Xenora program package \(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let images = ["multidll-consumer.exe", "xenora_chain.dll", "xenora_math.dll"].map {
+            directory.appendingPathComponent($0)
+        }
+        for image in images {
+            try FileManager.default.copyItem(at: source.appendingPathComponent(image.lastPathComponent), to: image)
+        }
+        let program = images[0]
+        let packaged = ProgramRunner.run(
+            program, trace: false, companionDLLs: Array(images.dropFirst()), worker: worker
+        )
+        #expect(packaged.launchError == nil)
+        #expect(packaged.exitStatus == 70, "\(packaged.standardError)")
+        #expect(packaged.guestExitStatus == 70)
+        #expect(!packaged.truncated)
+
+        let standalone = ProgramRunner.run(program, trace: false, worker: worker)
+        #expect(standalone.launchError == nil)
+        #expect(standalone.exitStatus == 125, "\(standalone.standardError)")
+        #expect(standalone.guestExitStatus == nil)
+        #expect(standalone.standardError.contains("xenora_math.dll!XenoraAdd"))
+    }
+
     @Test @MainActor
     func savePanelRequiresAnUnusedDestination() throws {
         let destination = FileManager.default.temporaryDirectory

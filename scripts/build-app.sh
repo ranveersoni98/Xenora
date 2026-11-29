@@ -138,6 +138,7 @@ done
 codesign --verify --strict "$bundle"
 "$binary" --smoke
 "$binary" --smoke-inspection-order
+"$binary" --smoke-compat-report "$root/fixtures/pe/delay-imports.exe"
 "$binary" --smoke-import-result
 "$binary" --smoke-hud
 # A program run through the bundled worker, as the Run action does it: the

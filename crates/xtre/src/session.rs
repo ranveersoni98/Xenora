@@ -122,6 +122,10 @@ impl RuntimeSession {
                 )
             })?;
         }
+        // The existing self-launch service starts a child from one root PE.
+        if config.modules.is_empty() {
+            state.set_spawn_image(&config.name, &config.image);
+        }
         Ok(Self { config, state })
     }
 

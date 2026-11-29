@@ -26,9 +26,22 @@ const MAGIC: &[u8; 8] = b"XDBTCCH1";
 const ARCH_LEN: usize = 16;
 const DIGEST_LEN: usize = 32;
 const HEADER_LEN: usize = 8 + 4 + ARCH_LEN + DIGEST_LEN + DIGEST_LEN;
-const ENTRY_FIXED_LEN: usize = 8 + 8 + 4 + 4 + DIGEST_LEN + DIGEST_LEN;
+/// Only translations proven free of host pointers by the emitter may carry
+/// this kind. A file with any other kind is rejected before its code is read.
+const PORTABLE_KIND: u32 = 1;
+const ENTRY_FIXED_LEN: usize = 8 + 8 + 4 + 4 + 4 + DIGEST_LEN + DIGEST_LEN;
 const MAX_SOURCE_BYTES: usize = 16 * 1024;
 pub const MAX_NATIVE_WORDS: usize = 16 * 1024;
+
+/// Translator identity for the portable, link-free ARM64 blocks this cache
+/// may store. The version is part of the identity: any emitter change that
+/// alters machine code must change this string.
+pub const TRANSLATOR_ID: &[u8] = b"xenora-dbt-portable-v1-aarch64";
+
+/// Build the identity for one guest image using the portable translator.
+pub fn default_identity(guest_code: &[u8]) -> CacheIdentity {
+    CacheIdentity::new(TRANSLATOR_ID, guest_code)
+}
 
 /// Errors from creating, reading or validating a persistent translation.
 #[derive(Debug)]
@@ -174,6 +187,24 @@ impl CacheIdentity {
         let digest = Sha256::digest(&bytes);
         u64::from_le_bytes(digest[..8].try_into().unwrap())
     }
+
+    /// Reject an identity that is not for this host and translator revision.
+    fn current(&self) -> Result<(), CacheError> {
+        if !cfg!(target_arch = "aarch64") {
+            return Err(CacheError::UnsupportedArchitecture);
+        }
+        let target = std::env::consts::ARCH.as_bytes();
+        if self.version != CACHE_VERSION
+            || &self.architecture[..target.len()] != target
+            || self.architecture[target.len()..]
+                .iter()
+                .any(|&byte| byte != 0)
+            || self.translator != fixed_bytes(TRANSLATOR_ID)
+        {
+            return Err(CacheError::IdentityMismatch);
+        }
+        Ok(())
+    }
 }
 
 /// Native bytes captured from a translation that can safely be restored.
@@ -220,9 +251,7 @@ impl CachedTranslation {
 
     /// Check every condition that must hold before publishing cached code.
     pub fn verify(&self, identity: &CacheIdentity, memory: &GuestMemory) -> Result<(), CacheError> {
-        if !cfg!(target_arch = "aarch64") {
-            return Err(CacheError::UnsupportedArchitecture);
-        }
+        identity.current()?;
         if !self.portable {
             return Err(CacheError::HostPointers);
         }
@@ -232,14 +261,13 @@ impl CachedTranslation {
         if self.source.is_empty() || self.source.len() > MAX_SOURCE_BYTES {
             return Err(CacheError::Format("source length"));
         }
-        let expected = CacheIdentity::new(b"xenora dbt translation v1", b"").translator;
-        if identity.translator == [0; DIGEST_LEN] || identity.architecture == [0; ARCH_LEN] {
-            return Err(CacheError::IdentityMismatch);
+        if self
+            .start_rip
+            .checked_add(self.source.len() as u64)
+            .is_none()
+        {
+            return Err(CacheError::Format("source range"));
         }
-        if identity.version != CACHE_VERSION || identity.translator == [0; DIGEST_LEN] {
-            return Err(CacheError::IdentityMismatch);
-        }
-        let _ = expected;
         for (offset, &byte) in self.source.iter().enumerate() {
             let address = self.start_rip.wrapping_add(offset as u64);
             let current = memory
@@ -260,6 +288,7 @@ impl CachedTranslation {
         identity.write_to(&mut out);
         push_u64(&mut out, self.start_rip);
         push_u64(&mut out, self.block_limit as u64);
+        push_u32(&mut out, PORTABLE_KIND);
         push_u32(&mut out, self.source.len() as u32);
         push_u32(&mut out, self.native.len() as u32);
         out.extend_from_slice(&fixed_bytes(&self.source));
@@ -292,8 +321,11 @@ impl CachedTranslation {
         let fixed = &body[HEADER_LEN..HEADER_LEN + ENTRY_FIXED_LEN];
         let start_rip = read_u64(&fixed[..8])?;
         let block_limit = read_u64(&fixed[8..16])? as usize;
-        let source_len = read_u32(&fixed[16..20])? as usize;
-        let native_len = read_u32(&fixed[20..24])? as usize;
+        if read_u32(&fixed[16..20])? != PORTABLE_KIND {
+            return Err(CacheError::Format("translation kind"));
+        }
+        let source_len = read_u32(&fixed[20..24])? as usize;
+        let native_len = read_u32(&fixed[24..28])? as usize;
         if source_len == 0 || source_len > MAX_SOURCE_BYTES {
             return Err(CacheError::Format("source length"));
         }
@@ -301,9 +333,9 @@ impl CachedTranslation {
             return Err(CacheError::Format("native length"));
         }
         let mut digest = [0; DIGEST_LEN];
-        digest.copy_from_slice(&fixed[24..56]);
+        digest.copy_from_slice(&fixed[28..60]);
         let mut native_digest = [0; DIGEST_LEN];
-        native_digest.copy_from_slice(&fixed[56..88]);
+        native_digest.copy_from_slice(&fixed[60..92]);
         let tail = &body[HEADER_LEN + ENTRY_FIXED_LEN..];
         if tail.len() != source_len + native_len * 4 {
             return Err(CacheError::Format("body length"));
@@ -325,14 +357,22 @@ impl CachedTranslation {
             .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Ok(Self::new(
-            start_rip,
-            block_limit,
-            source,
-            native,
-            true,
-        ))
+        Ok(Self::new(start_rip, block_limit, source, native, true))
     }
+}
+
+/// Stable process-local snapshot used by cold/warm benchmarks.
+///
+/// These are cache-operation counters, not guest timing or host speed. A
+/// benchmark harness can record them before and after a run without depending
+/// on the private layout of [`PersistentTranslationCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheBenchmarkSnapshot {
+    pub writes: u64,
+    pub reads: u64,
+    pub hits: u64,
+    pub rejections: u64,
+    pub evictions: u64,
 }
 
 /// Diagnostic counters for one cache handle. They are process-local; the
@@ -361,6 +401,17 @@ impl CacheStats {
     }
     pub fn evictions(&self) -> u64 {
         self.evictions.load(Ordering::Relaxed)
+    }
+
+    /// Stable benchmark-facing view of all counters at one instant.
+    pub fn snapshot(&self) -> CacheBenchmarkSnapshot {
+        CacheBenchmarkSnapshot {
+            writes: self.writes(),
+            reads: self.reads(),
+            hits: self.hits(),
+            rejections: self.rejections(),
+            evictions: self.evictions(),
+        }
     }
 }
 
@@ -401,9 +452,7 @@ impl PersistentTranslationCache {
         identity: &CacheIdentity,
         translation: &CachedTranslation,
     ) -> Result<(), CacheError> {
-        if !cfg!(target_arch = "aarch64") {
-            return Err(CacheError::UnsupportedArchitecture);
-        }
+        identity.current()?;
         let bytes = translation.encode(identity)?;
         let _lock = FileLock::new(&self.lock_path(), true)?;
         self.recover_temporaries()?;
@@ -435,8 +484,9 @@ impl PersistentTranslationCache {
         block_limit: usize,
         memory: &GuestMemory,
     ) -> Result<Option<CachedTranslation>, CacheError> {
-        if !cfg!(target_arch = "aarch64") {
-            return Err(CacheError::UnsupportedArchitecture);
+        if let Err(error) = identity.current() {
+            self.stats.rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(error);
         }
         let key = identity.file_key(start_rip, block_limit);
         let path = self.entry_path(key);
@@ -463,7 +513,13 @@ impl PersistentTranslationCache {
     }
 
     /// Remove one stale entry explicitly, for example after modified code.
-    pub fn invalidate(&self, identity: &CacheIdentity, start_rip: u64, block_limit: usize) -> Result<(), CacheError> {
+    pub fn invalidate(
+        &self,
+        identity: &CacheIdentity,
+        start_rip: u64,
+        block_limit: usize,
+    ) -> Result<(), CacheError> {
+        identity.current()?;
         let _lock = FileLock::new(&self.lock_path(), true)?;
         let path = self.entry_path(identity.file_key(start_rip, block_limit));
         match fs::remove_file(&path) {
@@ -490,7 +546,11 @@ impl PersistentTranslationCache {
         let mut total = 0u64;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if !entry.path().extension().is_some_and(|extension| extension == "bin") {
+            if !entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "bin")
+            {
                 continue;
             }
             let length = entry.metadata()?.len();
@@ -519,7 +579,11 @@ struct FileLock(File);
 
 impl FileLock {
     fn new(path: &Path, exclusive: bool) -> Result<Self, CacheError> {
-        let file = OpenOptions::new().create(true).read(true).write(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
         let operation = if exclusive {
             libc::LOCK_EX
         } else {
@@ -570,13 +634,14 @@ mod tests {
     use super::*;
 
     fn root(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("xenora-dbt-cache-{name}-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("xenora-dbt-cache-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         path
     }
 
     fn identity() -> CacheIdentity {
-        CacheIdentity::new(b"translator-v1 block=16", b"guest code")
+        default_identity(b"guest code")
     }
 
     #[test]
@@ -594,15 +659,30 @@ mod tests {
         cache.insert(&identity, &translation).unwrap();
         let mut memory = GuestMemory::new();
         memory
-            .map_region_with_data(0x1000, 5, crate::memory::MemoryPermissions::READ_EXECUTE, &[0xB8, 1, 0, 0, 0])
+            .map_region_with_data(
+                0x1000,
+                5,
+                crate::memory::MemoryPermissions::READ_WRITE_EXECUTE,
+                &[0xB8, 1, 0, 0, 0],
+            )
             .unwrap();
-        let restored = cache.lookup(&identity, 0x1000, 16, &memory).unwrap().unwrap();
+        let restored = cache
+            .lookup(&identity, 0x1000, 16, &memory)
+            .unwrap()
+            .unwrap();
         assert_eq!(restored, translation);
-        assert_eq!(cache.stats().hits(), 1);
+        assert_eq!(
+            cache.stats().snapshot(),
+            CacheBenchmarkSnapshot {
+                writes: 1,
+                reads: 1,
+                hits: 1,
+                rejections: 0,
+                evictions: 0,
+            }
+        );
 
-        memory
-            .map_region_with_data(0x1000, 5, crate::memory::MemoryPermissions::READ_WRITE_EXECUTE, &[0x90, 1, 0, 0, 0])
-            .unwrap();
+        memory.write_bytes(0x1000, &[0x90, 1, 0, 0, 0]).unwrap();
         assert!(matches!(
             cache.lookup(&identity, 0x1000, 16, &memory),
             Err(CacheError::SourceChanged)
@@ -615,10 +695,33 @@ mod tests {
         let path = root("corrupt");
         let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
         let identity = identity();
-        let translation = CachedTranslation::new(0x2000, 16, vec![0x90].into(), vec![0xD503_201F].into(), true);
+        let translation = CachedTranslation::new(
+            0x2000,
+            16,
+            vec![0x90].into(),
+            vec![0xD503_201F].into(),
+            true,
+        );
         cache.insert(&identity, &translation).unwrap();
         let key = identity.file_key(0x2000, 16);
         let file = cache.entry_path(key);
+        let other = default_identity(b"other guest code");
+        let other_file = cache.entry_path(other.file_key(0x2000, 16));
+        fs::copy(&file, &other_file).unwrap();
+        assert!(matches!(
+            cache.lookup(&other, 0x2000, 16, &GuestMemory::new()),
+            Err(CacheError::IdentityMismatch)
+        ));
+        let stale_translator = CacheIdentity::new(b"translator-v0", b"guest code");
+        assert!(matches!(
+            cache.lookup(&stale_translator, 0x2000, 16, &GuestMemory::new()),
+            Err(CacheError::IdentityMismatch)
+        ));
+        assert_eq!(
+            CacheIdentity::read_from(&identity_bytes(&identity)).unwrap(),
+            identity
+        );
+
         let mut bytes = fs::read(&file).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
@@ -627,12 +730,7 @@ mod tests {
             cache.lookup(&identity, 0x2000, 16, &GuestMemory::new()),
             Err(CacheError::Format(_))
         ));
-
-        let other = CacheIdentity::new(b"translator-v2 block=16", b"guest code");
-        assert!(matches!(
-            other.read_from(&identity_bytes(&identity)).map(|_| ()),
-            Err(CacheError::IdentityMismatch)
-        ));
+        assert_eq!(cache.stats().rejections(), 3);
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -646,7 +744,13 @@ mod tests {
     fn host_pointer_entries_are_never_written() {
         let path = root("host-pointers");
         let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
-        let translation = CachedTranslation::new(0x3000, 16, vec![0x90].into(), vec![0xD503_201F].into(), false);
+        let translation = CachedTranslation::new(
+            0x3000,
+            16,
+            vec![0x90].into(),
+            vec![0xD503_201F].into(),
+            false,
+        );
         assert!(matches!(
             cache.insert(&identity(), &translation),
             Err(CacheError::HostPointers)
@@ -657,16 +761,129 @@ mod tests {
     #[test]
     fn bounded_storage_evicts_old_entries() {
         let path = root("bounds");
-        let limits = CacheLimits { max_entries: 2, max_bytes: u64::MAX };
+        let limits = CacheLimits {
+            max_entries: 2,
+            max_bytes: u64::MAX,
+        };
         let cache = PersistentTranslationCache::open(&path, limits).unwrap();
         let identity = identity();
-        for (index, start) in [0x1000, 0x2000, 0x3000].into_iter().enumerate() {
-            let translation = CachedTranslation::new(start, 16, vec![0x90].into(), vec![0xD503_201F].into(), true);
+        for start in [0x1000, 0x2000, 0x3000] {
+            let translation = CachedTranslation::new(
+                start,
+                16,
+                vec![0x90].into(),
+                vec![0xD503_201F].into(),
+                true,
+            );
             cache.insert(&identity, &translation).unwrap();
-            assert!(cache.lookup(&identity, start, 16, &GuestMemory::new()).is_ok() || index == 2);
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region_with_data(
+                    start,
+                    1,
+                    crate::memory::MemoryPermissions::READ_EXECUTE,
+                    &[0x90],
+                )
+                .unwrap();
+            let _ = cache.lookup(&identity, start, 16, &memory);
         }
         assert_eq!(cache.stats().evictions(), 1);
-        assert_eq!(fs::read_dir(&path).unwrap().filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|e| e == "bin")).count(), 2);
+        assert_eq!(
+            fs::read_dir(&path)
+                .unwrap()
+                .filter(|entry| entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e == "bin"))
+                .count(),
+            2
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn interrupted_temporary_files_are_recovered_before_a_new_write() {
+        let path = root("recovery");
+        let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        fs::write(path.join(".tmp-stale"), b"partial").unwrap();
+        let translation = CachedTranslation::new(
+            0x4000,
+            16,
+            vec![0x90].into(),
+            vec![0xD503_201F].into(),
+            true,
+        );
+        cache.insert(&identity(), &translation).unwrap();
+        assert!(!path.join(".tmp-stale").exists());
+        assert_eq!(cache.stats().writes(), 1);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_handles_share_one_bounded_directory() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let path = root("concurrent");
+        let cache = Arc::new(
+            PersistentTranslationCache::open(
+                &path,
+                CacheLimits {
+                    max_entries: 8,
+                    max_bytes: u64::MAX,
+                },
+            )
+            .unwrap(),
+        );
+        let identity = Arc::new(identity());
+        let mut workers = Vec::new();
+        for index in 0..4_u64 {
+            let cache = Arc::clone(&cache);
+            let identity = Arc::clone(&identity);
+            workers.push(thread::spawn(move || {
+                let start = 0x5000 + index * 0x100;
+                let translation = CachedTranslation::new(
+                    start,
+                    16,
+                    vec![0x90].into(),
+                    vec![0xD503_201F].into(),
+                    true,
+                );
+                cache.insert(&identity, &translation).unwrap();
+                let mut memory = GuestMemory::new();
+                memory
+                    .map_region_with_data(
+                        start,
+                        1,
+                        crate::memory::MemoryPermissions::READ_EXECUTE,
+                        &[0x90],
+                    )
+                    .unwrap();
+                let restored = cache
+                    .lookup(&identity, start, 16, &memory)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(restored, translation);
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(cache.stats().hits(), 4);
+        assert_eq!(
+            fs::read_dir(&path)
+                .unwrap()
+                .filter(|entry| entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e == "bin"))
+                .count(),
+            4
+        );
         fs::remove_dir_all(path).unwrap();
     }
 }

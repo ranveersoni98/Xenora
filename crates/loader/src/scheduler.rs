@@ -296,6 +296,7 @@ impl Scheduler {
                 | ExitReason::GuestBlocked
                 | ExitReason::GuestThreadExited
                 | ExitReason::CallbackReturned
+                | ExitReason::PersistentCacheRejected
         );
         report.instructions += result.instructions_executed + usize::from(stopped);
         let rip = cpu.rip;

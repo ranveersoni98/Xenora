@@ -3,7 +3,7 @@
 The bounded x86-64 guest interpreter (X1) runs on native ARM64 macOS.
 
 This isolated Cargo workspace implements the original fixtures in the
-[Phase 02 feasibility study](../../docs/research/phase02-cpu-feasibility.md).
+[historical CPU feasibility study](../../docs/testing/historical-checkpoints.md#cpu-feasibility-and-the-original-flat-fixture).
 Both flat fixtures use immutable code at guest address `0x1000` and an
 eight-byte writable output at `0x2000`. The interpreter takes the end of the
 code slice as the terminal address and validates each branch target from offset

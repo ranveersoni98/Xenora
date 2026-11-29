@@ -44,6 +44,20 @@ exact revision and known limitations.
 ### Added
 - `msvcp140.dll` binds the nine Microsoft x64 mutex exports of the public STL `mutex.cpp`: `_Mtx_init` allocates the 80-byte object in the guest heap while `_Mtx_init_in_situ` initializes caller storage, the SRW cell at offset 16 shares the Win32 slim-lock machinery and the cooperative scheduler so a blocked guest worker never blocks the host, and the plain fast path plus the recursive count follow the documented owner/count fields at offsets 72 and 76. `_Mtx_trylock` refuses a non-recursive relock with the count restored, `_Mtx_current_owns` and `_Mtx_getconcrtcs` answer the documented queries, and null destruction is a no-op. An original compiled C++ witness verifies allocated and in-situ lifetimes, the exact layout, recursive counting and cross-thread contention in which a worker blocks inside `_Mtx_lock` until the main thread releases the mutex (#1468).
 - An original hosted C numeric-report workload exercises the UCRT `strtod` and `ldexp` conversions together at runtime: decimal and hexadecimal records are parsed, scaled by powers of two and written as an exact little-endian binary64 report through guest CRT streams. The loader regression asserts the imported conversions — `ldexp` reaches the UCRT through its import slot because mingw-w64 statically links its own implementation — the exact report bytes at both optimization levels, rejection of malformed and out-of-range input without a report, and byte-identical reproducibility in fresh state (#1819).
+- Microsoft STL thread services `_Thrd_start`, `_Thrd_join`, `_Thrd_detach`,
+  `_Thrd_exit`, `_Thrd_equal`, `_Thrd_current`, `_Thrd_id`, `_Thrd_yield` and
+  `_Thrd_sleep` following the pinned cthread.cpp contracts: the sixteen-byte
+  aggregate passes by value through hidden pointers and returns through the
+  hidden slot exactly as the Microsoft x64 ABI emits it, join consumes the
+  descriptor with the signed exit code preserved bit-for-bit and closes the
+  handle, detach releases ownership without waiting, and the sleep suspends
+  until the target time through the documented timespec conversion. The
+  original compiled witness exercises the full lifecycle at several
+  scheduler quanta.
+
+
+### Added
+
 - Microsoft STL thread compatibility exports `_Thrd_abort` and
   `_Thrd_hardware_concurrency`, both partial: the abort follows the guest C
   runtime abort path with its legacy diagnostic argument unused, and the

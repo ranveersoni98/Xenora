@@ -96,6 +96,33 @@ fn unified_startup_reports_ordered_milestones_and_repeats_in_isolation() {
         assert!(json.contains("\"exit_status\":0"));
         assert!(json.contains("\"open_handles\":0"));
 
+        let compat = report.compatibility_report_json();
+        assert!(compat.contains(r#""schema_version":1"#), "{compat}");
+        assert!(
+            compat.contains(r#""kind":"session_compatibility_report""#),
+            "{compat}"
+        );
+        assert!(compat.contains(r#""source":"xtre""#), "{compat}");
+        assert!(compat.contains(r#""status":"completed""#), "{compat}");
+        assert!(compat.contains(r#""graphics_backend":"none""#), "{compat}");
+        assert!(
+            compat.contains(r#""category":"runtime_initialization","state":"observed_completed""#),
+            "{compat}"
+        );
+        assert!(
+            compat.contains(r#""category":"cpu_execution","state":"observed_completed""#),
+            "{compat}"
+        );
+        assert!(compat.contains(r#""open_handles":0"#), "{compat}");
+        assert!(
+            compat.contains(r#""category":"graphics_submission","state":"unsupported""#),
+            "{compat}"
+        );
+        assert!(
+            compat.contains(r#""category":"frame_presentation","state":"unsupported""#),
+            "{compat}"
+        );
+
         // A fresh session must not inherit the earlier session's queue handle
         // or Gaming Runtime state. The fixture's close and reinitialize checks
         // would fail if either were shared.

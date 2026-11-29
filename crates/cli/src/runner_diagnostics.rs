@@ -9,6 +9,10 @@ use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 
 use xenora_loader::startup::StartupEvent;
+use xenora_loader::{
+    SessionCompatibilityInput, SessionOutcome as LoaderSessionOutcome, SessionOutcomeKind,
+    SessionStage, session_compat_report_json,
+};
 
 const SCHEMA_VERSION: u8 = 1;
 const MAX_MESSAGE: usize = 1024;
@@ -113,6 +117,18 @@ impl Stage {
 
     fn completed(self) -> bool {
         self != Self::EntryStarted
+    }
+
+    fn category(self) -> &'static str {
+        match self {
+            Self::Parsed => "image_admission",
+            Self::Mapped => "image_mapping",
+            Self::Relocated => "relocation",
+            Self::ImportsBound => "import_binding",
+            Self::TlsCompleted => "runtime_initialization",
+            Self::EntryStarted | Self::EntryReturned => "cpu_execution",
+            Self::FramebufferVerified => "graphics_submission",
+        }
     }
 }
 
@@ -483,6 +499,90 @@ impl Report {
         }
         json.push_str("}}");
         json
+    }
+
+    /// The additive session report shares its schema with XTRE. It translates
+    /// only the stages and values this supervisor already received over the
+    /// diagnostic socket; it does not inspect the guest file again.
+    pub(super) fn session_json(&self) -> String {
+        let mut stages = Vec::new();
+        for stage in [
+            Stage::Parsed,
+            Stage::Mapped,
+            Stage::Relocated,
+            Stage::ImportsBound,
+            Stage::TlsCompleted,
+        ] {
+            if self.stages.contains(&stage) {
+                stages.push(SessionStage::completed(stage.category(), stage.name()));
+            }
+        }
+        if self.stages.contains(&Stage::EntryReturned) {
+            stages.push(SessionStage::completed("cpu_execution", "entry_returned"));
+        } else if self.stages.contains(&Stage::EntryStarted) {
+            stages.push(SessionStage::incomplete("cpu_execution", "entry_started"));
+        }
+        if self.stages.contains(&Stage::FramebufferVerified) {
+            stages.push(SessionStage::completed(
+                "graphics_submission",
+                "framebuffer_verified",
+            ));
+        } else {
+            stages.push(SessionStage::unsupported(
+                "graphics_submission",
+                "no guest draw path in this worker",
+            ));
+        }
+        stages.push(SessionStage::unsupported(
+            "frame_presentation",
+            "no guest presentation path in this worker",
+        ));
+        let has_graphics = self.stages.contains(&Stage::FramebufferVerified);
+        let unsupported_capabilities: &[&str] = if has_graphics {
+            &["frame_presentation"]
+        } else {
+            &["graphics_submission", "frame_presentation"]
+        };
+
+        let kind = match self.outcome {
+            Outcome::Verified => SessionOutcomeKind::Verified,
+            Outcome::GuestExit(_) => SessionOutcomeKind::GuestExit,
+            Outcome::Failure { .. } => SessionOutcomeKind::KnownFailure,
+            Outcome::Deadline => SessionOutcomeKind::WallTimeout,
+            Outcome::Unknown => SessionOutcomeKind::UnknownWorkerTermination,
+            Outcome::SupervisorError { .. } => SessionOutcomeKind::SupervisorError,
+        };
+        let mut outcome = LoaderSessionOutcome::new(kind);
+        match &self.outcome {
+            Outcome::GuestExit(status) => outcome.guest_status = Some(*status),
+            Outcome::Failure {
+                phase,
+                message,
+                truncated,
+            } => {
+                outcome.phase = Some(phase.name());
+                outcome.message = Some(message);
+                outcome.message_truncated = *truncated;
+            }
+            Outcome::SupervisorError { message, truncated } => {
+                outcome.message = Some(message);
+                outcome.message_truncated = *truncated;
+            }
+            _ => {}
+        }
+        outcome.worker_code = self.exit_code;
+        outcome.worker_signal = self.signal;
+
+        session_compat_report_json(&SessionCompatibilityInput {
+            source: "cli",
+            protocol: self.protocol,
+            stages: &stages,
+            unsupported_capabilities,
+            outcome,
+            application: None,
+            graphics_backend: None,
+            open_handles: None,
+        })
     }
 }
 

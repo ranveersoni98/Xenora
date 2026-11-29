@@ -366,6 +366,42 @@ static first-unsupported decode finding; a coverage record checks the five
 status labels. These are read-only static facts, not compatibility percentages,
 game execution or independent acceptance.
 
+### Runtime-observed session compatibility reports (#1569)
+
+`xenora run ... --startup-report` also writes one line prefixed
+`xenora-session-compat ` immediately before the existing final
+`xenora-startup ` record. `xenora_xtre::StartupReport::compatibility_report_json`
+uses the same schema from milestones the host already recorded. The additive
+schema is version 1 and carries `status` (`completed`, `failed` or `partial`),
+`scope: runtime_observed`, the originating `source`, `protocol`, nine ordered
+stage categories, an outcome and the open runtime-handle count. The categories
+are runtime initialization, image admission, image mapping, relocation, import
+binding, CPU execution, graphics submission, frame presentation and session
+shutdown. Stage states are `observed_completed`, `observed_incomplete`,
+`not_observed` and `unsupported`; `not_observed` is not success. The CLI worker
+marks its absent graphics and presentation paths unsupported, while XTRE marks
+frame presentation unsupported even when a graphics backend was prepared,
+because preparing a backend is not evidence of a presented frame.
+
+The native app decodes the session line only after it has consumed and validated
+the following startup record. It accepts a record only when the schema, source
+scope, complete protocol, worker exit status and guest exit status agree with
+that startup record; an invalid or guest-written line stays in the visible
+standard-error text and is not displayed as a compatibility report. The app
+presents a bounded, selectable text summary with no host path. The public C
+header declares `XENORA_SESSION_COMPAT_REPORT_SCHEMA_VERSION` so native callers
+can check the same version.
+
+The goldens `fixtures/golden/session-compat-cli-guest-exit.json`,
+`fixtures/golden/session-compat-partial.json` and
+`fixtures/golden/session-compat-rejected.json` pin accepted, partial and
+rejected records. Focused CLI, loader, XTRE and app tests cover emission order,
+stage classification and rejection of altered schema, worker status, guest
+status and stage names. These are observations from synthetic sessions only. A
+report does not inspect or execute a supplied file, does not use an external
+binary as an oracle, and makes no Xbox hardware, commercial-title, window
+presentation or independent-acceptance claim.
+
 ### Microsoft atomic-wait deadlines (#1163)
 
 `msvcp140_atomic_wait.dll` exposes deadline creation and remaining-time

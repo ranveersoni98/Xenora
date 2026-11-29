@@ -94,5 +94,7 @@ than the full gate, because each target pays Cargo start-up.
   for decisions.
 - Shard membership changes when targets are added or renamed. Shards from two
   different commits are not comparable.
-- The experiment workspace `experiments/x1` is outside the selection. CI runs
-  it separately.
+- The former `experiments/x1` workspace was outside this selection and has
+  been retired. Its byte-built images remain in `fixtures/pe/x1-legacy/` and
+  are verified by the production parser test and CI generator checks; see
+  [X1 retirement](x1-retirement.md).

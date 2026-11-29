@@ -233,6 +233,11 @@ pub(super) enum Pending {
         timeout_deadline: Option<u64>,
         deadline: Option<u64>,
     },
+    /// A threadpool timer/wait callback wait. The scheduler retries when the
+    /// deadline passes or another thread signals progress.
+    Threadpool {
+        deadline: Option<u64>,
+    },
 }
 
 impl Pending {
@@ -244,6 +249,7 @@ impl Pending {
             Self::Address(wait) if !wait.woken => wait.deadline,
             Self::Sleep(deadline) => *deadline,
             Self::TaskQueue { deadline, .. } => *deadline,
+            Self::Threadpool { deadline } => *deadline,
             Self::Srw { .. } | Self::Condition(_) | Self::Address(_) => None,
         }
     }

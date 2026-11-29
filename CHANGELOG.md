@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- The synthetic C runtime supports the documented `strftime` format codes `%D`, `%F`, `%R`, `%T`, `%n`, and `%t` (#1326).
 - An original Microsoft x64 codecvt package fixture verifies that an executable and two DLLs share each synthetic locale ID cell while keeping the four specialization cells distinct. It checks writes across modules, fresh state, and startup refusal for an unsupported specialization (#1325).
 - The Universal CRT executable SEH filter can continue exception search, ignore mapped exceptions, or call a one-shot guest `SIGILL` or `SIGSEGV` handler (#1322). An original compiled AMD64 PE exercises the API-set import on Apple Silicon.
 - An original two-thread COM guest checks separate apartment initialization and shows that the synthetic server stays ineligible to unload until the last thread releases its object. The regression covers balanced cleanup, opt-in refusal before entry, and a fresh run (#1320).
@@ -555,6 +556,7 @@ remains unsupported.
 - WinHTTP HTTP-date conversion utilities (#1109): `WinHttpTimeToSystemTime` parses the exact RFC 2616 RFC1123, RFC850 and asctime forms into bounded SYSTEMTIME values, including validated leap years, computed weekdays and a year-granularity rolling fifty-year RFC850 century window driven by the service clock. `WinHttpTimeFromSystemTime` validates input calendar fields and emits the RFC1123 generation form with a null terminator. The parser deliberately remains narrower than permissive legacy implementations: lowercase or whitespace-tolerant forms, leap seconds, non-GMT zone names and years above 9999 fail honestly. Direct service tests cover all three forms, round trips, malformed inputs and invalid guest memory on Apple Silicon; independent acceptance and real Xbox compatibility are not claimed.
 
 ### Fixed
+- Narrow `strftime` preserves literal format bytes and counts them toward the output buffer capacity (#1326).
 - `BCryptGenRandom` accepts writable buffers beyond 64 KiB, up to the 64 MiB guest dynamic memory budget. It checks the entire span before allocating a temporary buffer and writes it only after a complete entropy read (#1317).
 
 - Guest-file export resolves `.` and `..` on the synthetic C: drive (#1316). The original guest verifies exact exported bytes for the equivalent paths.

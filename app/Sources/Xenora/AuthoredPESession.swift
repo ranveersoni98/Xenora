@@ -25,6 +25,8 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
     var environment: [GuestEnvironmentEntry] = []
     var guestFileExport: ProgramGuestFileExport? = nil
     var replayInputFile: URL? = nil
+    var programArguments: [String] = []
+    var standardInputFile: URL? = nil
 
     fileprivate var images: [AuthoredPESessionImage] { [executable] + companions }
 
@@ -57,7 +59,21 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
             }
             result += ["--replay", replayInputFile.path]
         }
+        if let standardInputFile {
+            guard standardInputFile.isFileURL, !standardInputFile.path.isEmpty,
+                  !standardInputFile.path.utf8.contains(0) else {
+                throw AuthoredPESessionError("Choose a local guest standard input file.")
+            }
+            result += ["--stdin-file", standardInputFile.path]
+        }
         if deterministicClock { result.append("--deterministic-clock") }
+        if !programArguments.isEmpty {
+            guard programArguments.allSatisfy({ !$0.utf8.contains(0) }) else {
+                throw AuthoredPESessionError("Guest program arguments cannot contain NUL characters.")
+            }
+            result += ["--"]
+            result += programArguments
+        }
         return result
     }
 }
@@ -261,6 +277,9 @@ private final class AuthoredPESessionProcess {
         }
         if let replayInputFile = configuration.replayInputFile {
             accessURLs.append(replayInputFile)
+        }
+        if let standardInputFile = configuration.standardInputFile {
+            accessURLs.append(standardInputFile)
         }
         let scoped = accessURLs.filter { $0.startAccessingSecurityScopedResource() }
         let state = readState
@@ -521,7 +540,7 @@ final class AuthoredPESessionModel: ObservableObject {
     private var shouldRecordReplay: Bool { launchConfiguration?.deterministicClock == true && !isReplay }
 
     var canCancel: Bool {
-        process != nil && !cancelled && !(isReplay && receivedDone)
+        process != nil && !cancelled && !receivedDone
     }
 
     func cancel() {
@@ -557,12 +576,10 @@ final class AuthoredPESessionModel: ObservableObject {
                     ? "Frame limit reached. Finish the session to verify guest cleanup."
                     : "Frame \(frames) verified. Ready for input."
                 setPhase(.ready, status)
-            case .done where phase == .replaying:
+            case .done where phase == .replaying || phase == .stopping:
                 receivedDone = true
-                process?.beginShutdown()
-                setPhase(.stopping, "Waiting for the replay launcher to exit…")
-            case .done where phase == .stopping:
-                receivedDone = true
+                if phase == .replaying { process?.beginShutdown() }
+                setPhase(.stopping, "Waiting for the session launcher to exit…")
             default:
                 abort("The session returned a record outside the expected phase.")
             }

@@ -31,7 +31,7 @@ const ERROR_TIMEOUT: u32 = 1460;
 
 /// `RTL_CRITICAL_SECTION` on x64 (winnt.h): DebugInfo, LockCount,
 /// RecursionCount, OwningThread, LockSemaphore, SpinCount.
-const CS_SIZE: usize = 40;
+pub(super) const CS_SIZE: usize = 40;
 const CS_LOCK_COUNT: u64 = 8;
 const CS_RECURSION: u64 = 12;
 const CS_OWNER: u64 = 16;
@@ -67,12 +67,12 @@ const TLS_OUT_OF_INDEXES: u64 = u32::MAX as u64;
 const FLS_MAX_INDEXES: u32 = 128;
 const FLS_OUT_OF_INDEXES: u64 = u32::MAX as u64;
 
-fn unsupported<T>() -> Result<T, ExitReason> {
+pub(super) fn unsupported<T>() -> Result<T, ExitReason> {
     Err(ExitReason::IllegalInstruction(0xFE))
 }
 
 /// Wait for another guest thread: through the scheduler, or not at all.
-fn blocked<T>(state: &ServicesState) -> Result<T, ExitReason> {
+pub(super) fn blocked<T>(state: &ServicesState) -> Result<T, ExitReason> {
     if state.hooks.is_attached() {
         Err(ExitReason::GuestBlocked)
     } else {
@@ -261,7 +261,7 @@ fn mirror_section(
     memory.write_u64(address + CS_OWNER, owner).map_err(fault)
 }
 
-fn initialize_section(
+pub(super) fn initialize_section(
     state: &ServicesState,
     memory: &mut GuestMemory,
     address: u64,
@@ -295,7 +295,7 @@ fn initialize_section(
 }
 
 /// Acquire for `teb`. Returns false when another guest thread owns it.
-fn enter_section(
+pub(super) fn enter_section(
     state: &ServicesState,
     memory: &mut GuestMemory,
     address: u64,
@@ -315,7 +315,7 @@ fn enter_section(
     Ok(true)
 }
 
-fn leave_section(
+pub(super) fn leave_section(
     state: &ServicesState,
     memory: &mut GuestMemory,
     address: u64,
@@ -334,6 +334,15 @@ fn leave_section(
     mirror_section(memory, address, section, thread_id)?;
     drop(synch);
     state.wake_blocked();
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(super) fn delete_section(state: &ServicesState, address: u64) -> Result<(), ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    if synch.sections.remove(&address).is_none() {
+        return unsupported();
+    }
     Ok(())
 }
 

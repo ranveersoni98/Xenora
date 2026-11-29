@@ -336,3 +336,7 @@ so their times are microseconds and include engine overheads that a long
 program would amortise. There is no persistent translation cache yet (#1567),
 so "cold" always means an empty in-memory cache. Run on an idle machine on AC
 power before comparing commits.
+
+The first measurements found that a reused DBT engine runs the call-heavy
+`calls` workload slower than a new one
+([#1666](https://github.com/ranveersoni98/Xenora/issues/1666)).

@@ -20,6 +20,7 @@ The same workloads write machine-readable evidence:
 cargo run --release -p xenora-acceptance -- v1 --report artifacts/acceptance/v1.jsonl
 cargo run --release -p xenora-acceptance -- v2 --report artifacts/acceptance/v2.jsonl
 cargo run --release -p xenora-acceptance -- v3 --report artifacts/acceptance/v3.jsonl
+cargo run --release -p xenora-acceptance -- v4 --report artifacts/acceptance/v4.jsonl
 cargo run --release -p xenora-acceptance -- v5 --report artifacts/acceptance/v5.jsonl
 ```
 
@@ -154,6 +155,36 @@ end as a deadlock, after which a fresh run still passes.
 Guest threads run cooperatively on one host thread, so V3 does not exercise
 parallel execution or memory ordering. Static TLS on worker threads, APCs,
 alertable waits and XAsync cancellation are not covered.
+
+## V4: application lifecycle
+
+[`fixtures/pe/acceptance-lifecycle`](../../fixtures/pe/acceptance-lifecycle) is
+an original application with an engine DLL, run through XTRE with a storage
+scope, reference graphics and the synthetic Gaming Runtime. It reads a
+configuration from standard input, checks that it was relocated and that its
+static TLS was initialized, runs worker threads and task-queue callbacks, draws
+the requested frames, releases everything and exits.
+
+The check covers each boundary the run exposes:
+
+- the shared static compatibility report (`compat_report_json`) for each image,
+  whose unknown imports must be exactly the package export and the opt-in
+  Gaming Runtime calls, plus the deliberately unsupported one in that variant;
+- XTRE's milestones in order, the guest's journal of startup and teardown, the
+  values computed from two different configurations, presentations, open
+  handles, and an identical report on replay;
+- eight bad configurations, each rejected with its own status before any work;
+- a missing module, an unsupported import, a misaligned stack, an invalid
+  storage scope and an unexpected exit status, each refused in the stated phase.
+
+### Blocked V4 cases
+
+| Case | Issue |
+| --- | --- |
+| `lifecycle/input-through-readfile` | [#1626](https://github.com/ranveersoni98/Xenora/issues/1626): `ReadFile` cannot read standard input |
+
+This is a synthetic Windows-shaped contract, not Xbox startup. Configuration
+arrives on standard input because the host has no call to seed a guest file.
 
 ## V5: native graphics frame
 

@@ -14,9 +14,9 @@ use std::process::ExitCode;
 
 use xenora_acceptance::record::{Environment, Record, Status};
 use xenora_acceptance::scene::{self, Config};
-use xenora_acceptance::{backend, concurrency, cpu, modules};
+use xenora_acceptance::{backend, concurrency, cpu, lifecycle, modules};
 
-const USAGE: &str = "usage: xenora-acceptance <v1|v2|v3|v5> [--report FILE]";
+const USAGE: &str = "usage: xenora-acceptance <v1|v2|v3|v4|v5> [--report FILE]";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         "v1" => cpu::run_v1(),
         "v2" => modules::run_v2(),
         "v3" => concurrency::run_v3(),
+        "v4" => lifecycle::run_v4(),
         "v5" => [
             Config::Reference,
             Config::MetalHosted,

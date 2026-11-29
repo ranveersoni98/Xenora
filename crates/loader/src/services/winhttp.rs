@@ -3,10 +3,11 @@
 //! A bounded synchronous subset of the publicly documented WinHTTP API.
 //!
 //! The object layer models sessions, connections and requests. The transport
-//! layer performs one cleartext HTTP/1.1 request/response exchange per request
+//! layer performs one cleartext HTTP/1.1 request/response exchange per connection
 //! with `Connection: close`. TLS, asynchronous callbacks,
-//! cancellation, redirection, authentication, proxying, chunked upload and
-//! connection reuse remain separate unsupported slices.
+//! cancellation, authentication, proxying and connection reuse remain
+//! unsupported. Requests can follow supported cleartext redirects or expose
+//! the original redirect response when automatic following is disabled.
 
 use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ServicesState};
 use crate::cpu::ExitReason;
@@ -25,6 +26,9 @@ mod url;
 /// The caller-owned opaque value Windows stores on every WinHTTP handle
 /// (Microsoft Learn, WINHTTP_OPTION_CONTEXT_VALUE in "Option Flags").
 const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 78;
+// Request-only DWORD option and its supported flag (Windows SDK winhttp.h).
+const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
+const WINHTTP_DISABLE_REDIRECTS: u32 = 0x0000_0002;
 // Public WinHTTP status bits from winhttp.h.
 const HANDLE_CREATED: u32 = 0x0000_0400;
 const HANDLE_CLOSING: u32 = 0x0000_0800;
@@ -226,6 +230,7 @@ struct TransportState {
     replay_body: Vec<u8>,
     replay_overflow: bool,
     redirects: u32,
+    redirects_disabled: bool,
 }
 
 impl TransportState {
@@ -259,6 +264,7 @@ impl TransportState {
             replay_body: Vec::new(),
             replay_overflow: false,
             redirects: 0,
+            redirects_disabled: false,
         }
     }
 }
@@ -1682,6 +1688,24 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 Err(_) => return set_option.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0),
             };
             let handles = set_option.winhttp.lock().expect("WinHTTP handle table");
+            if args.rdx as u32 == WINHTTP_OPTION_DISABLE_FEATURE {
+                let transport = match request_transport(&handles, args.rcx) {
+                    Ok(transport) => transport,
+                    Err(error) => return set_option.fail(cpu.gs_base, error, 0),
+                };
+                let mut request = transport.lock().expect("WinHTTP transport");
+                if request.phase != TransportPhase::New {
+                    return set_option.fail(cpu.gs_base, ERROR_WINHTTP_INCORRECT_HANDLE_STATE, 0);
+                }
+                if value == 0 {
+                    return set_option.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+                }
+                if value != WINHTTP_DISABLE_REDIRECTS {
+                    return set_option.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
+                request.redirects_disabled = true;
+                return Ok(1);
+            }
             match handles.configure_timeouts(args.rcx, |timeouts| {
                 let timeout = timeouts
                     .option_mut(args.rdx as u32)
@@ -1955,7 +1979,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         return receive.fail(cpu.gs_base, error, 0);
                     }
                 };
-                if !matches!(head.status, 301 | 302 | 307 | 308) {
+                if transport_guard.redirects_disabled
+                    || !matches!(head.status, 301 | 302 | 307 | 308)
+                {
                     transport_guard.response = Some(head);
                     transport_guard.body = body;
                     transport_guard.phase = TransportPhase::Ready;
@@ -3938,6 +3964,144 @@ mod tests {
             assert_eq!(fixture.state.last_error(0), ERROR_INVALID_PARAMETER);
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn disable_redirects_exposes_the_first_response_only_for_that_request() {
+        const DISABLE_FEATURE: u64 = 63;
+        const DISABLE_REDIRECTS: u32 = 2;
+        const REDIRECT: &[u8] =
+            b"HTTP/1.1 302 Found\r\nContent-Length: 3\r\nLocation: /target\r\n\r\nold";
+        let (port, captured, server) = serve_chain(&[
+            REDIRECT,
+            REDIRECT,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew",
+        ]);
+        let mut fixture = Fixture::new();
+        write_loopback_host(&mut fixture);
+        let session = fixture.open_session();
+        let connection = fixture.call("WinHttpConnect", &[session, 0x2100, u64::from(port), 0]);
+        assert_ne!(connection, 0);
+        let open = [connection, 0x2200, 0x2300, 0, 0, 0, 0];
+        let disabled = fixture.call("WinHttpOpenRequest", &open);
+        let default = fixture.call("WinHttpOpenRequest", &open);
+        assert_ne!(disabled, 0);
+        assert_ne!(default, 0);
+
+        fixture.memory.write_u32(0x2910, DISABLE_REDIRECTS).unwrap();
+        assert_eq!(
+            fixture.call("WinHttpSetOption", &[disabled, DISABLE_FEATURE, 0x2910, 4]),
+            1,
+            "request opts out of automatic redirects"
+        );
+        for (handle, buffer, length, error) in [
+            (0, 0x2910, 4, ERROR_INVALID_HANDLE),
+            (session, 0x2910, 4, ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
+            (connection, 0x2910, 4, ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
+            (disabled, 0, 4, ERROR_INVALID_PARAMETER),
+            (disabled, 0x2910, 8, ERROR_INVALID_PARAMETER),
+        ] {
+            assert_eq!(
+                fixture.call(
+                    "WinHttpSetOption",
+                    &[handle, DISABLE_FEATURE, buffer, length]
+                ),
+                0
+            );
+            assert_eq!(fixture.state.last_error(0), error);
+        }
+        for (mask, error) in [
+            (0, ERROR_INVALID_PARAMETER),
+            (DISABLE_REDIRECTS | 1, ERROR_NOT_SUPPORTED),
+        ] {
+            fixture.memory.write_u32(0x2910, mask).unwrap();
+            assert_eq!(
+                fixture.call("WinHttpSetOption", &[default, DISABLE_FEATURE, 0x2910, 4]),
+                0
+            );
+            assert_eq!(fixture.state.last_error(0), error);
+        }
+
+        for (request, status, body, connections) in
+            [(disabled, 302, b"old", 1), (default, 200, b"new", 3)]
+        {
+            assert_eq!(
+                fixture.call("WinHttpSendRequest", &[request, 0, 0, 0, 0, 0, 0]),
+                1
+            );
+            if request == disabled {
+                fixture.memory.write_u32(0x2910, DISABLE_REDIRECTS).unwrap();
+                assert_eq!(
+                    fixture.call("WinHttpSetOption", &[request, DISABLE_FEATURE, 0x2910, 4]),
+                    0
+                );
+                assert_eq!(
+                    fixture.state.last_error(0),
+                    ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+                );
+            }
+            assert_eq!(fixture.call("WinHttpReceiveResponse", &[request, 0]), 1);
+            fixture.memory.write_u32(0x2908, 4).unwrap();
+            assert_eq!(
+                fixture.call(
+                    "WinHttpQueryHeaders",
+                    &[
+                        request,
+                        u64::from(WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER),
+                        0,
+                        0x2900,
+                        0x2908,
+                        0,
+                    ]
+                ),
+                1
+            );
+            assert_eq!(fixture.memory.read_u32(0x2900).unwrap(), status);
+            if request == disabled {
+                write_wide(&mut fixture.memory, 0x2700, "Location");
+                fixture.memory.write_u32(0x2908, 16).unwrap();
+                assert_eq!(
+                    fixture.call(
+                        "WinHttpQueryHeaders",
+                        &[
+                            request,
+                            u64::from(WINHTTP_QUERY_CUSTOM),
+                            0x2700,
+                            0x2a00,
+                            0x2908,
+                            0
+                        ]
+                    ),
+                    1
+                );
+                assert_eq!(fixture.memory.read_u32(0x2908).unwrap(), 14);
+                let mut location = [0; 16];
+                fixture.memory.read_bytes(0x2a00, &mut location).unwrap();
+                assert_eq!(&location, b"/\0t\0a\0r\0g\0e\0t\0\0\0");
+            }
+            let mut read = 0;
+            while read < 3 {
+                assert_eq!(
+                    fixture.call(
+                        "WinHttpReadData",
+                        &[request, 0x2a00 + read, 3 - read, 0x2914]
+                    ),
+                    1
+                );
+                let count = u64::from(fixture.memory.read_u32(0x2914).unwrap());
+                assert!((1..=3 - read).contains(&count));
+                read += count;
+            }
+            let mut bytes = [0; 3];
+            fixture.memory.read_bytes(0x2a00, &mut bytes).unwrap();
+            assert_eq!(&bytes, body);
+            assert_eq!(captured.lock().unwrap().len(), connections);
+        }
+        server.join().unwrap();
+        let wires = captured.lock().unwrap();
+        assert!(wires[0].starts_with(b"GET /fixture HTTP/1.1\r\n"));
+        assert!(wires[1].starts_with(b"GET /fixture HTTP/1.1\r\n"));
+        assert!(wires[2].starts_with(b"GET /target HTTP/1.1\r\n"));
     }
 
     #[test]

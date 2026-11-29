@@ -82,6 +82,24 @@ const EXCEPTION_CONTEXT_AT: u64 = (RECORD_AT + RECORD_SIZE + 15) & !15;
 const MAX_FRAMES: u32 = 4096;
 const MAX_CHAIN: u32 = 32;
 
+/// Frames the synthetic `RtlCaptureStackBackTrace` walk will examine.
+///
+/// The guest stack here is a bounded synthetic object. 64 frames keep the
+/// import useful for diagnostics without letting a corrupt return-address
+/// chain walk the address space.
+const MAX_BACKTRACE_FRAMES: u32 = 64;
+const BACKTRACE_HASH_BASIS: u32 = 0x811C_9DC5;
+const BACKTRACE_HASH_PRIME: u32 = 0x0100_0193;
+
+/// API sets documented as hosts for `RtlCaptureStackBackTrace`.
+const CAPTURE_STACK_BACKTRACE_APIS: &[&str] = &[
+    "api-ms-win-core-rtlsupport-l1-1-0.dll",
+    "api-ms-win-core-rtlsupport-l1-2-0.dll",
+    "api-ms-win-core-rtlsupport-l1-2-1.dll",
+    "api-ms-win-core-rtlsupport-l1-2-2.dll",
+    "ntdll.dll",
+];
+
 /// One image's function table: the image span and its `RUNTIME_FUNCTION` array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FunctionTable {
@@ -1232,6 +1250,105 @@ fn unwind(
     walk(dispatch, cpu, memory)
 }
 
+/// Sentinel return addresses that mark the end of a guest call stack,
+/// including the dispatcher callbacks this module installs.
+fn backtrace_end(pc: u64) -> bool {
+    pc == 0 || end_of_stack(pc) || matches!(pc, EXCEPTION_RETURN | FILTER_RETURN | SCOPE_RETURN)
+}
+
+/// Synthetic hash over the captured pointers. Windows documents that the hash
+/// is derived from the returned pointers but not its algorithm, so this is a
+/// stable FNV-1a over the little-endian pointer bytes, not a Windows hash.
+fn backtrace_hash(addresses: &[u64]) -> u32 {
+    let mut hash = BACKTRACE_HASH_BASIS;
+    for &address in addresses {
+        for byte in address.to_le_bytes() {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(BACKTRACE_HASH_PRIME);
+        }
+    }
+    hash
+}
+
+/// `RtlCaptureStackBackTrace` for the synthetic guest stack.
+///
+/// The first pointer is the return address at the service call. Later pointers
+/// are the saved return-address chain in mapped guest memory. This model does
+/// not interpret unwind codes, frame-pointer chains or chained unwind data; it
+/// stops at an unmapped or sentinel return address and caps the walk at
+/// [`MAX_BACKTRACE_FRAMES`]. The status is therefore Partial.
+fn capture_stack_backtrace(
+    args: &Win64Args,
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let skip = args.rcx as u32;
+    let requested = args.rdx as u32;
+    let output = args.r8;
+    let hash_output = args.r9;
+    let wanted = requested.min(MAX_BACKTRACE_FRAMES);
+    if wanted == 0 || skip >= MAX_BACKTRACE_FRAMES {
+        if hash_output != 0 {
+            memory.check_write(hash_output, 4).map_err(fault)?;
+            memory.write_u32(hash_output, 0).map_err(fault)?;
+        }
+        return Ok(0);
+    }
+
+    let call_rsp = cpu.get(Register::Rsp);
+    let mut rip = memory.read_u64(call_rsp).map_err(fault)?;
+    let mut rsp = call_rsp
+        .checked_add(8)
+        .ok_or_else(|| fault(MemoryError::Overflow))?;
+    let mut addresses = Vec::with_capacity(wanted as usize);
+    let mut seen = 0u32;
+    while seen < MAX_BACKTRACE_FRAMES && (addresses.len() as u32) < wanted {
+        if backtrace_end(rip) || !memory.can_read(rip, 1) {
+            break;
+        }
+        if seen >= skip {
+            addresses.push(rip);
+        }
+        seen += 1;
+        let next = match memory.read_u64(rsp) {
+            Ok(next) => next,
+            Err(_) => break,
+        };
+        if backtrace_end(next) || !memory.can_read(next, 1) {
+            break;
+        }
+        rip = next;
+        rsp = match rsp.checked_add(8) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+
+    let hash = if addresses.is_empty() {
+        0
+    } else {
+        backtrace_hash(&addresses)
+    };
+    if !addresses.is_empty() {
+        memory
+            .check_write(output, addresses.len() * 8)
+            .map_err(fault)?;
+    }
+    if hash_output != 0 {
+        memory.check_write(hash_output, 4).map_err(fault)?;
+    }
+    for (index, &address) in addresses.iter().enumerate() {
+        let at = output
+            .checked_add(index as u64 * 8)
+            .ok_or_else(|| fault(MemoryError::Overflow))?;
+        memory.write_u64(at, address).map_err(fault)?;
+    }
+    if hash_output != 0 {
+        memory.write_u32(hash_output, hash).map_err(fault)?;
+    }
+    Ok(addresses.len() as u64)
+}
+
 pub(crate) fn register(registry: &mut ImportRegistry) {
     registry.register_context_service(
         KERNEL32,
@@ -1251,6 +1368,15 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
             Ok(0)
         },
     );
+    registry.register_with_status(
+        KERNEL32,
+        "RtlCaptureStackBackTrace",
+        ServiceStatus::Partial,
+        capture_stack_backtrace,
+    );
+    for module in CAPTURE_STACK_BACKTRACE_APIS {
+        registry.alias(module, KERNEL32, "RtlCaptureStackBackTrace");
+    }
     registry.register_with_status(
         KERNEL32,
         "RtlLookupFunctionEntry",

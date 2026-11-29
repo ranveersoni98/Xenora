@@ -634,6 +634,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "UnhandledExceptionFilter",
+      "kind": "name",
+      "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "UnhandledExceptionFilter"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FlsAlloc",
       "kind": "name",
       "library": "api-ms-win-core-fibers-l1-1-0.dll",
@@ -10750,6 +10760,20 @@
     "implicit_status_services": [
       {
         "kind": "name",
+        "library": "api-ms-win-core-file-l1-1-0.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "GetFileTime"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-file-l1-1-0.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "LocalFileTimeToFileTime"
+      },
+      {
+        "kind": "name",
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
@@ -10844,6 +10868,13 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
+        "symbol": "GetFileTime"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
         "symbol": "GetLogicalDrives"
       },
       {
@@ -10873,6 +10904,13 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "IsWow64Process"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "LocalFileTimeToFileTime"
       },
       {
         "kind": "name",
@@ -11567,6 +11605,86 @@
       "data_import": false,
       "family": "windows-system",
       "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
+      "symbol": "GetFileTime"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
+      "symbol": "LocalFileTimeToFileTime"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LocaleNameToLCID"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-3.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetUserDefaultGeoName"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegisterAppStateChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UnregisterAppStateChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegisterAppConstrainedChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UnregisterAppConstrainedChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
       "library": "api-ms-win-core-synch-l1-2-0.dll",
       "source": "manual",
       "status": "partial",
@@ -11592,6 +11710,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "WakeByAddressSingle"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WerRegisterFile"
     },
     {
       "data_import": false,
@@ -13099,6 +13227,16 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
+      "symbol": "GetFileTime"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileType"
@@ -14012,6 +14150,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "LocalAlloc"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
+      "symbol": "LocalFileTimeToFileTime"
     },
     {
       "data_import": false,
@@ -15111,6 +15259,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "UnhandledExceptionFilter"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "UnlockFile"
     },
     {
@@ -15272,6 +15430,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "WakeConditionVariable"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WerRegisterFile"
     },
     {
       "data_import": false,
@@ -23431,21 +23599,121 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "XMemAllocDefault"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemAllocatePhysicalPages"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "XMemFree"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemFreeDefault"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemFreePhysicalPages"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemGetWorkingSetStatistics"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemIsToolsMemAvailable"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemMapPhysicalPages"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemMapPhysicalPagesScatter"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemTransferMemory"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xmem.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XMemVirtualAlloc"
     }
   ],
   "summary": {
-    "aliases": 1074,
-    "api_set_aliases": 860,
-    "canonical_services": 1211,
+    "aliases": 1075,
+    "api_set_aliases": 861,
+    "canonical_services": 1234,
     "data_import_services": 16,
     "duplicate_registrations": 0,
-    "implemented": 266,
-    "implicit_status_services": 81,
-    "libraries": 33,
-    "manual_services": 907,
+    "implemented": 270,
+    "implicit_status_services": 85,
+    "libraries": 39,
+    "manual_services": 930,
     "ordinal_aliases": 35,
-    "partial": 945,
+    "partial": 964,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

@@ -143,6 +143,57 @@ fn wide_string(memory: &GuestMemory, address: u64) -> Result<String, u32> {
     Err(ERROR_INVALID_PARAMETER)
 }
 
+/// The environment block of a `CreateProcess` call: `NAME=value` strings in
+/// the width of the call, one after another, the end marked by an empty one.
+/// Reads at most 32,768 bytes of block, the order of the documented system
+/// maximum for a process environment; anything longer is honestly invalid.
+fn read_environment_block(
+    memory: &GuestMemory,
+    address: u64,
+    wide: bool,
+) -> Result<Vec<(String, String)>, u32> {
+    const MAX_BLOCK_BYTES: usize = 32768;
+    let unit = if wide { 2 } else { 1 };
+    let mut entries = Vec::new();
+    let mut at = address;
+    let mut read = 0usize;
+    loop {
+        let mut bytes = Vec::new();
+        loop {
+            if read >= MAX_BLOCK_BYTES {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+            let mut unit_bytes = [0u8; 2];
+            memory
+                .read_bytes(at, &mut unit_bytes[..unit])
+                .map_err(|_| ERROR_NOACCESS)?;
+            at = at.checked_add(unit as u64).ok_or(ERROR_NOACCESS)?;
+            read += unit;
+            if unit_bytes[..unit] == [0, 0][..unit] {
+                break;
+            }
+            bytes.extend_from_slice(&unit_bytes[..unit]);
+        }
+        if bytes.is_empty() {
+            return Ok(entries);
+        }
+        let text = if wide {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        if let Some((name, value)) = text.split_once('=') {
+            entries.push((name.to_owned(), value.to_owned()));
+        }
+    }
+}
+
 /// `CreateProcessA/W` (processthreadsapi.h): create the deferred child object
 /// and its first thread handle, capture the execution spec, and answer the
 /// process information. Nothing runs here - the machine executes the child
@@ -155,6 +206,7 @@ fn create_process(
     teb: u64,
     memory: &mut GuestMemory,
     read_string: LaunchStringReader,
+    wide: bool,
 ) -> Result<u64, ExitReason> {
     use super::PendingChild;
     const STARTF_USESTDHANDLES: u32 = 0x100;
@@ -220,6 +272,20 @@ fn create_process(
         }
     }
 
+    // An explicit environment block is the child's whole environment, as
+    // CreateProcess documents it: `NAME=value` entries in the width of the
+    // call, terminated by one empty entry. A null pointer inherits the
+    // parent's block at execution instead. The block is bounded exactly as
+    // the system's own environment blocks are.
+    let environment_pointer = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
+    let mut environment = None;
+    if environment_pointer != 0 {
+        match read_environment_block(memory, environment_pointer, wide) {
+            Ok(entries) => environment = Some(entries),
+            Err(error) => return state.fail(teb, error, 0),
+        }
+    }
+
     // Reserve every required handle before publishing the unsignaled child.
     let mut objects = state.objects.lock().expect("guest object state");
     let inherited_pipes = std_handles.map(|handle| match objects.handles.get(&handle) {
@@ -253,6 +319,7 @@ fn create_process(
         argv,
         process,
         standard_handles: std_handles,
+        environment,
     };
     state
         .pending_children
@@ -405,13 +472,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     });
 
     // Both forms queue the same synthetic launch after decoding their strings.
-    for (name, read_string) in [
-        ("CreateProcessW", wide_string as LaunchStringReader),
-        ("CreateProcessA", narrow_string),
+    for (name, read_string, wide) in [
+        ("CreateProcessW", wide_string as LaunchStringReader, true),
+        ("CreateProcessA", narrow_string, false),
     ] {
         let s = Arc::clone(state);
         registry.register(KERNEL32, name, move |args, cpu, memory| {
-            create_process(&s, args, cpu.gs_base, memory, read_string)
+            create_process(&s, args, cpu.gs_base, memory, read_string, wide)
         });
         registry.alias(PROCESS_THREADS_API, KERNEL32, name);
         registry.set_status(KERNEL32, name, ServiceStatus::Partial);
@@ -593,7 +660,148 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
 #[cfg(test)]
 mod tests {
-    use super::parse_command_line;
+    use super::{parse_command_line, read_environment_block};
+    use crate::memory::GuestMemory;
+
+    fn memory_with(block: &[u8]) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 8192, crate::memory::MemoryPermissions::READ_WRITE)
+            .expect("map the block region");
+        memory.write_bytes(0x1000, block).expect("write the block");
+        memory
+    }
+
+    #[test]
+    fn the_environment_block_reader_parses_the_narrow_form() {
+        let memory = memory_with(b"ONE=first TWO=second part  ");
+        assert_eq!(
+            read_environment_block(&memory, 0x1000, false).expect("parse"),
+            vec![
+                ("ONE".to_owned(), "first".to_owned()),
+                ("TWO".to_owned(), "second part".to_owned()),
+            ]
+        );
+        // An empty block carries no entries at all.
+        let memory = memory_with(b" ");
+        assert!(
+            read_environment_block(&memory, 0x1000, false)
+                .expect("parse")
+                .is_empty()
+        );
+        // A malformed entry without `=` is skipped, as the CRT's own scan
+        // of the block treats it, and entries after it still parse.
+        let memory = memory_with(b"NOEQUALS AFTER=yes  ");
+        assert_eq!(
+            read_environment_block(&memory, 0x1000, false).expect("parse"),
+            vec![("AFTER".to_owned(), "yes".to_owned())]
+        );
+    }
+
+    #[test]
+    fn create_process_carries_an_explicit_environment_block_to_the_pending_child() {
+        use crate::cpu::{CpuState, Register};
+        use crate::import_table::ImportName;
+        use crate::imports::Win64Args;
+        use crate::memory::MemoryPermissions;
+        use crate::services::{MockClock, ServicesState};
+        use std::sync::Arc;
+
+        let mut registry = crate::imports::ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.set_spawn_image("guest.exe", b"not a real image");
+        super::register(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x4000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x1100, b"guest.exe ").unwrap();
+        memory.write_bytes(0x1200, b"guest.exe child ").unwrap();
+        memory.write_bytes(0x1300, b"AAA=one BBB=two  ").unwrap();
+        let call = |memory: &mut GuestMemory, args: &[u64]| {
+            let mut cpu = CpuState::default();
+            for (reg, &value) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]
+                .into_iter()
+                .zip(args)
+            {
+                cpu.set(reg, value);
+            }
+            cpu.set(Register::Rsp, 0x2000);
+            for (index, &value) in args.iter().enumerate().skip(4) {
+                memory
+                    .write_u64(0x2000 + 0x28 + (index as u64 - 4) * 8, value)
+                    .unwrap();
+            }
+            let descriptor = registry
+                .resolve(
+                    super::KERNEL32,
+                    &ImportName::Name("CreateProcessA".to_owned()),
+                )
+                .unwrap();
+            (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
+        };
+        // Explicit block: application, command line, null security
+        // attributes, no inheritance flags, the block at index 6, null
+        // directory, the startup information and the process information.
+        assert_eq!(
+            call(
+                &mut memory,
+                &[0x1100, 0x1200, 0, 0, 0, 0, 0x1300, 0, 0x3000, 0x3100]
+            ),
+            1
+        );
+        let pid = memory.read_u32(0x3100 + 16).unwrap();
+        let children = state.pending_children.lock().expect("pending children");
+        let spec = children.get(&pid).expect("the child is pending");
+        assert_eq!(
+            spec.environment.as_deref(),
+            Some(
+                [
+                    ("AAA".to_owned(), "one".to_owned()),
+                    ("BBB".to_owned(), "two".to_owned()),
+                ]
+                .as_slice()
+            )
+        );
+        drop(children);
+        // A null pointer inherits: no explicit environment on the child.
+        assert_eq!(
+            call(
+                &mut memory,
+                &[0x1100, 0x1200, 0, 0, 0, 0, 0, 0, 0x3000, 0x3200]
+            ),
+            1
+        );
+        let pid = memory.read_u32(0x3200 + 16).unwrap();
+        let children = state.pending_children.lock().expect("pending children");
+        assert!(
+            children
+                .get(&pid)
+                .expect("the child is pending")
+                .environment
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_environment_block_reader_parses_the_wide_form() {
+        let mut block = Vec::new();
+        for text in ["WIDE=yes", "EMPTY="] {
+            for unit in text.encode_utf16() {
+                block.extend_from_slice(&unit.to_le_bytes());
+            }
+            block.extend_from_slice(&0u16.to_le_bytes());
+        }
+        block.extend_from_slice(&0u16.to_le_bytes());
+        let memory = memory_with(&block);
+        assert_eq!(
+            read_environment_block(&memory, 0x1000, true).expect("parse"),
+            vec![
+                ("WIDE".to_owned(), "yes".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+            ]
+        );
+    }
 
     fn parsed(line: &str) -> Vec<String> {
         parse_command_line(line)

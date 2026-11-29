@@ -262,7 +262,12 @@ private final class SessionReadState: @unchecked Sendable {
             return cancelled
         }
     }
-    func beginShutdown(by deadline: DispatchTime) { lock.withLock { shutdownDeadline = deadline } }
+    func beginShutdown(by deadline: DispatchTime) {
+        lock.withLock {
+            guard !cancelled, shutdownDeadline == nil else { return }
+            shutdownDeadline = deadline
+        }
+    }
     func outputPollTimeout() -> Int32? {
         lock.withLock {
             authoredSessionOutputPollTimeout(
@@ -345,6 +350,7 @@ private final class AuthoredPESessionProcess {
         self.events = events
         let output = stdout.fileHandleForReading
         let errors = stderr.fileHandleForReading
+        let replayShutdownGrace = stdin == nil ? shutdownGrace : nil
         let drain = DispatchGroup()
         drain.enter()
         DispatchQueue.global(qos: .userInitiated).async {
@@ -353,7 +359,9 @@ private final class AuthoredPESessionProcess {
             drain.leave()
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            let problem = Self.readRecords(output, state: state, continuation: continuation)
+            let problem = Self.readRecords(
+                output, state: state, replayShutdownGrace: replayShutdownGrace, continuation: continuation
+            )
             try? output.close()
             if state.recordOutputClosed() {
                 // EOF on stdin requests Finish. Disconnect output first so the
@@ -385,12 +393,8 @@ private final class AuthoredPESessionProcess {
 
     func finish() throws {
         guard let input else { throw AuthoredPESessionError("Replay finishes automatically.") }
-        beginShutdown()
-        try input.close()
-    }
-
-    func beginShutdown() {
         readState.beginShutdown(by: .now() + shutdownGrace)
+        try input.close()
     }
 
     func cancel() {
@@ -426,6 +430,7 @@ private final class AuthoredPESessionProcess {
     private nonisolated static func readRecords(
         _ output: FileHandle,
         state: SessionReadState,
+        replayShutdownGrace: TimeInterval?,
         continuation: AsyncStream<AuthoredPESessionEvent>.Continuation
     ) -> String? {
         let descriptor = output.fileDescriptor
@@ -456,6 +461,10 @@ private final class AuthoredPESessionProcess {
                 guard count > 0 else { throw AuthoredPESessionError("Could not read session output.") }
                 try buffer.withUnsafeBufferPointer { bytes in
                     try transcript.append(UnsafeBufferPointer(start: bytes.baseAddress, count: count)) { record in
+                        // Start the replay deadline before the main actor receives Done.
+                        if case .done = record, let replayShutdownGrace {
+                            state.beginShutdown(by: .now() + replayShutdownGrace)
+                        }
                         continuation.yield(.record(record))
                     }
                 }
@@ -622,7 +631,6 @@ final class AuthoredPESessionModel: ObservableObject {
                 setPhase(.ready, status)
             case .done where phase == .replaying || phase == .stopping:
                 receivedDone = true
-                if phase == .replaying { process?.beginShutdown() }
                 setPhase(.stopping, "Waiting for the session launcher to exit…")
             default:
                 abort("The session returned a record outside the expected phase.")

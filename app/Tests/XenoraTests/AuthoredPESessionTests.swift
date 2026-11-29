@@ -154,6 +154,42 @@ struct AuthoredPESessionTests {
         #expect(model.statusText == "The session output did not close before the shutdown deadline.")
     }
 
+    @Test func replayShutdownDeadlineStartsWhileCompletionDeliveryIsBlocked() async throws {
+        let worker = try sample("""
+            trap 'printf timeout > "$0.timeout"; exit 0' TERM
+            printf 'ready\\n'
+            while [ ! -f "$0.start" ]; do /bin/sleep 0.01; done
+            printf 'done frames=0\\n'
+            while [ ! -f "$0.release" ]; do /bin/sleep 0.01; done
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let replay = worker.appendingPathExtension("txt")
+        try Data().write(to: replay)
+        var config = configuration()
+        config.replayInputFile = replay
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 0.25)
+        defer { model.cancel() }
+        model.start(config)
+        try await wait(for: .replaying, in: model)
+
+        func observeTimeoutBeforeDeliveringCompletion() throws -> Bool {
+            try Data().write(to: worker.appendingPathExtension("start"))
+            let timeoutMarker = worker.appendingPathExtension("timeout")
+            let deadline = ContinuousClock.now + .seconds(2)
+            // Delay delivery to the main actor while the reader and launcher keep running.
+            while !FileManager.default.fileExists(atPath: timeoutMarker.path), ContinuousClock.now < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            let timedOut = FileManager.default.fileExists(atPath: timeoutMarker.path)
+            try Data().write(to: worker.appendingPathExtension("release"))
+            return timedOut
+        }
+
+        #expect(try observeTimeoutBeforeDeliveringCompletion())
+        try await wait(for: .failed, in: model)
+        #expect(model.statusText == "The session output did not close before the shutdown deadline.")
+    }
+
     @Test func anEmptyPollBeforeExitDoesNotDiscardBufferedDone() throws {
         let pipe = Pipe()
         let reader = pipe.fileHandleForReading

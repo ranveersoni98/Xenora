@@ -19,6 +19,7 @@ The same workloads write machine-readable evidence:
 ```sh
 cargo run --release -p xenora-acceptance -- v1 --report artifacts/acceptance/v1.jsonl
 cargo run --release -p xenora-acceptance -- v2 --report artifacts/acceptance/v2.jsonl
+cargo run --release -p xenora-acceptance -- v3 --report artifacts/acceptance/v3.jsonl
 cargo run --release -p xenora-acceptance -- v5 --report artifacts/acceptance/v5.jsonl
 ```
 
@@ -133,6 +134,26 @@ produce the identical journal with no open handle.
 attach notifications and unloading. A refused attach runs no detach for modules
 already attached; this record does not say whether Windows behaves the same.
 XTRE reports unresolved imports as counts; names come from the loader.
+
+## V3: concurrent application
+
+[`fixtures/pe/acceptance-concurrency`](../../fixtures/pe/acceptance-concurrency)
+is an original threaded guest run through XTRE. It covers a bounded queue with a
+critical section and condition variables, a mutex-protected counter with an
+unprotected control that loses updates, an abandoned mutex, a two-slot
+semaphore, manual and auto-reset events, TLS slots and FLS callbacks,
+`WaitOnAddress`, handles closed by another thread and after close, and GDK task
+queues with dispatched, canceled, termination and thread-pool callbacks.
+
+Every reported value is fixed by the synchronization contract whatever the
+interleaving, so the same values are required at scheduler quanta 1, 7, 64 and
+4096, with no open handle. Two runs at one quantum must also retire the same
+number of instructions. A variant that takes two locks in opposite order must
+end as a deadlock, after which a fresh run still passes.
+
+Guest threads run cooperatively on one host thread, so V3 does not exercise
+parallel execution or memory ordering. Static TLS on worker threads, APCs,
+alertable waits and XAsync cancellation are not covered.
 
 ## V5: native graphics frame
 

@@ -1650,9 +1650,12 @@ pub(crate) mod handlers {
             // exist in a world of one machine. Inheritance itself needs no
             // modeling - handles are machine-wide here, so every child names
             // them either way.
+            let descriptor_address = attributes
+                .checked_add(8)
+                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
             let descriptor = context
                 .memory
-                .read_u64(attributes + 8)
+                .read_u64(descriptor_address)
                 .map_err(ExitReason::MemoryFault)?;
             if descriptor != 0 {
                 return context.state.fail(context.teb, ERROR_NOT_SUPPORTED, false);

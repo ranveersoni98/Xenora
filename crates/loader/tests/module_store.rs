@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use xenora_loader::export_table::ExportTableError;
-use xenora_loader::import_table::ImportTableError;
+use xenora_loader::import_table::{ImportName, ImportTableError};
+use xenora_loader::imports::ServiceStatus;
 use xenora_loader::module_graph::{ModuleGraph, PackageModule};
 use xenora_loader::module_layout::{AddressInterval, ModuleLayoutArena};
 use xenora_loader::module_tls::ModuleTlsError;
@@ -342,6 +343,112 @@ fn service_module_name_collision_is_refused_at_admission() {
         "unexpected collision diagnostic: {error:?}"
     );
     assert!(store.is_empty());
+}
+
+#[test]
+fn active_service_alias_collision_rejects_a_selected_dependency_before_mapping() {
+    let store = store_of(&[
+        ("Xenora_Math.DLL", MATH),
+        ("xenora_chain.dll", CHAIN),
+        ("multidll-consumer.exe", CONSUMER),
+    ]);
+    let mut services = registry();
+    services
+        .try_alias("XENORA_MATH.dll", "kernel32.dll", "ExitProcess")
+        .unwrap();
+    let mut memory = GuestMemory::new();
+    let sentinel = 0x4_0000_0000;
+    memory
+        .map_region_with_data(
+            sentinel,
+            8,
+            MemoryPermissions::READ_WRITE,
+            &1u64.to_le_bytes(),
+        )
+        .unwrap();
+
+    let Err(error) = prepare_runtime_load(
+        &store,
+        &["multidll-consumer.exe"],
+        arena(),
+        &occupied(),
+        &mut services,
+        TLS_BASE,
+        &mut memory,
+    ) else {
+        panic!("a selected package dependency cannot share an active service alias");
+    };
+    assert!(
+        matches!(
+            error,
+            RuntimeLoadPreparationError::ServiceNameCollision { ref name, ref canonical_name }
+                if name == "Xenora_Math.DLL" && canonical_name == "xenora_math.dll"
+        ),
+        "unexpected collision: {error:?}"
+    );
+    assert_eq!(memory.read_u64(sentinel), Ok(1));
+    assert_eq!(
+        memory.read_u8(ARENA_BASE),
+        Err(MemoryError::UnmappedAddress(ARENA_BASE))
+    );
+    assert_eq!(
+        memory.read_u64(TLS_BASE),
+        Err(MemoryError::UnmappedAddress(TLS_BASE))
+    );
+}
+
+#[test]
+fn active_service_ordinal_collision_does_not_prevent_unrelated_preparation() {
+    let store = store_of(&[("Ordinal_Only.DLL", MATH), ("xenora_math.dll", MATH)]);
+    let mut services = registry();
+    services
+        .try_register(
+            "ordinal_only.dll",
+            ImportName::Ordinal(17),
+            ServiceStatus::Implemented,
+            Box::new(|_, _, _| Ok(17)),
+        )
+        .unwrap();
+    let mut memory = GuestMemory::new();
+    let Err(error) = prepare_runtime_load(
+        &store,
+        &["ordinal_only.dll"],
+        arena(),
+        &occupied(),
+        &mut services,
+        TLS_BASE,
+        &mut memory,
+    ) else {
+        panic!("an ordinal-only service owns its module identity");
+    };
+    assert!(
+        matches!(
+            error,
+            RuntimeLoadPreparationError::ServiceNameCollision { ref name, ref canonical_name }
+                if name == "Ordinal_Only.DLL" && canonical_name == "ordinal_only.dll"
+        ),
+        "unexpected collision: {error:?}"
+    );
+    assert_eq!(
+        memory.read_u8(ARENA_BASE),
+        Err(MemoryError::UnmappedAddress(ARENA_BASE))
+    );
+
+    let unrelated = prepare_runtime_load(
+        &store,
+        &["xenora_math.dll"],
+        arena(),
+        &occupied(),
+        &mut services,
+        TLS_BASE,
+        &mut memory,
+    )
+    .expect("an unselected provisioned collision must remain dormant");
+    assert_eq!(unrelated.graph.modules().len(), 1);
+    assert_eq!(
+        unrelated.graph.modules()[0].canonical_file_name,
+        "xenora_math.dll"
+    );
 }
 
 #[test]

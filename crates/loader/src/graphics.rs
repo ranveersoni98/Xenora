@@ -800,13 +800,18 @@ impl GraphicsContext {
         }
     }
 
-    /// Install a native Metal backend adapter.
+    /// Count live guest devices. A device cannot be destroyed while it owns
+    /// queues, allocators, command lists, resources, heaps, signatures or fences.
+    pub fn live_device_count(&self) -> usize {
+        self.devices.len()
+    }
+
     /// Live object counts for the service tests: devices, queues, allocators,
     /// command lists and resources. A creation that fails must not change them.
     #[cfg(test)]
     pub(crate) fn live_counts(&self) -> [usize; 5] {
         [
-            self.devices.len(),
+            self.live_device_count(),
             self.queues.len(),
             self.allocators.len(),
             self.command_lists.len(),
@@ -814,6 +819,7 @@ impl GraphicsContext {
         ]
     }
 
+    /// Install a native Metal backend adapter.
     pub fn set_metal_backend<F>(&mut self, renderer: F)
     where
         F: Fn(&[[f32; 4]; 3], (usize, usize), [u8; 4]) -> Result<Vec<u8>, GraphicsError>

@@ -104,8 +104,13 @@ All three are partial. `exit` flushes no stream, because there are none, and
 runs no thread-local destructor. It does not walk a module's own `_onexit`
 table; that module's startup code runs it through `_execute_onexit_table`.
 `abort` prints no message and does not call a `SIGABRT` handler, which the
-documentation says it does when one is set. `_Exit`, `quick_exit` and
-`_c_exit` are not provided. None of this has been compared with Windows.
+documentation says it does when one is set. `_Exit` and `quick_exit` are not
+provided.
+
+The Universal CRT `_c_exit()` export and its runtime API set return to the
+caller with exit callbacks still pending and open descriptors usable. The call
+skips stream flushing. An original PE fixture exercises the API-set binding
+locally on Apple Silicon.
 
 A TLS callback may end the process too. Startup then reports the exit as its
 outcome, with the status, and runs neither the remaining callbacks nor the
@@ -1356,10 +1361,13 @@ Tokens cannot be used in another guest registry or after process exit.
 `BCryptGenRandom` accepts an open RNG token, the Windows 10 RNG pseudo-handle,
 or a null handle with the system-preferred flag. The Windows 8 and later
 entropy-in-buffer flag is accepted and ignored. A request can write up to
-65,536 bytes. The runtime validates the complete guest span before reading
-host entropy and publishes the bytes only after a successful read. A
-zero-length request with a nonnull pointer writes nothing. The three APIs
-return an NTSTATUS value and leave the caller's Win32 last error intact.
+the 64 MiB guest dynamic memory budget. Larger requests return
+`STATUS_INVALID_PARAMETER`. The runtime validates the complete writable span
+before allocating a temporary buffer or reading host entropy. If that allocation
+fails, it returns `STATUS_NO_MEMORY`. The runtime writes the guest buffer only
+after a complete entropy read. A zero-length request with a nonnull pointer
+writes nothing. The three APIs return an NTSTATUS value and leave the caller's
+Win32 last error intact.
 Provider registration, kernel flags and other algorithms are outside the
 supported subset.
 
@@ -2382,6 +2390,11 @@ drive and a new host filename chosen in the Run Program panel. The app passes
 both to `--export-guest-file` before the guest arguments. The CLI exports at
 most 16 MiB from a successful run and preserves any existing destination.
 The Run panel shows export errors in the worker output.
+
+The CLI resolves `.` and `..` in export sources against the synthetic C:
+root. A parent component at that root stays there. For example,
+`C:\scratch\..\guest-export.bin` names the same file as
+`C:\guest-export.bin` even if `scratch` has never existed.
 
 To exercise this path with the original file-writing guest, build it with
 `sh tests/compat_fixtures/build-guest-file-export.sh "$PWD/artifacts/app-guest-export"`,

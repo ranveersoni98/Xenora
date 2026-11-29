@@ -18,8 +18,8 @@
 //! sources at commit 0cabaf3c7e0a73fe3040aabce40cd8833e80392b:
 //! <https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/__msvc_ostream.hpp>.
 //! The calling convention is the one clang's `x86_64-pc-windows-msvc` target
-//! emits. The synthesized tables, locale token and local execution results are
-//! Xenora facts, not claims about a Windows or Xbox host.
+//! emits. The synthesized tables, shared classic-locale objects and local execution
+//! results are Xenora facts, not claims about a Windows or Xbox host.
 
 mod support;
 
@@ -44,6 +44,7 @@ const CTOR: &str = "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$b
 const DTOR: &str = "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ";
 const VBASE_DTOR: &str = "??_D?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ";
 const DELETING_DTOR: &str = "??_G?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z";
+const CLASSIC: &str = "?classic@locale@std@@SAAEBV12@XZ";
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
 const POISON: u64 = 0xA5A5_0000_0000;
 
@@ -52,6 +53,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (MSVCP, DTOR),
     (MSVCP, VBASE_DTOR),
     (VTABLES, DELETING_DTOR),
+    (MSVCP, CLASSIC),
     (KERNEL32, "GetProcessHeap"),
     (KERNEL32, "HeapSize"),
     (KERNEL32, "HeapAlloc"),
@@ -209,39 +211,62 @@ fn basic_ostream_services_keep_windows_x64_register_and_memory_invariants() {
     let object = SCRATCH;
     let buffer = SCRATCH + 0x400;
 
-    // Most derived: every word of the 104-byte object is written, including
-    // the vbtable pointer {0, 8} and the one-slot virtual table.
-    poison(&mut guest, object, 14);
+    // Most derived: every word of the 112-byte object except the four
+    // alignment bytes before vtordisp is written. The vbtable is {0, 16}, the
+    // complete-object vtordisp is zero, and slot 0 is the deleting destructor.
+    poison(&mut guest, object, 15);
     assert_eq!(guest.call(CTOR, &[object, buffer, 0, 1]), object);
     let vbtable = guest.u64_at(object);
     assert_eq!(guest.u32_at(vbtable), 0);
-    assert_eq!(guest.u32_at(vbtable + 4), 8);
-    let vftable = guest.u64_at(object + 8);
+    assert_eq!(guest.u32_at(vbtable + 4), 16);
+    assert_eq!(guest.u32_at(object + 8), (POISON + 1) as u32, "alignment");
+    assert_eq!(guest.u32_at(object + 12), 0, "vtordisp");
+    let vftable = guest.u64_at(object + 16);
     let slot = guest.u64_at(vftable);
     assert_ne!(slot, 0);
     assert_eq!(guest.u64_at(vftable - 8), 0, "no type information");
-    let locale = assert_initialized(&guest, object + 8, buffer, 0);
-    assert_eq!(guest.u64_at(object + 104), POISON + 13, "past the object");
+    let locale = assert_initialized(&guest, object + 16, buffer, 0);
+    let implementation = guest.u64_at(locale);
+    assert_ne!(implementation, 0, "classic locale implementation");
+    let classic = guest.call(CLASSIC, &[]);
+    assert_eq!(
+        guest.u64_at(classic),
+        implementation,
+        "shared classic locale"
+    );
+    assert_eq!(
+        guest.u32_at(implementation + 8),
+        3,
+        "stream owns one reference"
+    );
+    assert_eq!(guest.u64_at(object + 112), POISON + 14, "past the object");
     assert_ne!(guest.call("HeapSize", &[heap, 0, locale]), u64::MAX);
     assert_eq!(guest.call(VBASE_DTOR, &[object]), 0);
     assert_eq!(guest.call("HeapSize", &[heap, 0, locale]), u64::MAX);
+    assert_eq!(
+        guest.u32_at(implementation + 8),
+        2,
+        "baseline references remain"
+    );
 
     // The tables are shared, the null buffer sets badbit, and only the low
     // byte of the bool and the low 32 bits of the hidden flag are read.
-    poison(&mut guest, object, 13);
+    poison(&mut guest, object, 15);
     assert_eq!(
         guest.call(CTOR, &[object, 0, 0xFF00, 0xFFFF_FFFF_0000_0001]),
         object
     );
     assert_eq!(guest.u64_at(object), vbtable);
-    assert_eq!(guest.u64_at(object + 8), vftable);
-    assert_initialized(&guest, object + 8, 0, 4);
+    assert_eq!(guest.u64_at(object + 16), vftable);
+    assert_initialized(&guest, object + 16, 0, 4);
     assert_eq!(guest.call(VBASE_DTOR, &[object]), 0);
 
     // Not most derived: a derived class's own vbtable places the base at 24.
-    // Its vbtable pointer stays, its data member is untouched, and the base's
-    // virtual-table word is this class's table until the derived constructor
-    // replaces it. The low 32 bits of the hidden flag are zero here.
+    // Its vbtable pointer stays, its data member and alignment padding are
+    // untouched, and the base constructor leaves the intermediate vtordisp
+    // displacement 24 - 16. The base's virtual-table word is this class's
+    // table until the derived constructor replaces it. The low 32 bits of the
+    // hidden flag are zero here.
     let derived_vbtable = SCRATCH + 0x300;
     guest.memory.write_u32(derived_vbtable, 0).unwrap();
     guest.memory.write_u32(derived_vbtable + 4, 24).unwrap();
@@ -253,7 +278,8 @@ fn basic_ostream_services_keep_windows_x64_register_and_memory_invariants() {
     );
     assert_eq!(guest.u64_at(object), derived_vbtable);
     assert_eq!(guest.u64_at(object + 8), POISON + 1);
-    assert_eq!(guest.u64_at(object + 16), POISON + 2);
+    assert_eq!(guest.u32_at(object + 16), (POISON + 2) as u32, "alignment");
+    assert_eq!(guest.u32_at(object + 20), 8, "intermediate vtordisp");
     assert_eq!(guest.u64_at(object + 24), vftable);
     let locale = assert_initialized(&guest, object + 24, buffer, 0);
     // `~basic_ostream` receives the base and only restores its table word.
@@ -264,16 +290,16 @@ fn basic_ostream_services_keep_windows_x64_register_and_memory_invariants() {
 
     // The virtual-table slot is the deleting destructor: flag 0 destroys in
     // place and returns the complete object; flag 1 also frees CRT storage.
-    poison(&mut guest, object, 13);
+    poison(&mut guest, object, 15);
     assert_eq!(guest.call(CTOR, &[object, buffer, 0, 1]), object);
-    let locale = guest.u64_at(object + 8 + 64);
-    assert_eq!(guest.call(DELETING_DTOR, &[object + 8, 0]), object);
+    let locale = guest.u64_at(object + 16 + 64);
+    assert_eq!(guest.call(DELETING_DTOR, &[object + 16, 0]), object);
     assert_eq!(guest.call("HeapSize", &[heap, 0, locale]), u64::MAX);
-    let storage = guest.call("HeapAlloc", &[heap, 0, 104]);
+    let storage = guest.call("HeapAlloc", &[heap, 0, 112]);
     assert_ne!(storage, 0);
     assert_eq!(guest.call(CTOR, &[storage, buffer, 0, 1]), storage);
-    let locale = guest.u64_at(storage + 8 + 64);
-    assert_eq!(guest.call(DELETING_DTOR, &[storage + 8, 1]), storage);
+    let locale = guest.u64_at(storage + 16 + 64);
+    assert_eq!(guest.call(DELETING_DTOR, &[storage + 16, 1]), storage);
     assert_eq!(guest.call("HeapSize", &[heap, 0, locale]), u64::MAX);
     assert_eq!(guest.call("HeapSize", &[heap, 0, storage]), u64::MAX);
 
@@ -283,7 +309,7 @@ fn basic_ostream_services_keep_windows_x64_register_and_memory_invariants() {
         guest.fails(CTOR, &[u64::MAX, 0, 0, 1]),
         ExitReason::MemoryFault(_)
     ));
-    poison(&mut guest, object, 13);
+    poison(&mut guest, object, 15);
     guest.memory.write_u64(object, 0x7FF0_0000_0000).unwrap();
     assert!(matches!(
         guest.fails(CTOR, &[object, buffer, 0, 0]),
@@ -301,17 +327,17 @@ fn basic_ostream_services_keep_windows_x64_register_and_memory_invariants() {
 
     // Standard-stream registration, array deletion and owned cleanup state
     // stay explicit refusals, before any mutation.
-    poison(&mut guest, object, 13);
+    poison(&mut guest, object, 15);
     assert_eq!(guest.fails(CTOR, &[object, 0, 1, 1]), LIMIT);
-    for index in 0..13 {
+    for index in 0..15 {
         assert_eq!(guest.u64_at(object + index * 8), POISON + index);
     }
     assert_eq!(guest.call(CTOR, &[object, 0, 0, 1]), object);
-    let locale = guest.u64_at(object + 8 + 64);
+    let locale = guest.u64_at(object + 16 + 64);
     for flags in [2, 3, 4] {
-        assert_eq!(guest.fails(DELETING_DTOR, &[object + 8, flags]), LIMIT);
+        assert_eq!(guest.fails(DELETING_DTOR, &[object + 16, flags]), LIMIT);
     }
-    guest.memory.write_u64(object + 8 + 56, 1).unwrap();
+    guest.memory.write_u64(object + 16 + 56, 1).unwrap();
     assert_eq!(guest.fails(VBASE_DTOR, &[object]), LIMIT);
     assert_ne!(guest.call("HeapSize", &[heap, 0, locale]), u64::MAX);
 }

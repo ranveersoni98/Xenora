@@ -35,7 +35,7 @@ extern "C" void entry() {
 #elif defined(XENORA_UNSUPPORTED_ARRAY_DELETE)
     raw_construct(storage, nullptr, 0, 1);
     Deleting slot = reinterpret_cast<Deleting>(reinterpret_cast<Mirror*>(storage)->vftable[0]);
-    slot(storage + 8, 3);
+    slot(storage + 16, 3);
 #else
 #error "select one control mode"
 #endif

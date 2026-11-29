@@ -29,6 +29,11 @@ void entry(void) {
 
     CHECK(BITS_OF(asinf, 0x00000000u) == 0x00000000u);
     CHECK(BITS_OF(asinf, 0x80000000u) == 0x80000000u);
+    // In this tiny range asin(x) rounds back to the original binary32 value.
+    CHECK(BITS_OF(asinf, 0x00000001u) == 0x00000001u);
+    CHECK(BITS_OF(asinf, 0x80000001u) == 0x80000001u);
+    CHECK(BITS_OF(asinf, 0x007fffffu) == 0x007fffffu);
+    CHECK(BITS_OF(asinf, 0x807fffffu) == 0x807fffffu);
     // Binary32 encodings of ±pi/6 and ±pi/2.
     CHECK(near(BITS_OF(asinf, 0x3f000000u), 0x3f060a92u));
     CHECK(near(BITS_OF(asinf, 0xbf000000u), 0xbf060a92u));
@@ -48,6 +53,7 @@ void entry(void) {
     // Xenora preserves the sign and payload of a quiet input NaN.
     CHECK(BITS_OF(asinf, 0xffc01234u) == 0xffc01234u);
     CHECK(BITS_OF(acosf, 0x7fc05678u) == 0x7fc05678u);
+    CHECK(*error == 7);
 
     DOMAIN(asinf, 0x3f800001u);
     DOMAIN(asinf, 0xbf800001u);

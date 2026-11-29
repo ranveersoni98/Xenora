@@ -14715,6 +14715,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??0Init@ios_base@std@@QEAA@XZ"
     },
     {
@@ -14756,6 +14766,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ"
     },
     {
       "data_import": false,

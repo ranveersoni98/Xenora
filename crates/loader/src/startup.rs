@@ -2,6 +2,8 @@
 
 //! Process startup for trusted, original PE32+ fixtures.
 
+use std::ops::Range;
+
 use crate::dbt::DbtMetrics;
 use crate::tls::{TlsError, setup_tls_avoiding};
 use crate::{
@@ -33,6 +35,43 @@ pub struct StartupLayout {
     /// 8 MiB limit. The runtime does not grow the stack through guard pages.
     pub stack_top: u64,
     pub tls_base: u64,
+}
+
+impl StartupLayout {
+    /// Derive the initial stack bounds without mapping guest memory.
+    ///
+    /// Pass the executable bytes for single-image startup, which uses the PE
+    /// stack reserve. Pass `None` for an explicit package's fixed stack.
+    pub fn stack_range(&self, executable: Option<&[u8]>) -> std::io::Result<Range<u64>> {
+        let stack_size = if let Some(bytes) = executable {
+            let (_, stack_sizes) = ParsedPe::parse_with_stack_sizes(bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            hosted_stack_size(stack_sizes)?
+        } else {
+            STACK_SIZE
+        };
+        thread_stack_range(self.stack_top, stack_size).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the guest stack underflows address zero",
+            )
+        })
+    }
+
+    /// Return the thread-local storage array bounds if they fit.
+    pub fn tls_array_range(&self) -> Option<Range<u64>> {
+        Some(
+            self.tls_base
+                ..self
+                    .tls_base
+                    .checked_add(crate::tls::TLS_ARRAY_SIZE as u64)?,
+        )
+    }
+
+    /// Return the Win64 thread environment block bounds if they fit.
+    pub fn teb_range(&self) -> Option<Range<u64>> {
+        thread_teb_range(self.tls_base)
+    }
 }
 
 pub struct StartupResult {
@@ -445,22 +484,24 @@ fn layout_regions_with_stack_size(
     tls_base: u64,
     stack_size: usize,
 ) -> Result<(u64, u64), MemoryError> {
-    let stack_base = stack_top
-        .checked_sub(stack_size as u64)
-        .ok_or(MemoryError::Overflow)?;
-    let teb_base = tls_base
-        .checked_add(TEB_OFFSET)
-        .ok_or(MemoryError::Overflow)?;
-    let teb_end = teb_base
-        .checked_add(TEB_SIZE as u64)
-        .ok_or(MemoryError::Overflow)?;
-    if teb_base < stack_top && stack_base < teb_end {
+    let stack = thread_stack_range(stack_top, stack_size).ok_or(MemoryError::Overflow)?;
+    let teb = thread_teb_range(tls_base).ok_or(MemoryError::Overflow)?;
+    if teb.start < stack.end && stack.start < teb.end {
         return Err(MemoryError::OverlappingRegion {
-            base: teb_base,
+            base: teb.start,
             size: TEB_SIZE as u64,
         });
     }
-    Ok((stack_base, teb_base))
+    Ok((stack.start, teb.start))
+}
+
+fn thread_stack_range(stack_top: u64, stack_size: usize) -> Option<Range<u64>> {
+    Some(stack_top.checked_sub(stack_size as u64)?..stack_top)
+}
+
+fn thread_teb_range(tls_base: u64) -> Option<Range<u64>> {
+    let start = tls_base.checked_add(TEB_OFFSET)?;
+    Some(start..start.checked_add(TEB_SIZE as u64)?)
 }
 
 /// Map the Win64 TEB and write the fields the harness provides.

@@ -14,6 +14,8 @@ mod support;
 use support::{Guest, SCRATCH};
 
 const KERNEL32: &str = "kernel32.dll";
+const FILE_API: &str = "api-ms-win-core-file-l1-1-0.dll";
+const FILE_API_2: &str = "api-ms-win-core-file-l2-1-0.dll";
 
 const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "GetLastError"),
@@ -387,6 +389,42 @@ fn the_find_data_carries_real_times_at_the_documented_offsets() {
     assert_eq!(guest.call("FindClose", &[search]), 1);
     // Both widths answer the one time the drive tracks for the file.
     assert_eq!(wide_times, narrow_times);
+}
+
+/// The API-set modules in the import census are aliases of existing kernel32
+/// handlers, not new services. Bind them by their imported module names and
+/// exercise each handler to prove resolution.
+const ALIASED_IMPORTS: &[(&str, &str)] = &[
+    (FILE_API, "GetDiskFreeSpaceExW"),
+    (FILE_API, "GetFileAttributesA"),
+    (FILE_API_2, "MoveFileExW"),
+    (KERNEL32, "GetLastError"),
+];
+
+#[test]
+fn api_set_aliases_reach_the_existing_file_handlers() {
+    let mut guest = Guest::new(ALIASED_IMPORTS, &[]);
+    const FREE: u64 = SCRATCH + 0x10;
+    const TOTAL: u64 = SCRATCH + 0x18;
+    const TOTAL_FREE: u64 = SCRATCH + 0x20;
+    wide(&mut guest, "C:\\");
+    assert_eq!(
+        guest.call("GetDiskFreeSpaceExW", &[WIDE, FREE, TOTAL, TOTAL_FREE]),
+        1
+    );
+    assert_eq!(guest.u64_at(FREE), 1u64 << 30);
+
+    narrow_at(&mut guest, SCRATCH + 0x100, "absent.bin");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[SCRATCH + 0x100]) & 0xFFFF_FFFF,
+        0xFFFF_FFFF
+    );
+
+    let source = SCRATCH + 0x200;
+    wide_at2(&mut guest, source, "absent.bin");
+    wide_at2(&mut guest, SCRATCH + 0x400, "target.bin");
+    assert_eq!(guest.call("MoveFileExW", &[source, SCRATCH + 0x400, 0]), 0);
+    assert_eq!(last_error(&mut guest), 2, "ERROR_FILE_NOT_FOUND");
 }
 
 /// The hosted machine has one fixed disk, letter C: bit 2 of the drive mask,

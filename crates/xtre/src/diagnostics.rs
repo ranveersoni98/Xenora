@@ -304,6 +304,7 @@ fn exit_reason_code(reason: ExitReason) -> &'static str {
         ExitReason::Syscall(_) => "syscall",
         ExitReason::StepLimitExceeded => "step-limit-exceeded",
         ExitReason::JitCacheExhausted => "jit-cache-exhausted",
+        ExitReason::PersistentCacheRejected => "persistent-cache-rejected",
         ExitReason::MemoryFault(_) => "memory-fault",
         ExitReason::IllegalInstruction(_) => "illegal-instruction",
         ExitReason::StackUnderflow => "stack-underflow",

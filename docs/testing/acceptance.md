@@ -284,9 +284,16 @@ A soak passes only if
 - the process's physical footprint, and the Metal device's allocated size, do
   not keep climbing after warm-up: a leak is growth above 16 MiB that is still
   above 256 KiB per iteration in the later half; and
-- host threads and file descriptors end no higher than after warm-up.
+- host threads and file descriptors end no higher than after warm-up, except
+  that a Metal workload may end with up to two more threads.
 
 A one-off rise that stays level is treated as allocator or driver caching.
+
+The thread allowance comes from an observed nondeterminism: in some
+200-iteration runs on an Apple M4 the process went from 5 to 6 host threads
+once, at a different point each time, and stayed at 6 through the remaining
+Metal workloads; in other runs it stayed at 5. Footprint, descriptors, Metal
+allocation and every result were unaffected.
 Controls with a deliberate memory, descriptor and thread leak, and a workload
 whose output changes once, must each be reported.
 

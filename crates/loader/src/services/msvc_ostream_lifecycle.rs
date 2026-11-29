@@ -31,12 +31,14 @@
 //! The vbtable and the one-slot virtual table are synthesized once per registry
 //! in guest heap memory. Their run-time type information word is zero, so
 //! `typeid` and `dynamic_cast` on these objects are unsupported. Standard
-//! stream registration, array (vector) deletion, sparse arrays and callbacks
-//! remain explicit refusals.
+//! stream registration, array (vector) deletion, callbacks and foreign or
+//! corrupted sparse chains remain explicit refusals; runtime-owned sparse
+//! nodes are released with the base.
 
 use std::sync::{Arc, Mutex};
 
 use super::msvc_ios_lifecycle::{BASIC_IOS_LAST_FIELD, destroy_basic_ios, field, initialize};
+use super::msvc_ios_storage::Storage;
 use super::msvc_locale::Shared as LocaleShared;
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -179,25 +181,35 @@ fn destroy(memory: &mut GuestMemory, tables: Tables, ios: u64) -> Result<u64, Ex
 }
 
 /// `??_D`: the empty `~basic_ostream` followed by destruction of the virtual
-/// `basic_ios` base, which releases the locale `init` allocated. Within this
-/// one call the intermediate virtual-table word is unobservable, so it is not
-/// written; refusals therefore happen before any mutation.
-fn destroy_complete(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
-    destroy_basic_ios(memory, field(object, IOS)?)
+/// `basic_ios` base, which releases the sparse nodes and the locale `init`
+/// allocated. Within this one call the intermediate virtual-table word is
+/// unobservable, so it is not written; refusals therefore happen before any
+/// mutation.
+fn destroy_complete(
+    memory: &mut GuestMemory,
+    storage: &Storage,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    destroy_basic_ios(memory, storage, field(object, IOS)?)
 }
 
 /// Virtual-table slot 0, entered with `this` at the virtual base. Only the
 /// scalar forms are supported: flag 0 destroys, flag 1 also releases the CRT
 /// heap block, as the runtime's own `operator delete` would. The array form
 /// and unknown flags stop the guest.
-fn delete(memory: &mut GuestMemory, ios: u64, flags: u32) -> Result<u64, ExitReason> {
+fn delete(
+    memory: &mut GuestMemory,
+    storage: &Storage,
+    ios: u64,
+    flags: u32,
+) -> Result<u64, ExitReason> {
     if flags & !DELETE_STORAGE != 0 {
         return Err(LIMIT);
     }
     let object = ios
         .checked_sub(IOS)
         .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-    destroy_complete(memory, object)?;
+    destroy_complete(memory, storage, object)?;
     if flags & DELETE_STORAGE != 0 && !memory.release_heap_allocation(PROCESS_HEAP, object) {
         return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
             object,
@@ -221,13 +233,15 @@ struct Specialization {
 fn register_specialization(
     registry: &mut ImportRegistry,
     locale_state: &LocaleShared,
+    storage: &Arc<Storage>,
     specialization: &Specialization,
 ) {
+    let shared_storage = Arc::clone(storage);
     registry.register_with_status(
         VTABLE_MODULE,
         specialization.deleting_dtor,
         ServiceStatus::Partial,
-        move |args, _, memory| delete(memory, args.rcx, args.rdx as u32),
+        move |args, _, memory| delete(memory, &shared_storage, args.rcx, args.rdx as u32),
     );
     let index = registry
         .service_index(VTABLE_MODULE, specialization.deleting_dtor)
@@ -277,15 +291,20 @@ fn register_specialization(
             destroy(memory, tables, args.rcx)
         },
     );
+    let shared_storage = Arc::clone(storage);
     registry.register_with_status(
         MODULE,
         specialization.vbase_dtor,
         ServiceStatus::Partial,
-        move |args, _, memory| destroy_complete(memory, args.rcx).map(|_| 0),
+        move |args, _, memory| destroy_complete(memory, &shared_storage, args.rcx).map(|_| 0),
     );
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared) {
+pub(super) fn register(
+    registry: &mut ImportRegistry,
+    locale_state: LocaleShared,
+    storage: &Arc<Storage>,
+) {
     for specialization in [
         Specialization {
             ctor: CTOR,
@@ -304,6 +323,6 @@ pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared
             wide_fill: true,
         },
     ] {
-        register_specialization(registry, &locale_state, &specialization);
+        register_specialization(registry, &locale_state, storage, &specialization);
     }
 }

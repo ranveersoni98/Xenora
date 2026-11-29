@@ -539,6 +539,29 @@ unwinding.
  semantics, C++ exception unwinding, Xbox execution or independent acceptance
  is claimed.
 
+### Microsoft `basic_istream<char>` construction (#1582)
+
+`msvcp140.dll` resolves the exact public x64 standalone narrow
+[`basic_istream<char>(basic_streambuf<char>*, bool)`](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/istream)
+constructor and virtual destructor. The pinned public Microsoft STL source
+defines the constructor as a zeroed `_Chcount` followed by one
+`basic_ios::init(buffer, isstd)` call through the single virtual base. The
+standalone layout places `_Chcount` at 8 and that virtual `basic_ios` base at
+16, unlike `basic_iostream`, whose second base and vtordisp word live before
+offset 32. Xenora zeroes only `_Chcount`, initializes the virtual base through
+the existing bounded `basic_ios::init`, and leaves the guest-owned vbtable and
+virtual-base vtable words unchanged. Destruction releases the synthetic locale
+allocated by `init`; a standard-stream slot, sparse array or callback list is
+refused rather than silently skipped.
+
+Original freestanding guests compiled for the Microsoft x64 ABI verify both a
+present and a null stream buffer, `_Chcount`, every initialized field, storage
+reuse, locale ownership, invalid object pointers and the two refusal paths.
+The service-level witness checks Win64 nonvolatile-register preservation. This
+is local evidence for the standalone narrow constructor and destructor only:
+no Microsoft headers or binaries, wide streams, stream operations, full locale
+semantics, C++ unwinding, Xbox execution or independent acceptance is claimed.
+
 ### Microsoft `basic_iostream<char>` construction (#1533)
 
 `msvcp140.dll` resolves the exact public x64 `basic_iostream<char>` constructor
@@ -2776,6 +2799,16 @@ each captured `PersistentFrame`. A guest that asks for input after the stop
 request, presents at the wrong boundary, uses the wrong backend, omits a
 presentation, or finishes with open handles stops at the first
 `persistent-session-abi` failure. The queue accepts at most 64 inputs.
+
+The native app and `xenora-pe-session` accept any bounded guest PE the user
+selects without asking for an executable or companion SHA-256. The CLI still
+accepts `--sha256` and a per-`--package` digest as optional caller-supplied
+integrity checks; a mismatch is an explicit refusal, not an authorization
+gate. Omitting a pin does not relax PE parsing, module role checks, the
+combined 64 MiB input bound, regular-file reads, import and mapping budgets,
+the session ABI, step and phase deadlines, or handle cleanup. The frame
+SHA-256 in the worker transcript verifies returned pixels, not the executable.
+No ownership, acquisition or provenance prompt is part of file loading.
 
 `StartupReport` records the application name, module count, Gaming Runtime
 flag, optional storage scope, graphics backend, ordered milestones, total

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Build the original WinHTTP URL decoding fixture with native clang/LLD. No Windows SDK is
+# Build the original WinHTTP URL component fixtures with native clang/LLD. No Windows SDK is
 # needed: the import libraries come from the documented export names alone.
 set -eu
 
@@ -56,14 +56,20 @@ import_library() {
 import_library winhttp WinHttpCrackUrl
 import_library kernel32 ExitProcess GetLastError
 
-arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
-    -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
-    -c "$here/entry.c" -o guest.obj
-link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
-    /out:winhttp-crack-decode.exe guest.obj kernel32.lib winhttp.lib
+build_fixture() {
+    source=$1
+    output=$2
+    arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
+        -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
+        -c "$here/$source" -o guest.obj
+    link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+        "/out:$output" guest.obj kernel32.lib winhttp.lib
+    if "$check"; then
+        cmp "$output" "$here/$output"
+    else
+        install -m 0644 "$output" "$here/$output"
+    fi
+}
 
-if "$check"; then
-    cmp winhttp-crack-decode.exe "$here/winhttp-crack-decode.exe"
-else
-    install -m 0644 winhttp-crack-decode.exe "$here/winhttp-crack-decode.exe"
-fi
+build_fixture entry.c winhttp-crack-decode.exe
+build_fixture escape.c winhttp-crack-escape.exe

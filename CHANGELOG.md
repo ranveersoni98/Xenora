@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- `ucrtbase.dll` and the CRT time API set expose `_mkgmtime64` for UTC dates from 1970 through 3000. The service normalizes successful calendar fields and ignores the input DST flag. It requires the year after month normalization to be within that range and returns `-1` with `errno` set to `EINVAL` for a null calendar pointer (#1677).
 - The CRT math API set exposes `nexttowardf`. It steps to the adjacent binary32 value toward a Microsoft binary64 direction and sets `ERANGE` on overflow. Guest floating-point exception flags remain unsupported (#1668).
 - `ucrtbase.dll` and the CRT math API set expose `_fdsign`, `_fdtest` and `_dtest`. The functions read the sign and classify IEEE floating-point values without modifying the guest inputs (#1661).
 - V7 vertical acceptance soaks the V1 to V6 workloads, requiring identical results and bounded footprint, threads, descriptors and Metal allocation, with deliberate-leak controls. A local 200-iteration release run on Apple M4 passed; no independent acceptance.

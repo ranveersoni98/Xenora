@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod diagnostics;
+pub mod persistent;
 pub mod session;
 
 pub use config::{
@@ -20,4 +21,5 @@ pub use config::{
     STORAGE_SCOPE_ENV,
 };
 pub use diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
+pub use persistent::{PersistentFrame, PersistentInputs, PersistentReport, PersistentSession};
 pub use session::{RuntimeSession, run};

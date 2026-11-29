@@ -541,6 +541,14 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool
         b'd' => out.push_str(&format!("{:02}", tm.mday)),
         b'e' => out.push_str(&format!("{:2}", tm.mday)),
         b'F' => out.push_str(&format!("{year}-{:02}-{:02}", tm.mon + 1, tm.mday)),
+        b'G' | b'g' | b'V' => {
+            let (iso_year, iso_week) = iso_week_date(tm);
+            match conversion {
+                b'G' => out.push_str(&format!("{iso_year:04}")),
+                b'g' => out.push_str(&format!("{:02}", iso_year.rem_euclid(100))),
+                _ => out.push_str(&format!("{iso_week:02}")),
+            }
+        }
         b'H' => out.push_str(&format!("{:02}", tm.hour)),
         b'I' => {
             let hour = if tm.hour % 12 == 0 { 12 } else { tm.hour % 12 };
@@ -553,6 +561,7 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool
         b'R' => out.push_str(&format!("{:02}:{:02}", tm.hour, tm.min)),
         b'S' => out.push_str(&format!("{:02}", tm.sec)),
         b'U' => out.push_str(&format!("{:02}", week_of_year(tm, 0))),
+        b'u' => out.push_str(&format!("{}", iso_weekday(tm))),
         b'w' => out.push_str(&format!("{weekday}")),
         b'W' => out.push_str(&format!("{:02}", week_of_year(tm, 1))),
         b'D' | b'x' => out.push_str(&format!(
@@ -572,6 +581,20 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool
         _ => return false,
     }
     true
+}
+
+fn iso_weekday(tm: &Tm) -> i64 {
+    if tm.wday == 0 { 7 } else { i64::from(tm.wday) }
+}
+
+fn iso_week_date(tm: &Tm) -> (i64, i64) {
+    let year = i64::from(tm.year) + 1900;
+    let day = days_from_civil(year, 1, 1) + i64::from(tm.yday);
+    // The week's Thursday belongs to the year that owns the week.
+    let thursday = day + 4 - iso_weekday(tm);
+    let (iso_year, _, _) = civil_from_days(thursday);
+    let week = (thursday - days_from_civil(iso_year, 1, 1)) / 7 + 1;
+    (iso_year, week)
 }
 
 /// The week number for `%U` (first Sunday starts week 1) or `%W` (first

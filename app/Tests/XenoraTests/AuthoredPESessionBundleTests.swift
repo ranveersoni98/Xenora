@@ -159,6 +159,66 @@ struct AuthoredPESessionBundleTests {
         try await reach(.finished, with: model)
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["XENORA_PE_SESSION_TEST_DIRECTORY"] != nil))
+    func bundledRunnerCompletesAnAuthoredPackageFromAReplayFile() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let fixtures = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION_TEST_DIRECTORY"]))
+        let runner = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION"]))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Xenora replay \(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let plan = directory.appendingPathComponent("mixed replay.txt")
+        let journal = directory.appendingPathComponent("replay journal.bin")
+        try Data("10\r\n21\n10\r\n".utf8).write(to: plan)
+        var configuration = AuthoredPESessionConfiguration(
+            executable: AuthoredPESessionImage(url: fixtures.appendingPathComponent("authored-session-package.exe")),
+            companions: [AuthoredPESessionImage(url: fixtures.appendingPathComponent("xenora-authored-companion.dll"))],
+            backend: .reference,
+            guestFileExport: ProgramGuestFileExport(guestPath: #"C:\authored-session.bin"#, destination: journal)
+        )
+        configuration.replayInputFile = plan
+        let model = AuthoredPESessionModel(executable: runner)
+        defer { model.cancel() }
+
+        model.start(configuration)
+        try await reach(.finished, with: model)
+        #expect(model.launchConfiguration?.replayInputFile == plan)
+        #expect(model.frames == 3)
+        let frame = try #require(model.frame)
+        let pixels = expectedPixels(index: 3, input: 10, blue: 0x69)
+        #expect(frame.index == 3 && frame.width == 4 && frame.height == 3)
+        #expect(frame.rgba == pixels)
+        #expect(frame.sha256 == digest(pixels))
+        #expect(try Data(contentsOf: journal) == Data([
+            1, 0, 0, 0, 10, 0, 0, 0,
+            2, 0, 0, 0, 21, 0, 0, 0,
+            3, 0, 0, 0, 10, 0, 0, 0,
+        ]))
+
+        let empty = directory.appendingPathComponent("empty replay.txt")
+        try Data().write(to: empty)
+        configuration.replayInputFile = empty
+        configuration.guestFileExport = nil
+        model.start(configuration)
+        try await reach(.finished, with: model)
+        #expect(model.frames == 0 && model.frame == nil)
+
+        let invalid = directory.appendingPathComponent("invalid replay.txt")
+        let refused = directory.appendingPathComponent("must not publish.bin")
+        try Data("10\n21\n4294967296\n".utf8).write(to: invalid)
+        configuration.replayInputFile = invalid
+        configuration.guestFileExport = ProgramGuestFileExport(
+            guestPath: #"C:\authored-session.bin"#, destination: refused
+        )
+        model.start(configuration)
+        try await reach(.failed, with: model)
+        #expect(model.statusText.contains("line 3"))
+        #expect(model.frames == 0 && model.frame == nil)
+        #expect(!FileManager.default.fileExists(atPath: refused.path))
+    }
+
     private func replay(backend: AuthoredPESessionBackend) async throws {
         let environment = ProcessInfo.processInfo.environment
         let directory = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION_TEST_DIRECTORY"]))

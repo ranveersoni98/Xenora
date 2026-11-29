@@ -304,7 +304,7 @@ struct ProgramRunnerTests {
         let stages = zip(categories, states).map { category, state in
             #"{"category":"\#(category)","state":"\#(state)","detail":null}"#
         }.joined(separator: ",")
-        return #"{"schema_version":1,"kind":"session_compatibility_report","status":"completed","scope":"runtime_observed","source":"cli","protocol":"complete","application":null,"graphics_backend":null,"stages":[\#(stages)],"unsupported_capabilities":["graphics_submission","frame_presentation"],"outcome":{"kind":"guest_exit","guest_status":\#(guest),"phase":null,"message":null,"message_truncated":false,"worker_code":\#(code),"worker_signal":null,"exit_reason":null,"exit_status":null},"resources":{"open_handles":null},"interpretation":"Stages are runtime observations; absence is not success."}"#
+        return #"xenora-session-compat {"schema_version":1,"kind":"session_compatibility_report","status":"completed","scope":"runtime_observed","source":"cli","protocol":"complete","application":null,"graphics_backend":null,"stages":[\#(stages)],"unsupported_capabilities":["graphics_submission","frame_presentation"],"outcome":{"kind":"guest_exit","guest_status":\#(guest),"phase":null,"message":null,"message_truncated":false,"worker_code":\#(code),"worker_signal":null,"exit_reason":null,"exit_status":null},"resources":{"open_handles":null},"interpretation":"Stages are runtime observations; absence is not success."}"#
     }
 
     @Test func aValidSessionReportIsConsumedAfterTheStartupReport() throws {
@@ -332,6 +332,7 @@ struct ProgramRunnerTests {
         let valid = Self.sessionReport(guest: 256, code: 1)
         let startup = Self.guestReport(256, code: 1)
         let invalid = [
+            valid.replacingOccurrences(of: "xenora-session-compat ", with: "", options: .anchored),
             valid.replacingOccurrences(of: "\"schema_version\":1", with: "\"schema_version\":2"),
             valid.replacingOccurrences(of: "\"worker_code\":1", with: "\"worker_code\":125"),
             valid.replacingOccurrences(of: "\"guest_status\":256", with: "\"guest_status\":257"),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufReader};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
@@ -9,10 +9,10 @@ use xenora::guest_file_export::{GuestExport, SupervisorExport};
 
 use super::Options;
 use super::host_output::{self, HostOutput, Report};
+use super::input;
 use super::wire::{self, MAX_FRAMES, Reply, Request};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const MAX_INPUT_LINE: u64 = 12;
 
 #[derive(Debug)]
 pub(super) enum Failure {
@@ -31,6 +31,11 @@ struct WorkerProcess {
     requests: ChildStdin,
     export: Option<SupervisorExport>,
     replies: Receiver<io::Result<Option<Reply>>>,
+}
+
+enum HostRequests {
+    Interactive(Receiver<io::Result<Request>>),
+    Replay(std::vec::IntoIter<u32>),
 }
 
 impl WorkerProcess {
@@ -113,10 +118,7 @@ impl WorkerProcess {
         }
     }
 
-    fn wait_for_input(
-        &mut self,
-        inputs: &Receiver<io::Result<Request>>,
-    ) -> Result<Request, Failure> {
+    fn wait_for_input(&mut self, requests: &mut HostRequests) -> Result<Request, Failure> {
         loop {
             host_output::check_connection()?;
             if let Some(status) = self.child.try_wait()? {
@@ -129,12 +131,17 @@ impl WorkerProcess {
                     "worker left its input boundary before a request".into(),
                 ));
             }
-            match inputs.recv_timeout(POLL_INTERVAL) {
-                Ok(request) => return Ok(request?),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(Failure::Session("host input channel closed".into()));
+            match requests {
+                HostRequests::Replay(inputs) => {
+                    return Ok(inputs.next().map_or(Request::Stop, Request::Input));
                 }
+                HostRequests::Interactive(inputs) => match inputs.recv_timeout(POLL_INTERVAL) {
+                    Ok(request) => return Ok(request?),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(Failure::Session("host input channel closed".into()));
+                    }
+                },
             }
         }
     }
@@ -172,38 +179,12 @@ impl Drop for WorkerProcess {
     }
 }
 
-fn read_input(reader: &mut impl BufRead) -> io::Result<Request> {
-    let mut line = Vec::new();
-    reader
-        .take(MAX_INPUT_LINE + 1)
-        .read_until(b'\n', &mut line)?;
-    if line.is_empty() {
-        return Ok(Request::Stop);
-    }
-    let value = line
-        .strip_suffix(b"\n")
-        .and_then(|line| {
-            let digits = line.strip_suffix(b"\r").unwrap_or(line);
-            if !(1..=10).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            std::str::from_utf8(digits).ok()?.parse().ok()
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected one unsigned 32-bit decimal value followed by a newline",
-            )
-        })?;
-    Ok(Request::Input(value))
-}
-
-fn read_host_requests() -> io::Result<Receiver<io::Result<Request>>> {
+fn read_stdin() -> io::Result<Receiver<io::Result<Request>>> {
     let (send, inputs) = sync_channel(1);
     std::thread::Builder::new().spawn(move || {
         let mut input = io::stdin().lock();
         loop {
-            let request = read_input(&mut input);
+            let request = input::read_request(&mut input);
             let more = matches!(request, Ok(Request::Input(_)));
             if send.send(request).is_err() || !more {
                 break;
@@ -214,6 +195,12 @@ fn read_host_requests() -> io::Result<Receiver<io::Result<Request>>> {
 }
 
 pub(super) fn run(options: &Options) -> Result<(), Failure> {
+    let replay = options
+        .replay
+        .as_deref()
+        .map(input::read_replay)
+        .transpose()
+        .map_err(Failure::Session)?;
     let deadline = Instant::now() + options.phase_limit;
     let mut worker = WorkerProcess::start(options)?;
     if !matches!(worker.receive(deadline, "startup")?, Some(Reply::Ready)) {
@@ -222,12 +209,15 @@ pub(super) fn run(options: &Options) -> Result<(), Failure> {
         ));
     }
 
-    let inputs = read_host_requests()?;
+    let mut requests = match replay {
+        Some(inputs) => HostRequests::Replay(inputs.into_iter()),
+        None => HostRequests::Interactive(read_stdin()?),
+    };
     let output = HostOutput::start()?;
     output.publish(Report::Ready, deadline, "startup")?;
     let mut frames = 0;
     loop {
-        let request = worker.wait_for_input(&inputs)?;
+        let request = worker.wait_for_input(&mut requests)?;
         let deadline = Instant::now() + options.phase_limit;
         if matches!(request, Request::Stop) {
             wire::write_request(&mut worker.requests, request)?;

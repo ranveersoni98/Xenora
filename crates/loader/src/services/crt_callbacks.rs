@@ -7,6 +7,7 @@
 //! guest code, then continue the service when that code returns.
 
 use super::ServicesState;
+use super::crt::{EINVAL, set_errno};
 use crate::cpu::ExitReason;
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
@@ -689,6 +690,16 @@ fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState
     }
 }
 
+fn reject_search_sort_parameter(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+) -> Result<CallbackStart, ExitReason> {
+    set_errno(memory, teb, EINVAL)?;
+    start_invalid_parameter(state, memory, scratch, false)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     register_exit_tables(registry, state);
     register_invalid_parameter(registry, state);
@@ -699,11 +710,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         };
         start_sort(mem, args.rcx, args.rdx, args.r8, compare)
     });
+    let sort_state = Arc::clone(state);
     registry.register_callback_task(
         UCRT,
         "qsort_s",
         ServiceStatus::Partial,
-        |args, _, mem, _| {
+        move |args, teb, mem, scratch| {
+            if (args.rcx == 0 && args.rdx != 0) || args.r8 == 0 || args.r9 == 0 {
+                return reject_search_sort_parameter(&sort_state, mem, teb, scratch);
+            }
             let context = args.get(4, mem).map_err(fault)?;
             let compare = Comparator {
                 entry: args.r9,
@@ -724,13 +739,21 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             start_search(args.rcx, args.rdx, args.r8, args.r9, compare)
         },
     );
+    let search_state = Arc::clone(state);
     registry.register_callback_task(
         UCRT,
         "bsearch_s",
         ServiceStatus::Partial,
-        |args, _, mem, _| {
+        move |args, teb, mem, scratch| {
+            if args.rcx == 0 || (args.rdx == 0 && args.r8 != 0) || args.r9 == 0 {
+                return reject_search_sort_parameter(&search_state, mem, teb, scratch);
+            }
+            let entry = args.get(4, mem).map_err(fault)?;
+            if entry == 0 {
+                return reject_search_sort_parameter(&search_state, mem, teb, scratch);
+            }
             let compare = Comparator {
-                entry: args.get(4, mem).map_err(fault)?,
+                entry,
                 context: Some(args.get(5, mem).map_err(fault)?),
             };
             start_search(args.rcx, args.rdx, args.r8, args.r9, compare)

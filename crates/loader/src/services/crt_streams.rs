@@ -1634,6 +1634,7 @@ impl StandardStreams {
     pub(super) fn fdopen_stream(
         &mut self,
         memory: &mut GuestMemory,
+        drive: &ObjectState,
         fd: i32,
         mode: u64,
     ) -> Outcome<u64> {
@@ -1641,12 +1642,12 @@ impl StandardStreams {
             return Ok(Err(Failed(0, EINVAL)));
         }
         let bytes = c_string(memory, mode, 16).map_err(fault)?;
-        if crt_files::parse_mode(&bytes, false).is_none() {
+        let Some(parsed) = crt_files::parse_mode(&bytes, false) else {
             return Ok(Err(Failed(0, EINVAL)));
-        }
+        };
         Ok(self
             .opened
-            .fdopen_stream(memory, fd as u32)
+            .fdopen_stream(memory, drive, fd as u32, parsed.text)
             .map_err(|errno| Failed(0, errno)))
     }
 
@@ -1697,6 +1698,23 @@ impl StandardStreams {
             .descriptor_set_mode(fd as u32, mode as u32)
             .map(|previous| previous as i32)
             .map_err(|errno| Failed(-1, errno)))
+    }
+
+    /// The pipe backing of a `_fdopen` pipe stream, for the deferred-child
+    /// trigger in crt.rs.
+    pub(super) fn stream_pipe(
+        &self,
+        file: u64,
+    ) -> Option<(
+        std::sync::Arc<std::sync::Mutex<super::files::PipeState>>,
+        bool,
+    )> {
+        self.opened.stream_pipe(file)
+    }
+
+    /// The stream a shared descriptor reads through, for the same trigger.
+    pub(super) fn shared_file_of(&self, fd: u32) -> Option<u64> {
+        self.opened.shared_file_of(fd)
     }
 
     /// `_fileno`. The descriptor of a stream: 0, 1 or 2 for the standard

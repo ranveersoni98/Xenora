@@ -159,27 +159,6 @@ impl Input {
             }
         }
     }
-
-    /// `fgets`: at most `limit` characters, stopping after a line feed,
-    /// which is kept. Nothing at the end of file.
-    fn line(&mut self, limit: usize) -> Option<Vec<u8>> {
-        if !self.orient(false) {
-            return None;
-        }
-        let mut line = Vec::new();
-        while line.len() < limit {
-            match self.character() {
-                Some(byte) => {
-                    line.push(byte);
-                    if byte == b'\n' {
-                        break;
-                    }
-                }
-                None => break,
-            }
-        }
-        if line.is_empty() { None } else { Some(line) }
-    }
 }
 
 /// Guest blocks in the process heap that the C runtime services which return

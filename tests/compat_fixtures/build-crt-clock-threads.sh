@@ -9,7 +9,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 clang=${CLANG:-$(xcrun --find clang)}
 linker=${LLD_LINK:-$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld}
 for tool in "$clang" "$linker"; do
-    lipo "$tool" -verify_arch arm64
+    "$here/../../scripts/check-native-tool.sh" "$tool"
 done
 
 link() {
@@ -38,6 +38,7 @@ cat > time.def <<'DEF'
 LIBRARY api-ms-win-crt-time-l1-1-0.dll
 EXPORTS
     _ctime64
+    _ctime64_s
     _gmtime64
     _localtime64
 DEF

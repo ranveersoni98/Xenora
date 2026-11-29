@@ -2286,7 +2286,33 @@ impl StandardStreams {
                 Ok(line) => line,
                 Err(errno) => return Ok(Err(Failed(0, errno))),
             },
-            Stream::Input => self.input.line(limit),
+            Stream::Input => {
+                if self.opened.closed[0] || !self.input.orient(false) {
+                    return Ok(Err(Failed(0, EBADF)));
+                }
+                // One byte at a time through the redirection-aware input:
+                // when fd 0 names a pipe or a file the stream reads what
+                // the descriptor names, exactly as fread does - the CRT's
+                // stdin is backed by its descriptor, and busybox's `rev`
+                // reads it with plain fgets.
+                let mut line = Vec::new();
+                while line.len() < limit {
+                    match self.input_bytes(drive, 1) {
+                        Ok(bytes) if bytes.is_empty() => {
+                            self.input.eof = true;
+                            break;
+                        }
+                        Ok(bytes) => {
+                            line.push(bytes[0]);
+                            if bytes[0] == b'\n' {
+                                break;
+                            }
+                        }
+                        Err(errno) => return Ok(Err(Failed(0, errno))),
+                    }
+                }
+                if line.is_empty() { None } else { Some(line) }
+            }
             // The output streams cannot be read.
             Stream::Output | Stream::Error => return Ok(Err(Failed(0, EBADF))),
         };
@@ -2403,19 +2429,23 @@ impl StandardStreams {
                 Err(errno) => return Ok(Err(Failed(0, errno))),
             },
             Stream::Input => {
-                if !self.input.orient(true) {
+                if self.opened.closed[0] || !self.input.orient(true) {
                     None
                 } else {
                     let mut line = Vec::new();
                     while line.len() < limit {
-                        match self.input.character() {
-                            Some(byte) => {
-                                line.push(u16::from(byte));
-                                if byte == b'\n' {
+                        match self.input_bytes(drive, 1) {
+                            Ok(bytes) if bytes.is_empty() => {
+                                self.input.eof = true;
+                                break;
+                            }
+                            Ok(bytes) => {
+                                line.push(u16::from(bytes[0]));
+                                if bytes[0] == b'\n' {
                                     break;
                                 }
                             }
-                            None => break,
+                            Err(_) => break,
                         }
                     }
                     if line.is_empty() { None } else { Some(line) }

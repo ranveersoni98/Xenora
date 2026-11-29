@@ -427,6 +427,9 @@ xenora_status xenora_session_frame_loop_journal(
 /* Version of the additive static compatibility JSON schema. */
 #define XENORA_COMPAT_REPORT_SCHEMA_VERSION 1u
 
+/* Version of the additive runtime-observed compatibility JSON schema. */
+#define XENORA_SESSION_COMPAT_REPORT_SCHEMA_VERSION 1u
+
 /* Opaque persistent GPU resource handle (Gate 5, #279) */
 typedef uint64_t xenora_resource;
 #define XENORA_NO_RESOURCE 0u

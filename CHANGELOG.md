@@ -603,6 +603,7 @@ remains unsupported.
 - The synthetic XAudio2 clock carries fractional frames between state queries, so slow voices make progress and fractional sample rates do not drift (#1428).
 - XAsync reports overflowing guest addresses as guest memory faults. `XAsyncBegin` validates the complete block header and writes provider data before publishing the operation (#1285).
 
+- `WriteConsoleOutputA` uses only the one-byte character member of each console cell, preserving ANSI characters when read back through `ReadConsoleOutputW` (#1444).
 - Mark horizontal tab and Unicode C1 controls as controls in the bounded `GetStringTypeW` table, including whitespace for NEXT LINE. Return zero outside ASCII and the C1 range (#1433).
 - Authored PE sessions validate the full guest input destination before announcing readiness. A malformed next-input call stops the session before the client sees a false ready signal or an unconfirmed frame (#1386).
 - Escaped percent signs now count toward Xenora’s output limit in both narrow and wide CRT formatting. Original compiled guests check sizing at the limit and refusal one unit above it on Apple Silicon (#1379).

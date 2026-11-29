@@ -20,6 +20,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Symbolic links whose target text climbs with `..` resolve correctly: the dot segments now collapse after the target joins the link's parent, not before, so a link at `dir/sub/up` pointing at `../real.txt` reaches `dir/real.txt` instead of losing the climb. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: `ln -s ../sl/a up_link` reads through the link, and relative chains, absolute targets and link-to-link chains are unchanged.
 - `_ctime64_s` and its `ctime_s` binding write an empty string to a valid output buffer when returning `EINVAL` for a null or out-of-range source time. A zero-capacity buffer stays intact (#1556).
 - The kernel32 path services resolve working-directory-relative and anchored absolute guest paths correctly: the path readers no longer strip the root anchor before the working-directory resolution runs, so an anchored form (`\dir\file`, as mingw `_fullpath` produces) no longer acquires a second working-directory prefix. `CreateFile` both widths, `GetFileAttributes`/`SetFileAttributes`, `CreateDirectory`/`RemoveDirectory` and `MoveFile` share one reader-resolver pair per width. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: `realpath` answers for plain directories and symlinks, `cd` through a directory symlink enters the target, and absolute-path reads succeed from a subdirectory working directory.
 - `SetEnvironmentVariableW` rejects values longer than 32,767 UTF-16 code units before replacing the existing value (#1560).

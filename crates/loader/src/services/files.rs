@@ -3364,12 +3364,15 @@ impl super::ObjectState {
                 let Some(target) = self.symlinks.get(&prefix) else {
                     continue;
                 };
-                // The target resolves its own dots lexically, anchored at
-                // the volume root when it starts with a separator and
-                // inside the link's parent otherwise - never the working
-                // directory, exactly as the stored reparse text of Windows
-                // resolves beside the link rather than beside the caller.
-                let normalized = resolve_dots(&target.replace('/', "\\").to_lowercase());
+                // The target resolves its dots lexically after the join,
+                // anchored at the volume root when it starts with a
+                // separator and inside the link's parent otherwise - never
+                // the working directory, exactly as the stored reparse text
+                // of Windows resolves beside the link rather than beside
+                // the caller. The join comes first because a target of
+                // `../sibling` climbs the link's parent, which the isolated
+                // target text cannot express.
+                let normalized = target.replace('/', "\\").to_lowercase();
                 let parent_text = parent(&prefix);
                 let mut base = if normalized.starts_with('\\') {
                     strip_root_anchor(&normalized).to_owned()
@@ -3384,7 +3387,7 @@ impl super::ObjectState {
                     }
                     base.push_str(rest);
                 }
-                substitution = Some(base);
+                substitution = Some(resolve_dots(&base));
                 break;
             }
             match substitution {
@@ -3605,6 +3608,14 @@ mod tests {
         assert!(objects.drive_symlink("sub\\..\\real.txt", "dir\\dots.txt"));
         assert_eq!(
             objects.drive_follow("dir\\dots.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // A `..` climbing out of the link's parent resolves after the
+        // join: the target text alone cannot express the climb.
+        objects.directories.insert("dir\\sub".to_owned());
+        assert!(objects.drive_symlink("..\\real.txt", "dir\\sub\\up.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\sub\\up.txt", true).as_deref(),
             Some("dir\\real.txt")
         );
     }

@@ -15,7 +15,7 @@ if [ -z "${CLANG:-}" ] && [ ! -x "$clang" ]; then
     clang=$(command -v clang)
 fi
 for tool in "$clang" "$linker"; do
-    if [ ! -x "$tool" ] || ! lipo -verify_arch arm64 "$tool"; then
+    if [ ! -x "$tool" ] || ! lipo "$tool" -verify_arch arm64; then
         printf 'Native ARM64 tool required: %s\n' "$tool" >&2
         exit 1
     fi

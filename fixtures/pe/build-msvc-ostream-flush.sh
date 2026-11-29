@@ -5,7 +5,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 clang=${CLANG:-/opt/homebrew/opt/llvm/bin/clang}
 linker=${LLD_LINK:-/opt/homebrew/opt/lld/bin/lld-link}
 for tool in "$clang" "$linker"; do
-    [ -x "$tool" ] && lipo -verify_arch arm64 "$tool" || { echo "Native ARM64 tool required: $tool" >&2; exit 1; }
+    [ -x "$tool" ] && lipo "$tool" -verify_arch arm64 || { echo "Native ARM64 tool required: $tool" >&2; exit 1; }
 done
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/xenora-ostream-flush.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT

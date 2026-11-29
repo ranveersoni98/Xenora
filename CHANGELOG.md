@@ -963,6 +963,7 @@ remains unsupported.
 
 ### Removed
 
+- Retired the standalone X1 prototype workspace after mapping all 40 tracked files to production CPU, PE, memory, service, graphics and test coverage. Its byte-built PE images and generators moved to `fixtures/pe/x1-legacy/` and remain in the parser test and CI generator checks; the prototype driver, its X7–X9 verify scripts and the separate CI commands were removed. The historical synthetic results and coverage map are in `docs/testing/x1-retirement.md`. No Xbox hardware, game execution or independent acceptance is claimed.
 - Consolidated the unused standalone `scripts/qa/repo_health.py` helper into the advisory PR artifact check. That helper had no CLI, CI, documentation or production consumer and was exercised only by its own test; the tracked build-artifact and generated-artifact checks it offered are now covered by `check_artifacts`, with the equivalent assertions retained in the active PR-validation test. No CI gate, test assertion or golden vector was weakened.
 - Removed the superseded Phase 01 continuation prompt and redundant planning instructions. Candidate verification records remain in the assurance documentation.
 

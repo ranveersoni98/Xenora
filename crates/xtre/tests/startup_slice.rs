@@ -146,6 +146,84 @@ fn invalid_configuration_stops_before_a_session_is_created() {
     assert!(failure.to_json().contains("\"phase\":\"config\""));
 }
 
+fn assert_layout_rejected(config: ApplicationConfig) {
+    let failure = RuntimeSession::new(config)
+        .err()
+        .expect("overlapping or overflowing regions must be refused before session creation");
+    assert_eq!(failure.phase, FailurePhase::Config, "{failure}");
+    assert_eq!(failure.code, "invalid-field");
+}
+
+#[test]
+fn guest_layout_rejects_tls_array_in_stack() {
+    let mut config = startup_config(0);
+    config.layout.tls_base = config.layout.stack_top - 0x10000;
+    assert_layout_rejected(config);
+}
+
+#[test]
+fn guest_layout_rejects_teb_in_stack() {
+    let mut config = package_config(CHAIN);
+    config.layout.tls_base = config.layout.stack_top - 0x12000;
+    assert_layout_rejected(config);
+}
+
+#[test]
+fn guest_layout_rejects_teb_in_image_arena() {
+    let mut config = startup_config(0);
+    config.layout.tls_base = config.layout.image_base - 0x10000;
+    assert_layout_rejected(config);
+}
+
+#[test]
+fn guest_layout_rejects_teb_overflow() {
+    let mut config = startup_config(0);
+    // The TLS array and TEB start fit, but the TEB end does not.
+    config.layout.tls_base = u64::MAX - 0x10fff;
+    assert_layout_rejected(config);
+}
+
+#[test]
+fn guest_layout_preserves_the_stack_and_tls_error_fields() {
+    let mut stack = startup_config(0);
+    stack.layout.stack_top = 0x1000;
+    assert_eq!(stack.validate().unwrap_err().field, "layout.stack_top");
+
+    let mut tls = startup_config(0);
+    tls.layout.tls_base = u64::MAX - 7;
+    assert_eq!(tls.validate().unwrap_err().field, "layout.tls_base");
+}
+
+#[test]
+fn guest_layout_checks_the_rounded_executable_stack_reserve() {
+    let mut config = startup_config(0);
+    let pe_offset = u32::from_le_bytes(config.image[0x3c..0x40].try_into().unwrap()) as usize;
+    let reserve_offset = pe_offset + 24 + 72;
+    config.image[reserve_offset..reserve_offset + 8].copy_from_slice(&0x18000_u64.to_le_bytes());
+    // This TEB is below the unrounded reserve and inside the rounded 128 KiB stack.
+    config.layout.tls_base = config.layout.stack_top - 0x2d000;
+    assert_layout_rejected(config.clone());
+    config.layout.tls_base = config.layout.stack_top - 0x20000 - 0x12000;
+    let report = run(config).expect("a TEB ending at the bottom of the rounded stack may touch");
+    assert_eq!(report.exit_reason, ExitReason::ProcessExit(0));
+}
+
+#[test]
+fn guest_layout_accepts_a_teb_adjacent_to_the_actual_stack() {
+    let mut single = startup_config(0);
+    // The original single executable declares a 1 MiB reserve.
+    single.layout.tls_base = single.layout.stack_top - 0x100000 - 0x12000;
+    let single = run(single).expect("single-image stack and TEB may touch");
+    assert_eq!(single.exit_reason, ExitReason::ProcessExit(0));
+
+    let mut package = package_config(CHAIN);
+    // The package uses a fixed 64 KiB stack despite the original executable's
+    // 1 MiB reserve.
+    package.layout.tls_base = package.layout.stack_top - 0x10000 - 0x12000;
+    let package = run(package).expect("package stack and TEB may touch");
+    assert_eq!(package.exit_reason, ExitReason::ProcessExit(70));
+}
+
 #[test]
 fn an_unexpected_guest_exit_is_a_first_failure_not_a_success() {
     let failure = run(startup_config(99)).expect_err("the wrong exit status must fail");

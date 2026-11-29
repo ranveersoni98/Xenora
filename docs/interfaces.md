@@ -2529,7 +2529,10 @@ The exact exports, arguments and limits are in the
 ### Guest texture binding (descriptor tables)
 
 `GraphicsContext` lets a guest command list sample one texture in the pixel
-stage through a D3D12-shaped binding. A draw samples only if a root signature
+stage through a D3D12-shaped binding. Draws accumulate into the bound render
+target: a draw contributes only the pixels its triangle covers, so earlier
+draws remain visible until the next `SetRenderTargets` clears the target. This
+applies to flat and textured draws. A draw samples only if a root signature
 is bound. Draws without one keep the flat-colour path. The supported subset
 is fixed. Anything outside it fails with `GraphicsError::Unsupported` when the
 object is created, or with an error at execution. A rejected draw never

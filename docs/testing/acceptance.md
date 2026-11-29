@@ -20,7 +20,11 @@ The same workloads write machine-readable evidence:
 cargo run --release -p xenora-acceptance -- v1 --report artifacts/acceptance/v1.jsonl
 cargo run --release -p xenora-acceptance -- v2 --report artifacts/acceptance/v2.jsonl
 cargo run --release -p xenora-acceptance -- v3 --report artifacts/acceptance/v3.jsonl
+cargo run --release -p xenora-acceptance -- v4 --report artifacts/acceptance/v4.jsonl
 cargo run --release -p xenora-acceptance -- v5 --report artifacts/acceptance/v5.jsonl
+cargo build --release -p xenora --bin xenora-pe-session
+cargo run --release -p xenora-acceptance -- v6 --report artifacts/acceptance/v6.jsonl \
+    --pe-session target/release/xenora-pe-session
 ```
 
 V5's Metal cases are ignored in the ordinary suite. `scripts/test-gpu.sh` runs
@@ -155,6 +159,36 @@ Guest threads run cooperatively on one host thread, so V3 does not exercise
 parallel execution or memory ordering. Static TLS on worker threads, APCs,
 alertable waits and XAsync cancellation are not covered.
 
+## V4: application lifecycle
+
+[`fixtures/pe/acceptance-lifecycle`](../../fixtures/pe/acceptance-lifecycle) is
+an original application with an engine DLL, run through XTRE with a storage
+scope, reference graphics and the synthetic Gaming Runtime. It reads a
+configuration from standard input, checks that it was relocated and that its
+static TLS was initialized, runs worker threads and task-queue callbacks, draws
+the requested frames, releases everything and exits.
+
+The check covers each boundary the run exposes:
+
+- the shared static compatibility report (`compat_report_json`) for each image,
+  whose unknown imports must be exactly the package export and the opt-in
+  Gaming Runtime calls, plus the deliberately unsupported one in that variant;
+- XTRE's milestones in order, the guest's journal of startup and teardown, the
+  values computed from two different configurations, presentations, open
+  handles, and an identical report on replay;
+- eight bad configurations, each rejected with its own status before any work;
+- a missing module, an unsupported import, a misaligned stack, an invalid
+  storage scope and an unexpected exit status, each refused in the stated phase.
+
+### Blocked V4 cases
+
+| Case | Issue |
+| --- | --- |
+| `lifecycle/input-through-readfile` | [#1626](https://github.com/ranveersoni98/Xenora/issues/1626): `ReadFile` cannot read standard input |
+
+This is a synthetic Windows-shaped contract, not Xbox startup. Configuration
+arrives on standard input because the host has no call to seed a guest file.
+
 ## V5: native graphics frame
 
 [`fixtures/pe/acceptance-scene`](../../fixtures/pe/acceptance-scene) is an
@@ -201,3 +235,34 @@ dispatch, linear filtering or targets larger than 64 by 64, and draws one
 triangle at a time, so no guest scene exercises them. The host cannot count
 live graphics objects; leak evidence comes from the guest's destroy results.
 Windows presentation and the native app window are not involved.
+
+## V6: persistent interactive application
+
+[`fixtures/pe/acceptance-interactive`](../../fixtures/pe/acceptance-interactive)
+is an original interactive scene using the shared persistent-session ABI. Each
+input moves an integer camera, turns or recolours the scene, wakes a background
+thread that advances the object, perspective-projects a triangle, draws it and
+appends the application state to a journal.
+
+A host model predicts the journal and the projected triangle after each of 64
+inputs, and every frame is compared with that triangle's coverage. A pixel
+centre lying exactly on an edge may be either colour; the record states how
+many there were. The suite also checks identical replay, that two input
+sequences differ in most frames, two concurrent sessions, an empty session,
+five refused sessions (too many inputs, input after stop, no stop, a frame
+without a draw, a handle open at finish) and a clean session afterwards, on the
+software reference and on native Metal.
+
+With `--pe-session`, the runner also feeds the same inputs to
+`xenora-pe-session`, the protocol's other host, and requires the same 64 frame
+digests. That cross-check runs only from the runner, not from `cargo test`.
+
+The software reference covers every edge-centred pixel while Metal follows the
+top-left rule ([#1631](https://github.com/ranveersoni98/Xenora/issues/1631)).
+
+### Not covered by V6
+
+Physical keyboards and controllers, the native macOS app window and its
+presentation, more than one triangle per frame, and textured frames on the
+hosted Metal adapter. The host cannot count live graphics objects; the guest
+requires every destroy, including the device, to succeed.

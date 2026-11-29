@@ -15,22 +15,27 @@ compatibility and has not received independent acceptance.
 A caller supplies an `ApplicationConfig`: a logical application name, the
 original PE32+ executable bytes, zero or more companion PE DLL bytes, a guest
 address layout, a step budget, an optional cooperative scheduler quantum, an
-opt-in Gaming Runtime flag and the expected process exit status. No host
-filesystem search, title metadata inference or authentication is performed.
+opt-in Gaming Runtime flag, an optional logical storage scope and the expected
+process exit status. No host filesystem search, title metadata inference or
+authentication is performed.
 
 `ApplicationConfig::validate` runs before any session exists. It rejects an
 empty or path-like name, duplicate image names, non-PE bytes, a DLL supplied as
 the root executable, a companion module that is not a DLL, a package over the
-256 MiB mapped-image budget, a misaligned or overlapping guest layout, a step
-budget outside `1..=10_000_000` and a quantum outside `1..=4096`.
+256 MiB mapped-image budget, a misaligned or overlapping guest layout, a
+storage scope that is not 1 to 64 ASCII letters, digits, hyphens or
+underscores, a step budget outside `1..=10_000_000` and a quantum outside
+`1..=4096`.
 
 `RuntimeSession::new` owns a fresh `ServicesState` with a deterministic clock
-and the application name as the guest command line. `launch` consumes the
+and the application name as the guest command line. A selected storage scope
+is published as the `XENORA_STORAGE_SCOPE` environment variable; it stays a
+logical name and is never converted to a host path. `launch` consumes the
 session, registers the standard service set, optionally registers the synthetic
 Gaming Runtime lifecycle, runs either the single-image startup or the explicit
 package startup, and reports the first failure or a `StartupReport`. A second
-session cannot observe the first session's handles, task queues, command line
-or Gaming Runtime state.
+session cannot observe the first session's handles, task queues, command line,
+storage directory or Gaming Runtime state.
 
 ## Observable milestones
 
@@ -38,14 +43,15 @@ A successful report records these milestones in observed order:
 
 1. `config-validated`
 2. `services-prepared`
-3. `parsed`, `mapped`, `relocated`, `imports-bound`, `tls-completed` and
+3. `storage-scope-prepared` when a storage scope is selected
+4. `parsed`, `mapped`, `relocated`, `imports-bound`, `tls-completed` and
    `entering` for a single-image launch
-4. `package-initialized` and `package-shutdown` around a multi-module launch
-5. `exited`
+5. `package-initialized` and `package-shutdown` around a multi-module launch
+6. `exited`
 
-`StartupReport::summary_json` uses stable machine-readable codes, a numeric
-exit status, open-handle count, captured standard streams and a comma-separated
-milestone list. Its human-facing `ExitReason` display text is reported
+`StartupReport::summary_json` uses stable machine-readable codes, the optional
+storage scope, a numeric exit status, open-handle count, captured standard
+streams and a comma-separated milestone list. Its human-facing `ExitReason` display text is reported
 separately in the `exited` milestone; callers must not parse that display text
 as a stable ABI.
 
@@ -83,16 +89,30 @@ consumer and two in the chain. Eight resolve to package exports and
 fixture declares ten `xgameruntime.dll` imports plus `ExitProcess`; all eleven
 must bind before entry.
 
+`fixtures/pe/xtre-storage.cpp` is a second original guest program built by
+`fixtures/pe/build-xtre-storage.sh`. It reads `XENORA_STORAGE_SCOPE`, creates
+`C:\xtre-storage-<scope>`, writes and rereads a sixteen-byte journal through
+the UCRT file services, and exits with the first failed check. The host
+verifies the journal through the session's `ServicesState`. The three tests in
+`crates/xtre/tests/storage_scope.rs` cover two isolated scopes, a missing scope
+and invalid scope names. Its seven imports are `GetEnvironmentVariableA` and
+`ExitProcess` from `kernel32.dll`, plus `_mkdir`, `_open`, `_write`, `_read`
+and `_close` from `ucrtbase.dll`.
+
 Run locally on native Apple Silicon:
 
 ```sh
 fixtures/pe/build-xtre-startup.sh --check
+fixtures/pe/build-xtre-storage.sh --check
 LLD_LINK=/opt/homebrew/bin/lld-link cargo test --locked -p xenora-xtre
 ```
 
 ## Current boundaries
 
 - No native launcher, CLI command or app UI is wired to this crate yet.
+- Scoped storage is a directory on the synthetic in-memory `C:` drive. It has
+  no host filesystem mapping, no persistence beyond the session and no quota
+  separate from the drive's existing byte bound.
 - Native Metal initialization and first-frame milestones are not part of this
   slice; graphics remains a separate integration work package.
 - The persistent interactive PE session remains in `xenora-pe-session`; this

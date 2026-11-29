@@ -514,6 +514,29 @@ impl CallbackTask for InvalidParameter {
     }
 }
 
+pub(super) fn start_invalid_parameter(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    scratch: u64,
+    noreturn: bool,
+) -> Result<CallbackStart, ExitReason> {
+    let entry = state.crt_startup().invalid_parameter_handler();
+    if entry == 0 {
+        return Err(InvalidParameter::terminate(state));
+    }
+    // The scratch area starts at callback RSP + 40, the Win64
+    // stack slot for the fifth argument (reserved).
+    memory.write_u64(scratch, 0).map_err(fault)?;
+    Ok(CallbackStart::Call {
+        task: Box::new(InvalidParameter {
+            state: Arc::clone(state),
+            noreturn,
+        }),
+        entry,
+        args: [0; 4],
+    })
+}
+
 fn register_invalid_parameter(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     for (symbol, noreturn) in [
         ("_invalid_parameter_noinfo", false),
@@ -524,23 +547,7 @@ fn register_invalid_parameter(registry: &mut ImportRegistry, state: &Arc<Service
             UCRT,
             symbol,
             ServiceStatus::Partial,
-            move |_, _, memory, scratch| {
-                let entry = state.crt_startup().invalid_parameter_handler();
-                if entry == 0 {
-                    return Err(InvalidParameter::terminate(&state));
-                }
-                // The scratch area starts at callback RSP + 40, the Win64
-                // stack slot for the fifth argument (reserved).
-                memory.write_u64(scratch, 0).map_err(fault)?;
-                Ok(CallbackStart::Call {
-                    task: Box::new(InvalidParameter {
-                        state: Arc::clone(&state),
-                        noreturn,
-                    }),
-                    entry,
-                    args: [0; 4],
-                })
-            },
+            move |_, _, memory, scratch| start_invalid_parameter(&state, memory, scratch, noreturn),
         );
         registry.alias(CRT_RUNTIME_API, UCRT, symbol);
     }

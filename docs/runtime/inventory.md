@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1026 |
+| Canonical services | 1032 |
 | Typed registry services | 304 |
-| Manual code registrations | 722 |
+| Manual code registrations | 728 |
 | Canonical libraries | 28 |
 | Implemented | 250 |
-| Partial | 776 |
+| Partial | 782 |
 | Stub | 0 |
 | Data-import services | 14 |
-| Aliases of every kind | 973 |
-| API-set aliases | 765 |
+| Aliases of every kind | 980 |
+| API-set aliases | 772 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 79 |
 | Duplicate canonical registrations | 0 |
@@ -46,7 +46,7 @@ independent acceptance or compatibility claims.
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 13 | 28 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>ucrtbase.dll</code> | <code>c-runtime</code> | 312 | 213 | 99 | 0 | 105 | 207 | 0 | 11 |
-| <code>user32.dll</code> | <code>other</code> | 10 | 0 | 10 | 0 | 0 | 10 | 0 | 0 |
+| <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 65 | 0 | 65 | 0 | 6 | 59 | 0 | 6 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
@@ -67,7 +67,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 765 |
+| API-set | 772 |
 | Ordinal | 35 |
 | Other module | 173 |
 

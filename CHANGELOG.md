@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Authored PE guests can register a bounded ANSI window class, create a headless window, post and dispatch messages to the guest procedure, change visibility and retire the window. An original scheduled PE exercises the seven RTCore imports, including failed and reentrant creation and cleanup after the owner thread exits (#1357).
 - Guest processes can create and reopen named semaphores with the ANSI and wide Win32 APIs. Handles to the same name share the permit count and the name retires when the final handle closes. The `api-ms-win-core-synch-l1-2-1.dll!CreateSemaphoreW` import reaches the same implementation (#1347).
 - An original PE executable and its provider DLL exercise explicit event closure and process-exit cleanup through the package loader. A fresh run verifies independent state after a deliberate nonzero exit (#1338).
 - An original Microsoft x64 EXE and two DLLs verify independent static thread-local indices and storage on the initial thread. The regression checks cross-DLL writes, detects an altered template, and checks clean initialization in a fresh package run (#1337).

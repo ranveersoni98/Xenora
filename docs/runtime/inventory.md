@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1017 |
+| Canonical services | 1021 |
 | Typed registry services | 304 |
-| Manual code registrations | 713 |
+| Manual code registrations | 717 |
 | Canonical libraries | 28 |
 | Implemented | 249 |
-| Partial | 768 |
+| Partial | 772 |
 | Stub | 0 |
 | Data-import services | 13 |
-| Aliases of every kind | 968 |
-| API-set aliases | 760 |
+| Aliases of every kind | 970 |
+| API-set aliases | 762 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 78 |
 | Duplicate canonical registrations | 0 |
@@ -31,12 +31,12 @@ independent acceptance or compatibility claims.
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| <code>advapi32.dll</code> | <code>windows-system</code> | 22 | 0 | 22 | 0 | 1 | 21 | 0 | 0 |
+| <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
 | <code>api-ms-win-core-synch-l1-2-0.dll</code> | <code>windows-system</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 325 | 59 | 266 | 0 | 42 | 283 | 0 | 28 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 326 | 59 | 267 | 0 | 42 | 284 | 0 | 28 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -45,7 +45,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 13 | 28 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 309 | 213 | 96 | 0 | 104 | 205 | 0 | 10 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 310 | 213 | 97 | 0 | 104 | 206 | 0 | 10 |
 | <code>user32.dll</code> | <code>other</code> | 10 | 0 | 10 | 0 | 0 | 10 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 65 | 0 | 65 | 0 | 6 | 59 | 0 | 6 |
@@ -67,7 +67,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 760 |
+| API-set | 762 |
 | Ordinal | 35 |
 | Other module | 173 |
 

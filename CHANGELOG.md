@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Synthetic guests can create `HKEY_CURRENT_USER` keys, reopen them with `RegOpenKeyW` and store DWORD preferences for the guest run (#1308). Original AMD64 PE fixtures verify round-trips and fresh-session isolation on Apple Silicon.
 - Original Microsoft x64 C++ fixtures record the compiler’s typed throw dependencies, verify normal destructor order, and show that an image with catch-all rethrow metadata is refused before entry because its exception-runtime imports are missing. Local Apple Silicon evidence for the current boundary (#1297).
 - An original COM package fixture passes an opt-in synthetic IUnknown from a producer DLL to a consumer DLL. It verifies identity, error handling, reference ownership, and unload eligibility, then checks that a missing opt-in refuses startup before a fresh run succeeds. Local Apple Silicon verification only (#1287).
 - An original C++ guest fixture exercises compiler-generated Itanium ABI guard abort when a function-local constructor throws. A guest worker retries and initializes the object once, and startup controls require the three guard imports. The compiled fixture passes locally at two optimization levels on Apple Silicon (#1277).

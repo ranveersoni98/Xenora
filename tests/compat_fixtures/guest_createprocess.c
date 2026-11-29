@@ -39,6 +39,57 @@ static int wait_for_child(HANDLE alias) {
     return 1;
 }
 
+static int env_equals(const char *expected) {
+    char value[32];
+    DWORD size = GetEnvironmentVariableA("CP_ENCODING", value, sizeof value);
+    return size == strlen(expected) && strcmp(value, expected) == 0;
+}
+
+static int check_env_matrix(const char *mode, const char *image) {
+    if (strlen(mode) < 2 || !SetEnvironmentVariableA("CP_ENCODING", "inherited"))
+        return 60;
+
+    static char narrow_block[64] = "CP_ENCODING=explicit\0";
+    static WCHAR unicode_block[64] = L"CP_ENCODING=explicit\0";
+    const int wide_call = mode[0] == 'w';
+    const int unicode = mode[1] == 'u';
+    DWORD flags = unicode ? CREATE_UNICODE_ENVIRONMENT : 0;
+    void *block = unicode ? (void *)unicode_block : (void *)narrow_block;
+    if (mode[2] == 'n')
+        block = NULL;
+
+    char command[520];
+    WCHAR wide_command[520];
+    snprintf(command, sizeof command, "\"%s\" child-env-matrix", image);
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, command, -1, wide_command, 520))
+        return 61;
+
+    STARTUPINFOA startup_a = {0};
+    STARTUPINFOW startup_w = {0};
+    PROCESS_INFORMATION process = {0};
+    startup_a.cb = sizeof startup_a;
+    startup_w.cb = sizeof startup_w;
+    BOOL created = wide_call
+        ? CreateProcessW(NULL, wide_command, NULL, NULL, FALSE, flags, block, NULL,
+                         &startup_w, &process)
+        : CreateProcessA(NULL, command, NULL, NULL, FALSE, flags, block, NULL,
+                         &startup_a, &process);
+    if (!created)
+        return 62;
+
+    DWORD status = 0;
+    DWORD wait = WaitForSingleObject(process.hProcess, INFINITE);
+    BOOL queried = GetExitCodeProcess(process.hProcess, &status);
+    BOOL closed_thread = CloseHandle(process.hThread);
+    BOOL closed_process = CloseHandle(process.hProcess);
+    if (wait != WAIT_OBJECT_0 || !queried || !closed_thread || !closed_process)
+        return 63;
+    if (!env_equals("inherited") || status != (block == NULL ? 41u : 42u))
+        return 64;
+    printf("guest cp: environment status %u\n", (unsigned)status);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "child-write") == 0) {
         /* The popen capture child: writes the payload and answers 42,
@@ -53,6 +104,11 @@ int main(int argc, char **argv) {
         }
         return 42;
     }
+    if (argc == 2 && strcmp(argv[1], "child-env-matrix") == 0)
+        return env_equals("explicit") ? 42 : env_equals("inherited") ? 41 : 40;
+    if (argc == 2 && strncmp(argv[1], "env-matrix-", 11) == 0)
+        return check_env_matrix(argv[1] + 11, argv[0]);
+
     const int wide_child = argc >= 2 && strcmp(argv[1], "child-wide") == 0;
     const int env_child = argc >= 2 && strcmp(argv[1], "child-env") == 0;
     if (wide_child || env_child || (argc >= 2 && strcmp(argv[1], "child") == 0)) {

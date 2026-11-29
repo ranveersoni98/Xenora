@@ -193,38 +193,26 @@ pub(super) fn wformat(
                 crate::services::crt_format::float(&mut text, &spec, kind, slot, floats)?;
                 transcoded(&mut out, &text);
             }
-            b'c' => {
-                // Wide: the argument is a wide character. Narrow (`%C` or
-                // `%hc`): zero-extended. Any other size is invalid.
+            b'c' | b'C' | b's' | b'S' => {
+                // The letter's case supplies the default width. An explicit
+                // size overrides it for characters and strings alike.
                 let wide = match spec.size {
-                    Size::None | Size::Long | Size::Wide => true,
+                    Size::None => kind.is_ascii_lowercase(),
+                    Size::Long | Size::Wide => true,
                     Size::Short => false,
                     _ => return Err(FormatError::Invalid),
                 };
                 let slot = source.argument().map_err(FormatError::Fault)?;
-                let unit = if wide {
-                    slot as u16
+                if matches!(kind, b'c' | b'C') {
+                    let unit = if wide {
+                        slot as u16
+                    } else {
+                        u16::from(slot as u8)
+                    };
+                    pad_units(&mut out, &spec, &[unit]);
                 } else {
-                    u16::from(slot as u8)
-                };
-                pad_units(&mut out, &spec, &[unit]);
-            }
-            b'C' => {
-                let slot = source.argument().map_err(FormatError::Fault)?;
-                pad_units(&mut out, &spec, &[u16::from(slot as u8)]);
-            }
-            b's' => {
-                let wide = match spec.size {
-                    Size::None | Size::Long | Size::Wide => true,
-                    Size::Short => false,
-                    _ => return Err(FormatError::Invalid),
-                };
-                let slot = source.argument().map_err(FormatError::Fault)?;
-                string(&mut out, &spec, source, slot, wide)?;
-            }
-            b'S' => {
-                let slot = source.argument().map_err(FormatError::Fault)?;
-                string(&mut out, &spec, source, slot, false)?;
+                    string(&mut out, &spec, source, slot, wide)?;
+                }
             }
             b'p' => {
                 if spec.size != Size::None {

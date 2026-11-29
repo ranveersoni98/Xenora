@@ -164,6 +164,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-acceptance"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "xenora-loader",
+]
+
+[[package]]
 name = "xenora-benchmarks"
 version = "0.1.0"
 dependencies = [

@@ -7,6 +7,16 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Guest processes can create and reopen named semaphores with the ANSI and wide Win32 APIs. Handles to the same name share the permit count and the name retires when the final handle closes. The `api-ms-win-core-synch-l1-2-1.dll!CreateSemaphoreW` import reaches the same implementation (#1347).
+- An original PE executable and its provider DLL exercise explicit event closure and process-exit cleanup through the package loader. A fresh run verifies independent state after a deliberate nonzero exit (#1338).
+- An original Microsoft x64 EXE and two DLLs verify independent static thread-local indices and storage on the initial thread. The regression checks cross-DLL writes, detects an altered template, and checks clean initialization in a fresh package run (#1337).
+- The synthetic C runtime supports the documented `strftime` format codes `%D`, `%F`, `%R`, `%T`, `%n`, and `%t` (#1326).
+- An original Microsoft x64 codecvt package fixture verifies that an executable and two DLLs share each synthetic locale ID cell while keeping the four specialization cells distinct. It checks writes across modules, fresh state, and startup refusal for an unsupported specialization (#1325).
+- The Universal CRT executable SEH filter can continue exception search, ignore mapped exceptions, or call a one-shot guest `SIGILL` or `SIGSEGV` handler (#1322). An original compiled AMD64 PE exercises the API-set import on Apple Silicon.
+- An original two-thread COM guest checks separate apartment initialization and shows that the synthetic server stays ineligible to unload until the last thread releases its object. The regression covers balanced cleanup, opt-in refusal before entry, and a fresh run (#1320).
+- An original Microsoft x64 C++ package fixture verifies that two base views share one virtual base, dispatch to the derived object, and release the complete allocation through that virtual base. A rejected handoff leaves the allocation live for a retry. Local Apple Silicon verification only (#1305).
+- Universal CRT `_c_exit()` returns to the guest with pending exit callbacks and open descriptors intact (#1292). An original AMD64 PE verifies the runtime API-set import on Apple Silicon.
+- A separate synthetic `std::clog` import routes bounded writes to guest standard error, keeps its state independent of `std::cout`, and participates in the final `ios_base::Init` flush. A source-built Microsoft x64 ABI fixture locally verifies routing, state isolation, and refusal of oversized writes on Apple Silicon (#1282).
 - Added a source-built GNU C++ package that verifies scalar thread-local storage across an EXE and DLL, then checks that the compiler-emitted destructor import is refused before guest entry (#1507).
 - Guests can call `_get_wide_winmain_command_line` through UCRT or its runtime API set to pass the UTF-16 argument tail to `wWinMain` on startup (#1442).
 - Added an original GNU C++ package fixture that throws a typed object in a DLL, catches it by reference in the EXE, and checks stack cleanup and exception-object destruction in order (#1411). Both images use the installed MinGW-w64 shared SEH unwinder. The fixture also checks an ordinary return, refusal before entry without the unwinder, and a fresh package run at two optimization levels.
@@ -552,9 +562,21 @@ remains unsupported.
 - Run Program and header inspection now return after the runner exits even if a descendant holds an output pipe open. Run Program preserves the exact guest exit status from the captured startup report (#1371).
 
 - The macOS Run Program panel uses the supervisor report to show the guest's full 32-bit exit status, even when the displayed stderr is truncated. Guest exit codes 2, 124, and 125 retain their guest meaning (#1346).
+- CRT file services now resolve relative paths against the process working directory exactly as Windows shares one current directory between the CRT and the kernel: a `_mkdir("d")` or `fopen("f", ...)` after `_chdir("x")` creates `x\d` and `x\f`, absolute input passes through unchanged, and a spawned child inherits its own copy of the directory at spawn time. The one directory lives in the CRT stream state the child-copy already duplicates, so the CRT services, the kernel file surface and the shell stay consistent. Measured end-to-end on the public mingw64 BusyBox binary: `tar xf archive.tar -C dir` now extracts the archive members under the target directory where extraction previously wrote them at the drive root and reported spurious missing-directory errors (#1336). Local verification only.
+- Narrow `strftime` preserves literal format bytes and counts them toward the output buffer capacity (#1326).
+- `BCryptGenRandom` accepts writable buffers beyond 64 KiB, up to the 64 MiB guest dynamic memory budget. It checks the entire span before allocating a temporary buffer and writes it only after a complete entropy read (#1317).
+
+- Guest-file export resolves `.` and `..` on the synthetic C: drive (#1316). The original guest verifies exact exported bytes for the equivalent paths.
+- The UCRT math API set's `nextafterf` sets guest `errno` to `ERANGE` when a finite value steps to signed infinity. Other steps preserve `errno`. Floating-point exception flags remain unsupported (#1307).
+- C-locale `wcstombs` stops at the destination capacity. It writes the valid prefix when it fills the destination and reports `EILSEQ` when it reaches an unrepresentable character. An original compiled C fixture also exercises heap allocation, locale and wide classification, thread-local `errno`, file I/O, and exit callbacks (#1284).
 - The synthetic XAudio2 clock carries fractional frames between state queries, so slow voices make progress and fractional sample rates do not drift (#1428).
 - XAsync reports overflowing guest addresses as guest memory faults. `XAsyncBegin` validates the complete block header and writes provider data before publishing the operation (#1285).
 
+- `RaiseException` now delivers zero exception parameters to the guest filter when the optional argument array is null, even if the supplied count is nonzero. An original compiled C fixture exercises both null-array cases and a populated-array control on Apple Silicon (#1339).
+- The macOS Authored PE Session panel keeps the launched executable, companion DLL paths and pins, and graphics backend with the result, including while you edit the next run's setup (#1333).
+- A packaged PE that exits from a TLS callback reports the guest exit status and the last completed package stage (#1334). Loader diagnostics retain the actual callback index and prior initialization records.
+- `xenora-pe-session` stops the guest when the macOS output consumer disconnects during a frame, startup, or shutdown (#1329). Actual worker stalls still use the configured phase deadline.
+- UTF-8 conversion through `MultiByteToWideChar` now replaces each malformed Unicode maximal subpart with one U+FFFD. An original compiled guest checks replacement counts, UTF-16 output and strict-mode rejection on Apple Silicon (#1355).
 - `FormatMessageA` and `FormatMessageW` now expand message escapes and stop at `%0`. Original compiled guests cover both widths, numbered inserts, and exact buffer sizing on Apple Silicon (#1348).
 - The release readiness bundle check now rejects missing or non-executable Xenora launch files and invalid app metadata (#1453).
 - WinHTTP request headers support replacing or removing a specific duplicate by its occurrence index while leaving unrelated fields in wire order (#1410).

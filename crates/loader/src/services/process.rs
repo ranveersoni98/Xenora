@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Process termination and exit codes.
+//! Process termination, exit codes and the executable CRT exception filter.
 //!
-//! The only process the guest can name is its own, through the
-//! current-process pseudo-handle. No service here reaches a host process.
+//! The guest can name its own process and synthetic children. No service
+//! here reaches a host process.
 
 const INVALID_HANDLE: u64 = u64::MAX;
+use super::crt_startup::ExceptionAction;
 use super::{
     CURRENT_PROCESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
     ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, KERNEL32, ServicesState,
 };
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
+use crate::memory::GuestMemory;
 use std::sync::Arc;
 
 const PROCESS_THREADS_API: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
@@ -22,6 +24,18 @@ const ABORT_STATUS: u32 = 3;
 /// GetExitCodeProcess result while the process runs (Microsoft Learn,
 /// "GetExitCodeProcess").
 const STILL_ACTIVE: u32 = 259;
+const EXCEPTION_CONTINUE_SEARCH: u64 = 0;
+const EXCEPTION_CONTINUE_EXECUTION: u64 = u32::MAX as u64;
+
+struct ResumeAfterSignal;
+
+impl CallbackTask for ResumeAfterSignal {
+    fn resume(&mut self, _: u64, _: u64, _: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        // The signal handler is void. The surrounding filter owns the
+        // exception context and applies this disposition after we return.
+        Ok(CallbackStep::Return(EXCEPTION_CONTINUE_EXECUTION))
+    }
+}
 
 /// Parse a `CreateProcess` command line into argv by the rules the CRT
 /// documents for every Windows process (Microsoft Learn, "Parsing C++
@@ -113,7 +127,7 @@ fn narrow_string(memory: &crate::memory::GuestMemory, address: u64) -> Result<St
 /// `CreateProcessA` (processthreadsapi.h): create the deferred child object
 /// and its first thread handle, capture the execution spec, and answer the
 /// process information. Nothing runs here - the machine executes the child
-/// when the parent waits on it. x64 offsets of the startup structure are
+/// when the parent waits on it or reads a pipe it feeds. x64 offsets are
 /// the documented layout: `dwFlags` at 60, the standard handles at 80, 88
 /// and 96; `STARTF_USESTDHANDLES` is 0x100.
 fn create_process_a(
@@ -157,83 +171,86 @@ fn create_process_a(
     if argv.is_empty() {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    // The startup structure: the standard handles it wires, zero when the
-    // flag or the structure leaves them to the parent's own.
     let startup = args.get(8, memory).map_err(ExitReason::MemoryFault)?;
-    let mut std_handles = [0u64; 3];
-    if startup != 0 {
-        let flags = memory
-            .read_u32(startup + 60)
-            .map_err(ExitReason::MemoryFault)?;
-        if flags & STARTF_USESTDHANDLES != 0 {
-            for (index, offset) in [80u64, 88, 96].iter().enumerate() {
-                std_handles[index] = memory
-                    .read_u64(startup + offset)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-        }
-    }
-    // The child process object: unsignaled and still active, exactly as a
-    // running process handle is on Windows. The handle value doubles as the
-    // process id, as the spawn children already do it.
     let info = args.get(9, memory).map_err(ExitReason::MemoryFault)?;
-    if info != 0 && memory.check_write(info, 24).is_err() {
+    if startup == 0 || info == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if memory.check_write(info, 24).is_err() {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
+
+    // Without STARTF_USESTDHANDLES, the child uses the parent's defaults.
+    let Some(flags) = startup
+        .checked_add(60)
+        .and_then(|address| memory.read_u32(address).ok())
+    else {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    };
+    let mut std_handles = [0u64; 3];
+    if flags & STARTF_USESTDHANDLES != 0 {
+        for (slot, offset) in std_handles.iter_mut().zip([80, 88, 96]) {
+            let Some(handle) = startup
+                .checked_add(offset)
+                .and_then(|address| memory.read_u64(address).ok())
+            else {
+                return state.fail(teb, ERROR_NOACCESS, 0);
+            };
+            *slot = handle;
+        }
+    }
+
+    // Reserve every required handle before publishing the unsignaled child.
     let mut objects = state.objects.lock().expect("guest object state");
-    let Some(process_handle) = objects.next_handle() else {
+    let inherited_pipes = std_handles.map(|handle| match objects.handles.get(&handle) {
+        Some(GuestObject::Pipe { state, write }) => Some(GuestObject::Pipe {
+            state: Arc::clone(state),
+            write: *write,
+        }),
+        _ => None,
+    });
+    let handle_count = 2 + inherited_pipes.iter().flatten().count();
+    if objects.handle_after(handle_count).is_none() {
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
-    };
-    let signal = Arc::new(std::sync::Mutex::new(super::events::Waitable::Event {
-        manual_reset: true,
-        signaled: false,
-    }));
-    objects.insert_handle(
-        process_handle,
-        GuestObject::ChildProcess {
-            status: STILL_ACTIVE,
-            signal: Arc::clone(&signal),
-        },
-    );
-    let Some(thread_handle) = objects.next_handle() else {
-        objects.handles.remove(&process_handle);
-        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
-    };
+    }
+    let process_handle = objects.next_handle().expect("reserved process handle");
+    let process = objects.insert_child_process(process_handle, STILL_ACTIVE, false);
+    let process_id = process.id;
+    let thread_handle = objects.next_handle().expect("reserved thread handle");
     objects.insert_handle(thread_handle, GuestObject::Thread(0));
-    // The handles the startup structure wires into the child are references
-    // of its own from this moment, as Windows handle inheritance adds to the
-    // kernel object's count at creation: the parent closing its own copy
-    // after CreateProcess must not kill the end before the child even runs.
-    for handle in std_handles {
-        if handle != 0 && matches!(objects.handles.get(&handle), Some(GuestObject::Pipe { .. })) {
+    // The pending child owns a separate handle for each redirected pipe
+    // descriptor. Closing the parent's handle leaves that endpoint alive.
+    for (slot, pipe) in std_handles.iter_mut().zip(inherited_pipes) {
+        if let Some(pipe) = pipe {
+            let handle = objects.next_handle().expect("reserved pipe handle");
+            objects.insert_handle(handle, pipe);
             objects.pipe_ref_add(handle);
+            *slot = handle;
         }
     }
     drop(objects);
     let spec = PendingChild {
         argv,
-        signal,
+        process,
         standard_handles: std_handles,
     };
     state
         .pending_children
         .lock()
         .expect("pending children")
-        .insert(process_handle, spec);
-    if info != 0 {
-        memory
-            .write_u64(info, process_handle)
-            .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u64(info + 8, thread_handle)
-            .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u32(info + 16, process_handle as u32)
-            .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u32(info + 20, thread_handle as u32)
-            .map_err(ExitReason::MemoryFault)?;
-    }
+        .insert(process_id, spec);
+    memory
+        .write_u64(info, process_handle)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(info + 8, thread_handle)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(info + 16, process_id)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(info + 20, thread_handle as u32)
+        .map_err(ExitReason::MemoryFault)?;
     Ok(1)
 }
 
@@ -245,23 +262,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     registry.register(KERNEL32, "ExitProcess", move |args, _, _| {
         // The status is a UINT, the low half of the first argument.
         Err(ExitReason::ProcessExit(s.exit_process(args.rcx as u32)))
-    }); // OpenProcess answers a real handle when asked for the machine's one
-    // process, and no such process otherwise: the machine has exactly one.
+    });
     let open_process = Arc::clone(state);
-    registry.register(KERNEL32, "OpenProcess", move |args, cpu, memory| {
-        let _ = memory;
+    registry.register(KERNEL32, "OpenProcess", move |args, cpu, _| {
         let pid = args.r8 as u32;
         let mut objects = open_process.objects.lock().expect("guest object state");
-        // A spawned child's process id is the value its process handle was
-        // first created with: opening the id hands out the process anew, as
-        // a terminated child's handles keep answering on Windows.
         let child = objects
-            .handles
-            .get(&u64::from(pid))
-            .and_then(|object| match object {
-                GuestObject::ChildProcess { status, signal } => Some((*status, Arc::clone(signal))),
-                _ => None,
-            });
+            .child_processes
+            .get(&pid)
+            .and_then(|process| process.upgrade());
         let Some(handle) = objects.next_handle() else {
             return open_process.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
         };
@@ -269,8 +278,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             objects.insert_handle(handle, GuestObject::Process);
             return Ok(handle);
         }
-        if let Some((status, signal)) = child {
-            objects.insert_handle(handle, GuestObject::ChildProcess { status, signal });
+        if let Some(process) = child {
+            objects.insert_handle(handle, GuestObject::ChildProcess(process));
             return Ok(handle);
         }
         // The machine's processes are its one process and its spawned
@@ -364,7 +373,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         } else {
             let objects = s.objects.lock().expect("guest object state");
             match objects.handles.get(&args.rcx) {
-                Some(GuestObject::ChildProcess { status, .. }) => *status,
+                Some(GuestObject::ChildProcess(process)) => process.status(),
                 Some(GuestObject::Process) => STILL_ACTIVE,
                 _ => return s.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
             }
@@ -532,6 +541,29 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.alias(PROCESS_THREADS_API, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
+
+    let s = Arc::clone(state);
+    registry.register_callback_task(
+        UCRT,
+        "_seh_filter_exe",
+        ServiceStatus::Partial,
+        move |args, _, _, _| {
+            // Snapshot the disposition and release the CRT lock before a
+            // guest handler runs. A handler may call signal() again.
+            let action = s.crt_startup().exception_action(args.rcx as u32);
+            match action {
+                ExceptionAction::Search => Ok(CallbackStart::Return(EXCEPTION_CONTINUE_SEARCH)),
+                ExceptionAction::Resume => Ok(CallbackStart::Return(EXCEPTION_CONTINUE_EXECUTION)),
+                ExceptionAction::Call { handler, signal } => Ok(CallbackStart::Call {
+                    task: Box::new(ResumeAfterSignal),
+                    entry: handler,
+                    args: [signal as u64, 0, 0, 0],
+                }),
+                ExceptionAction::Unsupported => Err(ExitReason::InvalidUnwind),
+            }
+        },
+    );
+    registry.alias(CRT_RUNTIME_API, UCRT, "_seh_filter_exe");
 
     // _exit ends the process without calling the functions registered with
     // atexit (Microsoft Learn, "exit, _Exit, _exit"). `exit`, which does call

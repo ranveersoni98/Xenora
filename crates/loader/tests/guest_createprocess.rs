@@ -7,10 +7,11 @@
 //! pipe it drains before it waits - so the deferred child must run as the
 //! first pipe read arrives, its input must start where the seek left the
 //! file object, and the status must reach the OpenProcess alias the wait
-//! collects through. The second mode waits on that alias after closing the
-//! original process handle, before reading any pipe data. Both modes
-//! require EOF after the child exits with status 42. The wait-first child
-//! also writes through stderr after closing stdout on their shared pipe.
+//! collects through. The second mode closes the original handle, reopens
+//! the still-pending PID and waits before reading the pipe. Its exited PID
+//! remains queryable through reopened and duplicated handles until the last
+//! handle closes. Both modes require EOF after exit status 42. The wait-first
+//! child also writes through stderr after closing stdout on their shared pipe.
 //!
 //! `tests/compat_fixtures/build-guest-createprocess.sh` builds
 //! `tests/compat_fixtures/guest_createprocess.c` with the mingw-w64 C
@@ -52,13 +53,13 @@ fn built() -> &'static PathBuf {
     })
 }
 
-fn run(wait_first: bool) -> (StartupResult, Arc<ServicesState>) {
+fn run(mode: Option<&str>) -> (StartupResult, Arc<ServicesState>) {
     let bytes =
         std::fs::read(built().join("guest-createprocess.exe")).expect("read the guest program");
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     let mut arguments = vec!["guest-createprocess.exe"];
-    if wait_first {
-        arguments.push("wait-first");
+    if let Some(mode) = mode {
+        arguments.push(mode);
     }
     state.set_program_arguments(&arguments).unwrap();
     state.set_spawn_image("guest-createprocess.exe", &bytes);
@@ -80,7 +81,7 @@ fn output(state: &ServicesState) -> String {
 
 #[test]
 fn a_createprocess_child_feeds_the_pipe_before_the_wait() {
-    let (result, state) = run(false);
+    let (result, state) = run(None);
     assert_eq!(
         result.execution.exit_reason,
         ExitReason::ProcessExit(0),
@@ -92,7 +93,7 @@ fn a_createprocess_child_feeds_the_pipe_before_the_wait() {
 
 #[test]
 fn a_createprocess_alias_wait_starts_the_child_after_the_original_closes() {
-    let (result, state) = run(true);
+    let (result, state) = run(Some("wait-first"));
     assert_eq!(
         result.execution.exit_reason,
         ExitReason::ProcessExit(0),
@@ -102,5 +103,35 @@ fn a_createprocess_alias_wait_starts_the_child_after_the_original_closes() {
     assert_eq!(
         output(&state),
         "guest cp: alias waited first, payload intact, status 42\r\n"
+    );
+}
+
+#[test]
+fn a_rejected_createprocess_preserves_its_output_and_handle_capacity() {
+    let (result, state) = run(Some("capacity"));
+    assert_eq!(
+        result.execution.exit_reason,
+        ExitReason::ProcessExit(0),
+        "output so far:\n{}",
+        output(&state)
+    );
+    assert_eq!(
+        output(&state),
+        "guest cp: capacity recovered, payload intact, status 42\r\n"
+    );
+}
+
+#[test]
+fn invalid_createprocess_arguments_leave_enough_handles_for_a_valid_retry() {
+    let (result, state) = run(Some("bad-arguments"));
+    assert_eq!(
+        result.execution.exit_reason,
+        ExitReason::ProcessExit(0),
+        "output so far:\n{}",
+        output(&state)
+    );
+    assert_eq!(
+        output(&state),
+        "guest cp: invalid arguments rejected, payload intact, status 42\r\n"
     );
 }

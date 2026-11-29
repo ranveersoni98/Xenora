@@ -104,12 +104,17 @@ pub(super) fn register_math_primitives(registry: &mut ImportRegistry) {
             ServiceStatus::Partial,
             move |args, cpu, memory| {
                 let input = Call::new(args, cpu, memory).f32(0)?;
-                let value = value32(input);
-                if value.abs() > 1.0 {
+                // Quiet input NaNs without comparing or evaluating a signaling
+                // operand in the host floating-point environment.
+                let magnitude_bits = input.0 & 0x7fff_ffff;
+                if magnitude_bits > f32::INFINITY.to_bits() {
+                    return Ok(Float32(input.0 | QUIET32).place(cpu));
+                }
+                if magnitude_bits > 1.0_f32.to_bits() {
                     set_errno(memory, cpu.gs_base, EDOM)?;
                     return Ok(Float32(DEFAULT_NAN32).place(cpu));
                 }
-                Ok(result32(&[input], function(value)).place(cpu))
+                Ok(result32(&[input], function(value32(input))).place(cpu))
             },
         );
         registry.alias(MATH_API, UCRT, symbol);

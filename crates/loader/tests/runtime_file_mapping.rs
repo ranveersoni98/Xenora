@@ -139,15 +139,27 @@ fn flushing_checks_the_range_of_a_live_view() {
 }
 
 #[test]
-fn create_process_fails_honestly_and_zeroes_the_information() {
+fn create_process_rejects_an_unavailable_image_without_writing_process_information() {
     let mut guest = Guest::new(IMPORTS, &[]);
-    guest.memory.write_u64(SCRATCH + 0x100, u64::MAX).unwrap();
+    let image = SCRATCH;
     let info = SCRATCH + 0x100;
-    // Ten arguments: the last two are the startup and process information.
+    let startup = SCRATCH + 0x200;
+    let sentinel = [0x5a; 24];
+    guest
+        .memory
+        .write_bytes(image, b"unavailable.exe\0")
+        .unwrap();
+    guest.memory.write_u32(startup, 104).unwrap();
+    guest.memory.write_bytes(info, &sentinel).unwrap();
     assert_eq!(
-        guest.call("CreateProcessA", &[0, 0, 0, 0, 0, 0, 0, 0, 0, info]),
+        guest.call(
+            "CreateProcessA",
+            &[image, 0, 0, 0, 0, 0, 0, 0, startup, info]
+        ),
         0
     );
-    assert_eq!(guest.error(), 50);
-    assert_eq!(guest.u64_at(info), 0);
+    assert_eq!(guest.error(), 2); // ERROR_FILE_NOT_FOUND
+    let mut output = [0; 24];
+    guest.memory.read_bytes(info, &mut output).unwrap();
+    assert_eq!(output, sentinel);
 }

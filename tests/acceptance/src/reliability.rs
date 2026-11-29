@@ -18,6 +18,11 @@ use crate::{concurrency, cpu, interactive, lifecycle, modules, scene};
 pub const SLOPE_LIMIT: f64 = 256.0 * 1024.0;
 /// Total growth below this is attributed to caching.
 pub const TOTAL_LIMIT: u64 = 16 << 20;
+/// Extra host threads a Metal workload may end with. Over 200 iterations the
+/// process was observed to gain one thread once, at a varying point, and then
+/// stay level, which the driver or dispatch pool can do. Headless workloads
+/// get none.
+pub const METAL_THREAD_SLACK: u64 = 2;
 
 const LIMITATIONS: &str = "Footprint is measured for the whole host process, so a growth cannot \
      be attributed to one allocation, and a leak smaller than the limits passes. The host cannot \
@@ -102,6 +107,15 @@ fn metal_allocated() -> Option<u64> {
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 fn metal_allocated() -> Option<u64> {
     None
+}
+
+/// Host threads a workload may gain after warm-up.
+pub fn thread_slack(gpu: &str) -> u64 {
+    if gpu == "metal" {
+        METAL_THREAD_SLACK
+    } else {
+        0
+    }
 }
 
 /// Least-squares growth per sample.
@@ -258,7 +272,7 @@ pub fn soak(
         leak(format!("footprint {detail}"))
     } else if let Some(detail) = leaking(&metal) {
         leak(format!("Metal allocation {detail}"))
-    } else if end.threads > start.threads {
+    } else if end.threads > start.threads + thread_slack(gpu) {
         leak(format!(
             "{} host threads, was {}",
             end.threads, start.threads

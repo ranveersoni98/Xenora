@@ -12,6 +12,7 @@ exact revision and known limitations.
 - CRT heap allocations now commit page-granular memory while reporting exact requested sizes, reproducing the Windows CRT heap's arena slack: small-object adjacent reads that the mingw CRT stdio macros rely on complete instead of faulting, which repairs `diff` end-to-end on differing files (it previously died with a guest access violation); zero-length allocations keep their zero-length marker behaviour, and same-page growth is a pure in-place size change (#1421).
 
 ### Added
+- The existing en-US locale now returns its ISO language and country codes through GetLocaleInfoA, GetLocaleInfoW and GetLocaleInfoEx. The separate Windows language abbreviation remains ENU (#1488).
 - Added a source-built benchmark for initial package TLS peak resident memory on Apple Silicon. It compares two release loader revisions with exact TLS and payload checks, and retains raw measurements for matching no-TLS controls (#1485).
 - An original GNU C++ guest verifies a worker waits on `std::mutex` and the direct pthread mutex, observes the owner's publication after unlock, and retains its own dynamically initialized thread-local value. Both optimization levels exercise uncontended and contended modes (#1483).
 - An original GNU C++ guest checks `std::vector::reserve` rollback after a throwing element copy, successful retry, and balanced construction and destruction. The test builds at two optimization levels and uses an explicitly supplied local GNU unwinder (#1476).

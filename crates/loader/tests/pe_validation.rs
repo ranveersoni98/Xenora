@@ -94,12 +94,12 @@ fn repository_fixtures_still_parse_and_load() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     for path in [
         "fixtures/pe/trusted-runner.exe",
-        "experiments/x1/fixtures/x2.exe",
-        "experiments/x1/fixtures/x3.exe",
-        "experiments/x1/fixtures/x4-17.exe",
-        "experiments/x1/fixtures/x4-93.exe",
-        "experiments/x1/fixtures/x5.exe",
-        "experiments/x1/fixtures/x6.exe",
+        "fixtures/pe/x1-legacy/x2.exe",
+        "fixtures/pe/x1-legacy/x3.exe",
+        "fixtures/pe/x1-legacy/x4-17.exe",
+        "fixtures/pe/x1-legacy/x4-93.exe",
+        "fixtures/pe/x1-legacy/x5.exe",
+        "fixtures/pe/x1-legacy/x6.exe",
     ] {
         let bytes = std::fs::read(format!("{root}/{path}")).expect(path);
         let pe = ParsedPe::parse(&bytes).unwrap_or_else(|e| panic!("{path}: {e}"));

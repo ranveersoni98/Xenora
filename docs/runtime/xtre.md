@@ -49,6 +49,15 @@ start a child from that image with the runtime's existing descriptor
 redirection and process status. A child uses the standard guest-service
 registry and this path admits one root PE.
 
+Call `with_startup_inputs(&inputs)` on an ordinary or persistent session
+before launch to pass literal arguments and standard input, including in
+replay mode. `StartupInputs` keeps the logical executable name as `argv[0]`.
+The argument service enforces its 32,767 UTF-8 byte and quoted UTF-16 unit
+limits, including terminators. An argument with an interior NUL or raw
+stdin larger than 1 MiB fails during configuration. Reads on C runtime
+(CRT) descriptor 0 see CRLF translated to LF and reach EOF after the
+supplied bytes are consumed.
+
 ## Observable milestones
 
 A successful report records these milestones in observed order:

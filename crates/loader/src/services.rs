@@ -21,6 +21,7 @@ mod crt_callbacks;
 mod crt_clock;
 mod crt_ctype;
 mod crt_files;
+mod crt_float;
 mod crt_format;
 mod crt_jump;
 mod crt_legacy;
@@ -1234,6 +1235,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_heap(registry);
     crt::register_errno(registry);
     crt::register_conversions(registry);
+    crt_float::register(registry);
     crt::register_conio(registry);
     crt::register_spawn(registry, &state);
     crt::register_spawn_wait(registry, &state);

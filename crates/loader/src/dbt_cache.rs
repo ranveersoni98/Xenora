@@ -1,0 +1,672 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Bounded, versioned on-disk translations for the native ARM64 DBT.
+//!
+//! An entry is trusted only when its header version, architecture and
+//! translator identity match, its SHA-256 digest covers every byte, its source
+//! bytes still match the guest bytes at the same address, and the capture
+//! recorded no host pointer in the emitted machine code. The cache never
+//! translates a failure into a silent fallback: a rejected entry is an error
+//! the caller must handle.
+
+use crate::cpu::ExitReason;
+use crate::jit::JitError;
+use crate::memory::GuestMemory;
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// On-disk format revision. Any incompatible layout change must increment it.
+pub const CACHE_VERSION: u32 = 1;
+const MAGIC: &[u8; 8] = b"XDBTCCH1";
+const ARCH_LEN: usize = 16;
+const DIGEST_LEN: usize = 32;
+const HEADER_LEN: usize = 8 + 4 + ARCH_LEN + DIGEST_LEN + DIGEST_LEN;
+const ENTRY_FIXED_LEN: usize = 8 + 8 + 4 + 4 + DIGEST_LEN + DIGEST_LEN;
+const MAX_SOURCE_BYTES: usize = 16 * 1024;
+pub const MAX_NATIVE_WORDS: usize = 16 * 1024;
+
+/// Errors from creating, reading or validating a persistent translation.
+#[derive(Debug)]
+pub enum CacheError {
+    Io(io::Error),
+    Jit(JitError),
+    Translation(ExitReason),
+    Format(&'static str),
+    IdentityMismatch,
+    SourceChanged,
+    HostPointers,
+    StorageBound,
+    UnsupportedArchitecture,
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "DBT cache I/O failed: {error}"),
+            Self::Jit(error) => write!(f, "DBT cache restore failed: {error}"),
+            Self::Translation(reason) => write!(f, "DBT cache capture failed: {reason:?}"),
+            Self::Format(message) => write!(f, "DBT cache entry is malformed: {message}"),
+            Self::IdentityMismatch => write!(f, "DBT cache identity does not match"),
+            Self::SourceChanged => write!(f, "DBT cache guest source bytes changed"),
+            Self::HostPointers => write!(f, "DBT cache entry contains host pointers"),
+            Self::StorageBound => write!(f, "DBT cache storage bound exceeded"),
+            Self::UnsupportedArchitecture => write!(f, "DBT cache is ARM64 only"),
+        }
+    }
+}
+
+impl std::error::Error for CacheError {}
+
+impl From<io::Error> for CacheError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<JitError> for CacheError {
+    fn from(value: JitError) -> Self {
+        Self::Jit(value)
+    }
+}
+
+/// Bounds applied to the whole cache directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheLimits {
+    pub max_entries: usize,
+    pub max_bytes: u64,
+}
+
+impl Default for CacheLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 64,
+            max_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// Identity of all translations in one cache. A change to any field makes old
+/// entries unusable without relying on a stale file name or modification time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheIdentity {
+    version: u32,
+    architecture: [u8; ARCH_LEN],
+    translator: [u8; DIGEST_LEN],
+    guest: [u8; DIGEST_LEN],
+}
+
+fn fixed_bytes(bytes: &[u8]) -> [u8; DIGEST_LEN] {
+    let mut digest = Sha256::digest(bytes);
+    let mut out = [0; DIGEST_LEN];
+    out.copy_from_slice(&mut digest);
+    out
+}
+
+impl CacheIdentity {
+    /// Bind a cache to the translator configuration and the guest code bytes.
+    /// `translator_config` must include the translator revision, block limit
+    /// and any feature flags that change emitted code.
+    pub fn new(translator_config: &[u8], guest_code: &[u8]) -> Self {
+        if !cfg!(target_arch = "aarch64") {
+            // The constructor still works on other hosts so tests can check
+            // rejection, but every cache operation refuses them.
+            return Self {
+                version: CACHE_VERSION,
+                architecture: [0; ARCH_LEN],
+                translator: fixed_bytes(translator_config),
+                guest: fixed_bytes(guest_code),
+            };
+        }
+        let mut architecture = [0; ARCH_LEN];
+        let target = std::env::consts::ARCH.as_bytes();
+        architecture[..target.len()].copy_from_slice(target);
+        Self {
+            version: CACHE_VERSION,
+            architecture,
+            translator: fixed_bytes(translator_config),
+            guest: fixed_bytes(guest_code),
+        }
+    }
+
+    fn write_to(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(MAGIC);
+        push_u32(out, self.version);
+        out.extend_from_slice(&self.architecture);
+        out.extend_from_slice(&self.translator);
+        out.extend_from_slice(&self.guest);
+    }
+
+    fn read_from(input: &[u8]) -> Result<Self, CacheError> {
+        if input.len() != HEADER_LEN {
+            return Err(CacheError::Format("header length"));
+        }
+        if &input[..8] != MAGIC {
+            return Err(CacheError::Format("magic"));
+        }
+        let version = read_u32(&input[8..12])?;
+        if version != CACHE_VERSION {
+            return Err(CacheError::IdentityMismatch);
+        }
+        let mut architecture = [0; ARCH_LEN];
+        architecture.copy_from_slice(&input[12..28]);
+        let mut translator = [0; DIGEST_LEN];
+        translator.copy_from_slice(&input[28..60]);
+        let mut guest = [0; DIGEST_LEN];
+        guest.copy_from_slice(&input[60..92]);
+        Ok(Self {
+            version,
+            architecture,
+            translator,
+            guest,
+        })
+    }
+
+    fn file_key(&self, start_rip: u64, block_limit: usize) -> u64 {
+        let mut bytes = Vec::with_capacity(HEADER_LEN + 16);
+        self.write_to(&mut bytes);
+        push_u64(&mut bytes, start_rip);
+        push_u64(&mut bytes, block_limit as u64);
+        let digest = Sha256::digest(&bytes);
+        u64::from_le_bytes(digest[..8].try_into().unwrap())
+    }
+}
+
+/// Native bytes captured from a translation that can safely be restored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedTranslation {
+    pub start_rip: u64,
+    pub block_limit: usize,
+    source: Box<[u8]>,
+    native: Box<[u32]>,
+    portable: bool,
+}
+
+impl CachedTranslation {
+    pub(crate) fn new(
+        start_rip: u64,
+        block_limit: usize,
+        source: Box<[u8]>,
+        native: Box<[u32]>,
+        portable: bool,
+    ) -> Self {
+        Self {
+            start_rip,
+            block_limit,
+            source,
+            native,
+            portable,
+        }
+    }
+
+    /// Guest bytes the translation was made from.
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
+    /// ARM64 instruction words to publish into write-protected executable memory.
+    pub fn native(&self) -> &[u32] {
+        &self.native
+    }
+
+    /// Whether the capture contains no host pointers and no direct links.
+    pub fn portable(&self) -> bool {
+        self.portable
+    }
+
+    /// Check every condition that must hold before publishing cached code.
+    pub fn verify(&self, identity: &CacheIdentity, memory: &GuestMemory) -> Result<(), CacheError> {
+        if !cfg!(target_arch = "aarch64") {
+            return Err(CacheError::UnsupportedArchitecture);
+        }
+        if !self.portable {
+            return Err(CacheError::HostPointers);
+        }
+        if self.native.is_empty() || self.native.len() > MAX_NATIVE_WORDS {
+            return Err(CacheError::Format("native length"));
+        }
+        if self.source.is_empty() || self.source.len() > MAX_SOURCE_BYTES {
+            return Err(CacheError::Format("source length"));
+        }
+        let expected = CacheIdentity::new(b"xenora dbt translation v1", b"").translator;
+        if identity.translator == [0; DIGEST_LEN] || identity.architecture == [0; ARCH_LEN] {
+            return Err(CacheError::IdentityMismatch);
+        }
+        if identity.version != CACHE_VERSION || identity.translator == [0; DIGEST_LEN] {
+            return Err(CacheError::IdentityMismatch);
+        }
+        let _ = expected;
+        for (offset, &byte) in self.source.iter().enumerate() {
+            let address = self.start_rip.wrapping_add(offset as u64);
+            let current = memory
+                .fetch_instruction_byte(address)
+                .map_err(|_| CacheError::SourceChanged)?;
+            if current != byte {
+                return Err(CacheError::SourceChanged);
+            }
+        }
+        Ok(())
+    }
+
+    fn encode(&self, identity: &CacheIdentity) -> Result<Vec<u8>, CacheError> {
+        if !self.portable {
+            return Err(CacheError::HostPointers);
+        }
+        let mut out = Vec::with_capacity(HEADER_LEN + ENTRY_FIXED_LEN + 1024);
+        identity.write_to(&mut out);
+        push_u64(&mut out, self.start_rip);
+        push_u64(&mut out, self.block_limit as u64);
+        push_u32(&mut out, self.source.len() as u32);
+        push_u32(&mut out, self.native.len() as u32);
+        out.extend_from_slice(&fixed_bytes(&self.source));
+        let mut native_bytes = Vec::with_capacity(self.native.len() * 4);
+        for word in self.native.iter() {
+            push_u32(&mut native_bytes, *word);
+        }
+        out.extend_from_slice(&fixed_bytes(&native_bytes));
+        out.extend_from_slice(&self.source);
+        out.extend_from_slice(&native_bytes);
+        let digest = Sha256::digest(&out);
+        out.extend_from_slice(&digest);
+        Ok(out)
+    }
+
+    fn decode(bytes: &[u8], wanted: &CacheIdentity) -> Result<Self, CacheError> {
+        if bytes.len() < HEADER_LEN + ENTRY_FIXED_LEN + DIGEST_LEN {
+            return Err(CacheError::Format("short entry"));
+        }
+        let split = bytes.len() - DIGEST_LEN;
+        let expected = Sha256::digest(&bytes[..split]);
+        if expected[..] != bytes[split..] {
+            return Err(CacheError::Format("digest"));
+        }
+        let body = &bytes[..split];
+        let identity = CacheIdentity::read_from(&body[..HEADER_LEN])?;
+        if &identity != wanted {
+            return Err(CacheError::IdentityMismatch);
+        }
+        let fixed = &body[HEADER_LEN..HEADER_LEN + ENTRY_FIXED_LEN];
+        let start_rip = read_u64(&fixed[..8])?;
+        let block_limit = read_u64(&fixed[8..16])? as usize;
+        let source_len = read_u32(&fixed[16..20])? as usize;
+        let native_len = read_u32(&fixed[20..24])? as usize;
+        if source_len == 0 || source_len > MAX_SOURCE_BYTES {
+            return Err(CacheError::Format("source length"));
+        }
+        if native_len == 0 || native_len > MAX_NATIVE_WORDS {
+            return Err(CacheError::Format("native length"));
+        }
+        let mut digest = [0; DIGEST_LEN];
+        digest.copy_from_slice(&fixed[24..56]);
+        let mut native_digest = [0; DIGEST_LEN];
+        native_digest.copy_from_slice(&fixed[56..88]);
+        let tail = &body[HEADER_LEN + ENTRY_FIXED_LEN..];
+        if tail.len() != source_len + native_len * 4 {
+            return Err(CacheError::Format("body length"));
+        }
+        let source = tail[..source_len].to_vec().into_boxed_slice();
+        if fixed_bytes(&source) != digest {
+            return Err(CacheError::Format("source digest"));
+        }
+        let mut native_bytes = Vec::with_capacity(native_len * 4);
+        native_bytes.extend_from_slice(&tail[source_len..]);
+        if fixed_bytes(&native_bytes) != native_digest {
+            return Err(CacheError::Format("native digest"));
+        }
+        let native = native_len
+            .checked_mul(4)
+            .and_then(|len| tail.get(source_len..source_len + len))
+            .ok_or(CacheError::Format("native words"))?
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Ok(Self::new(
+            start_rip,
+            block_limit,
+            source,
+            native,
+            true,
+        ))
+    }
+}
+
+/// Diagnostic counters for one cache handle. They are process-local; the
+/// files themselves carry no mutable statistics.
+#[derive(Debug, Default)]
+pub struct CacheStats {
+    writes: AtomicU64,
+    reads: AtomicU64,
+    hits: AtomicU64,
+    rejections: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl CacheStats {
+    pub fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+    pub fn rejections(&self) -> u64 {
+        self.rejections.load(Ordering::Relaxed)
+    }
+    pub fn evictions(&self) -> u64 {
+        self.evictions.load(Ordering::Relaxed)
+    }
+}
+
+/// A bounded directory of verified ARM64 translations.
+pub struct PersistentTranslationCache {
+    root: PathBuf,
+    limits: CacheLimits,
+    stats: CacheStats,
+}
+
+impl PersistentTranslationCache {
+    pub fn open(root: impl Into<PathBuf>, limits: CacheLimits) -> Result<Self, CacheError> {
+        let root = root.into();
+        fs::create_dir_all(&root)?;
+        Ok(Self {
+            root,
+            limits,
+            stats: CacheStats::default(),
+        })
+    }
+
+    pub fn stats(&self) -> &CacheStats {
+        &self.stats
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.root.join(".lock")
+    }
+
+    fn entry_path(&self, key: u64) -> PathBuf {
+        self.root.join(format!("{key:016x}.bin"))
+    }
+
+    /// Store or replace one entry atomically. A partially written temporary
+    /// file from an interrupted earlier run is removed while holding the lock.
+    pub fn insert(
+        &self,
+        identity: &CacheIdentity,
+        translation: &CachedTranslation,
+    ) -> Result<(), CacheError> {
+        if !cfg!(target_arch = "aarch64") {
+            return Err(CacheError::UnsupportedArchitecture);
+        }
+        let bytes = translation.encode(identity)?;
+        let _lock = FileLock::new(&self.lock_path(), true)?;
+        self.recover_temporaries()?;
+        self.enforce_limits(bytes.len() as u64)?;
+        let key = identity.file_key(translation.start_rip, translation.block_limit);
+        let final_path = self.entry_path(key);
+        let temporary = self.root.join(format!(
+            ".tmp-{key:016x}-{}-{}",
+            std::process::id(),
+            self.stats.writes() + 1
+        ));
+        {
+            let mut file = File::create(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        fs::rename(&temporary, &final_path)?;
+        File::open(&self.root)?.sync_all()?;
+        self.stats.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Read and fully verify one entry. Missing entries return `None`; a
+    /// present but stale or damaged file is a rejection, not a silent miss.
+    pub fn lookup(
+        &self,
+        identity: &CacheIdentity,
+        start_rip: u64,
+        block_limit: usize,
+        memory: &GuestMemory,
+    ) -> Result<Option<CachedTranslation>, CacheError> {
+        if !cfg!(target_arch = "aarch64") {
+            return Err(CacheError::UnsupportedArchitecture);
+        }
+        let key = identity.file_key(start_rip, block_limit);
+        let path = self.entry_path(key);
+        let _lock = FileLock::new(&self.lock_path(), false)?;
+        self.stats.reads.fetch_add(1, Ordering::Relaxed);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        File::open(&path)?.read_to_end(&mut bytes)?;
+        let translation = match CachedTranslation::decode(&bytes, identity) {
+            Ok(translation) => translation,
+            Err(error) => {
+                self.stats.rejections.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
+        if let Err(error) = translation.verify(identity, memory) {
+            self.stats.rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(error);
+        }
+        self.stats.hits.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(translation))
+    }
+
+    /// Remove one stale entry explicitly, for example after modified code.
+    pub fn invalidate(&self, identity: &CacheIdentity, start_rip: u64, block_limit: usize) -> Result<(), CacheError> {
+        let _lock = FileLock::new(&self.lock_path(), true)?;
+        let path = self.entry_path(identity.file_key(start_rip, block_limit));
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn recover_temporaries(&self) -> Result<(), CacheError> {
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".tmp-") {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_limits(&self, incoming: u64) -> Result<(), CacheError> {
+        let mut entries = Vec::new();
+        let mut total = 0u64;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.path().extension().is_some_and(|extension| extension == "bin") {
+                continue;
+            }
+            let length = entry.metadata()?.len();
+            total = total.saturating_add(length);
+            entries.push((entry.file_name(), length, entry.path()));
+        }
+        while (!entries.is_empty() && total.saturating_add(incoming) > self.limits.max_bytes)
+            || entries.len() >= self.limits.max_entries
+        {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let removed = entries.remove(0);
+            fs::remove_file(&removed.2)?;
+            total = total.saturating_sub(removed.1);
+            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        if total.saturating_add(incoming) > self.limits.max_bytes {
+            return Err(CacheError::StorageBound);
+        }
+        Ok(())
+    }
+}
+
+/// Advisory cross-process lock. Every cache mutation and lookup takes it;
+/// stale or corrupt entries are rejected by content, never by lock state.
+struct FileLock(File);
+
+impl FileLock {
+    fn new(path: &Path, exclusive: bool) -> Result<Self, CacheError> {
+        let file = OpenOptions::new().create(true).read(true).write(true).open(path)?;
+        let operation = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        let result = unsafe { libc::flock(file.as_raw_fd(), operation) };
+        if result != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn read_u32(bytes: &[u8]) -> Result<u32, CacheError> {
+    let bytes: [u8; 4] = bytes
+        .get(..4)
+        .and_then(|value| value.try_into().ok())
+        .ok_or(CacheError::Format("u32"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64(bytes: &[u8]) -> Result<u64, CacheError> {
+    let bytes: [u8; 8] = bytes
+        .get(..8)
+        .and_then(|value| value.try_into().ok())
+        .ok_or(CacheError::Format("u64"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("xenora-dbt-cache-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    fn identity() -> CacheIdentity {
+        CacheIdentity::new(b"translator-v1 block=16", b"guest code")
+    }
+
+    #[test]
+    fn round_trip_and_source_change_rejection() {
+        let path = root("round-trip");
+        let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        let identity = identity();
+        let translation = CachedTranslation::new(
+            0x1000,
+            16,
+            vec![0xB8, 1, 0, 0, 0].into(),
+            vec![0xD503_201F, 0xD65F_03C0].into(),
+            true,
+        );
+        cache.insert(&identity, &translation).unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, 5, crate::memory::MemoryPermissions::READ_EXECUTE, &[0xB8, 1, 0, 0, 0])
+            .unwrap();
+        let restored = cache.lookup(&identity, 0x1000, 16, &memory).unwrap().unwrap();
+        assert_eq!(restored, translation);
+        assert_eq!(cache.stats().hits(), 1);
+
+        memory
+            .map_region_with_data(0x1000, 5, crate::memory::MemoryPermissions::READ_WRITE_EXECUTE, &[0x90, 1, 0, 0, 0])
+            .unwrap();
+        assert!(matches!(
+            cache.lookup(&identity, 0x1000, 16, &memory),
+            Err(CacheError::SourceChanged)
+        ));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn corrupt_and_identity_mismatched_entries_are_rejected() {
+        let path = root("corrupt");
+        let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        let identity = identity();
+        let translation = CachedTranslation::new(0x2000, 16, vec![0x90].into(), vec![0xD503_201F].into(), true);
+        cache.insert(&identity, &translation).unwrap();
+        let key = identity.file_key(0x2000, 16);
+        let file = cache.entry_path(key);
+        let mut bytes = fs::read(&file).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&file, bytes).unwrap();
+        assert!(matches!(
+            cache.lookup(&identity, 0x2000, 16, &GuestMemory::new()),
+            Err(CacheError::Format(_))
+        ));
+
+        let other = CacheIdentity::new(b"translator-v2 block=16", b"guest code");
+        assert!(matches!(
+            other.read_from(&identity_bytes(&identity)).map(|_| ()),
+            Err(CacheError::IdentityMismatch)
+        ));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    fn identity_bytes(identity: &CacheIdentity) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        identity.write_to(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn host_pointer_entries_are_never_written() {
+        let path = root("host-pointers");
+        let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        let translation = CachedTranslation::new(0x3000, 16, vec![0x90].into(), vec![0xD503_201F].into(), false);
+        assert!(matches!(
+            cache.insert(&identity(), &translation),
+            Err(CacheError::HostPointers)
+        ));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn bounded_storage_evicts_old_entries() {
+        let path = root("bounds");
+        let limits = CacheLimits { max_entries: 2, max_bytes: u64::MAX };
+        let cache = PersistentTranslationCache::open(&path, limits).unwrap();
+        let identity = identity();
+        for (index, start) in [0x1000, 0x2000, 0x3000].into_iter().enumerate() {
+            let translation = CachedTranslation::new(start, 16, vec![0x90].into(), vec![0xD503_201F].into(), true);
+            cache.insert(&identity, &translation).unwrap();
+            assert!(cache.lookup(&identity, start, 16, &GuestMemory::new()).is_ok() || index == 2);
+        }
+        assert_eq!(cache.stats().evictions(), 1);
+        assert_eq!(fs::read_dir(&path).unwrap().filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|e| e == "bin")).count(), 2);
+        fs::remove_dir_all(path).unwrap();
+    }
+}

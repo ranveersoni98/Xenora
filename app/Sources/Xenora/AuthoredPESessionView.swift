@@ -30,8 +30,8 @@ struct AuthoredPESessionView: View {
     @State private var pickerTarget: PickerTarget = .executable
     @State private var picking = false
     @State private var selectionError: String?
-    @State private var exportingFrame = false
-    @State private var frameExportError: String?
+    @State private var exportingResult = false
+    @State private var resultExportError: String?
     @State private var input = ""
 
     private var executable: URL? { selectedExecutable ?? inspectedExecutable }
@@ -148,6 +148,10 @@ struct AuthoredPESessionView: View {
                     }
                 }
             }
+            if let plan = model.completedReplayPlan {
+                Button("Save replay plan…") { saveReplayPlan(plan) }
+                    .disabled(exportingResult)
+            }
             if let frame = model.frame {
                 if let image = frame.image {
                     Image(decorative: image, scale: 1)
@@ -164,10 +168,10 @@ struct AuthoredPESessionView: View {
                         .textSelection(.enabled)
                 }
                 Button("Save frame as PNG…") { saveFrame(frame) }
-                    .disabled(exportingFrame)
+                    .disabled(exportingResult)
             }
-            if let frameExportError {
-                Text(frameExportError).foregroundStyle(.red)
+            if let resultExportError {
+                Text(resultExportError).foregroundStyle(.red)
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item],
@@ -180,21 +184,32 @@ struct AuthoredPESessionView: View {
     }
 
     private func saveFrame(_ frame: AuthoredPESessionFrame) {
-        guard !exportingFrame else { return }
         let export = AuthoredPEFrameExport(frame: frame)
+        saveResult(title: "Save Verified Guest Frame", type: .png, filename: "xenora-frame-\(frame.index).png",
+                   failure: "Could not save the guest frame", write: export.write)
+    }
+
+    private func saveReplayPlan(_ plan: AuthoredPEReplayPlan) {
+        saveResult(title: "Save Replay Plan", type: .plainText, filename: "xenora-replay.txt",
+                   failure: "Could not save the replay plan", write: plan.write)
+    }
+
+    private func saveResult(title: String, type: UTType, filename: String, failure: String,
+                            write: @escaping (URL) throws -> Void) {
+        guard !exportingResult else { return }
         let panel = NSSavePanel()
-        panel.title = "Save Verified Guest Frame"
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "xenora-frame-\(frame.index).png"
-        exportingFrame = true
+        panel.title = title
+        panel.allowedContentTypes = [type]
+        panel.nameFieldStringValue = filename
+        exportingResult = true
         panel.begin { response in
-            defer { exportingFrame = false }
+            defer { exportingResult = false }
             guard response == .OK, let destination = panel.url else { return }
             do {
-                try export.write(to: destination)
-                frameExportError = nil
+                try write(destination)
+                resultExportError = nil
             } catch {
-                frameExportError = "Could not save the guest frame: \(error.localizedDescription)"
+                resultExportError = "\(failure): \(error.localizedDescription)"
             }
         }
     }

@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An original two-thread COM guest checks separate apartment initialization and shows that the synthetic server stays ineligible to unload until the last thread releases its object. The regression covers balanced cleanup, opt-in refusal before entry, and a fresh run (#1320).
 - An original Microsoft x64 C++ package fixture verifies that two base views share one virtual base, dispatch to the derived object, and release the complete allocation through that virtual base. A rejected handoff leaves the allocation live for a retry. Local Apple Silicon verification only (#1305).
 - Universal CRT `_c_exit()` returns to the guest with pending exit callbacks and open descriptors intact (#1292). An original AMD64 PE verifies the runtime API-set import on Apple Silicon.
 - A separate synthetic `std::clog` import routes bounded writes to guest standard error, keeps its state independent of `std::cout`, and participates in the final `ios_base::Init` flush. A source-built Microsoft x64 ABI fixture locally verifies routing, state isolation, and refusal of oversized writes on Apple Silicon (#1282).

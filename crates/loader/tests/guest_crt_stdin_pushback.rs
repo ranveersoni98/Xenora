@@ -33,29 +33,40 @@ fn stdin_pushback_is_shared_by_stdio_readers() {
                 && entry.import_name == ImportName::Name("ungetc".into())
         }));
 
-        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-        state.set_standard_input(b"wxabc");
-        let mut registry = ImportRegistry::new();
-        register_standard_services(&mut registry, Arc::clone(&state));
-        let result = run_synthetic_startup_scheduled(
-            &bytes,
-            StartupLayout {
-                image_base: 0x1_4000_0000,
-                stack_top: 0x2_0001_0000,
-                tls_base: 0x4_0000_0000,
-            },
-            registry,
-            Arc::clone(&state),
-            100_000,
-            64,
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(
-            result.execution.exit_reason,
-            ExitReason::ProcessExit(0),
-            "-O{optimization}"
-        );
-        assert_eq!(state.exit_status(), Some(0), "-O{optimization}");
+        for (scenario, input) in [
+            ("pushback readers", &b"wxabc"[..]),
+            ("exact fread", &b"eab"[..]),
+            ("short fread", &b"sab"[..]),
+            ("short fread with pushback", &b"pab"[..]),
+        ] {
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            state.set_standard_input(input);
+            let mut registry = ImportRegistry::new();
+            register_standard_services(&mut registry, Arc::clone(&state));
+            let result = run_synthetic_startup_scheduled(
+                &bytes,
+                StartupLayout {
+                    image_base: 0x1_4000_0000,
+                    stack_top: 0x2_0001_0000,
+                    tls_base: 0x4_0000_0000,
+                },
+                registry,
+                Arc::clone(&state),
+                100_000,
+                64,
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(
+                result.execution.exit_reason,
+                ExitReason::ProcessExit(0),
+                "{scenario} at -O{optimization}"
+            );
+            assert_eq!(
+                state.exit_status(),
+                Some(0),
+                "{scenario} at -O{optimization}"
+            );
+        }
     }
 }

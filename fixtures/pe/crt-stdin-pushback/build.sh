@@ -34,7 +34,9 @@ EXPORTS
     _pipe
     _read
     _write
+    clearerr
     feof
+    ferror
     fgetc
     fgets
     fread

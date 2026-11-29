@@ -20,8 +20,8 @@ independent acceptance or compatibility claims.
 | Partial | 804 |
 | Stub | 0 |
 | Data-import services | 14 |
-| Aliases of every kind | 995 |
-| API-set aliases | 786 |
+| Aliases of every kind | 997 |
+| API-set aliases | 788 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
@@ -68,7 +68,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 786 |
+| API-set | 788 |
 | Ordinal | 35 |
 | Other module | 174 |
 

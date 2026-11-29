@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1059 |
+| Canonical services | 1061 |
 | Typed registry services | 304 |
-| Manual code registrations | 755 |
+| Manual code registrations | 757 |
 | Canonical libraries | 29 |
 | Implemented | 257 |
-| Partial | 802 |
+| Partial | 804 |
 | Stub | 0 |
 | Data-import services | 14 |
-| Aliases of every kind | 995 |
-| API-set aliases | 786 |
+| Aliases of every kind | 997 |
+| API-set aliases | 788 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
@@ -68,7 +68,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 786 |
+| API-set | 788 |
 | Ordinal | 35 |
 | Other module | 174 |
 

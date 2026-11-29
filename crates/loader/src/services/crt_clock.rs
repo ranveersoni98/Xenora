@@ -533,6 +533,7 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, tm: &Tm) -> bool
         b'A' => out.push_str(WEEKDAYS_LONG[weekday]),
         b'b' | b'h' => out.push_str(MONTHS[month]),
         b'B' => out.push_str(MONTHS_LONG[month]),
+        b'C' => out.push_str(&format!("{:02}", year / 100)),
         b'c' => out.push_str(&format!(
             "{} {} {:2} {:02}:{:02}:{:02} {}",
             WEEKDAYS[weekday], MONTHS[month], tm.mday, tm.hour, tm.min, tm.sec, year

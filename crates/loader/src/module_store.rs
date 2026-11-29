@@ -9,12 +9,12 @@
 //! so the merged resolver has one authoritative owner for each module identity.
 //!
 //! `prepare_runtime_load` collects a root's transitive package dependencies,
-//! lays the selected images out in a caller-supplied arena and composes the
-//! existing transactional map, relocate, exception, IAT and TLS seams. Service
-//! registry keys are resolved first, then in-package exports; every import is
-//! inspected before a guest byte is written. Any later failure restores the
-//! caller's whole `GuestMemory` snapshot. No guest code runs here: TLS callbacks
-//! are discovered but not invoked, and there is no `LoadLibrary` wiring yet.
+//! checks their identities against the active registry, lays them out in a
+//! caller-supplied arena and composes the transactional mapping, relocation,
+//! exception, IAT and TLS seams. Service registry keys resolve before package
+//! exports. Every import is inspected before a guest byte is written. Any
+//! later failure restores the caller's whole `GuestMemory` snapshot. The
+//! preparation records TLS callbacks for the later lifecycle layer.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -310,6 +310,10 @@ pub enum RuntimeLoadPreparationError {
     UnknownRoot {
         root: String,
     },
+    ServiceNameCollision {
+        name: String,
+        canonical_name: String,
+    },
     Graph(ModuleGraphError),
     CircularDependency {
         modules: Vec<String>,
@@ -340,6 +344,13 @@ impl fmt::Display for RuntimeLoadPreparationError {
         match self {
             Self::EmptyRoots => f.write_str("a runtime load needs at least one root module"),
             Self::UnknownRoot { root } => write!(f, "no provisioned module is named {root:?}"),
+            Self::ServiceNameCollision {
+                name,
+                canonical_name,
+            } => write!(
+                f,
+                "module name {name:?} collides with active service module {canonical_name:?}"
+            ),
             Self::Graph(error) => write!(f, "module graph rejected: {error}"),
             Self::CircularDependency { modules } => {
                 write!(f, "circular module dependency: {}", modules.join(", "))
@@ -401,8 +412,9 @@ pub struct PreparedModuleLoad {
 /// selected images as one transaction.
 ///
 /// `occupied` must describe every region in the arena that must not be reused,
-/// including the thread TLS array. Service keys are resolved before package
-/// exports, while a store insertion has already refused a same-named module.
+/// including the thread TLS array. The active registry owns all its named and
+/// ordinal resolution keys. If it owns a selected name, preparation fails
+/// before mapping, even if a different registry admitted the module.
 /// Any error after the first guest write restores `memory` to its entry state.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_runtime_load(
@@ -457,6 +469,21 @@ pub fn prepare_runtime_load(
                 queue.push_back(edge.provider);
             }
         }
+    }
+
+    let known_service_modules: BTreeSet<String> = services
+        .iter_resolution_keys()
+        .map(|(module, _, _)| module.to_ascii_lowercase())
+        .collect();
+    if let Some(module) = selected
+        .iter()
+        .map(|&index| all_modules[index])
+        .find(|module| known_service_modules.contains(module.canonical_name()))
+    {
+        return Err(RuntimeLoadPreparationError::ServiceNameCollision {
+            name: module.name().to_owned(),
+            canonical_name: module.canonical_name().to_owned(),
+        });
     }
 
     let selected_package: Vec<PackageModule<'_>> = selected
@@ -515,12 +542,7 @@ pub fn prepare_runtime_load(
     let binding_plan = ModuleBindingPlan::build(&graph, &bases)
         .map_err(RuntimeLoadPreparationError::BindingPlan)?;
 
-    // Resolve every import before mapping. Services win over package exports;
-    // the store has already refused a module identity owned by a service.
-    let known_service_modules: BTreeSet<String> = services
-        .iter_resolution_keys()
-        .map(|(module, _, _)| module.to_ascii_lowercase())
-        .collect();
+    // Resolve every import before mapping, checking services first.
     let mut diagnostics = StartupDiagnostics::default();
     let mut service_bindings = Vec::new();
     let mut unresolved = 0usize;

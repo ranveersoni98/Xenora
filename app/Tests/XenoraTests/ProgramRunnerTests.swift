@@ -58,6 +58,37 @@ struct ProgramRunnerTests {
         ] + guest)
     }
 
+    @Test func guestEnvironmentKeepsEmptyValuesAndPrecedesGuestArguments() throws {
+        let program = URL(fileURLWithPath: "/fixtures/guest.exe")
+        let variables = [
+            GuestEnvironmentEntry(name: "APP_LABEL", value: "  left=right Δ  "),
+            GuestEnvironmentEntry(name: "APP_EMPTY", value: ""),
+        ]
+        let options = try GuestEnvironmentEntry.commandArguments(variables)
+        #expect(ProgramRunner.arguments(
+            for: program, trace: false, programArguments: ["--env", "opaque=guest"],
+            guestEnvironmentArguments: options, reportStartup: true
+        ) == [
+            "run", "--experimental", "--pe", program.path, "--startup-report",
+            "--env", "APP_LABEL=  left=right Δ  ", "--env", "APP_EMPTY=",
+            "--", "--env", "opaque=guest",
+        ])
+    }
+
+    @Test func invalidGuestEnvironmentIsRefusedBeforeTheWorkerStarts() {
+        let program = URL(fileURLWithPath: "/fixtures/guest.exe")
+        let worker = URL(fileURLWithPath: "/bin/echo")
+        let rejected = ProgramRunner.run(
+            program, trace: false,
+            guestEnvironment: [GuestEnvironmentEntry(name: "INVALID=NAME", value: "value-canary")],
+            worker: worker
+        )
+        #expect(rejected.exitStatus == nil)
+        #expect(rejected.standardOutput.isEmpty)
+        #expect(rejected.launchError != nil)
+        #expect(rejected.launchError?.contains("value-canary") == false)
+    }
+
     @Test func packageValidationUsesTheWorkersNameAndCountLimits() {
         let program = URL(fileURLWithPath: "/fixtures/Guest.exe")
         let valid = URL(fileURLWithPath: "/provider path/data file.dll")
@@ -118,6 +149,31 @@ struct ProgramRunnerTests {
         #expect(standalone.exitStatus == 125, "\(standalone.standardError)")
         #expect(standalone.guestExitStatus == nil)
         #expect(standalone.standardError.contains("xenora_math.dll!XenoraAdd"))
+    }
+
+    @Test(.enabled(if: ProgramRunnerTests.packageTestWorker != nil))
+    func theNativeRunnerSuppliesOnlyTheExplicitGuestEnvironment() throws {
+        let worker = try #require(Self.packageTestWorker)
+        let program = Self.repository.appendingPathComponent(
+            "fixtures/pe/xtre-startup-environment/xtre-startup-environment.exe"
+        )
+        let variables = [
+            GuestEnvironmentEntry(name: "XTRE_UNICODE", value: "earlier=value"),
+            GuestEnvironmentEntry(name: "XtRe_UnIcOdE", value: "Δ🚀"),
+            GuestEnvironmentEntry(name: "XTRE_EMPTY", value: ""),
+            GuestEnvironmentEntry(name: "XENORA_STORAGE_SCOPE", value: "env-scope"),
+        ]
+        let configured = ProgramRunner.run(program, trace: false, guestEnvironment: variables, worker: worker)
+        #expect(configured.launchError == nil)
+        #expect(configured.exitStatus == 0, "\(configured.standardError)")
+        #expect(configured.guestExitStatus == 0)
+        #expect(configured.standardOutput.isEmpty)
+        #expect(!configured.truncated)
+
+        let fresh = ProgramRunner.run(program, trace: false, worker: worker)
+        #expect(fresh.launchError == nil)
+        #expect(fresh.exitStatus == 48, "\(fresh.standardError)")
+        #expect(fresh.guestExitStatus == 48)
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["XENORA_TEST_PROGRAM_METAL"] == "1"))

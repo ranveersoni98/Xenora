@@ -21,7 +21,7 @@ const MODULE: &str = "msvcp140.dll";
 
 const MTX_TYPE: u64 = 0;
 const MTX_CRITICAL_SECTION: u64 = 8;
-const MTX_SRW_LOCK: u64 = 16;
+pub(crate) const MTX_SRW_LOCK: u64 = 16;
 const MTX_THREAD_ID: u64 = 72;
 const MTX_COUNT: u64 = 76;
 const MTX_SIZE: usize = 80;
@@ -34,7 +34,7 @@ const THRD_NOMEM: u64 = 1;
 const THRD_BUSY: u64 = 3;
 const THRD_TIMEDOUT: u64 = 4;
 
-const UNOWNED: i32 = -1;
+pub(crate) const UNOWNED: i32 = -1;
 
 fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
@@ -51,17 +51,25 @@ fn read_thread_id(memory: &GuestMemory, mtx: u64) -> Result<i32, ExitReason> {
         .map_err(fault)
 }
 
-fn read_count(memory: &GuestMemory, mtx: u64) -> Result<u32, ExitReason> {
+pub(crate) fn read_count(memory: &GuestMemory, mtx: u64) -> Result<u32, ExitReason> {
     memory.read_u32(mtx + MTX_COUNT).map_err(fault)
 }
 
-fn write_thread_id(memory: &mut GuestMemory, mtx: u64, id: i32) -> Result<(), ExitReason> {
+pub(crate) fn write_thread_id(
+    memory: &mut GuestMemory,
+    mtx: u64,
+    id: i32,
+) -> Result<(), ExitReason> {
     memory
         .write_u32(mtx + MTX_THREAD_ID, id as u32)
         .map_err(fault)
 }
 
-fn write_count(memory: &mut GuestMemory, mtx: u64, count: u32) -> Result<(), ExitReason> {
+pub(crate) fn write_count(
+    memory: &mut GuestMemory,
+    mtx: u64,
+    count: u32,
+) -> Result<(), ExitReason> {
     memory.write_u32(mtx + MTX_COUNT, count).map_err(fault)
 }
 

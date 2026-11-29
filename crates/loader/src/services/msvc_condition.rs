@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 const MODULE: &str = "msvcp140.dll";
 
-const CND_CV: u64 = 8;
+pub(crate) const CND_CV: u64 = 8;
 const CND_SIZE: usize = 72;
 const MTX_SRW_LOCK: u64 = 16;
 const MTX_THREAD_ID: u64 = 72;

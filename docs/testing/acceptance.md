@@ -221,11 +221,15 @@ channel), and the translated gfx1030 `add` compute shader producing a texture
 that the translated pixel stage then samples. They are backend evidence, not
 application evidence.
 
+`frame/two-draws` was blocked until draws began to accumulate ([#1612](https://github.com/ranveersoni98/Xenora/issues/1612), fixed by #1686). It
+has no pixel centre on an edge, so it does not exercise edges shared between
+triangles; native Metal can leave a seam there
+([#1777](https://github.com/ranveersoni98/Xenora/issues/1777)).
+
 ### Blocked V5 cases
 
 | Cases | Issue |
 | --- | --- |
-| `frame/two-draws`, every runtime | [#1612](https://github.com/ranveersoni98/Xenora/issues/1612): each draw replaces the target |
 | `frame/textured`, `frame/textured-indexed32`, hosted Metal | [#1613](https://github.com/ranveersoni98/Xenora/issues/1613): the hosted adapter has no textured renderer |
 | `session`, every runtime | [#1614](https://github.com/ranveersoni98/Xenora/issues/1614): a device with a descriptor heap or root signature cannot be destroyed |
 

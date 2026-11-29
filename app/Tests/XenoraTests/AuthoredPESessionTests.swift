@@ -31,6 +31,23 @@ struct AuthoredPESessionTests {
         #expect(throws: AuthoredPESessionError.self) { try oversized.arguments() }
     }
 
+    @Test func startupInputOptionsPreserveFilesAndLiteralArgumentBoundaries() throws {
+        var config = configuration()
+        let defaults = try config.arguments()
+        config.standardInputFile = URL(fileURLWithPath: "/tmp/guest input.bin")
+        config.programArguments = ["two words", "", "say\"hello", "Δ🚀", "--stdin-file", "--"]
+        #expect(try config.arguments() == Array(defaults.dropLast()) + [
+            "--stdin-file", "/tmp/guest input.bin", "--deterministic-clock",
+            "--", "two words", "", "say\"hello", "Δ🚀", "--stdin-file", "--",
+        ])
+
+        config.standardInputFile = URL(string: "https://example.invalid/guest.bin")
+        #expect(throws: AuthoredPESessionError.self) { try config.arguments() }
+        config.standardInputFile = nil
+        config.programArguments = ["invalid\0argument"]
+        #expect(throws: AuthoredPESessionError.self) { try config.arguments() }
+    }
+
     @Test func environmentArgumentsPreserveExactValues() throws {
         var config = configuration()
         config.environment = [
@@ -385,6 +402,55 @@ struct AuthoredPESessionTests {
                 try await wait(for: .failed, in: model)
                 #expect(model.statusText == "The session did not start with a ready record.")
             }
+        }
+    }
+
+    @Test(arguments: [0, 9])
+    func manualDoneDisablesCancellationAndStillRequiresSuccessfulExit(exitStatus: Int) async throws {
+        let worker = try sample("""
+            printf 'ready\\n'
+            IFS= read -r input && [ "$input" = 10 ] || exit 4
+            printf '%s\\n' '\(redFrame)'
+            if IFS= read -r unexpected; then exit 5; fi
+            printf 'done frames=1\\n'
+            attempts=0
+            until [ -f "$0.release" ]; do
+                [ "$attempts" -lt 100 ] || exit 6
+                attempts=$((attempts + 1))
+                sleep 0.05
+            done
+            exit \(exitStatus)
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let release = worker.appendingPathExtension("release")
+        let model = AuthoredPESessionModel(executable: worker)
+        defer { model.cancel() }
+        model.start(configuration())
+        try await wait(for: .ready, in: model)
+        model.send(10)
+        try await wait(for: .ready, in: model)
+        #expect(model.frames == 1 && model.frame?.sha256 == redDigest)
+        model.finish()
+
+        let awaitingExit = "Waiting for the session launcher to exit…"
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.statusText != awaitingExit && model.phase == .stopping && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(model.statusText == awaitingExit)
+        #expect(!model.canCancel)
+        #expect(model.completedReplayPlan == nil)
+        model.cancel()
+        #expect(model.phase == .stopping && model.statusText == awaitingExit)
+
+        try Data().write(to: release)
+        if exitStatus == 0 {
+            try await wait(for: .finished, in: model)
+            #expect(model.completedReplayPlan?.inputs == [10])
+        } else {
+            try await wait(for: .failed, in: model)
+            #expect(model.statusText.contains("status \(exitStatus)"))
+            #expect(model.completedReplayPlan == nil)
         }
     }
 

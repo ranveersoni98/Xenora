@@ -21,6 +21,7 @@ mod crt_callbacks;
 mod crt_clock;
 mod crt_ctype;
 mod crt_files;
+mod crt_float;
 mod crt_format;
 mod crt_jump;
 mod crt_legacy;
@@ -46,8 +47,11 @@ pub(crate) mod modules;
 mod msvc_ctype;
 mod msvc_ios_lifecycle;
 mod msvc_locale;
+mod msvc_lockit;
 mod msvc_ostream_lifecycle;
 mod msvc_stl;
+mod msvc_streambuf;
+mod msvc_xtime;
 mod platform_fixture;
 mod pointer;
 mod process;
@@ -57,6 +61,7 @@ mod static_cxx;
 mod synch;
 pub mod sysinfo;
 mod task_fixture;
+mod threadpool;
 pub(crate) mod threads;
 mod user32;
 mod winhttp;
@@ -493,6 +498,7 @@ pub struct ServicesState {
     xasync_changed: Condvar,
     gdk_queue_changed: Condvar,
     winsock_changed: Condvar,
+    threadpool: Mutex<threadpool::ThreadpoolState>,
     pub next_alloc_addr: AtomicU64,
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
     /// The XAudio2 objects of the guest process.
@@ -513,6 +519,12 @@ struct ConsoleState {
     /// The console title as wide characters, empty until set. The narrow
     /// forms convert with the console code page, which is UTF-8.
     title: Vec<u16>,
+}
+
+impl ServicesState {
+    pub(crate) fn threadpool(&self) -> &Mutex<threadpool::ThreadpoolState> {
+        &self.threadpool
+    }
 }
 
 impl ConsoleState {
@@ -592,6 +604,7 @@ impl ServicesState {
             xasync_changed: Condvar::new(),
             gdk_queue_changed: Condvar::new(),
             winsock_changed: Condvar::new(),
+            threadpool: Mutex::default(),
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             xaudio2: Mutex::default(),
@@ -1038,10 +1051,14 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     threads::register(registry, &state);
     static_cxx::register(registry, &state);
     msvc_stl::register(registry, &state);
+    msvc_lockit::register(registry);
     msvc_ctype::register(registry);
-    msvc_ios_lifecycle::register(registry);
-    msvc_locale::register(registry);
-    msvc_ostream_lifecycle::register(registry);
+    let locale_state = msvc_locale::shared_state();
+    msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state));
+    msvc_locale::register(registry, Arc::clone(&locale_state));
+    msvc_ostream_lifecycle::register(registry, locale_state);
+    msvc_streambuf::register(registry);
+    msvc_xtime::register(registry, &state);
     msvc_stl::register_stream_buffer_pointers(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
@@ -1219,6 +1236,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_heap(registry);
     crt::register_errno(registry);
     crt::register_conversions(registry);
+    crt_float::register(registry);
     crt::register_conio(registry);
     crt::register_spawn(registry, &state);
     crt::register_spawn_wait(registry, &state);
@@ -1478,6 +1496,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     xasync::register(registry, &state);
     startup_info::register(registry, &state);
     process::register(registry, &state);
+    threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
     modules::register(registry, &state);
 }

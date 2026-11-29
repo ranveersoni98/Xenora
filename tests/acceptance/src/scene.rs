@@ -32,7 +32,6 @@ const E_INVALIDARG: u32 = 0x8007_0057;
 const E_ACCESSDENIED: u32 = 0x8007_0005;
 const RED: Rgba = [255, 0, 0, 255];
 
-pub const ACCUMULATION_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1612";
 pub const TEXTURED_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1613";
 pub const DEVICE_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1614";
 
@@ -262,11 +261,6 @@ fn blocker(config: Config, frame: usize) -> Option<Blocker> {
             class: FailureClass::UnsupportedContract,
             signature: "execute returned 0x80004005",
         }),
-        (_, 4) => Some(Blocker {
-            issue: ACCUMULATION_ISSUE,
-            class: FailureClass::WrongResult,
-            signature: "only the last draw is visible",
-        }),
         _ => None,
     }
 }
@@ -302,7 +296,7 @@ fn frame_failure(config: Config, n: usize, frame: &Frame, expected: &[u8]) -> Op
         return wrong(format!("readback returned {:#010x}", frame.readback));
     }
     let detail = raster::difference(&frame.pixels, expected, 0)?;
-    // Name the known defect only when the frame is exactly what it produces.
+    // Say so when the frame is exactly what a replacing draw would leave.
     if n == 4 && frame.pixels == raster::flat(&B, RED, [0, 0, 0, 255]) {
         return wrong(format!("only the last draw is visible: {detail}"));
     }

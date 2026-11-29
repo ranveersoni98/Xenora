@@ -6,10 +6,7 @@ clang=${CLANG:-$(xcrun --find clang)}
 linker=${LLD_LINK:-$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld}
 test "$(uname -m)" = arm64
 for tool in "$clang" "$linker"; do
-    file -L "$tool"
-    lipo -archs "$tool"
-    lipo -verify_arch arm64 "$tool"
-    otool -L "$tool"
+    sh "$here/../../../scripts/check-native-tool.sh" "$tool"
 done
 output=${1:?usage: build.sh OUTPUT_DIRECTORY}
 mkdir -p "$output"

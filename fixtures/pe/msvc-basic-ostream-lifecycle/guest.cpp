@@ -25,12 +25,22 @@ static void check(bool condition, u32 status) {
     }
 }
 
-// Every word of a complete object is written: the vbtable and virtual-table
-// pointers by the most-derived constructor, the rest by basic_ios::init.
+static u64 locale_implementation(u64 locale) {
+    return *reinterpret_cast<u64*>(locale);
+}
+
+static u32 locale_references(u64 implementation) {
+    return *reinterpret_cast<u32*>(implementation + 8);
+}
+
+// Every word except the four alignment bytes before vtordisp is written: the
+// vbtable and virtual-table pointers and vtordisp by the most-derived
+// constructor, the rest by basic_ios::init.
 static void check_complete(void* object, Buffer* buffer, u32 state, u32 status) {
     Mirror* fields = view(object);
     check(fields->vbtable == ostream_vbtable, status);
-    check(ostream_vbtable[0] == 0 && ostream_vbtable[1] == 8, status + 1);
+    check(ostream_vbtable[0] == 0 && ostream_vbtable[1] == 16 && fields->vtordisp == 0,
+          status + 1);
     check(fields->vftable != nullptr && fields->vftable[0] != nullptr, status + 2);
     check(fields->standard == 0 && fields->state == state && fields->exceptions == 0 &&
               fields->flags == 0x0201 && fields->reserved_flags == 0 &&
@@ -39,11 +49,13 @@ static void check_complete(void* object, Buffer* buffer, u32 state, u32 status) 
               fields->streambuf == reinterpret_cast<u64>(buffer) && fields->tie == 0 &&
               fields->fill == 0x20,
           status + 3);
-    check(heap_live(fields->locale), status + 4);
+    check(heap_live(fields->locale) && locale_references(locale_implementation(fields->locale)) == 3,
+          status + 4);
 }
 
 // An ordinary derived stream with a data member before the virtual base, so
-// the base lives at 16 and only the derived vbtable says so.
+// the base lives at 24 after the member, alignment padding and vtordisp, and
+// only the derived vbtable says so.
 struct Tagged : std::ostream {
     u64 tag;
     explicit Tagged(Streambuf* buffer) : std::ostream(buffer), tag(0x7A66) {}
@@ -56,10 +68,12 @@ static void automatic_object() {
     Buffer buffer;
     init_buffer(&buffer, table);
     u64 locale;
+    u64 implementation;
     {
         std::ostream stream(reinterpret_cast<Streambuf*>(&buffer));
         check_complete(&stream, &buffer, 0, 10);
         locale = view(&stream)->locale;
+        implementation = locale_implementation(locale);
         stack_vftable = view(&stream)->vftable;
         check(&stream.write("abc", 3) == &stream, 15);
         check(buffer.locks == 1 && buffer.writes == 1 && buffer.unlocks == 1, 16);
@@ -69,6 +83,7 @@ static void automatic_object() {
         check(view(&stream)->state == 0, 20);
     }
     check(!heap_live(locale), 21);
+    check(locale_references(implementation) == 2, 22);
 }
 
 static void null_buffer() {
@@ -99,7 +114,7 @@ static void heap_objects() {
     // Deleting through the base class pointer dispatches through the same
     // virtual table entry with `this` at the basic_ios subobject.
     std::ios_base* base = new std::ostream(reinterpret_cast<Streambuf*>(&buffer));
-    Mirror* fields = reinterpret_cast<Mirror*>(reinterpret_cast<u8*>(base) - 8);
+    Mirror* fields = reinterpret_cast<Mirror*>(reinterpret_cast<u8*>(base) - 16);
     check(fields->streambuf == reinterpret_cast<u64>(&buffer), 48);
     locale = fields->locale;
     storage = reinterpret_cast<u64>(fields);
@@ -135,13 +150,15 @@ static void derived_object() {
         Tagged stream(reinterpret_cast<Streambuf*>(&buffer));
         u8* top = reinterpret_cast<u8*>(&stream);
         u8* ios = reinterpret_cast<u8*>(static_cast<std::ios_base*>(&stream));
-        check(ios - top == 16 && stream.tag == 0x7A66, 70);
-        // Only the virtual-table word onward overlays the mirror; the word
-        // before the base is the derived data member.
-        Mirror* fields = reinterpret_cast<Mirror*>(ios - 8);
+        check(ios - top == 24 && stream.tag == 0x7A66, 70);
+        // Aligning the mirror's virtual base overlays the vtordisp and every
+        // virtual-base member; the derived data member remains outside it.
+        Mirror* fields = reinterpret_cast<Mirror*>(ios - 16);
         const int* vbtable = *reinterpret_cast<const int* const*>(top);
-        // The derived class owns its vbtable and its final virtual table.
-        check(vbtable != ostream_vbtable && vbtable[1] == 16 && fields->vftable != stack_vftable,
+        // The derived class owns its vbtable and its final virtual table, and
+        // leaves vtordisp at zero for the complete derived object.
+        check(vbtable != ostream_vbtable && vbtable[1] == 24 && fields->vtordisp == 0 &&
+                  fields->vftable != stack_vftable,
               71);
         check(fields->state == 0 && fields->flags == 0x0201 && fields->precision == 6 &&
                   fields->streambuf == reinterpret_cast<u64>(&buffer) && fields->fill == 0x20,

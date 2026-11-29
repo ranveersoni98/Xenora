@@ -28,6 +28,20 @@ const SECONDS_PER_DAY: i64 = 86_400;
 /// per the Microsoft page.
 const MAX_CRT_TIME: i64 = 32_535_215_999;
 
+/// Upper conversion bound used by the Windows SDK 10.0.22621 UCRT for
+/// 64-bit secure local time: 07:59:59, January 19, 3001 UTC. The public
+/// SDK comment records the intended January 18 boundary and its historical
+/// eight-hour PST error; `_time64` uses the same cutoff.
+pub(super) const MAX_UCRT_TIME64: i64 = 32_536_799_999;
+
+/// `_gmtime64_s` has to accept the slightly wider interval that a local-time
+/// conversion can produce after applying the documented extreme zone and DST
+/// adjustments: twelve hours before the epoch through fourteen hours after
+/// the 64-bit bound. These are validation bounds for that secure export, not
+/// a change to the non-secure `_gmtime64` contract above.
+const MIN_SECURE_GMTIME: i64 = -12 * 3600;
+const MAX_SECURE_GMTIME: i64 = MAX_UCRT_TIME64 + 14 * 3600;
+
 /// The main TEB plus the scheduler's fixed pool of 2 * MAX_THREADS worker TEBs.
 /// Worker slots reuse their TEB addresses, so this bounds retained storage
 /// over the lifetime of the process, not just for simultaneously live threads.
@@ -51,6 +65,21 @@ struct Tm {
 }
 
 impl Tm {
+    /// The secure CRT's failure sentinel: all nine fields are -1.
+    fn invalid() -> Self {
+        Self {
+            sec: -1,
+            min: -1,
+            hour: -1,
+            mday: -1,
+            mon: -1,
+            year: -1,
+            wday: -1,
+            yday: -1,
+            isdst: -1,
+        }
+    }
+
     fn read(memory: &GuestMemory, address: u64) -> Result<Self, crate::memory::MemoryError> {
         let mut fields = [0i32; 9];
         for (index, field) in fields.iter_mut().enumerate() {
@@ -427,6 +456,51 @@ impl ClockServices {
         memory.write_bytes(out, &bytes).map_err(fault)?;
         Ok((bytes.len() - 1) as u64)
     }
+}
+
+/// The non-callback outcome of one secure time conversion.
+pub(super) enum SecureTimeResult {
+    /// Return this errno_t value to the caller immediately.
+    Return(u64),
+    /// A documented null parameter: dispatch the invalid-parameter handler,
+    /// then apply the error result when that handler returns.
+    InvalidParameter,
+}
+
+/// `_gmtime64_s` and `_localtime64_s`. Both write into the caller-provided
+/// structure rather than the non-secure functions' thread-local buffer. A
+/// rejected value clears all nine fields to -1 and sets errno without using
+/// the invalid-parameter handler; a null destination or source is left for
+/// the callback-aware caller. The machine's local-time policy is UTC, so the
+/// local form uses the same calendar conversion and keeps `tm_isdst` zero.
+pub(super) fn convert_time_s(
+    memory: &mut GuestMemory,
+    teb: u64,
+    output: u64,
+    input: u64,
+    local_time: bool,
+) -> Result<SecureTimeResult, ExitReason> {
+    if output == 0 {
+        return Ok(SecureTimeResult::InvalidParameter);
+    }
+    Tm::invalid().write(memory, output).map_err(fault)?;
+    if input == 0 {
+        return Ok(SecureTimeResult::InvalidParameter);
+    }
+
+    let time = memory.read_u64(input).map_err(fault)? as i64;
+    let (minimum, maximum) = if local_time {
+        (0, MAX_UCRT_TIME64)
+    } else {
+        (MIN_SECURE_GMTIME, MAX_SECURE_GMTIME)
+    };
+    if !(minimum..=maximum).contains(&time) {
+        set_errno(memory, teb, EINVAL)?;
+        return Ok(SecureTimeResult::Return(u64::from(EINVAL)));
+    }
+
+    break_down(time).write(memory, output).map_err(fault)?;
+    Ok(SecureTimeResult::Return(0))
 }
 
 /// `wcsftime` uses the supported C-locale conversions and copies literal

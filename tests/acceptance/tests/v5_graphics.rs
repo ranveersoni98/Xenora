@@ -21,10 +21,10 @@ fn the_scene_matches_the_oracle_on_the_reference_backend() {
     assert_gate(&records);
     // Six frames, fourteen refused calls, the session and the replay.
     assert_eq!(records.len(), 22);
-    assert_eq!(blocked(&records), ["frame/two-draws", "session"]);
+    assert_eq!(blocked(&records), ["session"]);
 }
 
-/// A wrong expected frame must fail, including the frame that is blocked.
+/// A wrong expected frame must fail the gate, every frame of it.
 #[test]
 fn a_wrong_expected_frame_is_rejected() {
     let outcome = scene::launch(Config::Reference).expect("reference launch");
@@ -36,14 +36,7 @@ fn a_wrong_expected_frame_is_rejected() {
     for record in &records[..6] {
         let failure = record.failure.as_ref().expect("a failure");
         assert_eq!(failure.class, FailureClass::WrongResult, "{}", record.case);
-        // The two-draw frame is recognised as the known defect from its actual
-        // pixels; every other frame fails the gate outright.
-        let expected = if record.case == "frame/two-draws" {
-            Status::Blocked
-        } else {
-            Status::Fail
-        };
-        assert_eq!(record.status(), expected, "{}", record.case);
+        assert_eq!(record.status(), Status::Fail, "{}", record.case);
     }
 }
 
@@ -69,12 +62,7 @@ fn the_scene_matches_the_oracle_on_the_hosted_metal_adapter() {
     assert_gate(&records);
     assert_eq!(
         blocked(&records),
-        [
-            "frame/textured",
-            "frame/textured-indexed32",
-            "frame/two-draws",
-            "session"
-        ]
+        ["frame/textured", "frame/textured-indexed32", "session"]
     );
 }
 
@@ -83,7 +71,7 @@ fn the_scene_matches_the_oracle_on_the_hosted_metal_adapter() {
 fn translated_sampling_draws_match_the_oracle_on_native_metal() {
     let records = scene::run_config(Config::MetalTextured);
     assert_gate(&records);
-    assert_eq!(blocked(&records), ["frame/two-draws", "session"]);
+    assert_eq!(blocked(&records), ["session"]);
 }
 
 #[test]

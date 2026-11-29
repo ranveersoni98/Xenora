@@ -3744,11 +3744,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlCaptureStackBackTrace",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RtlCaptureStackBackTrace"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "RtlPcToFileHeader",
       "kind": "name",
       "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
       "status": "partial",
       "symbol": "RtlPcToFileHeader"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlCaptureStackBackTrace",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "RtlCaptureStackBackTrace"
     },
     {
       "api_set": true,
@@ -3764,11 +3784,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlCaptureStackBackTrace",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-2-1.dll",
+      "status": "partial",
+      "symbol": "RtlCaptureStackBackTrace"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "RtlPcToFileHeader",
       "kind": "name",
       "library": "api-ms-win-core-rtlsupport-l1-2-1.dll",
       "status": "partial",
       "symbol": "RtlPcToFileHeader"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlCaptureStackBackTrace",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-2-2.dll",
+      "status": "partial",
+      "symbol": "RtlCaptureStackBackTrace"
     },
     {
       "api_set": true,
@@ -4614,6 +4654,246 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CloseThreadpoolTimer",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CloseThreadpoolTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CloseThreadpoolWait",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CloseThreadpoolWait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CloseThreadpoolWork",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CloseThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateThreadpoolTimer",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateThreadpoolTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateThreadpoolWait",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateThreadpoolWait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateThreadpoolWork",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadpoolTimer",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetThreadpoolTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadpoolWait",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetThreadpoolWait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SubmitThreadpoolWork",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SubmitThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitForThreadpoolTimerCallbacks",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WaitForThreadpoolTimerCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitForThreadpoolWaitCallbacks",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WaitForThreadpoolWaitCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitForThreadpoolWorkCallbacks",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WaitForThreadpoolWorkCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CloseThreadpoolTimer",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "CloseThreadpoolTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CloseThreadpoolWait",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "CloseThreadpoolWait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CloseThreadpoolWork",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "CloseThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateThreadpoolTimer",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "CreateThreadpoolTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateThreadpoolWait",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "CreateThreadpoolWait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateThreadpoolWork",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "CreateThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadpoolTimer",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "SetThreadpoolTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadpoolWait",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "SetThreadpoolWait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SubmitThreadpoolWork",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "SubmitThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitForThreadpoolTimerCallbacks",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WaitForThreadpoolTimerCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitForThreadpoolWaitCallbacks",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WaitForThreadpoolWaitCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitForThreadpoolWorkCallbacks",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WaitForThreadpoolWorkCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FileTimeToSystemTime",
       "kind": "name",
       "library": "api-ms-win-core-timezone-l1-1-0.dll",
@@ -4819,6 +5099,16 @@
       "library": "api-ms-win-crt-convert-l1-1-0.dll",
       "status": "implemented",
       "symbol": "mbtowc"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strtod",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "strtod"
     },
     {
       "api_set": true,
@@ -7664,11 +7954,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_gmtime64_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-time-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_gmtime64_s"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_localtime64",
       "kind": "name",
       "library": "api-ms-win-crt-time-l1-1-0.dll",
       "status": "implemented",
       "symbol": "_localtime64"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_localtime64_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-time-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_localtime64_s"
     },
     {
       "api_set": true,
@@ -7884,6 +8194,66 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CloseThreadpoolTimer",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CloseThreadpoolTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CloseThreadpoolWait",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CloseThreadpoolWait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CloseThreadpoolWork",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CloseThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateThreadpoolTimer",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateThreadpoolTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateThreadpoolWait",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateThreadpoolWait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateThreadpoolWork",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FreeLibrary",
       "kind": "name",
       "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
@@ -7999,6 +8369,66 @@
       "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
       "status": "partial",
       "symbol": "GetStartupInfoW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadpoolTimer",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetThreadpoolTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetThreadpoolWait",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetThreadpoolWait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SubmitThreadpoolWork",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SubmitThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitForThreadpoolTimerCallbacks",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WaitForThreadpoolTimerCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitForThreadpoolWaitCallbacks",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WaitForThreadpoolWaitCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitForThreadpoolWorkCallbacks",
+      "kind": "name",
+      "library": "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WaitForThreadpoolWorkCallbacks"
     },
     {
       "api_set": true,
@@ -11378,6 +11808,36 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CloseThreadpoolTimer"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CloseThreadpoolWait"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CloseThreadpoolWork"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -11702,6 +12162,36 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateThread"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateThreadpoolTimer"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateThreadpoolWait"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateThreadpoolWork"
     },
     {
       "data_import": false,
@@ -14338,6 +14828,26 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetThreadpoolTimer"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetThreadpoolWait"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -14392,6 +14902,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "SleepEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SubmitThreadpoolWork"
     },
     {
       "data_import": false,
@@ -14642,6 +15162,36 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForSingleObjectEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WaitForThreadpoolTimerCallbacks"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WaitForThreadpoolWaitCallbacks"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WaitForThreadpoolWorkCallbacks"
     },
     {
       "data_import": false,
@@ -15101,7 +15651,47 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??0Init@ios_base@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0_Locinfo@std@@QEAA@HPEBD@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0_Lockit@std@@QEAA@H@Z"
     },
     {
       "data_import": false,
@@ -15171,7 +15761,47 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??1Init@ios_base@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1_Locinfo@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1_Lockit@std@@QEAA@XZ"
     },
     {
       "data_import": false,
@@ -15231,7 +15861,27 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?_Incref@facet@locale@std@@UEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ"
     },
     {
       "data_import": false,
@@ -15311,6 +15961,26 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?_New_Locimp@_Locimp@locale@std@@SAPEAV123@AEBV123@@Z"
     },
     {
@@ -15331,7 +16001,47 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?_Setgloballocale@locale@std@@CAXPEAX@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ"
     },
     {
       "data_import": false,
@@ -15421,7 +16131,37 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?good@ios_base@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z"
     },
     {
       "data_import": false,
@@ -15471,7 +16211,117 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?set_rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ"
     },
     {
       "data_import": false,
@@ -15491,7 +16341,67 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_Getctype"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Query_perf_counter"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Query_perf_frequency"
     },
     {
       "data_import": false,
@@ -15512,6 +16422,46 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Toupper"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Xtime_diff_to_millis"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Xtime_diff_to_millis2"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Xtime_get_ticks"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "xtime_get"
     },
     {
       "data_import": false,
@@ -16621,6 +17571,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "_gmtime64_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_i64toa"
     },
     {
@@ -16722,6 +17682,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_localtime64"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_localtime64_s"
     },
     {
       "data_import": false,
@@ -18882,6 +19852,16 @@
       "status": "implemented",
       "status_explicit": false,
       "symbol": "strstr"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "strtod"
     },
     {
       "data_import": false,
@@ -21815,23 +22795,17 @@
     }
   ],
   "summary": {
-    "aliases": 1007,
-    "api_set_aliases": 795,
-    "canonical_services": 1085,
-    "aliases": 1012,
-    "api_set_aliases": 800,
-    "canonical_services": 1079,
+    "aliases": 1069,
+    "api_set_aliases": 855,
+    "canonical_services": 1150,
     "data_import_services": 15,
     "duplicate_registrations": 0,
-    "implemented": 258,
+    "implemented": 264,
     "implicit_status_services": 81,
     "libraries": 31,
-    "manual_services": 781,
+    "manual_services": 846,
     "ordinal_aliases": 35,
-    "partial": 825,
-    "manual_services": 775,
-    "ordinal_aliases": 35,
-    "partial": 821,
+    "partial": 886,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

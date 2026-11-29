@@ -9,12 +9,14 @@ use super::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, KERNEL32, ServicesStat
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, PROCESS_HEAP};
+use crate::runtime::OutPtr;
 use std::sync::Arc;
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 /// "The system cannot find message text for message number 0x%1 in the
 /// message file for %2." - the failure an unknown message identifier gets.
 const ERROR_MR_MID_NOT_FOUND: u32 = 317;
+const MAX_ALLOCATED_MESSAGE_BYTES: u64 = 64 * 1024;
 
 const ALLOCATE_BUFFER: u32 = 0x100;
 const IGNORE_INSERTS: u32 = 0x200;
@@ -215,7 +217,7 @@ fn write_output(
     text: &str,
     wide: bool,
     buffer: u64,
-    size: u64,
+    size: u32,
     allocate: bool,
 ) -> Result<u64, u32> {
     let units: Vec<u8> = if wide {
@@ -226,32 +228,38 @@ fn write_output(
     } else {
         text.as_bytes().iter().copied().chain([0]).collect()
     };
-    let written = if wide {
-        text.encode_utf16().count() as u64
-    } else {
-        text.len() as u64
-    };
+    let unit_width = if wide { 2 } else { 1 };
+    let written = units.len() as u64 / unit_width - 1;
+    let capacity = u64::from(size) * unit_width;
     if allocate {
+        let allocation = capacity.max(units.len() as u64);
+        let output = OutPtr::<8>(buffer);
+        if allocation > MAX_ALLOCATED_MESSAGE_BYTES
+            || buffer == 0
+            || output.check_write(memory).is_err()
+        {
+            return Err(ERROR_INSUFFICIENT_BUFFER);
+        }
         let address = memory
-            .map_heap_allocation(PROCESS_HEAP, units.len().max(1))
+            .map_heap_allocation(PROCESS_HEAP, allocation as usize)
             .map_err(|_| ERROR_INSUFFICIENT_BUFFER)?;
-        memory
+        if memory
             .write_bytes(address, &units)
-            .map_err(|_| ERROR_INSUFFICIENT_BUFFER)?;
-        memory
-            .write_u64(buffer, address)
-            .map_err(|_| ERROR_INSUFFICIENT_BUFFER)?;
-        Ok(written)
+            .and_then(|()| output.store(memory, address.to_le_bytes()))
+            .is_err()
+        {
+            memory.release_heap_allocation(PROCESS_HEAP, address);
+            return Err(ERROR_INSUFFICIENT_BUFFER);
+        }
     } else {
-        let capacity = size * if wide { 2 } else { 1 };
         if (units.len() as u64) > capacity {
             return Err(ERROR_INSUFFICIENT_BUFFER);
         }
         memory
             .write_bytes(buffer, &units)
             .map_err(|_| ERROR_INSUFFICIENT_BUFFER)?;
-        Ok(written)
     }
+    Ok(written)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -263,7 +271,7 @@ fn format_message(
     source: u64,
     identifier: u32,
     buffer: u64,
-    size: u64,
+    size: u32,
     arguments: u64,
     wide: bool,
 ) -> Result<u64, ExitReason> {
@@ -342,7 +350,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             // the en-US one, documented in docs/interfaces.md.
             let _language = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
             let buffer = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let size = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
+            let size = args.get(5, memory).map_err(ExitReason::MemoryFault)? as u32;
             let arguments = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
             format_message(
                 &service_state,

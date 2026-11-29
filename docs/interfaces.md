@@ -475,6 +475,37 @@ the bounded synthetic `std::cout` object below as well as guest-provided state;
 they do not construct general streams, validate object type, or provide C++
 unwinding.
 
+ ### Microsoft `basic_ios<char>` lifecycle (#1294)
+
+ `msvcp140.dll` now resolves the exact protected x64 `basic_ios<char>`
+ constructor, `init(streambuf*, bool)` and virtual destructor, plus the
+ `ios_base` constructor and destructor. The supported contract follows the
+ pinned public [Microsoft STL ios](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/ios)
+ and [xiosbase](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/xiosbase)
+ sources. The constructor applies the public member initializers to every field
+ after the guest-owned virtual-table word. `init` sets format flags to
+ `skipws | dec`, precision to six, width and exception mask to zero, fill to the
+ synthetic C-locale space, stores the caller's stream buffer, allocates the
+ public one-pointer `std::locale` object, and sets `badbit` for a null buffer.
+ Destruction frees that locale object; a standard-stream slot, sparse array or
+ callback list is refused instead of silently skipped. Standard-stream
+ registration remains the separate `ios_base::Init` and synthetic
+ `std::cout`/`std::clog` boundary.
+
+ The `_Ploc` member holds an opaque nonzero token; it is not a claimed
+ Microsoft `_Locimp` layout and no service dereferences it. Every handler
+ reads only its Microsoft x64 argument registers and guest memory, leaving CPU
+ registers unchanged. Original freestanding guests build with local ARM64
+ Clang and `lld-link`, declare only these imports and check construction, both
+ buffer forms, state queries, destruction, locale release and storage reuse.
+ Controls cover an invalid object pointer, `init(..., true)` and a nonempty
+ callback list. A separate compiler-built package constructs and initializes
+ in one DLL, then reads state and destroys in another. This is local evidence
+ for the narrow nonstandard lifecycle only: no Microsoft headers or binaries,
+ wide streams, `cerr`, sparse arrays, callback invocation, full locale
+ semantics, C++ exception unwinding, Xbox execution or independent acceptance
+ is claimed.
+
 ### Microsoft STL initialization count (#1163)
 
 `msvcp140.dll` exposes the Microsoft x64 decorated `ios_base::Init` count,

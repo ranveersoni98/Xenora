@@ -18,6 +18,7 @@ The same workloads write machine-readable evidence:
 
 ```sh
 cargo run --release -p xenora-acceptance -- v1 --report artifacts/acceptance/v1.jsonl
+cargo run --release -p xenora-acceptance -- v2 --report artifacts/acceptance/v2.jsonl
 cargo run --release -p xenora-acceptance -- v5 --report artifacts/acceptance/v5.jsonl
 ```
 
@@ -97,6 +98,41 @@ and lld-link.
 
 Exceptions, threads, imports, x87 and MMX, self-modifying code and comparison
 with physical x86 hardware.
+
+## V2: multi-module runtime
+
+[`fixtures/pe/acceptance-modules`](../../fixtures/pe/acceptance-modules) is an
+original C++ executable with three independently compiled DLLs. `core.dll` owns
+the shared allocations and a journal file; `shapes.dll` and `plugin.dll` have
+static constructors, `atexit` destructors, their own static TLS directory with a
+callback, and pass C++ objects across modules through virtual calls. No CRT is
+linked, so each DLL runs its own initializer list.
+
+The expected journal follows from the dependency graph: providers attach before
+consumers, TLS callbacks before static constructors, and detach runs in reverse.
+It is checked against both the guest's journal and the loader's initialization
+and shutdown records. The guest also checks TLS templates and distinct TLS
+indices, cross-module construction and release, and that `core.dll` ends with no
+live allocation.
+
+| Refused package | Expected |
+| --- | --- |
+| `shapes.dll` missing | Six imports unresolved before any guest code |
+| `shapes.dll` without `XsMake` | Two imports unresolved, named by the loader's diagnostics |
+| Import directory outside the image | Refused at module-graph inspection |
+| `plugin.dll` returns `FALSE` | No entry; the journal stops at the refusal |
+| Two DLLs importing each other | Refused as a cycle before any guest code |
+| A DLL as the root | Refused by configuration validation |
+
+After every refusal the working package runs again in the same process and must
+produce the identical journal with no open handle.
+
+### Not covered by V2
+
+`LoadLibrary` (see #923), delay imports, forwarded exports, worker-thread
+attach notifications and unloading. A refused attach runs no detach for modules
+already attached; this record does not say whether Windows behaves the same.
+XTRE reports unresolved imports as counts; names come from the loader.
 
 ## V5: native graphics frame
 

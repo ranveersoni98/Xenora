@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- `PropVariantClear` releases task-allocated GUID and binary BLOB payloads and resets the guest record to `VT_EMPTY` (#1429). Overlapping or unwritable descriptors leave the payload allocation intact.
 - An original hosted C text index checks C-locale transform bounds, collation, callback sorting and binary searches at two optimization levels in fresh guest states (#1425).
 - Added an original GNU C++ package fixture for nested exceptions across two DLLs and an EXE (#1424). It checks inner cleanup before rethrow, outer object identity across both typed handlers, and exact guard and destructor order. The fixture exercises the installed shared SEH unwinder at two optimization levels, with pre-entry refusal when the unwinder is omitted and a fresh successful replay.
 - `scripts/audit/compare_import_bindings.py` compares a fixed wanted-import list across two saved registry snapshots (#1417). Both report formats include per-DLL counts, exact binding changes and SHA-256 digests that identify the snapshots and the normalized wanted set.

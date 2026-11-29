@@ -82,7 +82,7 @@ const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
 /// between the global cell and the classic wrapper exactly as the public
 /// runtime shares it; both are created lazily on the first `_Init` or
 /// `classic()` call and live for the rest of the process.
-struct LocaleState {
+pub(super) struct LocaleState {
     /// The raw global locale cell behind `_Getgloballocale`.
     global: u64,
     /// The classic wrapper object: one pointer-sized slot holding the shared
@@ -94,6 +94,8 @@ struct LocaleState {
     /// slot 0 deleting destructor, slot 1 `_Incref`, slot 2 `_Decref`, with a
     /// zero type-information word before slot 0.
     vftable: u64,
+    /// Guest entry points for the three synthesized virtual-table slots.
+    entries: [u64; 3],
     /// Guest memory for the literal names `"C"` and `"*"`.
     name_c: u64,
     name_star: u64,
@@ -106,13 +108,20 @@ impl LocaleState {
             classic_wrapper: 0,
             classic_locimp: 0,
             vftable: 0,
+            entries: [0; 3],
             name_c: 0,
             name_star: 0,
         }
     }
 }
 
-type Shared = Arc<Mutex<LocaleState>>;
+pub(super) type Shared = Arc<Mutex<LocaleState>>;
+
+/// Create the process-local state shared by the locale exports and the stream
+/// lifecycles that allocate and release `std::locale` wrappers.
+pub(super) fn shared_state() -> Shared {
+    Arc::new(Mutex::new(LocaleState::new()))
+}
 
 /// Read or adjust the 32-bit reference count at offset 8, the uniform facet
 /// accounting the base implementation performs.
@@ -225,9 +234,67 @@ fn initialize(
     Ok(state.global)
 }
 
+/// Allocate the public one-pointer `std::locale` object and default-construct
+/// it. The constructor reaches `_Init(true)`, so the wrapper owns one
+/// reference to the process-global implementation.
+pub(super) fn new_default_locale(
+    memory: &mut GuestMemory,
+    shared: &Shared,
+) -> Result<u64, ExitReason> {
+    let wrapper = memory
+        .map_heap_allocation(PROCESS_HEAP, 8)
+        .map_err(ExitReason::MemoryFault)?;
+    let implementation =
+        match prepare(memory, shared).and_then(|()| initialize(memory, shared, true)) {
+            Ok(implementation) => implementation,
+            Err(error) => {
+                memory.release_heap_allocation(PROCESS_HEAP, wrapper);
+                return Err(error);
+            }
+        };
+    memory
+        .write_u64(wrapper, implementation)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(wrapper)
+}
+
+/// Release one reference counted by the base `_Decref` implementation. When
+/// the count reaches zero, destroy and release the implementation exactly as
+/// `delete _Ptr->_Decref()` does for the bounded non-overridden objects here.
+fn release_locimp_reference(
+    memory: &mut GuestMemory,
+    implementation: u64,
+) -> Result<(), ExitReason> {
+    if addref(memory, implementation, -1)? == 0 {
+        locimp_release_facets(memory, implementation)?;
+        if !memory.release_heap_allocation(PROCESS_HEAP, implementation) {
+            return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+                implementation,
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Destroy and delete the one-pointer `std::locale` object owned by an
+/// `ios_base`. The implementation reference is released before the wrapper
+/// storage, matching the inline destructor followed by CRT deallocation.
+pub(super) fn delete_locale(memory: &mut GuestMemory, wrapper: u64) -> Result<(), ExitReason> {
+    let implementation = memory.read_u64(wrapper).map_err(ExitReason::MemoryFault)?;
+    if implementation != 0 {
+        release_locimp_reference(memory, implementation)?;
+    }
+    if !memory.release_heap_allocation(PROCESS_HEAP, wrapper) {
+        return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+            wrapper,
+        )));
+    }
+    Ok(())
+}
+
 /// Materialize the shared virtual table and the two literal names once per
 /// registry, before any service answers an object.
-fn prepare(memory: &mut GuestMemory, shared: &Shared, entries: [u64; 3]) -> Result<(), ExitReason> {
+fn prepare(memory: &mut GuestMemory, shared: &Shared) -> Result<(), ExitReason> {
     let mut state = shared.lock().expect("Microsoft locale lock");
     if state.vftable != 0 {
         return Ok(());
@@ -238,7 +305,7 @@ fn prepare(memory: &mut GuestMemory, shared: &Shared, entries: [u64; 3]) -> Resu
     memory
         .write_u64(block, 0)
         .map_err(ExitReason::MemoryFault)?;
-    for (index, entry) in entries.into_iter().enumerate() {
+    for (index, entry) in state.entries.into_iter().enumerate() {
         memory
             .write_u64(block + 8 * (index as u64 + 1), entry)
             .map_err(ExitReason::MemoryFault)?;
@@ -255,9 +322,7 @@ fn prepare(memory: &mut GuestMemory, shared: &Shared, entries: [u64; 3]) -> Resu
     Ok(())
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
-    let shared: Shared = Arc::new(Mutex::new(LocaleState::new()));
-
+pub(super) fn register(registry: &mut ImportRegistry, shared: Shared) {
     registry.register_with_status(
         VTABLE_MODULE,
         DELETING_DTOR,
@@ -308,6 +373,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
             .expect("the facet decrement slot"),
     ]
     .map(|index| registry.dynamic_trampolines().expose(index));
+    shared.lock().expect("Microsoft locale lock").entries = entries;
 
     let state = Arc::clone(&shared);
     registry.register_with_status(
@@ -315,7 +381,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         INIT,
         ServiceStatus::Partial,
         move |args, _, memory| {
-            prepare(memory, &state, entries)?;
+            prepare(memory, &state)?;
             initialize(memory, &state, args.rcx as u8 != 0)
         },
     );
@@ -325,7 +391,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         GETGLOBAL,
         ServiceStatus::Partial,
         move |_, _, memory| {
-            prepare(memory, &state, entries)?;
+            prepare(memory, &state)?;
             Ok(state.lock().expect("Microsoft locale lock").global)
         },
     );
@@ -335,7 +401,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         SETGLOBAL,
         ServiceStatus::Partial,
         move |args, _, memory| {
-            prepare(memory, &state, entries)?;
+            prepare(memory, &state)?;
             state.lock().expect("Microsoft locale lock").global = args.rcx;
             Ok(0)
         },
@@ -346,7 +412,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         CLASSIC,
         ServiceStatus::Partial,
         move |_, _, memory| {
-            prepare(memory, &state, entries)?;
+            prepare(memory, &state)?;
             initialize(memory, &state, false)?;
             Ok(state.lock().expect("Microsoft locale lock").classic_wrapper)
         },
@@ -357,7 +423,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         NEW_TRANSPARENT,
         ServiceStatus::Partial,
         move |args, _, memory| {
-            prepare(memory, &state, entries)?;
+            prepare(memory, &state)?;
             let mut guard = state.lock().expect("Microsoft locale lock");
             new_locimp(memory, &mut guard, args.rcx as u8 != 0)
         },
@@ -368,7 +434,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         NEW_COPY,
         ServiceStatus::Partial,
         move |args, _, memory| {
-            prepare(memory, &state, entries)?;
+            prepare(memory, &state)?;
             let (classic, xparent, catmask, count, name) = {
                 let guard = state.lock().expect("Microsoft locale lock");
                 let classic = guard.classic_locimp;

@@ -40,6 +40,15 @@ exact revision and known limitations.
   which the worker acquires after release, expires while the owner still
   holds the mutex and subsequently reuses it through the infinite wait,
   verified under the deterministic guest clock.
+- Microsoft STL condition notifications at guest thread exit:
+  `_Cnd_register_at_thread_exit`, `_Cnd_unregister_at_thread_exit` and
+  `_Cnd_do_broadcast_at_thread_exit` follow the pinned Microsoft
+  `xnotify.cpp` implementation, with the registrations process-local, the
+  unregistration dropping every slot naming the mutex across all threads
+  and the drain writing the result slot, broadcasting the condition and
+  releasing the mutex one level per registration in insertion order. The
+  drain runs automatically when a guest thread exits, which is how the C
+  runtime delivers the notifications on Windows.
 
 
 ### Added

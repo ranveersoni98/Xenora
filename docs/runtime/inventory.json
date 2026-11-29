@@ -17705,6 +17705,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "_Cnd_do_broadcast_at_thread_exit"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "_Cnd_init"
     },
     {
@@ -17725,6 +17735,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "_Cnd_register_at_thread_exit"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "_Cnd_signal"
     },
     {
@@ -17736,6 +17756,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_timedwait"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Cnd_unregister_at_thread_exit"
     },
     {
       "data_import": false,
@@ -24691,13 +24721,13 @@
   "summary": {
     "aliases": 1081,
     "api_set_aliases": 866,
-    "canonical_services": 1328,
+    "canonical_services": 1331,
     "data_import_services": 17,
     "duplicate_registrations": 0,
-    "implemented": 308,
+    "implemented": 311,
     "implicit_status_services": 83,
     "libraries": 38,
-    "manual_services": 1017,
+    "manual_services": 1020,
     "ordinal_aliases": 35,
     "partial": 1020,
     "structural_consistency_findings": 0,

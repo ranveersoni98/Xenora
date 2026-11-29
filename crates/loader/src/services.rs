@@ -60,6 +60,7 @@ mod msvc_ostream_lifecycle;
 mod msvc_stl;
 mod msvc_streambuf;
 mod msvc_thread;
+mod msvc_thread_create;
 mod msvc_xnotify;
 mod msvc_xtime;
 mod msvc_yarn;
@@ -1112,6 +1113,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_mutex::register(registry, &state);
     msvc_yarn::register(registry);
     msvc_condition::register(registry, &state);
+    msvc_thread_create::register(registry, &state);
     msvc_xnotify::register(registry, &state);
     msvc_ctype::register(registry);
     let locale_state = msvc_locale::shared_state();

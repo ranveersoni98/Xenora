@@ -70,6 +70,12 @@ fn store_time64(
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    // The VCRUNTIME byte-string exports use the UCRT search contracts.
+    // These aliases are installed after the CRT utility registrations.
+    for symbol in ["strchr", "strrchr", "strstr"] {
+        registry.alias("vcruntime140.dll", UCRT, symbol);
+    }
+
     // `__iob_func` answers the legacy CRT's array of three `FILE` objects,
     // materialized in the shared streams so the legacy stream services
     // recognize the pointers: the direction flag sits at offset 24 and the

@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- `vcruntime140.dll` resolves `strchr`, `strrchr` and `strstr` through the existing guest byte-string search services. An original PE checks exact imports, match positions, terminator searches and missing matches (#1630).
 - C-locale `strftime` and `wcsftime` format the ISO week-based year, week number and weekday using `%G`, `%g`, `%V` and `%u`. The shared guest fixture checks dates that fall in the previous or next ISO year (#1620).
 - V3 vertical acceptance runs an original threaded guest through XTRE at four scheduler quanta, checking synchronization, TLS and FLS, address waits, handle ownership, task-queue cancellation, deterministic replay and deadlock reporting. Local Apple M4 verification only; no independent acceptance.
 - V2 vertical acceptance runs an original C++ package of an executable and three DLLs through XTRE, checking static construction, static TLS, cross-module objects, initialization and teardown order against the dependency graph, and six refused packages with a clean rerun after each. Local Apple M4 verification only; no independent acceptance.

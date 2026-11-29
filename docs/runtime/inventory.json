@@ -9623,6 +9623,36 @@
     {
       "api_set": false,
       "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strchr",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "status": "implemented",
+      "symbol": "strchr"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strrchr",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "status": "partial",
+      "symbol": "strrchr"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strstr",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "status": "implemented",
+      "symbol": "strstr"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
       "canonical_library": "ws2_32.dll",
       "canonical_symbol": "accept",
       "kind": "ordinal",
@@ -21179,7 +21209,7 @@
     }
   ],
   "summary": {
-    "aliases": 997,
+    "aliases": 1000,
     "api_set_aliases": 788,
     "canonical_services": 1061,
     "data_import_services": 14,

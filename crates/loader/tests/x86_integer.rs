@@ -1349,6 +1349,13 @@ fn every_declared_form_is_executed_by_a_fixture() {
     // `tests/x86_cmpxchg_pair.rs`.
     let separate = [
         Op::Ldmxcsr,
+        // RCP and RSQRT register and memory forms are exercised in both engines
+        // by `tests/x86_reciprocal.rs`, whose IEEE results are checked against
+        // Intel's published relative-error bound rather than a bit pattern.
+        Op::Rcpps,
+        Op::Rcpss,
+        Op::Rsqrtps,
+        Op::Rsqrtss,
         Op::Jcc,
         Op::Loop,
         Op::Loope,

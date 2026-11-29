@@ -82,3 +82,19 @@ fn depth_blend_and_compute_scenes_match_on_native_metal() {
     assert_gate(&records);
     assert_eq!(records.len(), 3);
 }
+
+#[test]
+fn abutting_triangles_cover_their_union_on_the_reference_backend() {
+    let records = xenora_acceptance::seam::run(false);
+    assert_gate(&records);
+    assert_eq!(records.len(), 2);
+    assert!(blocked(&records).is_empty());
+}
+
+#[test]
+#[ignore = "requires a native Metal device; run scripts/test-gpu.sh"]
+fn abutting_triangles_on_native_metal() {
+    let records = xenora_acceptance::seam::run(true);
+    assert_gate(&records);
+    assert_eq!(blocked(&records), ["shared-edge/lower-then-upper"]);
+}

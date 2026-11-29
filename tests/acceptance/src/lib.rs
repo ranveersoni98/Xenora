@@ -26,3 +26,4 @@ pub mod raster;
 pub mod record;
 pub mod reliability;
 pub mod scene;
+pub mod seam;

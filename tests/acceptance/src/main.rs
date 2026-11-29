@@ -14,7 +14,9 @@ use std::process::ExitCode;
 
 use xenora_acceptance::record::{Environment, Record, Status};
 use xenora_acceptance::scene::{self, Config};
-use xenora_acceptance::{backend, concurrency, cpu, interactive, lifecycle, modules, reliability};
+use xenora_acceptance::{
+    backend, concurrency, cpu, interactive, lifecycle, modules, reliability, seam,
+};
 use xenora_xtre::GraphicsBackend;
 
 const USAGE: &str = "usage: xenora-acceptance <v1|v2|v3|v4|v5|v6|v7> [--report FILE]
@@ -70,6 +72,8 @@ fn main() -> ExitCode {
         .into_iter()
         .flat_map(scene::run_config)
         .chain(backend::run_backend())
+        .chain(seam::run(false))
+        .chain(seam::run(true))
         .collect(),
         _ => {
             eprintln!("{USAGE}");

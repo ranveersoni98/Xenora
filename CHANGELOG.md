@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An original C guest checks the exact UCRT math API-set imports for `lroundf`, `modff`, and `remainderf`. It checks Win64 `long` results, the four-byte `modff` output, signed zero, and tie handling at two compiler optimization levels (#1515).
 
 - `CreateHardLinkA`/`CreateHardLinkW` create hard links in the virtual drive: several names share the one file's content, times, attributes and locks exactly as the directory entries of Windows do, writes through any name are visible through all of them, deleting one name keeps the file alive through the others with a surviving alias taking over the canonical entry, and `GetFileInformationByHandle` reports the true link count. busybox `ln` now creates working hard links, measured with the public mingw64 binary on Apple Silicon; symbolic links remain unimplemented.
 

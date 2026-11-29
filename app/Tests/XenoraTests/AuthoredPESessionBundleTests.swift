@@ -43,6 +43,64 @@ struct AuthoredPESessionBundleTests {
         #expect(model.frames == 0 && model.frame == nil)
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["XENORA_PE_SESSION_TEST_DIRECTORY"] != nil))
+    func bundledReferenceRunnerExportsTheOriginalJournalOnlyAfterFinish() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let fixtures = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION_TEST_DIRECTORY"]))
+        let runner = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION"]))
+        let executable = AuthoredPESessionImage(url: fixtures.appendingPathComponent("authored-session-package.exe"))
+        let companion = AuthoredPESessionImage(url: fixtures.appendingPathComponent("xenora-authored-companion.dll"))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Xenora session journal \(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let model = AuthoredPESessionModel(executable: runner)
+        defer { model.cancel() }
+        let destination = directory.appendingPathComponent("finished journal.bin")
+        var config = AuthoredPESessionConfiguration(
+            executable: executable, companions: [companion], backend: .reference,
+            guestFileExport: ProgramGuestFileExport(
+                guestPath: #"C:\authored-session.bin"#, destination: destination
+            )
+        )
+        model.start(config)
+        try await reach(.ready, with: model)
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+        for (index, input) in [UInt32(10), 21, 10].enumerated() {
+            model.send(input)
+            try await reach(.ready, with: model)
+            #expect(model.frame?.index == index + 1)
+            #expect(!FileManager.default.fileExists(atPath: destination.path))
+        }
+
+        let cancelled = directory.appendingPathComponent("cancelled journal.bin")
+        config.guestFileExport = ProgramGuestFileExport(
+            guestPath: #"C:\authored-session.bin"#, destination: cancelled
+        )
+        #expect(model.launchConfiguration?.guestFileExport?.destination == destination)
+        model.finish()
+        try await reach(.finished, with: model)
+        #expect(model.frames == 3)
+        #expect(try Data(contentsOf: destination) == Data([
+            1, 0, 0, 0, 10, 0, 0, 0,
+            2, 0, 0, 0, 21, 0, 0, 0,
+            3, 0, 0, 0, 10, 0, 0, 0,
+        ]))
+        #expect(!FileManager.default.fileExists(atPath: cancelled.path))
+
+        model.start(config)
+        try await reach(.ready, with: model)
+        model.send(10)
+        try await reach(.ready, with: model)
+        #expect(model.frame?.index == 1)
+        #expect(!FileManager.default.fileExists(atPath: cancelled.path))
+        model.cancel()
+        try await reach(.cancelled, with: model)
+        #expect(!FileManager.default.fileExists(atPath: cancelled.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == [destination.lastPathComponent])
+    }
+
     private func replay(backend: AuthoredPESessionBackend) async throws {
         let environment = ProcessInfo.processInfo.environment
         let directory = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION_TEST_DIRECTORY"]))

@@ -559,6 +559,27 @@ is local evidence for the narrow constructor and destructor only: no Microsoft
 headers or binaries, wide streams, stream operations, full locale semantics,
 C++ unwinding, Xbox execution or independent acceptance is claimed.
 
+### Microsoft `basic_iostream<wchar_t>` construction (#1539)
+
+`msvcp140.dll` also resolves the exact public x64 `basic_iostream<wchar_t>`
+constructor taking a `basic_streambuf<wchar_t>*` and its virtual destructor.
+The element type changes the decorated symbols and the two-byte Windows
+`wchar_t` fill member, not the documented x64 offsets shared with the narrow
+form. Xenora zeroes the character count, initializes the single virtual
+`basic_ios` subobject once, leaves guest-owned virtual-table, vbtable and
+vtordisp words unchanged, and releases the synthetic locale on destruction.
+Standard-stream slots, sparse arrays and callbacks stay explicit refusals.
+
+Original ARM64-built guests compiled for the Microsoft x64 ABI verify both a
+present and a null stream buffer, every initialized field, storage reuse,
+locale ownership, invalid object pointers and the two refusal paths. The
+service-level witness checks Win64 nonvolatile-register preservation and that
+only the two-byte fill member is written; its six trailing padding bytes remain
+guest owned. This is local evidence for the wide constructor and destructor
+only: no wide stream insertion or extraction, Microsoft headers or binaries,
+locale facets, C++ unwinding, Xbox execution or independent acceptance is
+claimed.
+
 ### Microsoft STL initialization count (#1163)
 
 `msvcp140.dll` exposes the Microsoft x64 decorated `ios_base::Init` count,

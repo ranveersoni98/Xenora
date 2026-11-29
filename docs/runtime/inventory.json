@@ -10380,6 +10380,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "RegCreateKeyExW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "RegOpenKeyExA"
     },
     {
@@ -10421,6 +10431,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegSetValueExW"
     },
     {
       "data_import": false,
@@ -20436,15 +20456,15 @@
   "summary": {
     "aliases": 969,
     "api_set_aliases": 761,
-    "canonical_services": 1018,
+    "canonical_services": 1020,
     "data_import_services": 13,
     "duplicate_registrations": 0,
     "implemented": 249,
     "implicit_status_services": 78,
     "libraries": 28,
-    "manual_services": 714,
+    "manual_services": 716,
     "ordinal_aliases": 35,
-    "partial": 769,
+    "partial": 771,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

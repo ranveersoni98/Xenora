@@ -14665,6 +14665,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??0Init@ios_base@std@@QEAA@XZ"
     },
     {
@@ -14675,7 +14685,37 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??0ios_base@std@@IEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??1Init@ios_base@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1ios_base@std@@UEAA@XZ"
     },
     {
       "data_import": false,
@@ -14816,6 +14856,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?good@ios_base@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z"
     },
     {
       "data_import": false,
@@ -21011,15 +21061,15 @@
   "summary": {
     "aliases": 993,
     "api_set_aliases": 784,
-    "canonical_services": 1048,
+    "canonical_services": 1053,
     "data_import_services": 14,
     "duplicate_registrations": 0,
     "implemented": 257,
     "implicit_status_services": 83,
     "libraries": 29,
-    "manual_services": 744,
+    "manual_services": 749,
     "ordinal_aliases": 35,
-    "partial": 791,
+    "partial": 796,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

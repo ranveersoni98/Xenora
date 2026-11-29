@@ -11557,6 +11557,26 @@
       "data_import": false,
       "family": "c-runtime",
       "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_lock_locales"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_unlock_locales"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
       "library": "api-ms-win-crt-math-l1-1-0.dll",
       "source": "manual",
       "status": "partial",
@@ -15711,6 +15731,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??0_Lockit@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??0ios_base@std@@IEAA@XZ"
     },
     {
@@ -15992,6 +16022,56 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Lockit_ctor@_Lockit@std@@SAXH@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Lockit_dtor@_Lockit@std@@SAXH@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z"
     },
     {
       "data_import": false,
@@ -16409,6 +16489,46 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Mtxdst"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Mtxinit"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Mtxlock"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Mtxunlock"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Query_perf_counter"
@@ -16472,6 +16592,26 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Xtime_get_ticks"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_lock_locales"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_unlock_locales"
     },
     {
       "data_import": false,
@@ -17728,6 +17868,16 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_lock_locales"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -18102,6 +18252,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_unlock_file"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_unlock_locales"
     },
     {
       "data_import": false,
@@ -22817,15 +22977,15 @@
   "summary": {
     "aliases": 1070,
     "api_set_aliases": 856,
-    "canonical_services": 1153,
+    "canonical_services": 1169,
     "data_import_services": 15,
     "duplicate_registrations": 0,
     "implemented": 264,
     "implicit_status_services": 81,
-    "libraries": 31,
-    "manual_services": 849,
+    "libraries": 32,
+    "manual_services": 865,
     "ordinal_aliases": 35,
-    "partial": 889,
+    "partial": 905,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

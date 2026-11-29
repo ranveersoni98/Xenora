@@ -1152,7 +1152,7 @@
       "issue": 417,
       "pr": 1523,
       "test_status": "PR #1523 open (stacked on #1522); ApplicationConfig::with_storage_scope validates a 1..=64-character ASCII scope, RuntimeSession publishes XENORA_STORAGE_SCOPE, and StartupReport records the optional scope plus a storage-scope-prepared milestone. The original fixtures/pe/xtre-storage.cpp fixture writes and rereads a journal through existing UCRT file services; four storage tests passed locally on aarch64-apple-darwin together with the five existing XTRE tests (9 passed, 0 failed). Rebased onto updated #1522 at 15546966; four storage and five startup tests passed again. Merged into main via PR #1523 (a341ffd3).",
-      "limitations": "Synthetic in-memory C: drive only; no host filesystem mapping, persistence beyond the session or separate quota. The storage commit is stacked on unmerged PR #1522.",
+      "limitations": "Synthetic in-memory C: drive only; no host filesystem mapping, persistence beyond the session or separate quota.",
       "assignment_side": "personal"
     },
     {
@@ -1165,13 +1165,13 @@
         "WP-METAL-INTEGRATION"
       ],
       "owner": "ranveersoni98",
-      "status": "IMPLEMENTING",
-      "evidence_class": "E",
-      "ownership_state": "DeepSeek-owned",
-      "counts_toward_personal_workload": true,
+      "status": "MERGED",
+      "evidence_class": "D",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": false,
       "issue": 417,
-      "pr": null,
-      "test_status": "Implemented locally on xtre/graphics-startup (rebased onto #1523 -> #1522 -> main 197fd795) with ApplicationConfig::with_graphics_backend, GraphicsBackend none/reference/metal, xenora::hosted_graphics::install_metal, a graphics-prepared milestone and summary_json graphics_backend. The original fixtures/pe/package-scene package draws two frames and exports 96 bytes to C:\\package-frames.bin. Four ordinary tests passed (reference repeated twice, rejected provider, backend names) and the ignored native Metal test passed locally on Apple Silicon. The branch is local only; no graphics PR is published.",
+      "pr": 1524,
+      "test_status": "Implemented locally on xtre/graphics-startup (rebased onto #1523 -> #1522 -> main 197fd795) with ApplicationConfig::with_graphics_backend, GraphicsBackend none/reference/metal, xenora::hosted_graphics::install_metal, a graphics-prepared milestone and summary_json graphics_backend. The original fixtures/pe/package-scene package draws two frames and exports 96 bytes to C:\\package-frames.bin. Four ordinary tests passed (reference repeated twice, rejected provider, backend names) and the ignored native Metal test passed locally on Apple Silicon. The branch is local only; no graphics PR is published. Published as PR #1524 and merged into main at 45504185; full scripts/test-gpu.sh passed locally on Apple Silicon before the merge.",
       "limitations": "Must install the existing native Metal adapter and graphics services; no competing renderer, no Xbox graphics contract and no independent acceptance. Metal execution requires a native Apple GPU test run.",
       "assignment_side": "personal"
     },
@@ -1186,14 +1186,14 @@
         "WP-XTRE-09"
       ],
       "owner": "ranveersoni98",
-      "status": "IMPLEMENTING",
+      "status": "PR_OPEN",
       "evidence_class": "E",
-      "ownership_state": "DeepSeek-owned",
+      "ownership_state": "Ready for integration",
       "counts_toward_personal_workload": true,
       "issue": 417,
-      "pr": null,
-      "test_status": "Mapped but not implemented. The persistent guest protocol (XenoraNextEvent, XenoraPresent, XenoraFinish) currently lives inside the xenora-pe-session binary, so reuse requires extracting or exposing that protocol before XTRE can drive a persistent original application without duplicating it.",
-      "limitations": "Depends on WP-XTRE-09 and on a reusable persistent-session protocol. No persistent application acceptance result is recorded. Do not create a second session protocol.",
+      "pr": 1525,
+      "test_status": "Implemented by reusing xenora::persistent_session from both the CLI worker and XTRE. The original authored package keeps companion state across three inputs and writes its journal; missing stop, missing present, extra present and open-handle cases fail at the first protocol error. Three ordinary tests passed and the ignored native Metal comparison passed 1/1 locally on Apple Silicon; the CLI pe_session suite still passed 15/15 ordinary tests after extraction. PR #1525 merged into xtre/graphics-startup at 6e42a95f; a follow-up integration into main is pending.",
+      "limitations": "Bounded to 64 host-supplied inputs and the existing authored ABI. No native window, general event loop, live guest worker spanning frames, Xbox interactive contract, commercial title, independent acceptance or duplicate protocol. PR #1524 is in main; the persistent-session merge itself is not yet in main.",
       "assignment_side": "personal"
     },
     {
@@ -1576,6 +1576,23 @@
       "ownership_state": "Catminou-owned",
       "counts_toward_personal_workload": false,
       "assignment_side": "external"
+    },
+    {
+      "id": "WP-QA-BASELINE-1526",
+      "subsystem": "QA",
+      "description": "Restore the strict workspace baseline: stale SSE3 witnesses, CRT allocation fixture, strict lints, generated runtime table and live service inventory.",
+      "priority": "P1",
+      "dependencies": [],
+      "owner": "ranveersoni98",
+      "status": "CLAIMED",
+      "evidence_class": "E",
+      "issue": 1526,
+      "pr": null,
+      "test_status": "Claim recorded after reproducing the failures on origin/main 0a812f6d; implementation is in progress.",
+      "limitations": "Test, generation and documentation reconciliation only. No CPUID policy change, new instruction execution, weakened test or independent acceptance.",
+      "ownership_state": "Ready for integration",
+      "counts_toward_personal_workload": true,
+      "assignment_side": "personal"
     }
   ],
   "ownership_states": {

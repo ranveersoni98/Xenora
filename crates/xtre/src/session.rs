@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! One isolated application startup session.
+
+use std::sync::Arc;
+
+use xenora_loader::ExitReason;
+use xenora_loader::imports::ImportRegistry;
+use xenora_loader::module_graph::PackageModule;
+use xenora_loader::module_layout::ModuleLayoutArena;
+use xenora_loader::package::ImportDisposition;
+use xenora_loader::package::{
+    PackageEntryEvent, PackageStartupError, PackageStartupLayout,
+    run_package_startup_with_entry_observer,
+};
+use xenora_loader::pe::DEFAULT_MAPPED_IMAGE_BUDGET;
+use xenora_loader::services::gaming_runtime::register_synthetic_lifecycle;
+use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
+use xenora_loader::startup::{StartupEvent, run_synthetic_startup_scheduled_with_budget};
+
+use crate::config::{ApplicationConfig, STORAGE_SCOPE_ENV};
+use crate::diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
+
+/// An isolated set of guest services and the configuration they will run.
+///
+/// Each session owns its own `ServicesState`. A second session cannot observe
+/// the first session's handles, queues, command line or Gaming Runtime state.
+pub struct RuntimeSession {
+    config: ApplicationConfig,
+    state: Arc<ServicesState>,
+}
+
+impl RuntimeSession {
+    /// Validate the configuration and prepare isolated standard services.
+    pub fn new(config: ApplicationConfig) -> Result<Self, FirstFailure> {
+        config.validate().map_err(|error| {
+            FirstFailure::new(FailurePhase::Config, "invalid-field", error.to_string())
+        })?;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state
+            .set_program_arguments(&[config.name.as_str()])
+            .map_err(|error| {
+                FirstFailure::new(
+                    FailurePhase::Services,
+                    "program-arguments",
+                    format!("could not set the guest command line: {error}"),
+                )
+            })?;
+        if let Some(scope) = &config.storage_scope {
+            state.set_environment_variable(STORAGE_SCOPE_ENV, Some(scope));
+        }
+        Ok(Self { config, state })
+    }
+
+    /// The service state owned by this session, for host integrations that
+    /// must pin or inspect the same machine the guest will run on.
+    pub fn state(&self) -> Arc<ServicesState> {
+        Arc::clone(&self.state)
+    }
+
+    /// Compose the registry and run one application to its first observable
+    /// exit. The session is consumed, so a later attempt needs a fresh one.
+    pub fn launch(self) -> Result<StartupReport, FirstFailure> {
+        let Self { config, state } = self;
+        let storage_scope = config.storage_scope.clone();
+        let mut milestones = vec![
+            Milestone::ConfigValidated {
+                modules: config.modules.len(),
+            },
+            Milestone::ServicesPrepared {
+                gaming_runtime: config.gaming_runtime,
+            },
+        ];
+        if let Some(scope) = &storage_scope {
+            milestones.push(Milestone::StorageScopePrepared {
+                scope: scope.clone(),
+            });
+        }
+
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        if config.gaming_runtime {
+            register_synthetic_lifecycle(&mut registry, Arc::clone(&state));
+        }
+
+        let quantum = config.scheduler_quantum.unwrap_or(64);
+        let (bound_imports, tls_callbacks, execution) = if config.modules.is_empty() {
+            let result = run_synthetic_startup_scheduled_with_budget(
+                &config.image,
+                config.layout.into_loader(),
+                registry,
+                Arc::clone(&state),
+                config.step_budget,
+                quantum,
+                DEFAULT_MAPPED_IMAGE_BUDGET,
+                |event| record_loader_event(&mut milestones, event),
+            )
+            .map_err(|error| {
+                FirstFailure::new(
+                    FailurePhase::Package,
+                    "single-image-startup",
+                    error.to_string(),
+                )
+            })?;
+            (result.bound_imports, result.tls_callbacks, result.execution)
+        } else {
+            let names: Vec<&str> = std::iter::once(config.name.as_str())
+                .chain(
+                    config
+                        .modules
+                        .iter()
+                        .map(|module| module.file_name.as_str()),
+                )
+                .collect();
+            let images: Vec<&[u8]> = std::iter::once(config.image.as_slice())
+                .chain(config.modules.iter().map(|module| module.bytes.as_slice()))
+                .collect();
+            let package: Vec<PackageModule<'_>> = names
+                .into_iter()
+                .zip(images)
+                .map(|(file_name, bytes)| PackageModule { file_name, bytes })
+                .collect();
+            let result = run_package_startup_with_entry_observer(
+                &package,
+                PackageStartupLayout {
+                    arena: ModuleLayoutArena {
+                        base: config.layout.image_base,
+                        size: DEFAULT_MAPPED_IMAGE_BUDGET,
+                    },
+                    stack_top: config.layout.stack_top,
+                    thread_tls_base: config.layout.tls_base,
+                },
+                0,
+                registry,
+                config.step_budget,
+                Some((Arc::clone(&state), quantum)),
+                |event| match event {
+                    PackageEntryEvent::Entering { .. } => {
+                        let records = milestones
+                            .iter()
+                            .filter_map(|milestone| match milestone {
+                                Milestone::PackageInitialized { records } => Some(*records),
+                                _ => None,
+                            })
+                            .next_back()
+                            .unwrap_or(0);
+                        if records == 0 {
+                            milestones.push(Milestone::PackageInitialized { records: 0 });
+                        }
+                    }
+                    PackageEntryEvent::Leaving => {}
+                },
+            )
+            .map_err(package_failure)?;
+
+            // The IAT report counts package-export slots. Host-service
+            // bindings share the same IAT but are recorded only in the
+            // disposition diagnostics, so both sets must be included.
+            let service_imports = result
+                .diagnostics
+                .imports
+                .iter()
+                .filter(|import| matches!(import.disposition, ImportDisposition::Service { .. }))
+                .count();
+            let tls_callbacks = result
+                .diagnostics
+                .initialization
+                .iter()
+                .filter(|record| {
+                    matches!(
+                        record.phase,
+                        xenora_loader::InitializationPhase::TlsCallback { .. }
+                    )
+                })
+                .count();
+            if let Some(milestone) = milestones.iter_mut().find_map(|milestone| match milestone {
+                Milestone::PackageInitialized { records } => Some(records),
+                _ => None,
+            }) {
+                *milestone = result.diagnostics.initialization.len();
+            }
+            let shutdown = result.diagnostics.shutdown.len();
+            if let Some(fault) = result.diagnostics.shutdown.iter().find(|record| {
+                matches!(
+                    record.outcome,
+                    xenora_loader::InitializationOutcome::Fault(_)
+                        | xenora_loader::InitializationOutcome::ReturnedZero
+                )
+            }) {
+                return Err(FirstFailure::new(
+                    FailurePhase::Shutdown,
+                    "module-detach",
+                    format!(
+                        "{} {:?} did not complete shutdown cleanly",
+                        fault.file_name, fault.phase
+                    ),
+                ));
+            }
+            milestones.push(Milestone::PackageShutdown { records: shutdown });
+            (
+                result.imports.written_slot_count() + service_imports,
+                tls_callbacks,
+                result.execution,
+            )
+        };
+
+        milestones.push(Milestone::Exited {
+            reason: execution.exit_reason.to_string(),
+            instructions: execution.instructions_executed,
+        });
+
+        let expected = ExitReason::ProcessExit(config.expected_exit_code);
+        if execution.exit_reason != expected {
+            return Err(FirstFailure::new(
+                FailurePhase::Execution,
+                "unexpected-exit",
+                format!(
+                    "expected ProcessExit({}), observed {}",
+                    config.expected_exit_code, execution.exit_reason
+                ),
+            ));
+        }
+        if state.exit_status() != Some(config.expected_exit_code) {
+            return Err(FirstFailure::new(
+                FailurePhase::Execution,
+                "exit-status-mismatch",
+                format!(
+                    "the guest service state reports {:?}, expected {}",
+                    state.exit_status(),
+                    config.expected_exit_code
+                ),
+            ));
+        }
+        let open_handles = state.open_handle_count();
+        if open_handles != 0 {
+            return Err(FirstFailure::new(
+                FailurePhase::Shutdown,
+                "open-handles",
+                format!("{open_handles} guest handles remain after process exit"),
+            ));
+        }
+
+        Ok(StartupReport {
+            application: config.name,
+            modules: config.modules.len(),
+            gaming_runtime: config.gaming_runtime,
+            storage_scope,
+            milestones,
+            bound_imports,
+            tls_callbacks,
+            instructions_executed: execution.instructions_executed,
+            exit_reason: execution.exit_reason,
+            exit_status: state.exit_status(),
+            open_handles,
+            standard_output: state.standard_output(),
+            standard_error: state.standard_error(),
+        })
+    }
+}
+
+/// Run one application in a fresh session.
+pub fn run(config: ApplicationConfig) -> Result<StartupReport, FirstFailure> {
+    RuntimeSession::new(config)?.launch()
+}
+
+fn record_loader_event(milestones: &mut Vec<Milestone>, event: StartupEvent) {
+    match event {
+        StartupEvent::Parsed {
+            sections,
+            entry_rva,
+        } => milestones.push(Milestone::Parsed {
+            sections,
+            entry_rva,
+        }),
+        StartupEvent::Mapped { entry_va } => milestones.push(Milestone::Mapped { entry_va }),
+        StartupEvent::Relocated { applied_dir64 } => {
+            milestones.push(Milestone::Relocated { applied_dir64 });
+        }
+        StartupEvent::ImportsBound { count } => {
+            milestones.push(Milestone::ImportsBound { count });
+        }
+        StartupEvent::TlsCompleted {
+            callbacks,
+            native_steps,
+        } => milestones.push(Milestone::TlsCompleted {
+            callbacks,
+            native_steps,
+        }),
+        StartupEvent::Entering { step_limit } => {
+            milestones.push(Milestone::Entering { step_limit });
+        }
+    }
+}
+
+fn package_failure(error: PackageStartupError) -> FirstFailure {
+    use PackageStartupError as E;
+    let (phase, code) = match &error {
+        E::InvalidLayout(_) | E::Layout(_) | E::ImageNotPlaced { .. } => {
+            (FailurePhase::Package, "invalid-layout")
+        }
+        E::Graph(_) | E::InvalidDependencyGraph(_) => (FailurePhase::Package, "module-graph"),
+        E::Pe(_) => (FailurePhase::Package, "image-parse"),
+        E::Map(_) | E::Memory(_) => (FailurePhase::Package, "guest-memory"),
+        E::Relocate(_) => (FailurePhase::Package, "relocation"),
+        E::Exceptions(_) => (FailurePhase::Package, "exception-registration"),
+        E::Bind(_) => (FailurePhase::Imports, "import-binding"),
+        E::Tls(_) => (FailurePhase::Initialization, "tls-preparation"),
+        E::InitializationPlan(_) => (FailurePhase::Initialization, "initialization-plan"),
+        E::UnresolvedImports(_) => (FailurePhase::Imports, "unresolved-imports"),
+        E::ImportBinding { .. } => (FailurePhase::Imports, "import-write"),
+        E::Initialization { .. } | E::Entry(_) => {
+            (FailurePhase::Initialization, "guest-initialization")
+        }
+        E::Jit(_) => (FailurePhase::Execution, "jit-allocation"),
+    };
+    FirstFailure::new(phase, code, error.to_string())
+}

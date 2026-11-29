@@ -22,6 +22,7 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
     let companions: [AuthoredPESessionImage]
     let backend: AuthoredPESessionBackend
     var deterministicClock = true
+    var environment: [GuestEnvironmentEntry] = []
 
     fileprivate var images: [AuthoredPESessionImage] { [executable] + companions }
 
@@ -39,6 +40,7 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
         for companion in companions {
             result += ["--package", companion.url.path]
         }
+        result += try GuestEnvironmentEntry.commandArguments(environment)
         if deterministicClock { result.append("--deterministic-clock") }
         return result
     }

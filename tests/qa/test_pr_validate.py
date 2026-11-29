@@ -19,6 +19,15 @@ class PRValidate(unittest.TestCase):
         arts = check_artifacts(["scripts/qa/a.py", "foo/__pycache__/x.pyc", "bar.o"])
         self.assertTrue(any(f.code == "artifact" for f in arts.findings))
 
+    def test_generated_artifact_paths(self):
+        arts = check_artifacts([
+            "scripts/qa/a.py", "artifacts/foo.json", "artifacts/subdir/result.md",
+        ])
+        messages = [f.message for f in arts.findings if f.code == "artifact"]
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(any("artifacts/foo.json" in m for m in messages))
+        self.assertTrue(any("artifacts/subdir/result.md" in m for m in messages))
+
     def test_dco_and_changelog(self):
         bad = check_dco(["feat: no trailer\n"])
         self.assertFalse(bad.ok)

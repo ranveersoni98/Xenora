@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Ordered milestones and first-failure diagnostics for one startup attempt.
+
+use std::fmt;
+
+use xenora_loader::ExitReason;
+
+/// The phase that first rejected an application startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailurePhase {
+    Config,
+    Services,
+    Package,
+    Imports,
+    Initialization,
+    Execution,
+    Shutdown,
+}
+
+impl FailurePhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Services => "services",
+            Self::Package => "package",
+            Self::Imports => "imports",
+            Self::Initialization => "initialization",
+            Self::Execution => "execution",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// One structured, first-failure report. Later errors are not substituted for
+/// the first one, and an unsupported condition is never represented as success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstFailure {
+    pub phase: FailurePhase,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl FirstFailure {
+    pub fn new(phase: FailurePhase, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            phase,
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Compact JSON with the phase, code and message that stopped startup.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"phase\":{},\"code\":{},\"message\":{}}}",
+            json_string(self.phase.as_str()),
+            json_string(self.code),
+            json_string(&self.message),
+        )
+    }
+}
+
+impl fmt::Display for FirstFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {}: {}",
+            self.phase.as_str(),
+            self.code,
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for FirstFailure {}
+
+/// A completed startup milestone, in observed order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Milestone {
+    ConfigValidated {
+        modules: usize,
+    },
+    ServicesPrepared {
+        gaming_runtime: bool,
+    },
+    Parsed {
+        sections: usize,
+        entry_rva: u32,
+    },
+    Mapped {
+        entry_va: u64,
+    },
+    Relocated {
+        applied_dir64: usize,
+    },
+    ImportsBound {
+        count: usize,
+    },
+    TlsCompleted {
+        callbacks: usize,
+        native_steps: usize,
+    },
+    PackageInitialized {
+        records: usize,
+    },
+    Entering {
+        step_limit: usize,
+    },
+    Exited {
+        reason: String,
+        instructions: usize,
+    },
+    PackageShutdown {
+        records: usize,
+    },
+}
+
+impl Milestone {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::ConfigValidated { .. } => "config-validated",
+            Self::ServicesPrepared { .. } => "services-prepared",
+            Self::Parsed { .. } => "parsed",
+            Self::Mapped { .. } => "mapped",
+            Self::Relocated { .. } => "relocated",
+            Self::ImportsBound { .. } => "imports-bound",
+            Self::TlsCompleted { .. } => "tls-completed",
+            Self::PackageInitialized { .. } => "package-initialized",
+            Self::Entering { .. } => "entering",
+            Self::Exited { .. } => "exited",
+            Self::PackageShutdown { .. } => "package-shutdown",
+        }
+    }
+}
+
+/// Observable result of one complete startup attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupReport {
+    pub application: String,
+    pub modules: usize,
+    pub gaming_runtime: bool,
+    pub milestones: Vec<Milestone>,
+    pub bound_imports: usize,
+    pub tls_callbacks: usize,
+    pub instructions_executed: usize,
+    pub exit_reason: ExitReason,
+    pub exit_status: Option<u32>,
+    pub open_handles: usize,
+    pub standard_output: Vec<u8>,
+    pub standard_error: Vec<u8>,
+}
+
+impl StartupReport {
+    /// A compact machine-readable summary. It records implementation evidence
+    /// only; it is not an independent acceptance or Xbox compatibility result.
+    pub fn summary_json(&self) -> String {
+        let exit_reason = exit_reason_code(self.exit_reason);
+        let output = String::from_utf8_lossy(&self.standard_output);
+        let error = String::from_utf8_lossy(&self.standard_error);
+        let phases = self
+            .milestones
+            .iter()
+            .map(Milestone::kind)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"application\":{},\"modules\":{},\"gaming_runtime\":{},\"bound_imports\":{},\
+             \"tls_callbacks\":{},\"instructions\":{},\"exit_reason\":{},\"exit_status\":{},\
+             \"open_handles\":{},\"stdout\":{},\"stderr\":{},\"milestones\":{}}}",
+            json_string(&self.application),
+            self.modules,
+            self.gaming_runtime,
+            self.bound_imports,
+            self.tls_callbacks,
+            self.instructions_executed,
+            json_string(exit_reason),
+            OptionJson(self.exit_status),
+            self.open_handles,
+            json_string(&output),
+            json_string(&error),
+            json_string(&phases),
+        )
+    }
+}
+
+/// Stable machine-readable code for an execution stop. The loader's `Display`
+/// text is human-facing and can change; this summary keeps a fixed vocabulary.
+fn exit_reason_code(reason: ExitReason) -> &'static str {
+    match reason {
+        ExitReason::Halt => "halt",
+        ExitReason::Syscall(_) => "syscall",
+        ExitReason::StepLimitExceeded => "step-limit-exceeded",
+        ExitReason::JitCacheExhausted => "jit-cache-exhausted",
+        ExitReason::MemoryFault(_) => "memory-fault",
+        ExitReason::IllegalInstruction(_) => "illegal-instruction",
+        ExitReason::StackUnderflow => "stack-underflow",
+        ExitReason::DivideError => "divide-error",
+        ExitReason::GeneralProtection => "general-protection",
+        ExitReason::SimdException => "simd-exception",
+        ExitReason::ServiceAbiViolation => "service-abi-violation",
+        ExitReason::ProcessExit(_) => "process-exit",
+        ExitReason::GuestBlocked => "guest-blocked",
+        ExitReason::GuestYield => "guest-yield",
+        ExitReason::GuestThreadExited => "guest-thread-exited",
+        ExitReason::CallbackReturned => "callback-returned",
+        ExitReason::InvalidUnwind => "invalid-unwind",
+    }
+}
+
+struct OptionJson(Option<u32>);
+
+impl fmt::Display for OptionJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(value) => write!(f, "{value}"),
+            None => f.write_str("null"),
+        }
+    }
+}
+
+pub(crate) fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

@@ -2651,6 +2651,25 @@ observable failure. A session is consumed by launch; a later attempt needs a
 fresh session, and one session cannot observe another's handles, task queues,
 command line or Gaming Runtime state.
 
+`xenora::persistent_session` owns the authored persistent-session ABI shared
+by the CLI worker and XTRE. It registers `XenoraSessionNextInput`,
+`XenoraSessionPresent` and `XenoraSessionFinish` from
+`xenora-session-v1.dll`, checks that only the main guest thread calls them,
+requires one bounded presentation per input, and refuses to finish while any
+runtime handle is open. The CLI translates the same host operations to its
+worker pipes; XTRE does not define a second protocol.
+
+`PersistentInputs::new()` builds a host-owned queue with `input`, `inputs` and
+`stop` methods. `PersistentSession::new(config, inputs)` requires the
+`reference` or `metal` graphics backend and binds that queue to the shared
+protocol. `state()` exposes the same `ServicesState` before launch for journal
+or frame inspection; `launch()` runs the guest until it consumes the stop
+request and returns a `PersistentReport` with the ordinary `StartupReport` and
+each captured `PersistentFrame`. A guest that asks for input after the stop
+request, presents at the wrong boundary, uses the wrong backend, omits a
+presentation, or finishes with open handles stops at the first
+`persistent-session-abi` failure. The queue accepts at most 64 inputs.
+
 `StartupReport` records the application name, module count, Gaming Runtime
 flag, optional storage scope, graphics backend, ordered milestones, total
 bound imports, completed TLS callbacks, instructions executed, final

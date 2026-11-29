@@ -75,6 +75,67 @@ struct AuthoredPESessionTests {
         }
     }
 
+    @Test func replayKeepsLiteralPathAndRejectsInteractiveRequests() async throws {
+        let worker = try sample("""
+            replay=
+            while [ "$#" -gt 0 ]; do
+                if [ "$1" = --replay ]; then replay="$2"; shift; fi
+                shift
+            done
+            [ "$replay" = "$0.plan with spaces.txt" ] || exit 3
+            [ ! -p /dev/fd/0 ] || exit 4
+            printf 'ready\\n'
+            exec /bin/sleep 8
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let replay = worker.appendingPathExtension("plan with spaces.txt")
+        try Data("10\n".utf8).write(to: replay)
+        var config = configuration()
+        config.replayInputFile = replay
+        let arguments = try config.arguments()
+        let option = try #require(arguments.firstIndex(of: "--replay"))
+        #expect(Array(arguments.dropFirst(option + 1).prefix(1)) == [replay.path])
+
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 0.1)
+        defer { model.cancel() }
+        let snapshot = config
+        model.start(config)
+        try await wait(for: .replaying, in: model)
+        config.replayInputFile = nil
+        model.start(config)
+        #expect(model.launchConfiguration == snapshot)
+        #expect(model.canCancel)
+
+        model.send(7)
+        model.finish()
+        #expect(model.phase == .replaying)
+        #expect(model.frames == 0)
+        model.cancel()
+        try await wait(for: .cancelled, in: model)
+    }
+
+    @Test func replayDoneDisablesCancellationWhileWaitingForOutputToClose() async throws {
+        let worker = try sample("""
+            trap 'exit 0' TERM
+            printf 'ready\\ndone frames=0\\n'
+            while :; do :; done
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let replay = worker.appendingPathExtension("txt")
+        try Data().write(to: replay)
+        var config = configuration()
+        config.replayInputFile = replay
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 1)
+        defer { model.cancel() }
+        model.start(config)
+        #expect(model.canCancel)
+        try await wait(for: .stopping, in: model)
+        #expect(!model.canCancel)
+        model.cancel()
+        try await wait(for: .failed, in: model)
+        #expect(model.statusText == "The session output did not close before the shutdown deadline.")
+    }
+
     @Test func transcriptAcceptsSplitAndCoalescedRecords() throws {
         var transcript = AuthoredPESessionTranscript()
         var records: [AuthoredPESessionRecord] = []
@@ -138,12 +199,19 @@ struct AuthoredPESessionTests {
         try await wait(for: .ready, in: model)
         #expect(model.frames == 1)
         #expect(model.frame?.rgba == Data([255, 0, 0, 255]))
+        #expect(model.completedReplayPlan == nil)
         model.finish()
         try await wait(for: .finished, in: model)
         #expect(model.launchConfiguration == first)
         #expect(model.frame?.sha256 == redDigest)
+        let plan = try #require(model.completedReplayPlan)
+        #expect(plan.inputs == [UInt32.max])
+        let destination = worker.appendingPathExtension("replay.txt")
+        try plan.write(to: destination)
+        #expect(try Data(contentsOf: destination) == Data("4294967295\n".utf8))
 
         model.start(next)
+        #expect(model.completedReplayPlan == nil)
         #expect(model.launchConfiguration == next)
         #expect(model.frame == nil && model.frames == 0)
         try await wait(for: .ready, in: model)
@@ -213,21 +281,57 @@ struct AuthoredPESessionTests {
             try await wait(for: .ready, in: model)
             model.finish()
             try await wait(for: .failed, in: model)
+            #expect(model.completedReplayPlan == nil)
         }
+    }
+
+    @Test func onlyDeterministicManualCompletionExposesAnEmptyReplayPlan() async throws {
+        let worker = try sample("""
+            printf 'ready\\n'
+            if IFS= read -r unexpected; then exit 4; fi
+            printf 'done frames=0\\n'
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let model = AuthoredPESessionModel(executable: worker)
+        defer { model.cancel() }
+        var config = configuration()
+        model.start(config)
+        try await wait(for: .ready, in: model)
+        #expect(model.completedReplayPlan == nil)
+        model.finish()
+        try await wait(for: .finished, in: model)
+        let plan = try #require(model.completedReplayPlan)
+        #expect(plan.inputs.isEmpty)
+        let destination = worker.appendingPathExtension("empty-replay.txt")
+        try plan.write(to: destination)
+        #expect(try Data(contentsOf: destination).isEmpty)
+
+        config.deterministicClock = false
+        model.start(config)
+        try await wait(for: .ready, in: model)
+        model.finish()
+        try await wait(for: .finished, in: model)
+        #expect(model.completedReplayPlan == nil)
     }
 
     @Test func cancellationWaitsForExitAndCanRestart() async throws {
         let worker = try sample("""
             printf 'ready\\n'
             read -r _ || exit 0
+            printf '%s\\n' '\(redFrame)'
+            read -r _ || exit 0
             """)
         defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
         let model = AuthoredPESessionModel(executable: worker)
         model.start(configuration())
         try await wait(for: .ready, in: model)
+        model.send(10)
+        try await wait(for: .ready, in: model)
+        #expect(model.frames == 1)
         model.cancel()
         #expect(model.phase == .stopping)
         try await wait(for: .cancelled, in: model)
+        #expect(model.completedReplayPlan == nil)
 
         model.start(configuration())
         try await wait(for: .ready, in: model)

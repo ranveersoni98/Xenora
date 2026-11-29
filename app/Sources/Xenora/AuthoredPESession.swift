@@ -24,6 +24,7 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
     var deterministicClock = true
     var environment: [GuestEnvironmentEntry] = []
     var guestFileExport: ProgramGuestFileExport? = nil
+    var replayInputFile: URL? = nil
 
     fileprivate var images: [AuthoredPESessionImage] { [executable] + companions }
 
@@ -49,6 +50,12 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
                 throw AuthoredPESessionError(error)
             }
             result += ["--export-guest-file", guestFileExport.guestPath, guestFileExport.destination.path]
+        }
+        if let replayInputFile {
+            guard replayInputFile.isFileURL, !replayInputFile.path.isEmpty, !replayInputFile.path.utf8.contains(0) else {
+                throw AuthoredPESessionError("Choose a local replay input file.")
+            }
+            result += ["--replay", replayInputFile.path]
         }
         if deterministicClock { result.append("--deterministic-clock") }
         return result
@@ -225,7 +232,7 @@ private final class SessionReadState: @unchecked Sendable {
 @MainActor
 private final class AuthoredPESessionProcess {
     let events: AsyncStream<AuthoredPESessionEvent>
-    private let input: FileHandle
+    private let input: FileHandle?
     private let shutdownGrace: TimeInterval
     private let readState = SessionReadState()
 
@@ -233,20 +240,27 @@ private final class AuthoredPESessionProcess {
         let process = Process()
         process.executableURL = executable
         process.arguments = try configuration.arguments()
-        let stdin = Pipe()
+        let stdin = configuration.replayInputFile == nil ? Pipe() : nil
         let stdout = Pipe()
         let stderr = Pipe()
-        let input = stdin.fileHandleForWriting
-        guard fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+        let input = stdin?.fileHandleForWriting
+        if let input, fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1) != 0 {
             throw AuthoredPESessionError("Could not configure the session input pipe.")
         }
-        process.standardInput = stdin
+        if let stdin {
+            process.standardInput = stdin
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
         process.standardOutput = stdout
         process.standardError = stderr
 
         var accessURLs = configuration.images.map(\.url)
         if let destination = configuration.guestFileExport?.destination {
             accessURLs.append(destination)
+        }
+        if let replayInputFile = configuration.replayInputFile {
+            accessURLs.append(replayInputFile)
         }
         let scoped = accessURLs.filter { $0.startAccessingSecurityScopedResource() }
         let state = readState
@@ -265,7 +279,7 @@ private final class AuthoredPESessionProcess {
         }
         self.input = input
         self.shutdownGrace = shutdownGrace
-        try? stdin.fileHandleForReading.close()
+        try? stdin?.fileHandleForReading.close()
         try? stdout.fileHandleForWriting.close()
         try? stderr.fileHandleForWriting.close()
 
@@ -286,7 +300,7 @@ private final class AuthoredPESessionProcess {
             if state.recordOutputClosed() {
                 // EOF on stdin requests Finish. Disconnect output first so the
                 // supervisor abandons the session instead of publishing an export.
-                try? input.close()
+                try? input?.close()
             }
             let exitProblem = Self.awaitExit(
                 process, semaphore: exit, deadline: state.deadline ?? .now() + shutdownGrace
@@ -305,20 +319,26 @@ private final class AuthoredPESessionProcess {
     }
 
     func send(_ value: UInt32) throws {
+        guard let input else { throw AuthoredPESessionError("Replay has no manual input.") }
         try input.write(contentsOf: Data("\(value)\n".utf8))
     }
 
     func finish() throws {
-        readState.beginShutdown(by: .now() + shutdownGrace)
+        guard let input else { throw AuthoredPESessionError("Replay finishes automatically.") }
+        beginShutdown()
         try input.close()
     }
 
+    func beginShutdown() {
+        readState.beginShutdown(by: .now() + shutdownGrace)
+    }
+
     func cancel() {
-        if readState.cancel() { try? input.close() }
+        if readState.cancel() { try? input?.close() }
     }
 
     deinit {
-        if readState.cancel() { try? input.close() }
+        if readState.cancel() { try? input?.close() }
     }
 
     private nonisolated static func awaitExit(
@@ -409,7 +429,7 @@ private final class AuthoredPESessionProcess {
 @MainActor
 final class AuthoredPESessionModel: ObservableObject {
     enum Phase: Equatable {
-        case idle, starting, ready, rendering, stopping, finished, failed, cancelled
+        case idle, starting, ready, rendering, replaying, stopping, finished, failed, cancelled
     }
 
     @Published private(set) var phase = Phase.idle
@@ -417,6 +437,7 @@ final class AuthoredPESessionModel: ObservableObject {
     @Published private(set) var frame: AuthoredPESessionFrame?
     @Published private(set) var frames = 0
     @Published private(set) var statusText = ""
+    @Published private(set) var completedReplayPlan: AuthoredPEReplayPlan?
 
     private let executable: URL?
     private let shutdownGrace: TimeInterval
@@ -424,6 +445,8 @@ final class AuthoredPESessionModel: ObservableObject {
     private var receivedDone = false
     private var cancelled = false
     private var failure: String?
+    private var pendingReplayInput: UInt32?
+    private var recordedReplayInputs: [UInt32] = []
 
     init(executable: URL? = AuthoredPESessionModel.workerURL(), shutdownGrace: TimeInterval = 17) {
         self.executable = executable
@@ -442,6 +465,9 @@ final class AuthoredPESessionModel: ObservableObject {
 
     func start(_ configuration: AuthoredPESessionConfiguration) {
         guard process == nil else { return }
+        completedReplayPlan = nil
+        pendingReplayInput = nil
+        recordedReplayInputs.removeAll()
         frames = 0
         frame = nil
         statusText = ""
@@ -475,6 +501,7 @@ final class AuthoredPESessionModel: ObservableObject {
         setPhase(.rendering, "Waiting for frame \(frames + 1)…")
         do {
             try process.send(input)
+            if shouldRecordReplay { pendingReplayInput = input }
         } catch {
             abort("Could not write the session input.")
         }
@@ -490,8 +517,15 @@ final class AuthoredPESessionModel: ObservableObject {
         }
     }
 
+    private var isReplay: Bool { launchConfiguration?.replayInputFile != nil }
+    private var shouldRecordReplay: Bool { launchConfiguration?.deterministicClock == true && !isReplay }
+
+    var canCancel: Bool {
+        process != nil && !cancelled && !(isReplay && receivedDone)
+    }
+
     func cancel() {
-        guard let process, !cancelled else { return }
+        guard canCancel, let process else { return }
         cancelled = true
         setPhase(.stopping, "Cancelling session…")
         process.cancel()
@@ -503,14 +537,30 @@ final class AuthoredPESessionModel: ObservableObject {
             guard !cancelled, failure == nil else { return }
             switch record {
             case .ready where phase == .starting:
-                setPhase(.ready, "Ready for input.")
+                if isReplay {
+                    setPhase(.replaying, "Replaying inputs…")
+                } else {
+                    setPhase(.ready, "Ready for input.")
+                }
+            case .frame(let presented) where phase == .replaying:
+                frame = presented
+                frames = presented.index
+                statusText = "Frame \(frames) verified. Replaying inputs…"
             case .frame(let presented) where phase == .rendering:
+                if let input = pendingReplayInput {
+                    recordedReplayInputs.append(input)
+                    pendingReplayInput = nil
+                }
                 frame = presented
                 frames = presented.index
                 let status = frames == AuthoredPESessionTranscript.maxFrames
                     ? "Frame limit reached. Finish the session to verify guest cleanup."
                     : "Frame \(frames) verified. Ready for input."
                 setPhase(.ready, status)
+            case .done where phase == .replaying:
+                receivedDone = true
+                process?.beginShutdown()
+                setPhase(.stopping, "Waiting for the replay launcher to exit…")
             case .done where phase == .stopping:
                 receivedDone = true
             default:
@@ -521,10 +571,16 @@ final class AuthoredPESessionModel: ObservableObject {
             if !reaped {
                 setPhase(.failed, problem ?? "The session launcher did not exit after shutdown.")
             } else if cancelled {
-                setPhase(.cancelled, "Session cancelled.")
+                let message = isReplay && launchConfiguration?.guestFileExport != nil
+                    ? "Replay cancelled. Check the destination for an export that may already have been published."
+                    : "Session cancelled."
+                setPhase(.cancelled, message)
             } else if let failure = failure ?? problem {
                 setPhase(.failed, failure)
             } else if status == 0 && receivedDone {
+                if shouldRecordReplay {
+                    completedReplayPlan = AuthoredPEReplayPlan(inputs: recordedReplayInputs)
+                }
                 setPhase(.finished, "Session finished with \(frames) verified frames.")
             } else if !diagnostics.isEmpty {
                 setPhase(.failed, diagnostics)

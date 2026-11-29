@@ -70,6 +70,13 @@ const PSAPI_APIS: [&str; 2] = [
     "api-ms-win-core-psapi-l1-1-0.dll",
     "api-ms-win-core-psapi-obsolete-l1-1-0.dll",
 ];
+/// API sets listed for `RtlPcToFileHeader` on its Microsoft Learn page.
+const RTL_SUPPORT_APIS: [&str; 4] = [
+    "api-ms-win-core-rtlsupport-l1-1-0.dll",
+    "api-ms-win-core-rtlsupport-l1-2-0.dll",
+    "api-ms-win-core-rtlsupport-l1-2-1.dll",
+    "api-ms-win-core-rtlsupport-l1-2-2.dll",
+];
 
 const MODULE_NOT_FOUND: u32 = 126;
 const PROCEDURE_NOT_FOUND: u32 = 127;
@@ -323,6 +330,21 @@ impl Modules {
         (built_in && references.is_loaded(memory, address)).then_some(address)
     }
 
+    /// Base of the loaded image whose half-open range contains an address.
+    /// Built-in service identities are not images and are deliberately
+    /// excluded: this is the range lookup behind `RtlPcToFileHeader`, not the
+    /// broader handle lookup behind `GetModuleHandleEx(FROM_ADDRESS)`.
+    fn image_containing(&self, memory: &GuestMemory, address: u64) -> Option<u64> {
+        if let Some(image) = memory.main_image
+            && address
+                .checked_sub(image.base)
+                .is_some_and(|offset| offset < u64::from(image.size))
+        {
+            return Some(image.base);
+        }
+        self.dynamic_containing(address)
+    }
+
     fn dynamic_containing(&self, address: u64) -> Option<u64> {
         let dynamic = self.dynamic.lock().expect("dynamic module catalog");
         dynamic.modules.iter().find_map(|module| {
@@ -500,6 +522,28 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             }
         });
     }
+
+    // Microsoft documents `RtlPcToFileHeader` as a search of loaded module
+    // images. Xenora has the main image and prepared guest-module images; it
+    // has no built-in service images, so those identity handles are not PC
+    // containers. A null output pointer asks only for the return value; a
+    // non-null output receives the base on success and zero on failure, which
+    // is Xenora's explicit choice where the public page leaves it undefined.
+    let pc = catalog(&modules);
+    registry.register(KERNEL32, "RtlPcToFileHeader", move |args, _, memory| {
+        let modules = pc.get().expect("built-in module catalog");
+        let base = modules.image_containing(memory, args.rcx);
+        if args.rdx != 0 {
+            memory
+                .write_u64(args.rdx, base.unwrap_or(0))
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        Ok(base.unwrap_or(0))
+    });
+    for api_set in RTL_SUPPORT_APIS {
+        registry.alias(api_set, KERNEL32, "RtlPcToFileHeader");
+    }
+    registry.set_status(KERNEL32, "RtlPcToFileHeader", ServiceStatus::Partial);
 
     // `GetModuleFileName` answers the path the program was started with for
     // its own image - the same string the command line is built from. Any
@@ -1023,6 +1067,22 @@ mod tests {
         (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
     }
 
+    fn call_rtl_service(
+        registry: &ImportRegistry,
+        memory: &mut GuestMemory,
+        symbol: &str,
+        rcx: u64,
+        rdx: u64,
+    ) -> u64 {
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, rcx);
+        cpu.set(Register::Rdx, rdx);
+        let service = registry
+            .resolve(RTL_SUPPORT_APIS[0], &ImportName::Name(symbol.to_owned()))
+            .unwrap();
+        (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
+    }
+
     #[test]
     fn registered_guest_modules_use_image_handles_and_exports() {
         const PROVIDER_BASE: u64 = 0x1_8000_0000;
@@ -1132,6 +1192,52 @@ mod tests {
                 "GetModuleHandleExA",
                 u64::from(FROM_ADDRESS | UNCHANGED_REFCOUNT),
                 PROVIDER_BASE + u64::from(IMAGE_SIZE),
+                output,
+            ),
+            0
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), 0);
+
+        // RtlPcToFileHeader searches image ranges, not built-in identities.
+        assert_eq!(
+            call_rtl_service(
+                &registry,
+                &mut memory,
+                "RtlPcToFileHeader",
+                PROVIDER_BASE + 0x1000,
+                output,
+            ),
+            PROVIDER_BASE
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), PROVIDER_BASE);
+        assert_eq!(
+            call_rtl_service(
+                &registry,
+                &mut memory,
+                "RtlPcToFileHeader",
+                FORWARDER_BASE + u64::from(IMAGE_SIZE) - 1,
+                output,
+            ),
+            FORWARDER_BASE
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), FORWARDER_BASE);
+        assert_eq!(
+            call_rtl_service(
+                &registry,
+                &mut memory,
+                "RtlPcToFileHeader",
+                PROVIDER_BASE + u64::from(IMAGE_SIZE),
+                output,
+            ),
+            0
+        );
+        assert_eq!(memory.read_u64(output).unwrap(), 0);
+        assert_eq!(
+            call_rtl_service(
+                &registry,
+                &mut memory,
+                "RtlPcToFileHeader",
+                MODULE_BASE,
                 output,
             ),
             0

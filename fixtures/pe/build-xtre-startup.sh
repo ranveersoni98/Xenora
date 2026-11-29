@@ -9,16 +9,18 @@ case $# in
 esac
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+native_check_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+native_check=$native_check_dir/../../scripts/check-native-tool.sh
+if [ ! -f "$native_check" ]; then
+    native_check=$native_check_dir/../../../scripts/check-native-tool.sh
+fi
 clang=${CLANG:-/opt/homebrew/opt/llvm/bin/clang}
 linker=${LLD_LINK:-/opt/homebrew/bin/lld-link}
 if [ -z "${CLANG:-}" ] && [ ! -x "$clang" ]; then
     clang=$(command -v clang)
 fi
 for tool in "$clang" "$linker"; do
-    if [ ! -x "$tool" ] || ! lipo "$tool" -verify_arch arm64; then
-        printf 'Native ARM64 tool required: %s\n' "$tool" >&2
-        exit 1
-    fi
+    sh "$native_check" "$tool"
 done
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/xenora-xtre-startup.XXXXXX")

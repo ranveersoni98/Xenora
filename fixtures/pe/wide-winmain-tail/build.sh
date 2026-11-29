@@ -17,7 +17,7 @@ if [ -z "${LLD_LINK:-}" ] && [ ! -x "$linker" ]; then
     linker="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
 fi
 for tool in "$clang" "$linker"; do
-    [ -x "$tool" ] && lipo -verify_arch arm64 "$tool" || {
+    [ -x "$tool" ] && lipo "$tool" -verify_arch arm64 || {
         echo "Native ARM64 tool required: $tool" >&2
         exit 1
     }

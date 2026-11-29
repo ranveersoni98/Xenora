@@ -16,6 +16,7 @@ use crate::memory::{GuestMemory, PROCESS_HEAP};
 use std::sync::{Arc, Mutex};
 
 const PROCESSENV_API: &str = "api-ms-win-core-processenvironment-l1-1-0.dll";
+const MAX_WIDE_VALUE_UNITS: usize = 32_767;
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     for (symbol, wide) in [
@@ -151,7 +152,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return service_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             }
             let name = if wide {
-                read_wide(memory, name_ptr)?
+                String::from_utf16_lossy(&read_wide(memory, name_ptr, 32_768)?)
             } else {
                 read_narrow(memory, name_ptr)?
             };
@@ -161,7 +162,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let value = if value_ptr == 0 {
                 None
             } else if wide {
-                Some(read_wide(memory, value_ptr)?)
+                let units = read_wide(memory, value_ptr, MAX_WIDE_VALUE_UNITS)?;
+                if units.len() > MAX_WIDE_VALUE_UNITS {
+                    return service_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+                }
+                Some(String::from_utf16_lossy(&units))
             } else {
                 Some(read_narrow(memory, value_ptr)?)
             };
@@ -276,11 +281,8 @@ fn narrow_heap(stored: &Mutex<Option<u64>>, memory: &mut GuestMemory) -> Option<
     Some(heap)
 }
 
-/// Read a null-terminated wide string as text.
-fn read_wide(
-    memory: &crate::memory::GuestMemory,
-    address: u64,
-) -> Result<String, crate::cpu::ExitReason> {
+/// Read the UTF-16 code units through the first terminator or one past the limit.
+fn read_wide(memory: &GuestMemory, address: u64, limit: usize) -> Result<Vec<u16>, ExitReason> {
     let mut units = Vec::new();
     loop {
         let unit = memory
@@ -290,11 +292,11 @@ fn read_wide(
             break;
         }
         units.push(unit);
-        if units.len() > 32768 {
+        if units.len() > limit {
             break;
         }
     }
-    Ok(String::from_utf16_lossy(&units))
+    Ok(units)
 }
 
 /// Read a null-terminated narrow string as text; the console code page is

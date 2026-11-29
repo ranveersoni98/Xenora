@@ -203,16 +203,21 @@ fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
     let body = stripped.strip_prefix("c:").unwrap_or(&stripped);
     // `resolve_directory` deliberately drops empty segments while resolving
     // dot components against the working directory. Validate the raw shape
-    // first so that a single leading separator stays the drive-root anchor,
-    // but a second separator, an interior double separator or a trailing
-    // separator still names no object. This restores the rejection the
-    // object-key entrance applied before kernel32 paths were resolved with
-    // their anchor intact (#1562).
-    let mut components = body.split('\\');
-    if body.starts_with('\\') {
-        components.next();
-    }
-    if !components.all(|part| !part.is_empty()) {
+    // first so that an empty drive key or a single leading separator stays
+    // the volume root, but a second separator, an interior double separator
+    // or a trailing separator after a name still names no object. This
+    // restores the rejection the object-key entrance applied before kernel32
+    // paths were resolved with their anchor intact (#1562).
+    let shape_ok = if body.is_empty() || body == "\\" {
+        true
+    } else {
+        let mut components = body.split('\\');
+        if body.starts_with('\\') {
+            components.next();
+        }
+        components.all(|part| !part.is_empty())
+    };
+    if !shape_ok {
         return None;
     }
     let resolved = super::crt::resolve_directory(&cwd, body);

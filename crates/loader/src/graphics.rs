@@ -800,13 +800,18 @@ impl GraphicsContext {
         }
     }
 
-    /// Install a native Metal backend adapter.
+    /// Count live guest devices. A device cannot be destroyed while it owns
+    /// queues, allocators, command lists, resources, heaps, signatures or fences.
+    pub fn live_device_count(&self) -> usize {
+        self.devices.len()
+    }
+
     /// Live object counts for the service tests: devices, queues, allocators,
     /// command lists and resources. A creation that fails must not change them.
     #[cfg(test)]
     pub(crate) fn live_counts(&self) -> [usize; 5] {
         [
-            self.devices.len(),
+            self.live_device_count(),
             self.queues.len(),
             self.allocators.len(),
             self.command_lists.len(),
@@ -814,6 +819,7 @@ impl GraphicsContext {
         ]
     }
 
+    /// Install a native Metal backend adapter.
     pub fn set_metal_backend<F>(&mut self, renderer: F)
     where
         F: Fn(&[[f32; 4]; 3], (usize, usize), [u8; 4]) -> Result<Vec<u8>, GraphicsError>
@@ -1971,7 +1977,7 @@ impl GraphicsContext {
         let mut vertex_offset = 0usize;
         let mut vertex_stride = 0usize;
         let mut index_buffer: Option<(GraphicsHandle, usize, IndexFormat)> = None;
-        let mut rendered_output: Option<Vec<u8>> = None;
+        let mut rendered_output: Option<((usize, usize), Vec<u8>)> = None;
         let mut framebuffer: Option<Vec<u8>> = None;
         let mut framebuffer_target: Option<GraphicsHandle> = None;
         let mut pending_clear = false;
@@ -2031,7 +2037,7 @@ impl GraphicsContext {
                 {
                     target_res.data[..total].copy_from_slice(frame);
                 }
-                rendered_output = Some(frame.clone());
+                rendered_output = Some((viewport, frame.clone()));
             }};
         }
 
@@ -2270,15 +2276,16 @@ impl GraphicsContext {
             }
         }
 
-        let out = rendered_output.unwrap_or_else(|| {
+        // Each frame keeps the viewport of the draw that produced its pixels.
+        let ((width, height), out) = rendered_output.unwrap_or_else(|| {
             let total = viewport.0 * viewport.1;
-            clear_color.repeat(total)
+            (viewport, clear_color.repeat(total))
         });
 
         // Store into last presentation
         if let Ok(mut pres) = self.last_presentation.lock() {
-            pres.width = viewport.0;
-            pres.height = viewport.1;
+            pres.width = width;
+            pres.height = height;
             pres.pixels = out.clone();
             pres.frame_index += 1;
             pres.draw_count = draw_count;
@@ -2288,8 +2295,8 @@ impl GraphicsContext {
         Ok(ExecutionOutcome {
             backend: backend_id,
             pixels: out,
-            width: viewport.0,
-            height: viewport.1,
+            width,
+            height,
             draw_count,
         })
     }

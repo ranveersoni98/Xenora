@@ -225,11 +225,16 @@ fn execute_lane_binary(rule: LaneBinaryRule, a: u128, b: u128) -> u128 {
         LaneBinaryKind::BitXor => a ^ b,
         LaneBinaryKind::AddWrap => map(a, b, bits, u64::wrapping_add),
         LaneBinaryKind::SubWrap => map(a, b, bits, u64::wrapping_sub),
-        LaneBinaryKind::AddSaturateSigned => map_signed(a, b, bits, |x, y| saturate(x + y, bits)),
-        LaneBinaryKind::SubSaturateSigned => map_signed(a, b, bits, |x, y| saturate(x - y, bits)),
-        LaneBinaryKind::AddSaturateUnsigned => {
-            map(a, b, bits, |x, y| (x + y).min(lane_mask(bits) as u64))
+        LaneBinaryKind::AddSaturateSigned => {
+            map_signed(a, b, bits, |x, y| saturate(x.saturating_add(y), bits))
         }
+        LaneBinaryKind::SubSaturateSigned => {
+            map_signed(a, b, bits, |x, y| saturate(x.saturating_sub(y), bits))
+        }
+        LaneBinaryKind::AddSaturateUnsigned => map(a, b, bits, |x, y| {
+            let max = lane_mask(bits) as u64;
+            if x > max - y { max } else { x + y }
+        }),
         LaneBinaryKind::SubSaturateUnsigned => map(a, b, bits, u64::saturating_sub),
         LaneBinaryKind::Equal => map(a, b, bits, |x, y| all_ones(x == y)),
         LaneBinaryKind::GreaterSigned => map_signed(a, b, bits, |x, y| all_ones(x > y) as i64),
@@ -237,7 +242,9 @@ fn execute_lane_binary(rule: LaneBinaryRule, a: u128, b: u128) -> u128 {
         LaneBinaryKind::MaxUnsigned => map(a, b, bits, u64::max),
         LaneBinaryKind::MinSigned => map_signed(a, b, bits, i64::min),
         LaneBinaryKind::MaxSigned => map_signed(a, b, bits, i64::max),
-        LaneBinaryKind::AverageUnsigned => map(a, b, bits, |x, y| (x + y + 1) >> 1),
+        LaneBinaryKind::AverageUnsigned => {
+            map(a, b, bits, |x, y| (x >> 1) + (y >> 1) + ((x | y) & 1))
+        }
         LaneBinaryKind::MultiplyLow => map(a, b, bits, u64::wrapping_mul),
     }
 }

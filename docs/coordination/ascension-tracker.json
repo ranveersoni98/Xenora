@@ -1016,7 +1016,7 @@
       "counts_toward_personal_workload": true,
       "issue": 417,
       "pr": 1522,
-      "test_status": "PR #1522 open; implemented crates/xenora-xtre with isolated RuntimeSession, standard service composition, bounded launch and first-failure reporting. Five acceptance tests passed locally on aarch64-apple-darwin after rebasing onto a1b69294 (5 passed, 0 failed).",
+      "test_status": "PR #1522 open; implemented crates/xenora-xtre with isolated RuntimeSession, standard service composition, bounded launch and first-failure reporting. Five acceptance tests passed locally on aarch64-apple-darwin after rebasing onto a1b69294 (5 passed, 0 failed). Rebased onto main 197fd795 after #1293 merged; five startup tests passed again.",
       "limitations": "Synthetic Windows-shaped startup only; no PR, independent acceptance, Xbox startup or full Catminou runtime integration.",
       "assignment_side": "personal"
     },
@@ -1151,7 +1151,7 @@
       "counts_toward_personal_workload": true,
       "issue": 417,
       "pr": 1523,
-      "test_status": "PR #1523 open (stacked on #1522); ApplicationConfig::with_storage_scope validates a 1..=64-character ASCII scope, RuntimeSession publishes XENORA_STORAGE_SCOPE, and StartupReport records the optional scope plus a storage-scope-prepared milestone. The original fixtures/pe/xtre-storage.cpp fixture writes and rereads a journal through existing UCRT file services; four storage tests passed locally on aarch64-apple-darwin together with the five existing XTRE tests (9 passed, 0 failed).",
+      "test_status": "PR #1523 open (stacked on #1522); ApplicationConfig::with_storage_scope validates a 1..=64-character ASCII scope, RuntimeSession publishes XENORA_STORAGE_SCOPE, and StartupReport records the optional scope plus a storage-scope-prepared milestone. The original fixtures/pe/xtre-storage.cpp fixture writes and rereads a journal through existing UCRT file services; four storage tests passed locally on aarch64-apple-darwin together with the five existing XTRE tests (9 passed, 0 failed). Rebased onto updated #1522 at 15546966; four storage and five startup tests passed again.",
       "limitations": "Synthetic in-memory C: drive only; no host filesystem mapping, persistence beyond the session or separate quota. The storage commit is stacked on unmerged PR #1522.",
       "assignment_side": "personal"
     },
@@ -1171,7 +1171,7 @@
       "counts_toward_personal_workload": true,
       "issue": 417,
       "pr": null,
-      "test_status": "Implementation in progress on branch xtre/graphics-startup (stacked on #1523 and #1522). Plan reuses xenora::hosted_graphics::install_metal and the existing original fixtures/pe/package-scene package instead of adding a second renderer. No graphics acceptance result is recorded yet.",
+      "test_status": "Implemented locally on xtre/graphics-startup (rebased onto #1523 -> #1522 -> main 197fd795) with ApplicationConfig::with_graphics_backend, GraphicsBackend none/reference/metal, xenora::hosted_graphics::install_metal, a graphics-prepared milestone and summary_json graphics_backend. The original fixtures/pe/package-scene package draws two frames and exports 96 bytes to C:\\package-frames.bin. Four ordinary tests passed (reference repeated twice, rejected provider, backend names) and the ignored native Metal test passed locally on Apple Silicon. The branch is local only; no graphics PR is published.",
       "limitations": "Must install the existing native Metal adapter and graphics services; no competing renderer, no Xbox graphics contract and no independent acceptance. Metal execution requires a native Apple GPU test run.",
       "assignment_side": "personal"
     },
@@ -1231,7 +1231,7 @@
       "counts_toward_personal_workload": true,
       "issue": 417,
       "pr": 1522,
-      "test_status": "PR #1522 open with five startup tests. PR #1523 adds four storage tests. The xtre/graphics-startup branch is extending this into positive, negative and repeated package-scene acceptance using the existing original graphics fixture; no new result is recorded here until those tests run.",
+      "test_status": "PR #1522 has five startup tests, PR #1523 four storage tests, and the local graphics branch four ordinary graphics tests plus one ignored native Metal test. On the rebased graphics branch 13 ordinary XTRE tests passed (5 startup + 4 storage + 4 graphics) and the ignored Metal test passed locally. Not yet an application-wide suite.",
       "limitations": "Still not an application-wide suite. No independent acceptance, Xbox execution, commercial title or persistent interactive execution.",
       "assignment_side": "personal"
     },
@@ -1593,62 +1593,78 @@
     "repository": "ranveersoni98/Xenora",
     "active_branch": "xtre/graphics-startup",
     "branch_stack": [
-      "main",
-      "xtre/startup-path (#1522)",
-      "xtre/storage-scope (#1523)",
-      "xtre/graphics-startup"
+      "main ddaf1eb0",
+      "xtre/startup-path (#1522) 31f1bec0",
+      "xtre/storage-scope (#1523) 07ae5fd8",
+      "xtre/graphics-startup (local only) 379d92c4"
     ],
     "worktrees": {
+      "/Users/ranveersoni/Developer/Xenora": "main worktree, fast-forwarded to merged main 197fd795",
       "/Users/ranveersoni/Developer/Xenora-xtre": "active XTRE worktree; xtre/graphics-startup stacked on xtre/storage-scope",
-      "/Users/ranveersoni/Developer/Xenora-vop1-799": "prepared PR #799 integration worktree; branch integration/vop1-cvt-799",
-      "/private/var/folders/88/c0kjkf0x5pv7r65q0_0hh04r0000gn/T/opencode/xenora-merge": "retained disposable worktree because staged user32 changes are not byte-preserved on current main"
+      "/Users/ranveersoni/Developer/Xenora-vop1-799": "preserved PR #799 worktree; head 67004660; PR head is a Swastickc fork branch and must not be rewritten locally",
+      "/private/var/folders/88/c0kjkf0x5pv7r65q0_0hh04r0000gn/T/opencode/xenora-merge": "retained because staged user32 changes are not byte-preserved on main"
     },
     "pull_requests": {
       "1293": {
-        "state": "open",
+        "state": "MERGED",
         "head": "e5ede5f75e9aa28bc0b5a4397ac75fc43965c9dc",
-        "note": "not merged; reconcile #1522 after it merges"
+        "note": "merged as 5d3ede99; XAsync bounds correction present in main"
       },
       "1522": {
-        "state": "open",
-        "head": "ee2a098e8943968b984a6118196fb6e491a6d107",
-        "note": "startup slice; waits on review and the shared XAsync CI failure"
+        "state": "OPEN",
+        "head": "31f1bec0023fd1524423ad271b95b111b917c410",
+        "base": "main",
+        "note": "rebased onto ddaf1eb0, five tests passed, description updated; upstream main moved again after the first rebase"
       },
       "1523": {
-        "state": "open",
-        "head": "35422d970736b5ff5e19ecc01c7a46ee559a25a8",
+        "state": "OPEN",
+        "head": "07ae5fd8c2c0768a1130b5d0f7ff728f3028f4bd",
         "base": "xtre/startup-path",
-        "note": "storage slice stacked on #1522"
+        "note": "rebased onto rebased #1522 31f1bec0, nine tests passed, description updated"
       },
       "799": {
-        "state": "open",
+        "state": "OPEN",
         "head": "670046606398525e9eca0ca4723f461ec3a1fbf8",
-        "note": "CHANGES_REQUESTED; waits on Catminou XAsync correction and reviewer approval"
+        "note": "cross-fork PR from Swastickc; CHANGES_REQUESTED; do not rewrite the contributor fork; local verification only"
       }
     },
     "verification": [
-      "XTRE storage slice: 9 passed, 0 failed (5 startup + 4 storage) with LLD_LINK=/opt/homebrew/bin/lld-link on aarch64-apple-darwin.",
-      "XTRE storage slice: cargo fmt --all -- --check, git diff --check, strict workspace Clippy, both fixture checks and the semantic, coverage, status, runtime inventory, claims, dependency and campaign tracker audits passed.",
-      "PR #799 local gates previously passed on a1b69294 except the shared debug XAsync overflow reproduced on unmodified main; the native Metal gate reported 48 green groups and vop1_int_to_float 258 Metal cases in 127 programs.",
-      "No GPU test was run for the storage slice because it changes no shader or Metal code."
+      "On merged main 197fd795, cargo test --locked -p xenora-loader --test runtime_robustness random_service_sequences_keep_memory_and_register_invariants -- --exact passed: 1 passed, 0 failed. The earlier XAsync overflow blocker is resolved.",
+      "Rebased #1522: 5 XTRE tests passed. Rebased #1523: 9 XTRE tests passed. Rebased local graphics branch: 13 ordinary XTRE tests passed; the ignored native Metal package-scene test passed locally on Apple Silicon.",
+      "cargo fmt --all -- --check, git diff --check, all three fixture --check scripts, assemble-fixture.sh --check, semantic coverage, status, runtime inventory, claims, dependency and campaign tracker audits passed on the rebased graphics branch.",
+      "Strict workspace Clippy now fails only at crates/loader/src/services/crt_streams.rs:2972 (redundant_pattern_matching) on upstream main; no XTRE file triggers it and ownership belongs to the loader lane.",
+      "PR #799 local gates previously passed on a1b69294 except the shared debug XAsync overflow; that overflow is fixed by merged #1293. The native Metal gate previously reported 48 green groups and 258 vop1_int_to_float Metal cases in 127 programs.",
+      "After upstream main advanced to ddaf1eb0, the whole XTRE stack was rebased again. On the final graphics branch 13 ordinary XTRE tests passed, the ignored native Metal package-scene test passed locally, formatting, all fixture checks and all applicable audits passed; strict Clippy still fails only on the upstream crt_streams.rs:2972 lint."
     ],
     "blockers": [
-      "xenora-loader debug overflow at crates/loader/src/services/xasync.rs:269 (attempt to add with overflow) fails the ARM64 CPU job for #799, #1522 and #1523 on unmodified main; owned by Catminou runtime lane.",
-      "katherinebytes review approval is pending for #1522 and #1523; #799 remains CHANGES_REQUESTED.",
-      "#1293 is still open, so #1522 has not been reconciled with its merged result yet.",
+      "katherinebytes review approval is pending for #1522 and #1523; #799 remains CHANGES_REQUESTED in a contributor fork.",
+      "Strict workspace Clippy fails on a pre-existing upstream lint at crates/loader/src/services/crt_streams.rs:2972; the loader lane owns that correction.",
+      "The graphics branch is local only: remote publication and a pull request require explicit authorization.",
       "No Xbox hardware, authenticated SDK material, commercial title or independent acceptance is available."
     ],
     "remaining_tasks": [
-      "WP-XTRE-09: add an explicit graphics backend choice, install the existing native Metal adapter in RuntimeSession, and run the original package-scene package through XTRE with reference and native Metal checks.",
       "WP-XTRE-10: expose or reuse the existing persistent-session protocol rather than duplicating it, then add tracked-resource and orderly-shutdown acceptance.",
-      "WP-XTRE-12: broaden the acceptance suite with positive, negative and repeated graphics, storage and startup cases.",
-      "After #1293 merges: fetch main, reconcile #1522, rerun all applicable gates, obtain approval, merge #1522, retarget #1523 to main, validate and merge it, then reconcile #799."
+      "WP-XTRE-12: add V1-V8 acceptance where scope permits, without claiming an application-wide suite.",
+      "Obtain review approvals for #1522/#1523; merge #1522 first, retarget #1523 to main, validate and merge it.",
+      "Ask Swastickc/katherinebytes to rebase PR #799 from the contributor fork and rerun CI now that #1293 is merged.",
+      "Continue bounded SSE/SSE2, persistent translation caching, Xbox startup research, Metal integration, agent queue verification and unified compatibility reporting in their own lanes."
     ],
     "next_actions": [
-      "Implement the XTRE graphics backend and package-scene acceptance on xtre/graphics-startup.",
-      "Run focused XTRE tests, formatting, strict Clippy, fixture checks and applicable audits; record exact results.",
-      "Open a stacked graphics PR and keep #1522/#1523 unchanged.",
+      "Publish graphics only with explicit authorization; otherwise preserve the local branch and report readiness.",
+      "Re-push #1522/#1523 with lease after the second rebase and refresh their descriptions.",
       "Do not merge, bypass CI, weaken tests or duplicate the persistent-session protocol."
-    ]
+    ],
+    "reconciled_worktrees": {
+      "removed": [
+        "Xenora-msvc-stream",
+        "Xenora-gpu-budget",
+        "Xenora-cpu-limited-cache",
+        "Xenora-campaign-tracker"
+      ],
+      "reason": "PR #1256, #1267 and #1260 merged; CPU branch is WIP plus full revert with net-zero diff. Branch refs retained.",
+      "disk_before": "4.0G msvc-stream + 617M gpu-budget + 1.1G cpu-limited-cache + 23M campaign-tracker + 1.8G inactive temp target",
+      "disk_after": "1.3G Xenora-xtre + 1.9G Xenora + 5.6G Xenora-vop1-799",
+      "release_executable": "preserved; no release artifact was deleted"
+    }
   }
 }

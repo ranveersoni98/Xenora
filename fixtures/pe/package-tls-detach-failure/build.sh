@@ -39,3 +39,11 @@ for fail in 0 1; do
 done
 link /entry:entry /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
     "/out:$output/root.exe" root.obj provider.lib kernel.lib
+
+if [ "${2:-}" = --with-export ]; then
+    printf 'LIBRARY kernel32.dll\nEXPORTS\n ExitProcess\n CreateFileA\n WriteFile\n CloseHandle\n' > kernel-export.def
+    link /lib /machine:x64 /def:kernel-export.def /out:kernel-export.lib
+    compile -c "$here/export.c" -o export.obj
+    link /entry:entry /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
+        "/out:$output/export.exe" export.obj provider.lib kernel-export.lib
+fi

@@ -963,6 +963,7 @@ remains unsupported.
 
 ### Removed
 
+- Retired the standalone X1 prototype workspace after mapping all 40 tracked files to production CPU, PE, memory, service, graphics and test coverage. Its byte-built PE images and generators moved to `fixtures/pe/x1-legacy/` and remain in the parser test and CI generator checks; the prototype driver, its X7–X9 verify scripts and the separate CI commands were removed. The historical synthetic results and coverage map are in `docs/testing/x1-retirement.md`. No Xbox hardware, game execution or independent acceptance is claimed.
 - Removed the superseded Phase 01 continuation prompt and redundant planning instructions. Candidate verification records remain in the assurance documentation.
 
 - Removed the speculative seven-phase roadmap from the README.

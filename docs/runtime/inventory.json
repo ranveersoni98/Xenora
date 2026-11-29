@@ -15221,7 +15221,27 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_Getgloballocale@locale@std@@SAPEAV_Locimp@12@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?_Incref@facet@locale@std@@UEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Init@locale@std@@SAPEAV_Locimp@12@_N@Z"
     },
     {
       "data_import": true,
@@ -15271,7 +15291,67 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_Locimp_ctor@_Locimp@locale@std@@SAXPEAV123@AEBV123@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Locimp_dtor@_Locimp@locale@std@@SAXPEAV123@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_New_Locimp@_Locimp@locale@std@@SAPEAV123@AEBV123@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_New_Locimp@_Locimp@locale@std@@SAPEAV123@_N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Setgloballocale@locale@std@@CAXPEAX@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?bad@ios_base@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?classic@locale@std@@SAAEBV12@XZ"
     },
     {
       "data_import": true,
@@ -20767,6 +20847,36 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
+      "library": "xenora_msvcp140_vtables.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??_G_Locimp@locale@std@@UEAAPEAXI@Z"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_msvcp140_vtables.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_msvcp140_vtables.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Incref@facet@locale@std@@UEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
       "library": "xenora_xaudio2.dll",
       "source": "manual",
       "status": "partial",
@@ -21705,6 +21815,9 @@
     }
   ],
   "summary": {
+    "aliases": 1007,
+    "api_set_aliases": 795,
+    "canonical_services": 1085,
     "aliases": 1012,
     "api_set_aliases": 800,
     "canonical_services": 1079,
@@ -21713,6 +21826,9 @@
     "implemented": 258,
     "implicit_status_services": 81,
     "libraries": 31,
+    "manual_services": 781,
+    "ordinal_aliases": 35,
+    "partial": 825,
     "manual_services": 775,
     "ordinal_aliases": 35,
     "partial": 821,

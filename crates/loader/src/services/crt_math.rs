@@ -84,6 +84,18 @@ pub(super) fn register_math_primitives(registry: &mut ImportRegistry) {
     for symbol in ["_fdsign", "_fdtest", "_dtest"] {
         registry.alias(MATH_API, UCRT, symbol);
     }
+    for (symbol, function) in [("atanf", f32::atan as fn(f32) -> f32), ("cbrtf", f32::cbrt)] {
+        registry.register_with_status(
+            UCRT,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, cpu, memory| {
+                let input = Call::new(args, cpu, memory).f32(0)?;
+                Ok(result32(&[input], function(value32(input))).place(cpu))
+            },
+        );
+        registry.alias(MATH_API, UCRT, symbol);
+    }
     registry.register_with_status(
         MATH_API,
         "nexttowardf",

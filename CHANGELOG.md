@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Added a source-built GNU C++ package that verifies scalar thread-local storage across an EXE and DLL, then checks that the compiler-emitted destructor import is refused before guest entry (#1507).
 - Guests can call `_get_wide_winmain_command_line` through UCRT or its runtime API set to pass the UTF-16 argument tail to `wWinMain` on startup (#1442).
 - Added an original GNU C++ package fixture that throws a typed object in a DLL, catches it by reference in the EXE, and checks stack cleanup and exception-object destruction in order (#1411). Both images use the installed MinGW-w64 shared SEH unwinder. The fixture also checks an ordinary return, refusal before entry without the unwinder, and a fresh package run at two optimization levels.
 - `VirtualQueryEx` resolves through Kernel32 and the memory API set for queries using the current guest's pseudo-handle. It reports the same tracked regions as `VirtualQuery` and validates process handles before changing guest output (#1375).

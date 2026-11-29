@@ -1241,7 +1241,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     graphics::register(registry, &state);
     crt::register(registry);
     msvc_stl::register_vcruntime_memory(registry);
-    crt::register_heap(registry);
+    crt::register_heap(registry, &state);
     crt::register_errno(registry);
     crt::register_conversions(registry);
     crt_float::register(registry);

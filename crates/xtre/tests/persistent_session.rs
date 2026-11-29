@@ -21,6 +21,8 @@ use xenora_xtre::{
 };
 
 const JOURNAL: &str = r"C:\authored-session.bin";
+const REPLAY_FILETIME: u64 = 116_444_736_000_000_000;
+const REPLAY_INPUTS: [u32; 3] = [10, 21, 10];
 
 fn fixture_directory() -> &'static Path {
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
@@ -110,6 +112,69 @@ fn run_reference(
     let state = session.state();
     let report = session.launch().expect("run the persistent session");
     (report, state)
+}
+
+fn check_clock_replay(backend: GraphicsBackend, inputs: &[u32]) -> PersistentReport {
+    let root = "authored-session-deterministic-clock";
+    let bytes = fs::read(executable(root)).expect("read the deterministic-clock guest");
+    let config =
+        ApplicationConfig::single(format!("{root}.exe"), bytes, 0).with_graphics_backend(backend);
+    let plan = PersistentInputs::new()
+        .inputs(inputs.iter().copied())
+        .stop();
+    let session =
+        PersistentSession::new_with_replay_clock(config, plan).expect("create the replay session");
+    let state = session.state();
+    assert_eq!(state.clock.now_filetime(), REPLAY_FILETIME);
+    let report = session.launch().expect("run the deterministic-clock guest");
+
+    assert_eq!(
+        report.startup.exit_reason,
+        xenora_loader::ExitReason::ProcessExit(0)
+    );
+    assert_eq!(report.startup.exit_status, Some(0));
+    assert_eq!(report.startup.open_handles, 0);
+    assert_eq!(report.startup.graphics_backend, backend);
+    assert_eq!(report.frames.len(), inputs.len());
+    let expected_backend = match backend {
+        GraphicsBackend::Reference => GraphicsBackendId::SoftwareReference,
+        GraphicsBackend::Metal => GraphicsBackendId::MetalNative,
+        GraphicsBackend::None => unreachable!("the clock replay needs a graphics backend"),
+    };
+    // The guest samples the clock after each 16 ms input advance, then
+    // sleeps 5 ms after presenting. The Stop request adds no time.
+    for (index, (frame, input)) in report.frames.iter().zip(inputs).enumerate() {
+        let sequence = index as u8 + 1;
+        let milliseconds = [16, 37, 58][index];
+        assert_eq!(frame.sequence, u64::from(sequence));
+        assert_eq!((frame.width, frame.height, frame.draw_count), (4, 3, 1));
+        assert_eq!(frame.backend, Some(expected_backend));
+        assert_eq!(frame.rgba, expected_rgba(sequence, *input, milliseconds));
+    }
+    assert_journal(&state, inputs);
+    assert_eq!(
+        state.clock.now_filetime(),
+        REPLAY_FILETIME + inputs.len() as u64 * 210_000
+    );
+    report
+}
+
+#[test]
+fn replay_clock_advances_for_each_input_and_is_independent_across_sessions() {
+    let first = check_clock_replay(GraphicsBackend::Reference, &REPLAY_INPUTS);
+    let second = check_clock_replay(GraphicsBackend::Reference, &REPLAY_INPUTS);
+    assert_eq!(first.frames, second.frames);
+    check_clock_replay(GraphicsBackend::Reference, &[]);
+}
+
+#[test]
+#[ignore = "requires a native Metal device"]
+fn replay_clock_matches_reference_on_native_metal() {
+    let reference = check_clock_replay(GraphicsBackend::Reference, &REPLAY_INPUTS);
+    let metal = check_clock_replay(GraphicsBackend::Metal, &REPLAY_INPUTS);
+    for (reference, actual) in reference.frames.iter().zip(&metal.frames) {
+        assert_eq!(reference.rgba, actual.rgba);
+    }
 }
 
 #[test]

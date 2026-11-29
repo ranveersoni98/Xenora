@@ -2694,6 +2694,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "VirtualQueryEx",
+      "kind": "name",
+      "library": "api-ms-win-core-memory-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "VirtualQueryEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "ExpandEnvironmentStringsA",
       "kind": "name",
       "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
@@ -5789,6 +5799,16 @@
       "library": "api-ms-win-crt-runtime-l1-1-0.dll",
       "status": "partial",
       "symbol": "_get_narrow_winmain_command_line"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_get_wide_winmain_command_line",
+      "kind": "name",
+      "library": "api-ms-win-crt-runtime-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_get_wide_winmain_command_line"
     },
     {
       "api_set": true,
@@ -13800,6 +13820,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "VirtualQueryEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "WaitForMultipleObjects"
     },
     {
@@ -15411,6 +15441,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_stream_buffer_pointers"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_get_wide_winmain_command_line"
     },
     {
       "data_import": false,
@@ -18220,6 +18260,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "WinHttpSetStatusCallback"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "winhttp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "WinHttpSetTimeouts"
     },
     {
@@ -20424,17 +20474,17 @@
     }
   ],
   "summary": {
-    "aliases": 968,
-    "api_set_aliases": 760,
-    "canonical_services": 1018,
+    "aliases": 970,
+    "api_set_aliases": 762,
+    "canonical_services": 1021,
     "data_import_services": 13,
     "duplicate_registrations": 0,
     "implemented": 249,
     "implicit_status_services": 78,
     "libraries": 28,
-    "manual_services": 714,
+    "manual_services": 717,
     "ordinal_aliases": 35,
-    "partial": 769,
+    "partial": 772,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

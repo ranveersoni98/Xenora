@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -21,6 +22,9 @@ struct AuthoredPESessionView: View {
     @State private var selectedExecutable: URL?
     @State private var companions: [Companion] = []
     @State private var environment: [GuestEnvironmentEntry] = []
+    @State private var guestFilePath = ""
+    @State private var guestFileDestination: URL?
+    @State private var exportSelection: UUID?
     @State private var backend: AuthoredPESessionBackend = .reference
     @State private var pickerTarget: PickerTarget = .executable
     @State private var picking = false
@@ -45,13 +49,22 @@ struct AuthoredPESessionView: View {
         ready && model.frames < AuthoredPESessionTranscript.maxFrames
     }
 
+    private var guestFileExportError: String? {
+        guard !guestFilePath.isEmpty || guestFileDestination != nil else { return nil }
+        return ProgramGuestFileExport.validationError(guestPath: guestFilePath, destination: guestFileDestination)
+    }
+
     private var configuration: AuthoredPESessionConfiguration? {
-        guard let executable, GuestEnvironmentEntry.validationError(environment) == nil else { return nil }
+        guard let executable, guestFileExportError == nil,
+              GuestEnvironmentEntry.validationError(environment) == nil else { return nil }
         return AuthoredPESessionConfiguration(
             executable: AuthoredPESessionImage(url: executable),
             companions: companions.map { AuthoredPESessionImage(url: $0.url) },
             backend: backend,
-            environment: environment
+            environment: environment,
+            guestFileExport: guestFileDestination.map {
+                ProgramGuestFileExport(guestPath: guestFilePath, destination: $0)
+            }
         )
     }
 
@@ -112,6 +125,15 @@ struct AuthoredPESessionView: View {
                 Text(model.statusText)
                     .font(.callout)
                     .textSelection(.enabled)
+                if model.phase == .finished, let export = launch.guestFileExport {
+                    LabeledContent("Exported guest file") {
+                        Text(verbatim: export.destination.path)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(export.destination.path)
+                            .textSelection(.enabled)
+                    }
+                }
             }
             if let frame = model.frame {
                 if let image = frame.image {
@@ -165,7 +187,51 @@ struct AuthoredPESessionView: View {
             }
             GuestEnvironmentEditor(entries: $environment)
                 .disabled(executable == nil)
+            guestFileExportEditor
+                .disabled(executable == nil)
         }
+    }
+
+    private var guestFileExportEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup("Guest file export") {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("Guest file to export", text: $guestFilePath, prompt: Text("C:\\output.bin"))
+                        .textFieldStyle(.roundedBorder)
+                    LabeledContent("Export destination", value: guestFileDestination?.lastPathComponent ?? "No destination")
+                    HStack {
+                        Button("Choose export destination…") { chooseGuestFileDestination() }
+                        if !guestFilePath.isEmpty || guestFileDestination != nil {
+                            Button("Clear export") { clearGuestFileExport() }
+                        }
+                    }
+                }
+            }
+            if let error = guestFileExportError {
+                Text(error).font(.callout).foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func chooseGuestFileDestination() {
+        let selection = UUID()
+        exportSelection = selection
+        let panel = NSSavePanel()
+        panel.title = "Choose Guest File Export Destination"
+        panel.message = "Choose a new filename for the exported file."
+        panel.delegate = GuestFileExportSaveDelegate.shared
+        panel.begin { response in
+            guard exportSelection == selection else { return }
+            exportSelection = nil
+            guard !active, response == .OK, let destination = panel.url else { return }
+            guestFileDestination = destination
+        }
+    }
+
+    private func clearGuestFileExport() {
+        exportSelection = nil
+        guestFilePath = ""
+        guestFileDestination = nil
     }
 
     private func choose(_ target: PickerTarget) {
@@ -219,12 +285,14 @@ struct AuthoredPESessionView: View {
     private func resetSelection() {
         companions = []
         environment = []
+        clearGuestFileExport()
         selectionError = nil
         input = ""
     }
 
     private func start() {
         guard !active, let configuration else { return }
+        exportSelection = nil
         input = ""
         model.start(configuration)
     }

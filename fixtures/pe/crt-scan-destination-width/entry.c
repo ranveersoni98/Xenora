@@ -39,6 +39,13 @@ void entry(void) {
     if (scan("a b", "%hC%hS", n, 1u, n + 1, 2u) != 2 ||
         n[0] != 'a' || n[1] != 'b' || n[2] != 0 || n[3] != '!')
         ExitProcess(24);
+    int prefix = -1;
+    used = -1;
+    wide partial[4] = {0x5151, 0x5252, 0x5353, 0x5454};
+    if (scan("7 x", "%d %2C%n", &prefix, partial + 1, 2u, &used) != 1 ||
+        prefix != 7 || used != -1 || partial[0] != 0x5151 || partial[1] != 0x5252 ||
+        partial[2] != 0x5353 || partial[3] != 0x5454)
+        ExitProcess(25);
 #else
     if (scan(" x", "%2lc%n", w, &used) != 1 ||
         w[0] != ' ' || w[1] != 'x' || w[2] != 0x5353 || used != 2)
@@ -59,6 +66,15 @@ void entry(void) {
         ExitProcess(16);
     if (scan("\x80", "%hC", n) != 1 || (unsigned char)n[0] != 0x80 || n[1] != 'y')
         ExitProcess(17);
+    int prefix = -1;
+    used = -1;
+    char partial[4] = {'!', '?', ';', ':'};
+    if (scan("7 x", "%d %2c%n", &prefix, partial + 1, &used) != 1 ||
+        prefix != 7 || used != -1 || partial[0] != '!' || partial[1] != '?' ||
+        partial[2] != ';' || partial[3] != ':')
+        ExitProcess(18);
+    if (scan("", "%2c", partial + 1) != -1 || partial[1] != '?' || partial[2] != ';')
+        ExitProcess(19);
 #endif
     ExitProcess(0);
 #endif

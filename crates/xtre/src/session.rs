@@ -18,7 +18,7 @@ use xenora_loader::services::gaming_runtime::register_synthetic_lifecycle;
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
 use xenora_loader::startup::{StartupEvent, run_synthetic_startup_scheduled_with_budget};
 
-use crate::config::{ApplicationConfig, STORAGE_SCOPE_ENV};
+use crate::config::{ApplicationConfig, GraphicsBackend, STORAGE_SCOPE_ENV};
 use crate::diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
 
 /// An isolated set of guest services and the configuration they will run.
@@ -49,6 +49,15 @@ impl RuntimeSession {
         if let Some(scope) = &config.storage_scope {
             state.set_environment_variable(STORAGE_SCOPE_ENV, Some(scope));
         }
+        if config.graphics == GraphicsBackend::Metal {
+            xenora::hosted_graphics::install_metal(&state).map_err(|error| {
+                FirstFailure::new(
+                    FailurePhase::Services,
+                    "graphics-backend",
+                    format!("could not start native Metal: {error}"),
+                )
+            })?;
+        }
         Ok(Self { config, state })
     }
 
@@ -74,6 +83,11 @@ impl RuntimeSession {
         if let Some(scope) = &storage_scope {
             milestones.push(Milestone::StorageScopePrepared {
                 scope: scope.clone(),
+            });
+        }
+        if config.graphics.is_configured() {
+            milestones.push(Milestone::GraphicsPrepared {
+                backend: config.graphics.name(),
             });
         }
 
@@ -245,6 +259,7 @@ impl RuntimeSession {
             modules: config.modules.len(),
             gaming_runtime: config.gaming_runtime,
             storage_scope,
+            graphics_backend: config.graphics,
             milestones,
             bound_imports,
             tls_callbacks,

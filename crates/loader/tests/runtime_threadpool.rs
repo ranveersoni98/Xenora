@@ -24,6 +24,18 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "SubmitThreadpoolWork"),
     (KERNEL32, "WaitForThreadpoolWorkCallbacks"),
     (KERNEL32, "CloseThreadpoolWork"),
+    (KERNEL32, "CreateThreadpoolTimer"),
+    (KERNEL32, "SetThreadpoolTimer"),
+    (KERNEL32, "WaitForThreadpoolTimerCallbacks"),
+    (KERNEL32, "CloseThreadpoolTimer"),
+    (KERNEL32, "CreateThreadpoolWait"),
+    (KERNEL32, "SetThreadpoolWait"),
+    (KERNEL32, "WaitForThreadpoolWaitCallbacks"),
+    (KERNEL32, "CloseThreadpoolWait"),
+    (KERNEL32, "CreateEventA"),
+    (KERNEL32, "SetEvent"),
+    (KERNEL32, "CloseHandle"),
+    (KERNEL32, "Sleep"),
     (KERNEL32, "GetLastError"),
 ];
 
@@ -192,5 +204,79 @@ fn documented_api_sets_bind_the_partial_services() {
     assert_eq!(exit, ExitReason::Halt);
     assert_eq!(guest.memory.read_u32(COUNT).unwrap(), 1);
     let (_, exit) = guest.run("CloseThreadpoolWork", &[work]);
+    assert_eq!(exit, ExitReason::Halt);
+}
+
+fn timer_callback_routine() -> Vec<u8> {
+    // callback(instance, context, timer): bump count, store context
+    let mut asm = Vec::new();
+    asm.extend_from_slice(&[0x41, 0xB9]);
+    push_u32(&mut asm, COUNT as u32);
+    asm.extend_from_slice(&[0x41, 0x8B, 0x01]);
+    asm.extend_from_slice(&[0xFF, 0xC0]);
+    asm.extend_from_slice(&[0x41, 0x89, 0x01]);
+    asm.extend_from_slice(&[0x41, 0xB9]);
+    push_u32(&mut asm, OUT as u32);
+    asm.extend_from_slice(&[0x49, 0x89, 0x11]);
+    asm.push(0xC3);
+    asm
+}
+
+#[test]
+fn timer_fires_when_due_time_is_immediate() {
+    let mut guest = Guest::new(IMPORTS, &[timer_callback_routine()]);
+    reset_state(&mut guest);
+    let callback = routine(0);
+
+    let (timer, exit) = guest.run("CreateThreadpoolTimer", &[callback, CTX, 0]);
+    assert_eq!(exit, ExitReason::Halt);
+    assert_ne!(timer, 0);
+
+    // pft=0 means no due time / cancel - first set with immediate due: write -1 (relative 100ns) or 0?
+    // Use pft pointing to 0 (immediate) in memory.
+    let pft = SCRATCH + 0x200;
+    guest.memory.write_u64(pft, 0).unwrap(); // 0 means immediate
+    let (_, exit) = guest.run("SetThreadpoolTimer", &[timer, pft, 0, 0]);
+    assert_eq!(exit, ExitReason::Halt);
+
+    // Wait should run callback since due is now/past.
+    let (_, exit) = guest.run("WaitForThreadpoolTimerCallbacks", &[timer, 0]);
+    assert_eq!(exit, ExitReason::Halt);
+    assert_eq!(guest.memory.read_u32(COUNT).unwrap(), 1);
+    assert_eq!(guest.memory.read_u64(OUT).unwrap(), CTX);
+
+    let (_, exit) = guest.run("CloseThreadpoolTimer", &[timer]);
+    assert_eq!(exit, ExitReason::Halt);
+}
+
+#[test]
+fn wait_object_fires_when_handle_signaled() {
+    let mut guest = Guest::new(IMPORTS, &[timer_callback_routine()]);
+    reset_state(&mut guest);
+    let callback = routine(0);
+
+    let (event, exit) = guest.run("CreateEventA", &[0, 1, 0, 0]); // manual-reset, unsignaled
+    assert_eq!(exit, ExitReason::Halt);
+    assert_ne!(event, 0);
+
+    let (wait, exit) = guest.run("CreateThreadpoolWait", &[callback, CTX, 0]);
+    assert_eq!(exit, ExitReason::Halt);
+    assert_ne!(wait, 0);
+
+    // Set wait with no timeout (INFINITE) - pft null
+    let (_, exit) = guest.run("SetThreadpoolWait", &[wait, event, 0]);
+    assert_eq!(exit, ExitReason::Halt);
+
+    // Signal event then wait
+    let (_, exit) = guest.run("SetEvent", &[event]);
+    assert_eq!(exit, ExitReason::Halt);
+
+    let (_, exit) = guest.run("WaitForThreadpoolWaitCallbacks", &[wait, 0]);
+    assert_eq!(exit, ExitReason::Halt);
+    assert_eq!(guest.memory.read_u32(COUNT).unwrap(), 1);
+
+    let (_, exit) = guest.run("CloseThreadpoolWait", &[wait]);
+    assert_eq!(exit, ExitReason::Halt);
+    let (_, exit) = guest.run("CloseHandle", &[event]);
     assert_eq!(exit, ExitReason::Halt);
 }

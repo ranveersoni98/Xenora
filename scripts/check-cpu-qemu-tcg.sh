@@ -31,7 +31,7 @@ printf 'Evidence directory %s\n' "$run_dir"
     git rev-parse HEAD
     sw_vers
     uname -m
-    sysctl -n machdep.cpu.brand_string
+    sysctl -n machdep.cpu.brand_string 2>/dev/null || printf "Host CPU model unavailable.\n"
     rustc -vV
 } > "$run_dir/host.log"
 for tool in "$qemu" "$clang" "$linker" "$objcopy"; do

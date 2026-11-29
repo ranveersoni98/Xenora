@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 typedef unsigned int u32;
+typedef unsigned long long Handle;
 typedef union { u32 bits; float value; } Float;
 
 _Static_assert(sizeof(u32) == 4 && sizeof(float) == 4, "Win64 binary32 width");
@@ -8,6 +9,10 @@ _Static_assert(sizeof(u32) == 4 && sizeof(float) == 4, "Win64 binary32 width");
 __declspec(dllimport) float acosf(float);
 __declspec(dllimport) float asinf(float);
 __declspec(dllimport) int *_errno(void);
+__declspec(dllimport) Handle CreateThread(void *, unsigned long long, u32 (*)(void *), void *, u32, u32 *);
+__declspec(dllimport) u32 WaitForSingleObject(Handle, u32);
+__declspec(dllimport) int GetExitCodeThread(Handle, u32 *);
+__declspec(dllimport) int CloseHandle(Handle);
 __declspec(dllimport) __declspec(noreturn) void ExitProcess(u32);
 int _fltused;
 
@@ -17,11 +22,25 @@ static int near(u32 result, u32 expected) {
 
 #define BITS_OF(call, input) ((Float){.value = call(((Float){.bits = (input)}).value)}.bits)
 #define CHECK(expr) do { if (!(expr)) ExitProcess(__LINE__); } while (0)
+#define DEFAULT_NAN 0xffc00000u
+#define EDOM 33
+#define WAIT_OBJECT_0 0
+#define INFINITE 0xffffffffu
 #define DOMAIN(call, input) do { \
     *error = 7; \
-    CHECK(BITS_OF(call, input) == 0xffc00000u); \
-    CHECK(*error == 33); \
+    CHECK(BITS_OF(call, input) == DEFAULT_NAN); \
+    CHECK(*error == EDOM); \
 } while (0)
+
+static u32 errno_worker(void *parent_error) {
+    int *error = _errno();
+    if (error == parent_error || *error != 0) return __LINE__;
+    *error = 19;
+    if (BITS_OF(acosf, 0x3f800001u) != DEFAULT_NAN || *error != EDOM) return __LINE__;
+    *error = 23;
+    if (BITS_OF(asinf, 0xbf800001u) != DEFAULT_NAN || *error != EDOM) return __LINE__;
+    return 0;
+}
 
 void entry(void) {
     int *error = _errno();
@@ -63,5 +82,15 @@ void entry(void) {
     DOMAIN(acosf, 0xbf800001u);
     DOMAIN(acosf, 0x7f800000u);
     DOMAIN(acosf, 0xff800000u);
+
+    *error = 41;
+    Handle worker = CreateThread(0, 0, errno_worker, error, 0, 0);
+    CHECK(worker != 0);
+    CHECK(WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0);
+    u32 worker_status;
+    CHECK(GetExitCodeThread(worker, &worker_status));
+    CHECK(CloseHandle(worker));
+    if (worker_status != 0) ExitProcess(worker_status);
+    CHECK(*error == 41);
     ExitProcess(0);
 }

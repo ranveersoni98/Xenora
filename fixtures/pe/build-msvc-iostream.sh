@@ -11,7 +11,7 @@ linker=${LLD_LINK:-/opt/homebrew/opt/lld/bin/lld-link}
 : "${MSVC_INCLUDE:?set MSVC_INCLUDE to the Microsoft VC runtime include directory}"
 : "${WINDOWS_SDK_INCLUDE:?set WINDOWS_SDK_INCLUDE to the Windows SDK versioned Include directory}"
 for tool in "$clang" "$linker"; do
-    [ -x "$tool" ] && lipo -verify_arch arm64 "$tool" || { echo "Native ARM64 tool required: $tool" >&2; exit 1; }
+    [ -x "$tool" ] && lipo "$tool" -verify_arch arm64 || { echo "Native ARM64 tool required: $tool" >&2; exit 1; }
 done
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/xenora-msvc-iostream.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT

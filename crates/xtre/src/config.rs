@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Host-supplied application configuration.
+//!
+//! The configuration is deliberately small and explicit. It carries bytes the
+//! host already owns, guest addresses and bounded execution limits. It does not
+//! search the host filesystem, infer a console package or accept unverified
+//! metadata as an authentication result.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
+use xenora_loader::pe::{DEFAULT_MAPPED_IMAGE_BUDGET, ParsedPe};
+use xenora_loader::startup::StartupLayout;
+
+/// Largest single PE image accepted by the ordinary runner.
+pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest guest entry budget accepted by this orchestration layer.
+pub const MAX_STEP_BUDGET: usize = 10_000_000;
+/// Largest cooperative scheduler quantum accepted by this layer.
+pub const MAX_QUANTUM: usize = 4096;
+const TLS_ARRAY_BYTES: u64 = 0x1000;
+const STACK_BYTES: u64 = 64 * 1024;
+
+/// Guest address layout for one application session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestLayout {
+    pub image_base: u64,
+    pub stack_top: u64,
+    pub tls_base: u64,
+}
+
+impl GuestLayout {
+    /// Layout used by the original fixture suite.
+    pub fn fixture() -> Self {
+        Self {
+            image_base: 0x1_4000_0000,
+            stack_top: 0x2_0001_0000,
+            tls_base: 0x3_0000_0000,
+        }
+    }
+
+    pub(crate) fn into_loader(self) -> StartupLayout {
+        StartupLayout {
+            image_base: self.image_base,
+            stack_top: self.stack_top,
+            tls_base: self.tls_base,
+        }
+    }
+}
+
+/// One caller-supplied companion PE image with a stable logical file name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleImage {
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// A validated description of one application to start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationConfig {
+    pub name: String,
+    pub image: Vec<u8>,
+    pub modules: Vec<ModuleImage>,
+    pub layout: GuestLayout,
+    pub step_budget: usize,
+    pub scheduler_quantum: Option<usize>,
+    /// Opt in to the partial synthetic Gaming Runtime lifecycle. This is not a
+    /// claim about authentic Xbox initialization.
+    pub gaming_runtime: bool,
+    pub expected_exit_code: u32,
+}
+
+impl ApplicationConfig {
+    /// One executable and no companion modules, with the fixture layout.
+    pub fn single(
+        name: impl Into<String>,
+        image: impl Into<Vec<u8>>,
+        expected_exit_code: u32,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            image: image.into(),
+            modules: Vec::new(),
+            layout: GuestLayout::fixture(),
+            step_budget: 2_000_000,
+            scheduler_quantum: Some(64),
+            gaming_runtime: false,
+            expected_exit_code,
+        }
+    }
+
+    /// Validate every field before a session is created.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_name("application", &self.name)?;
+        if self.name.contains('/') || self.name.contains('\\') {
+            return Err(ConfigError::new(
+                "application",
+                "the application name must be a logical file name, not a path",
+            ));
+        }
+        validate_image("image", &self.image, false)?;
+        if self.modules.len() >= MAX_PACKAGE_MODULES {
+            return Err(ConfigError::new(
+                "modules",
+                format!("at most {} images may be supplied", MAX_PACKAGE_MODULES - 1),
+            ));
+        }
+
+        let mut names = BTreeSet::new();
+        names.insert(self.name.to_ascii_lowercase());
+        let mut total = self.image.len() as u64;
+        for module in &self.modules {
+            validate_name("module", &module.file_name)?;
+            validate_image("module", &module.bytes, true)?;
+            if !names.insert(module.file_name.to_ascii_lowercase()) {
+                return Err(ConfigError::new(
+                    "modules",
+                    format!("duplicate image name {:?}", module.file_name),
+                ));
+            }
+            total = total.saturating_add(module.bytes.len() as u64);
+        }
+        if total > DEFAULT_MAPPED_IMAGE_BUDGET {
+            return Err(ConfigError::new(
+                "modules",
+                "the package exceeds the 256 MiB mapped-image budget",
+            ));
+        }
+
+        self.validate_layout()?;
+
+        if !(1..=MAX_STEP_BUDGET).contains(&self.step_budget) {
+            return Err(ConfigError::new(
+                "step_budget",
+                format!("must be in 1..={MAX_STEP_BUDGET}"),
+            ));
+        }
+        if let Some(quantum) = self.scheduler_quantum
+            && !(1..=MAX_QUANTUM).contains(&quantum)
+        {
+            return Err(ConfigError::new(
+                "scheduler_quantum",
+                format!("must be in 1..={MAX_QUANTUM}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_layout(&self) -> Result<(), ConfigError> {
+        let layout = self.layout;
+        if layout.image_base == 0 || !layout.image_base.is_multiple_of(0x1_0000) {
+            return Err(ConfigError::new(
+                "layout.image_base",
+                "must be a nonzero 64 KiB-aligned guest address",
+            ));
+        }
+        if !layout.stack_top.is_multiple_of(16) {
+            return Err(ConfigError::new(
+                "layout.stack_top",
+                "must be 16-byte aligned",
+            ));
+        }
+        let stack_base = layout.stack_top.checked_sub(STACK_BYTES).ok_or_else(|| {
+            ConfigError::new(
+                "layout.stack_top",
+                "the guest stack underflows address zero",
+            )
+        })?;
+        if !layout.tls_base.is_multiple_of(8) {
+            return Err(ConfigError::new(
+                "layout.tls_base",
+                "must be 8-byte aligned",
+            ));
+        }
+        let tls_end = layout
+            .tls_base
+            .checked_add(TLS_ARRAY_BYTES)
+            .ok_or_else(|| ConfigError::new("layout.tls_base", "the TLS array overflows"))?;
+        let image_end = layout
+            .image_base
+            .checked_add(DEFAULT_MAPPED_IMAGE_BUDGET)
+            .ok_or_else(|| ConfigError::new("layout.image_base", "the image arena overflows"))?;
+        if overlaps(layout.image_base, image_end, stack_base, layout.stack_top)
+            || overlaps(layout.image_base, image_end, layout.tls_base, tls_end)
+        {
+            return Err(ConfigError::new(
+                "layout",
+                "the image arena must not cover the stack or TLS array",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_name(field: &'static str, name: &str) -> Result<(), ConfigError> {
+    if name.is_empty() || name.len() > 128 || name.contains('\0') {
+        return Err(ConfigError::new(
+            field,
+            "must be 1..=128 characters without a NUL byte",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_image(field: &'static str, bytes: &[u8], dll: bool) -> Result<(), ConfigError> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(ConfigError::new(
+            field,
+            format!("must be 1..={MAX_IMAGE_BYTES} bytes"),
+        ));
+    }
+    let pe = ParsedPe::parse(bytes)
+        .map_err(|error| ConfigError::new(field, format!("not a PE32+ image: {error}")))?;
+    if pe.is_dll() != dll {
+        return Err(ConfigError::new(
+            field,
+            if dll {
+                "a companion module must be a PE DLL"
+            } else {
+                "the application image must be a PE executable, not a DLL"
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+/// The first configuration error, with the field that caused it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    pub field: &'static str,
+    pub message: String,
+}
+
+impl ConfigError {
+    fn new(field: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "config.{}: {}", self.field, self.message)
+    }
+}
+
+impl std::error::Error for ConfigError {}

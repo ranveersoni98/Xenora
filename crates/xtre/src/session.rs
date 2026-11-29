@@ -18,7 +18,7 @@ use xenora_loader::services::gaming_runtime::register_synthetic_lifecycle;
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
 use xenora_loader::startup::{StartupEvent, run_synthetic_startup_scheduled_with_budget};
 
-use crate::config::ApplicationConfig;
+use crate::config::{ApplicationConfig, STORAGE_SCOPE_ENV};
 use crate::diagnostics::{FailurePhase, FirstFailure, Milestone, StartupReport};
 
 /// An isolated set of guest services and the configuration they will run.
@@ -46,6 +46,9 @@ impl RuntimeSession {
                     format!("could not set the guest command line: {error}"),
                 )
             })?;
+        if let Some(scope) = &config.storage_scope {
+            state.set_environment_variable(STORAGE_SCOPE_ENV, Some(scope));
+        }
         Ok(Self { config, state })
     }
 
@@ -59,6 +62,7 @@ impl RuntimeSession {
     /// exit. The session is consumed, so a later attempt needs a fresh one.
     pub fn launch(self) -> Result<StartupReport, FirstFailure> {
         let Self { config, state } = self;
+        let storage_scope = config.storage_scope.clone();
         let mut milestones = vec![
             Milestone::ConfigValidated {
                 modules: config.modules.len(),
@@ -67,6 +71,11 @@ impl RuntimeSession {
                 gaming_runtime: config.gaming_runtime,
             },
         ];
+        if let Some(scope) = &storage_scope {
+            milestones.push(Milestone::StorageScopePrepared {
+                scope: scope.clone(),
+            });
+        }
 
         let mut registry = ImportRegistry::new();
         register_standard_services(&mut registry, Arc::clone(&state));
@@ -235,6 +244,7 @@ impl RuntimeSession {
             application: config.name,
             modules: config.modules.len(),
             gaming_runtime: config.gaming_runtime,
+            storage_scope,
             milestones,
             bound_imports,
             tls_callbacks,

@@ -1599,13 +1599,13 @@ fn sscanf_returns_eof_only_for_an_input_failure_before_any_conversion() {
         LIMIT
     );
 
-    // ISO C leaves a value the destination cannot hold undefined, and
-    // narrow scanf would need a locale for wide characters.
+    // ISO C leaves a value the destination cannot hold undefined, and a
+    // wide destination outside the ASCII subset of the C locale is refused.
     for (input, format) in [
         (&b"2147483648"[..], &b"%d"[..]),
         (b"-1", b"%hu"),
-        (b"a", b"%ls"),
-        (b"a", b"%C"),
+        (b"\xe9", b"%ls"),
+        (b"\xe9", b"%C"),
         (b"1", b"%0d"),
     ] {
         let mut guest = buffer_guest();

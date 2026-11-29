@@ -9,6 +9,9 @@ use std::process::ExitCode;
 /// Where `probe` writes and `imports sync` reads without `--report`.
 const DEFAULT_REPORT_DIR: &str = "diagnostics/probe";
 
+/// Matches the read-only FFI inspection limit.
+const MAX_COMPAT_INSPECT_BYTES: u64 = 256 * 1024 * 1024;
+
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("info") => {
@@ -19,22 +22,7 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Some("inspect") => {
-            let Some(file_path) = std::env::args().nth(2) else {
-                eprintln!("usage: xenora inspect <path-to-pe-binary>");
-                return ExitCode::from(2);
-            };
-            match xenora_loader::triage_file(&file_path) {
-                Ok(report) => {
-                    print!("{report}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("inspect failed: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Some("inspect") => inspect_command(std::env::args().skip(2).collect()),
         Some("demo") => match demo::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -141,6 +129,82 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// `xenora inspect <path> [--format text|compat-json]`
+///
+/// The structured form prints one JSON object to standard output. It never
+/// prints the supplied path, and a rejected PE is still a structured report.
+fn inspect_command(args: Vec<String>) -> ExitCode {
+    let mut args = args.into_iter();
+    let Some(path) = args.next() else {
+        eprintln!("usage: xenora inspect <path-to-pe-binary> [--format text|compat-json]");
+        return ExitCode::from(2);
+    };
+    let mut format = "text".to_owned();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--format" => {
+                let Some(value) = args.next() else {
+                    eprintln!("missing argument for --format");
+                    return ExitCode::from(2);
+                };
+                format = value;
+            }
+            other => {
+                eprintln!("unknown inspect argument: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    match format.as_str() {
+        "text" => match xenora_loader::triage_file(&path) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("inspect failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        "compat-json" => match compat_json_file(&path) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("inspect failed: {reason}");
+                ExitCode::FAILURE
+            }
+        },
+        other => {
+            eprintln!("unknown inspect format: {other}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Read a bounded snapshot before building a static compatibility report.
+fn compat_json_file(path: &str) -> Result<String, &'static str> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path).map_err(|_| "could not read executable")?;
+    let metadata = file.metadata().map_err(|_| "could not read executable")?;
+    if !metadata.is_file() {
+        return Err("expected a regular file");
+    }
+    if metadata.len() > MAX_COMPAT_INSPECT_BYTES {
+        return Err("executable exceeds the inspection size limit");
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|_| "could not read executable")?;
+    Ok(match xenora_loader::compat_report_json(&bytes) {
+        Ok(json) => json,
+        Err(err) => xenora_loader::compat_report_error_json(&err.to_string()),
+    })
 }
 
 /// `xenora imports sync [--report <dir>] [--check]`

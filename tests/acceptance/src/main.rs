@@ -14,25 +14,45 @@ use std::process::ExitCode;
 
 use xenora_acceptance::record::{Environment, Record, Status};
 use xenora_acceptance::scene::{self, Config};
-use xenora_acceptance::{backend, concurrency, cpu, lifecycle, modules};
+use xenora_acceptance::{backend, concurrency, cpu, interactive, lifecycle, modules};
+use xenora_xtre::GraphicsBackend;
 
-const USAGE: &str = "usage: xenora-acceptance <v1|v2|v3|v4|v5> [--report FILE]";
+const USAGE: &str =
+    "usage: xenora-acceptance <v1|v2|v3|v4|v5|v6> [--report FILE] [--pe-session BINARY]";
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let (milestone, report) = match arguments.as_slice() {
-        [milestone] => (milestone.as_str(), None),
-        [milestone, flag, path] if flag == "--report" => (milestone.as_str(), Some(path)),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
+    let mut arguments = std::env::args().skip(1);
+    let milestone = arguments.next().unwrap_or_default();
+    let (mut report, mut pe_session) = (None, None);
+    while let Some(flag) = arguments.next() {
+        match (flag.as_str(), arguments.next()) {
+            ("--report", Some(path)) => report = Some(path),
+            ("--pe-session", Some(path)) => pe_session = Some(path),
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
         }
-    };
+    }
+    let milestone = milestone.as_str();
     let records: Vec<Record> = match milestone {
         "v1" => cpu::run_v1(),
         "v2" => modules::run_v2(),
         "v3" => concurrency::run_v3(),
         "v4" => lifecycle::run_v4(),
+        "v6" => {
+            let backends = [GraphicsBackend::Reference, GraphicsBackend::Metal];
+            let mut records: Vec<Record> = backends
+                .into_iter()
+                .flat_map(interactive::run_backend)
+                .collect();
+            if let Some(binary) = &pe_session {
+                records.extend(backends.map(|backend| {
+                    interactive::check_pe_session(std::path::Path::new(binary), backend)
+                }));
+            }
+            records
+        }
         "v5" => [
             Config::Reference,
             Config::MetalHosted,
@@ -54,7 +74,7 @@ fn main() -> ExitCode {
         .collect();
     let written = match report {
         Some(path) => {
-            let path = std::path::Path::new(path);
+            let path = std::path::Path::new(&path);
             path.parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map_or(Ok(()), std::fs::create_dir_all)

@@ -2694,6 +2694,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "VirtualQueryEx",
+      "kind": "name",
+      "library": "api-ms-win-core-memory-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "VirtualQueryEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "ExpandEnvironmentStringsA",
       "kind": "name",
       "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
@@ -10400,6 +10410,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "RegCreateKeyExW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "RegOpenKeyExA"
     },
     {
@@ -10441,6 +10461,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegSetValueExW"
     },
     {
       "data_import": false,
@@ -13801,6 +13831,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "VirtualQuery"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "VirtualQueryEx"
     },
     {
       "data_import": false,
@@ -20464,17 +20504,17 @@
     }
   ],
   "summary": {
-    "aliases": 971,
-    "api_set_aliases": 763,
-    "canonical_services": 1019,
+    "aliases": 972,
+    "api_set_aliases": 764,
+    "canonical_services": 1022,
     "data_import_services": 13,
     "duplicate_registrations": 0,
     "implemented": 252,
     "implicit_status_services": 78,
     "libraries": 28,
-    "manual_services": 715,
+    "manual_services": 718,
     "ordinal_aliases": 35,
-    "partial": 767,
+    "partial": 770,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An original hosted C guest verifies that synchronous _spawnve inherits the parent CRT environment or uses an explicit replacement vector. The fixture checks the child CRT and Win32 views, parent isolation and fresh launches (#1684).
 - `CreateProcessA` and `CreateProcessW` honor an explicit `lpEnvironment` block: the double-NUL-terminated `NAME=value` entries, read in the width of the call and bounded at 32,768 bytes, replace the inherited environment of the deferred child. A null pointer keeps the documented inheritance. An original compiled guest verifies end-to-end that a child reads the sentinel variable through `getenv`, and that the run fails twice over when the block is dropped. No busybox caller passes a non-null block; this completes the process-environment contract (#1675).
 - `ucrtbase.dll` and the CRT time API set expose `_mkgmtime64` for UTC dates from 1970 through 3000. The service normalizes successful calendar fields and ignores the input DST flag. It requires the year after month normalization to be within that range and returns `-1` with `errno` set to `EINVAL` for a null calendar pointer (#1677).
 - The CRT math API set exposes `nexttowardf`. It steps to the adjacent binary32 value toward a Microsoft binary64 direction and sets `ERANGE` on overflow. Guest floating-point exception flags remain unsupported (#1668).

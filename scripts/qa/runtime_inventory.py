@@ -16,6 +16,11 @@ from typing import Any
 
 SERVICES_REL = Path("crates/loader/runtime/services.txt")
 STATUS_VALUES = frozenset({"implemented", "partial", "stub"})
+# Keep in step with `validate_before` in crates/import-gen/src/typed.rs: the
+# hook name selects an action and the argument must have the expected type.
+BEFORE_HOOKS = {"run_pending_writer_for_fd": "i32"}
+_HOOK_SPEC = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\(([A-Za-z_][A-Za-z0-9_]*)\)")
+_REPEATABLE_FIELDS = frozenset({"alias", "test"})
 
 
 @dataclass
@@ -29,6 +34,7 @@ class ServiceRecord:
     fails: str = ""
     ref: str = ""
     tests: list[str] = field(default_factory=list)
+    before: str = ""
 
     @property
     def key(self) -> str:
@@ -58,9 +64,32 @@ _SERVICE_HEAD = re.compile(
 )
 
 
+def _parameter_kinds(signature: str) -> dict[str, str]:
+    parameters, _, _ = signature.partition(") ->")
+    kinds: dict[str, str] = {}
+    for parameter in parameters.strip("()").split(","):
+        name, separator, kind = parameter.strip().partition(":")
+        if separator and name:
+            kinds[name.strip()] = kind.strip()
+    return kinds
+
+
+def _validate_before(value: str, signature: str) -> None:
+    match = _HOOK_SPEC.fullmatch(value)
+    if not match:
+        raise ValueError(f"invalid before hook {value!r}")
+    hook, argument = match.groups()
+    kind = _parameter_kinds(signature).get(argument)
+    if kind is None:
+        raise ValueError(f"invalid before hook {value!r}")
+    if BEFORE_HOOKS.get(hook) != kind:
+        raise ValueError(f"unknown before hook {value!r}")
+
+
 def parse_services_text(text: str) -> list[ServiceRecord]:
     services: list[ServiceRecord] = []
     current: ServiceRecord | None = None
+    seen_fields: set[str] = set()
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -78,14 +107,22 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
                 status="",
             )
             services.append(current)
+            seen_fields.clear()
             continue
         if current is None:
             raise ValueError(f"field outside service: {line}")
         if " " not in line:
             raise ValueError(f"missing field value: {line}")
         key, value = line.split(None, 1)
+        if key not in _REPEATABLE_FIELDS:
+            if key in seen_fields:
+                raise ValueError(f"duplicate field {key!r}")
+            seen_fields.add(key)
         if key == "handler":
             current.handler = value
+        elif key == "before":
+            _validate_before(value, current.signature)
+            current.before = value
         elif key == "status":
             if value not in STATUS_VALUES:
                 raise ValueError(f"unknown status {value!r}")
@@ -129,6 +166,7 @@ def build_runtime_inventory(root: Path) -> RuntimeInventory:
         "API-set aliases are counted separately from canonical services.",
         "Independently verified remains empty until an acceptance process records it; not inferred.",
         "docs/runtime/services.md counts are generated; this tool re-parses services.txt.",
+        "A before field records a catalogue pre-handler hook; the Rust generator owns hook validation.",
     ]
     return RuntimeInventory(
         service_count=len(services),

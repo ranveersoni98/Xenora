@@ -470,6 +470,80 @@ fn copy_template(
 ///
 /// No TLS callback is executed. Callback addresses are rebased, validated as
 /// executable image code and returned for a future initialization-order design.
+/// Static TLS template one initial package image contributes to every later
+/// thread. `tls_index` is the process-global index assigned when the package
+/// was prepared; the template bytes stay in the image for the process
+/// lifetime. A zero `total_size` is an empty block whose slot uses the
+/// nonempty-reservation marker exactly as the initial thread's does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticTlsTemplate {
+    pub tls_index: u32,
+    pub template_start: u64,
+    pub template_len: usize,
+    pub total_size: usize,
+}
+
+/// Extract the per-thread replication contract from a completed initial
+/// package preparation. Modules without a TLS directory contribute nothing.
+pub fn static_tls_templates(reports: &[ModuleTlsReport]) -> Vec<StaticTlsTemplate> {
+    reports
+        .iter()
+        .filter_map(|report| {
+            let prepared = report.prepared.as_ref()?;
+            let (template_len, total_size) = match &prepared.storage {
+                Some(storage) => (
+                    storage.template_bytes as usize,
+                    (storage.end - storage.base) as usize,
+                ),
+                None => (0, 0),
+            };
+            Some(StaticTlsTemplate {
+                tls_index: prepared.tls_index,
+                template_start: prepared.template_start,
+                template_len,
+                total_size,
+            })
+        })
+        .collect()
+}
+
+/// Initialize one created worker's static TLS slots from the package
+/// templates: fresh independent storage holding the original template bytes,
+/// zero-filled past the template exactly like the initial thread's copy. Newly
+/// allocated regions are pushed onto `allocations` so the caller can roll back
+/// or clean up through the same ownership path as the rest of the worker.
+pub fn initialize_worker_static_tls(
+    memory: &mut GuestMemory,
+    worker_tls_base: u64,
+    templates: &[StaticTlsTemplate],
+    allocations: &mut Vec<u64>,
+) -> Result<(), MemoryError> {
+    for template in templates {
+        let slot = worker_tls_base
+            .checked_add(u64::from(template.tls_index) * 8)
+            .ok_or(MemoryError::Overflow)?;
+        if template.total_size == 0 {
+            memory.write_u64(slot, EMPTY_TLS_RESERVATION)?;
+            continue;
+        }
+        let storage =
+            memory.map_thread_region(0, template.total_size, MemoryPermissions::READ_WRITE)?;
+        allocations.push(storage);
+        if let Err(error) = copy_template(
+            memory,
+            template.template_start,
+            storage,
+            template.template_len,
+        ) {
+            memory.release_thread_region(storage);
+            allocations.pop();
+            return Err(error);
+        }
+        memory.write_u64(slot, storage)?;
+    }
+    Ok(())
+}
+
 pub fn prepare_module_tls(
     images: &[ExplicitModuleImage<'_>],
     reservations: &[ModuleReservation],

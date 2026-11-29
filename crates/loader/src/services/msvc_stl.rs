@@ -84,6 +84,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     );
     register_ostream_flush(registry, state, Arc::clone(&standard_ostreams));
     register_ostream_write(registry, state, Arc::clone(&standard_ostreams));
+    register_stream_state(registry);
     // x64 ios_base stores its iostate after the vptr and _Stdstr. These
     // accessors inspect only that field; construction remains unsupported.
     for (symbol, mask, raw) in [
@@ -347,6 +348,24 @@ pub(super) fn register_atomic_deadlines(
 
 const OSTREAM_FLUSH: &str = "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ";
 
+// Exact signed iostate imports for the narrow stream state surface (#1561).
+// The ios layout offsets are relative to the ios_base subobject, which sits
+// at offset zero of narrow basic_ios: state at 16, exceptions mask at 20 and
+// stream buffer pointer at 72. The public Microsoft STL xiosbase and ios
+// headers at the pinned commit define the semantics: ios_base::clear replaces
+// the normalized state, ios_base::setstate merges into the current state,
+// basic_ios::clear merges badbit for a null buffer before delegating, and the
+// exceptions setter re-clears the current state so an intersecting mask
+// throws. Throwing is the explicit runtime limit pending ios_base::failure.
+const IOS_BASE_CLEAR: &str = "?clear@ios_base@std@@QEAAXH@Z";
+const IOS_BASE_CLEAR_RERAISE: &str = "?clear@ios_base@std@@QEAAXH_N@Z";
+const IOS_BASE_SETSTATE: &str = "?setstate@ios_base@std@@QEAAXH@Z";
+const IOS_BASE_SETSTATE_RERAISE: &str = "?setstate@ios_base@std@@QEAAXH_N@Z";
+const IOS_BASE_EXCEPT_GET: &str = "?exceptions@ios_base@std@@QEBAHXZ";
+const IOS_BASE_EXCEPT_SET: &str = "?exceptions@ios_base@std@@QEAAXH@Z";
+const BASIC_IOS_CLEAR: &str = "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z";
+const BASIC_IOS_SETSTATE: &str = "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z";
+
 fn field(base: u64, offset: u64) -> Result<u64, ExitReason> {
     base.checked_add(offset)
         .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))
@@ -377,6 +396,97 @@ fn merge_state(memory: &mut GuestMemory, ios: u64, bits: u32) -> Result<(), Exit
         return Err(LIMIT);
     }
     Ok(())
+}
+
+// ios_base::clear replacement: normalize the incoming bits, write them as the
+// complete state, then apply the exceptions mask. The reraise distinction is
+// invisible here because both throw paths share the explicit limit.
+fn replace_state(
+    memory: &mut GuestMemory,
+    ios: u64,
+    bits: u32,
+    buffer_badbit: bool,
+) -> Result<(), ExitReason> {
+    let mut next = bits & 0x17;
+    if buffer_badbit {
+        let buffer = memory
+            .read_u64(field(ios, 72)?)
+            .map_err(ExitReason::MemoryFault)?;
+        if buffer == 0 {
+            next |= 4;
+        }
+    }
+    memory
+        .write_u32(field(ios, 16)?, next)
+        .map_err(ExitReason::MemoryFault)?;
+    let exceptions = memory
+        .read_u32(field(ios, 20)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if next & exceptions != 0 {
+        return Err(LIMIT);
+    }
+    Ok(())
+}
+
+fn read_state(memory: &GuestMemory, ios: u64) -> Result<u32, ExitReason> {
+    memory
+        .read_u32(field(ios, 16)?)
+        .map_err(ExitReason::MemoryFault)
+}
+
+fn register_stream_state(registry: &mut ImportRegistry) {
+    // ios_base::clear replaces; the two-parameter form only adds the reraise
+    // request, which shares the explicit limit with the throw path.
+    for (sym, merge, buffer_badbit) in [
+        (IOS_BASE_CLEAR, false, false),
+        (IOS_BASE_CLEAR_RERAISE, false, false),
+        (IOS_BASE_SETSTATE, true, false),
+        (IOS_BASE_SETSTATE_RERAISE, true, false),
+        (BASIC_IOS_CLEAR, false, true),
+        (BASIC_IOS_SETSTATE, true, true),
+    ] {
+        registry.register_with_status(
+            MODULE,
+            sym,
+            ServiceStatus::Partial,
+            move |args, _, memory| {
+                let ios = args.rcx;
+                let bits = args.rdx as u32;
+                let next = if merge {
+                    read_state(memory, ios)? | bits
+                } else {
+                    bits
+                };
+                replace_state(memory, ios, next, buffer_badbit)?;
+                Ok(0)
+            },
+        );
+    }
+    registry.register_with_status(
+        MODULE,
+        IOS_BASE_EXCEPT_GET,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            memory
+                .read_u32(field(args.rcx, 20)?)
+                .map(u64::from)
+                .map_err(ExitReason::MemoryFault)
+        },
+    );
+    registry.register_with_status(
+        MODULE,
+        IOS_BASE_EXCEPT_SET,
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            let ios = args.rcx;
+            memory
+                .write_u32(field(ios, 20)?, args.rdx as u32 & 0x17)
+                .map_err(ExitReason::MemoryFault)?;
+            let current = read_state(memory, ios)?;
+            replace_state(memory, ios, current, false)?;
+            Ok(0)
+        },
+    );
 }
 
 enum FlushPhase {

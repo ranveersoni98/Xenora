@@ -6,6 +6,10 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Fixed
+
+- CRT heap allocations now commit page-granular memory while reporting exact requested sizes, reproducing the Windows CRT heap's arena slack: small-object adjacent reads that the mingw CRT stdio macros rely on complete instead of faulting, which repairs `diff` end-to-end on differing files (it previously died with a guest access violation); zero-length allocations keep their zero-length marker behaviour, and same-page growth is a pure in-place size change (#1421).
+
 ### Added
 - Added an original three-module COM guest that checks task-memory ownership across DLLs and COM import aliases, including failed growth, caller release, and clearing an owned UTF-16 property variant (#1457).
 - An original authored PE session fixture keeps a Windows guest worker alive between frames. It checks event handoff, thread-local state, deterministic clock readings in a worker-written journal, exact RGBA output, and a clean join on Stop at zero and 64 inputs. A 65th input is rejected without a completion report (#1449).

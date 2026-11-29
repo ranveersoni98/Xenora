@@ -23,12 +23,13 @@
 //! - An input item of length zero is a matching failure, unless the input
 //!   ended, which is an input failure. The result is the number of items
 //!   assigned, or EOF when an input failure comes before the first conversion
-//!   has completed. `%n` stores the characters read so far, but "no argument
-//!   is converted", so it is not counted and, like `%%`, does not end the
-//!   window for EOF. A conversion with `*` does: ISO C's wording and
-//!   Microsoft's ("found in the first attempt to read a character") both
-//!   give the count, 0, when only suppressed conversions completed. The host
-//!   C libraries Xenora was compared with return EOF there.
+//!   has completed. A nonempty `%c` field shorter than its exact width is a
+//!   matching failure and makes no assignment. `%n` stores the characters
+//!   read so far, but "no argument is converted", so it is not counted and,
+//!   like `%%`, does not end the window for EOF. A conversion with `*` does:
+//!   ISO C's wording and Microsoft's ("found in the first attempt to read a
+//!   character") both give the count, 0, when only suppressed conversions
+//!   completed. The host C libraries Xenora was compared with return EOF there.
 //!
 //! Integers are those of `strtol` and `strtoul` in the base the type names:
 //! `d` 10, `i` from the prefix, `o` 8, `u` 10, `x` 16 with an optional `0x`.
@@ -50,7 +51,6 @@
 //! - `%n` with `*` or a width, a width of zero, a size the type does not take,
 //!   `I` and `I32`, an unknown type and an unterminated `[`;
 //! - a `-` in a scanset right after a range, as in `[a-c-e]`;
-//! - a `%c` field that the input ends inside, after its first character;
 //! - in the secure forms, a field that does not fit its buffer: Microsoft
 //!   says only that "nothing is written to the buffer";
 //! - non-ASCII bytes converted to a wide destination. The supported C-locale
@@ -567,10 +567,7 @@ fn characters<S: Source, T: Target>(
                 collect(byte)?;
             }
             if field.length < width {
-                if field.length == 0 {
-                    return Ok(Err(Failure::Input));
-                }
-                return Err(ScanError::Unsupported);
+                return Ok(Err(field.failure()));
             }
         }
         b's' => {
@@ -1720,6 +1717,27 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_character_fields_consume_input_without_an_assignment() {
+        let (scanned, stores) = run("%3c", "ab").unwrap();
+        assert_eq!((scanned.result, scanned.consumed), (0, 2));
+        assert!(scanned.met_end);
+        assert!(stores.is_empty());
+
+        let (scanned, stores) = run("%3c", "").unwrap();
+        assert_eq!((scanned.result, scanned.consumed), (EOF, 0));
+        assert!(scanned.met_end);
+        assert!(stores.is_empty());
+
+        for format in ["%d %2c%n", "%d %*2c%n"] {
+            let (scanned, stores) = run(format, "7 x").unwrap();
+            assert_eq!((scanned.result, scanned.consumed), (1, 3), "{format}");
+            assert!(scanned.met_end, "{format}");
+            assert_eq!(stores.len(), 1, "{format}");
+            assert_eq!(stores[0].1, int(7), "{format}");
+        }
+    }
+
+    #[test]
     fn what_is_undefined_or_undocumented_stops_the_guest() {
         for (format, input) in [
             ("%0d", "1"),
@@ -1741,7 +1759,6 @@ mod tests {
             ("%lp", "1"),
             ("%5%", "%"),
             ("%*%", "%"),
-            ("%3c", "ab"),
         ] {
             assert_eq!(
                 run(format, input).unwrap_err(),

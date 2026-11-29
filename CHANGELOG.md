@@ -52,6 +52,7 @@ exact revision and known limitations.
 - `xenora-pe-session` can export a selected guest file after the session shuts down cleanly. The supervisor shares the ordinary runner's bounded staging and publishes before reporting `done` (#1676).
 - The macOS Authored PE Session panel can save a guest-generated file to a destination selected before launch. Finish waits for publication and reports the saved path. Cancel before Finish leaves the destination untouched (#1690).
 - The macOS Authored PE Session panel can save the displayed verified frame as a PNG at its original dimensions. A later frame presentation cannot change the selected export (#1710).
+- The macOS Authored PE Session panel runs deterministic replay files through the bundled launcher. It verifies frames as they arrive and reports completion after the launcher finishes and any selected guest file has been saved (#1722).
 - Xenora.app can configure explicit guest environment variables in Run Program and Authored PE Session. Each launch captures the selected variables, including empty values, and passes them to its bundled runner (#1667).
 - XTRE hosts can choose persistent inputs from the preceding validated frame in either clock mode. The callback can request a normal Stop or report an error. Original package tests cover frame feedback, repeatable replay and the 64-input boundary (#1682).
 

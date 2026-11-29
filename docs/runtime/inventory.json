@@ -1344,11 +1344,51 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalAlloc",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-l2-1-0.dll",
+      "status": "partial",
+      "symbol": "LocalAlloc"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "LocalFree",
       "kind": "name",
       "library": "api-ms-win-core-heap-l2-1-0.dll",
       "status": "partial",
       "symbol": "LocalFree"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalLock",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-l2-1-0.dll",
+      "status": "partial",
+      "symbol": "LocalLock"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalReAlloc",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-l2-1-0.dll",
+      "status": "partial",
+      "symbol": "LocalReAlloc"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalUnlock",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-l2-1-0.dll",
+      "status": "partial",
+      "symbol": "LocalUnlock"
     },
     {
       "api_set": true,
@@ -1384,11 +1424,61 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalFlags",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-obsolete-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "LocalFlags"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "LocalFree",
       "kind": "name",
       "library": "api-ms-win-core-heap-obsolete-l1-1-0.dll",
       "status": "partial",
       "symbol": "LocalFree"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalLock",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-obsolete-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "LocalLock"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalReAlloc",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-obsolete-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "LocalReAlloc"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalSize",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-obsolete-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "LocalSize"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalUnlock",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-obsolete-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "LocalUnlock"
     },
     {
       "api_set": true,
@@ -12897,7 +12987,67 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "LocalFlags"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "LocalFree"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LocalHandle"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LocalLock"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LocalReAlloc"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LocalSize"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LocalUnlock"
     },
     {
       "data_import": false,
@@ -20691,17 +20841,17 @@
     }
   ],
   "summary": {
-    "aliases": 980,
-    "api_set_aliases": 772,
-    "canonical_services": 1032,
+    "aliases": 989,
+    "api_set_aliases": 781,
+    "canonical_services": 1038,
     "data_import_services": 14,
     "duplicate_registrations": 0,
     "implemented": 250,
     "implicit_status_services": 79,
     "libraries": 28,
-    "manual_services": 728,
+    "manual_services": 734,
     "ordinal_aliases": 35,
-    "partial": 782,
+    "partial": 788,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

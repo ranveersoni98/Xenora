@@ -1654,8 +1654,21 @@ GDK-era programs the runtime hosts; it is simulated, not measured.
 layout, the computer name is XENORA, and the processor topology is one core
 in one package in one group, coherent with the count `GetSystemInfo`
 reports. Numa, cache and group relationships are not modeled yet:
-enumerating them alone answers zero entries. Nothing was compared with
-Windows.
+enumerating them alone answers zero entries.
+
+`GetLogicalProcessorInformation` returns the legacy topology array for the
+same simulated one-processor machine: one NUMA node, one core and one package,
+each with a processor mask containing only processor zero. It writes the
+required 96-byte array length before reporting `ERROR_INSUFFICIENT_BUFFER`
+when the caller's buffer is too small. Cache records are absent because the
+fixed guest CPUID table publishes no cache data.
+
+`IsProcessorFeaturePresent` answers from that fixed guest CPUID table, never
+from the Apple host. The documented compare-exchange-double, time-stamp
+counter and compare-exchange128 values answer true when their CPUID bits are
+present. SSE, SSE2, AVX, AVX2 and unrecognized feature values answer false
+because the synthetic CPUID does not advertise them as complete features.
+Nothing was compared with Windows.
 
 ### Cryptography API: Next Generation random generator
 
@@ -2008,8 +2021,21 @@ GDK-era programs the runtime hosts; it is simulated, not measured.
 layout, the computer name is XENORA, and the processor topology is one core
 in one package in one group, coherent with the count `GetSystemInfo`
 reports. Numa, cache and group relationships are not modeled yet:
-enumerating them alone answers zero entries. Nothing was compared with
-Windows.
+enumerating them alone answers zero entries.
+
+`GetLogicalProcessorInformation` returns the legacy topology array for the
+same simulated one-processor machine: one NUMA node, one core and one package,
+each with a processor mask containing only processor zero. It writes the
+required 96-byte array length before reporting `ERROR_INSUFFICIENT_BUFFER`
+when the caller's buffer is too small. Cache records are absent because the
+fixed guest CPUID table publishes no cache data.
+
+`IsProcessorFeaturePresent` answers from that fixed guest CPUID table, never
+from the Apple host. The documented compare-exchange-double, time-stamp
+counter and compare-exchange128 values answer true when their CPUID bits are
+present. SSE, SSE2, AVX, AVX2 and unrecognized feature values answer false
+because the synthetic CPUID does not advertise them as complete features.
+Nothing was compared with Windows.
 
 ### Guest modules
 

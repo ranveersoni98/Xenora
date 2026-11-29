@@ -51,6 +51,7 @@ mod msvc_ios_lifecycle;
 mod msvc_locale;
 mod msvc_lockit;
 mod msvc_math;
+mod msvc_mutex;
 mod msvc_ostream_lifecycle;
 mod msvc_stl;
 mod msvc_streambuf;
@@ -1096,6 +1097,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     static_cxx::register(registry, &state);
     msvc_stl::register(registry, &state);
     msvc_lockit::register(registry, &state);
+    msvc_mutex::register(registry, &state);
     msvc_ctype::register(registry);
     let locale_state = msvc_locale::shared_state();
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state));

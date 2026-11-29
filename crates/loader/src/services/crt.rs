@@ -519,7 +519,7 @@ fn spawnve(
         // as Windows handle inheritance adds to the kernel object's count.
         let child_streams = child.crt_streams();
         let mut drive = child.objects.lock().expect("guest object state");
-        child_streams.count_inherited_pipe_references(&mut drive);
+        child_streams.count_inherited_pipe_references(&mut drive, &[]);
     }
     {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -587,6 +587,160 @@ fn spawnve(
             set_errno(memory, cpu.gs_base, EINVAL)?;
             Ok(u64::MAX)
         }
+    }
+}
+
+/// Run a deferred `CreateProcess` child to completion, as the parent's wait
+/// reaches it: the machine has no concurrent processes, so the child
+/// executes exactly where the synchronous world can no longer proceed
+/// without it. The execution mirrors the spawn child's: same image
+/// re-execution, same hand-off ordering, same pipe-end closing at exit -
+/// except the standard descriptors come from the startup structure's
+/// handles instead of plain inheritance, and the exit lands in the process
+/// object rather than a spawn answer. Returns whether a pending launch
+/// was taken for this process.
+pub(crate) fn run_pending_child(
+    state: &Arc<ServicesState>,
+    process_id: u32,
+    memory: &mut GuestMemory,
+) -> bool {
+    let spec = {
+        let mut pending = state.pending_children.lock().expect("pending children");
+        match pending.remove(&process_id) {
+            Some(spec) => spec,
+            None => return false,
+        }
+    };
+    let status = execute_pending_child(state, &spec, memory).unwrap_or_else(|| {
+        let mut objects = state.objects.lock().expect("guest object state");
+        for handle in spec.standard_handles {
+            if matches!(
+                objects.handles.get(&handle),
+                Some(super::GuestObject::Pipe { .. })
+            ) {
+                let _ = objects.close_pipe_handle(handle);
+            }
+        }
+        3
+    });
+    spec.process.complete(status);
+    true
+}
+
+fn execute_pending_child(
+    state: &Arc<ServicesState>,
+    spec: &super::PendingChild,
+    memory: &mut GuestMemory,
+) -> Option<u32> {
+    let image = state.spawn_image()?;
+    let child = state.child_for_spawn();
+    let arguments: Vec<&str> = spec.argv.iter().map(String::as_str).collect();
+    child.set_program_arguments(&arguments).ok()?;
+    {
+        let mut child_streams = child.crt_streams();
+        let mut drive = child.objects.lock().expect("guest object state");
+        // Each explicit standard descriptor takes the reference reserved
+        // at CreateProcess. Count the remaining inherited descriptors.
+        for (fd, handle) in spec.standard_handles.into_iter().enumerate() {
+            if handle != 0 {
+                child_streams.wire_handle_as_fd(fd as u32, handle);
+            }
+        }
+        child_streams.count_inherited_pipe_references(&mut drive, &spec.standard_handles);
+    }
+    let mut imports = ImportRegistry::new();
+    crate::services::register_standard_services(&mut imports, Arc::clone(&child));
+    super::file_mapping::sync_views_to_backings(state, memory);
+    let parent_views = super::file_mapping::live_view_addresses(state);
+    let run = crate::startup::run_synthetic_startup_scheduled_with_budget(
+        &image,
+        crate::startup::StartupLayout {
+            image_base: 0x150000000,
+            stack_top: 0x200010000,
+            tls_base: 0x300000000,
+        },
+        imports,
+        Arc::clone(&child),
+        CHILD_STEP_BUDGET,
+        crate::scheduler::DEFAULT_QUANTUM,
+        crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
+        |_| {},
+    );
+    super::file_mapping::drop_views_except(state, &parent_views);
+    {
+        let mut child_streams = child.crt_streams();
+        let mut drive = child.objects.lock().expect("guest object state");
+        child_streams.close_pipe_ends_for_exit(&mut drive);
+    }
+    state
+        .crt_streams()
+        .absorb_child_positions(&child.crt_streams());
+    Some(match run {
+        Ok(startup) => match startup.execution.exit_reason {
+            ExitReason::ProcessExit(status) => {
+                state.forward_child_output(&child.standard_output(), &child.standard_error());
+                status
+            }
+            _ => 3,
+        },
+        Err(_) => 3,
+    })
+}
+
+/// Run the deferred `CreateProcess` child feeding a pipe before the pipe's
+/// read: in the synchronous world the child has not run when the parent
+/// starts draining, so a read of the pipe the child's standard output or
+/// error writes would answer the empty end-of-file the concurrent world
+/// never sees. The child executes exactly here, where the bytes can no
+/// longer arrive any later. Matching is by the shared pipe object: the
+/// startup structure's handles and the parent's read end name the one pipe.
+pub(crate) fn run_pending_writer_for_pipe(
+    state: &Arc<ServicesState>,
+    pipe: &std::sync::Arc<std::sync::Mutex<super::files::PipeState>>,
+    memory: &mut GuestMemory,
+) {
+    let owner = {
+        let pending = state.pending_children.lock().expect("pending children");
+        let objects = state.objects.lock().expect("guest object state");
+        pending.iter().find_map(|(owner, spec)| {
+            let feeds = spec.standard_handles[1..].iter().any(|handle| {
+                matches!(
+                    objects.handles.get(handle),
+                    Some(super::GuestObject::Pipe { state: other, write: true })
+                        if std::sync::Arc::ptr_eq(other, pipe)
+                )
+            });
+            feeds.then_some(*owner)
+        })
+    };
+    if let Some(owner) = owner {
+        run_pending_child(state, owner, memory);
+    }
+}
+
+/// The descriptor-facing half of the pipe trigger: resolve the descriptor
+/// to the pipe end it drains, then run the deferred child feeding it, as
+/// `run_pending_writer_for_pipe` does. Only a read end can be fed.
+pub(crate) fn run_pending_writer_for_fd(
+    state: &Arc<ServicesState>,
+    fd: u32,
+    memory: &mut GuestMemory,
+) {
+    let pipe = {
+        let streams = state.crt_streams();
+        let objects = state.objects.lock().expect("guest object state");
+        streams
+            .descriptor_kernel_handle(fd)
+            .and_then(|handle| match objects.handles.get(&handle) {
+                Some(super::GuestObject::Pipe {
+                    state: pipe,
+                    write: false,
+                }) => Some(std::sync::Arc::clone(pipe)),
+                _ => None,
+            })
+    };
+    if let Some(pipe) = pipe {
+        run_pending_writer_for_pipe(state, &pipe, memory);
     }
 }
 
@@ -1754,9 +1908,7 @@ pub(super) fn register_directories(registry: &mut ImportRegistry, state: &Arc<Se
             set_errno(memory, cpu.gs_base, EINVAL)?;
             return Ok(0);
         }
-        let cwd = getcwd.crt_directory.lock().expect("CRT working directory");
-        let form = windows_form(&cwd);
-        drop(cwd);
+        let form = windows_form(&getcwd.crt_streams().working_directory());
         if args.rdx < form.len() as u64 + 1 {
             set_errno(memory, cpu.gs_base, ERANGE)?;
             return Ok(0);
@@ -1773,8 +1925,10 @@ pub(super) fn register_directories(registry: &mut ImportRegistry, state: &Arc<Se
     let chdir = Arc::clone(state);
     registry.register(UCRT, "_chdir", move |args, cpu, memory| {
         let input = read_crt_string(memory, args.rcx, 260).map_err(ExitReason::MemoryFault)?;
-        let mut cwd = chdir.crt_directory.lock().expect("CRT working directory");
-        let resolved = resolve_directory(&cwd, &input);
+        let resolved = {
+            let streams = chdir.crt_streams();
+            resolve_directory(&streams.working_directory(), &input)
+        };
         let exists = resolved.is_empty() || {
             let objects = chdir.objects.lock().expect("guest object state");
             objects.directories.contains(&resolved)
@@ -1783,7 +1937,7 @@ pub(super) fn register_directories(registry: &mut ImportRegistry, state: &Arc<Se
             set_errno(memory, cpu.gs_base, ENOENT)?;
             return Ok(u64::from(u32::MAX));
         }
-        *cwd = resolved;
+        chdir.crt_streams().set_working_directory(resolved);
         Ok(0)
     });
 

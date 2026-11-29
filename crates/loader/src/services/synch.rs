@@ -357,7 +357,7 @@ fn check_word(memory: &mut GuestMemory, address: u64) -> Result<u64, ExitReason>
 }
 
 /// Acquire without blocking. Returns false when the lock is unavailable.
-fn try_acquire_srw(
+pub(super) fn try_acquire_srw(
     state: &ServicesState,
     memory: &mut GuestMemory,
     address: u64,
@@ -391,7 +391,7 @@ fn try_acquire_srw(
     Ok(acquired)
 }
 
-fn release_srw(
+pub(super) fn release_srw(
     state: &ServicesState,
     memory: &mut GuestMemory,
     address: u64,
@@ -425,7 +425,7 @@ fn release_srw(
 /// Acquire a slim lock, or block the calling guest thread until it is available.
 /// A reader waits behind a writer that was waiting first, so a stream of
 /// overlapping readers cannot keep a writer out.
-fn acquire_srw(
+pub(super) fn acquire_srw(
     state: &ServicesState,
     memory: &mut GuestMemory,
     address: u64,

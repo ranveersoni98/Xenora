@@ -47,6 +47,8 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "CreateDirectoryA"),
     (KERNEL32, "FindFirstFileW"),
     (KERNEL32, "FindNextFileW"),
+    (KERNEL32, "FindFirstFileA"),
+    (KERNEL32, "FindNextFileA"),
     (KERNEL32, "FindClose"),
     ("msvcrt.dll", "strstr"),
     ("msvcrt.dll", "strtok"),
@@ -279,6 +281,112 @@ fn find_first_enumerates_the_root_with_the_dot_entries() {
     }
     assert_eq!(names, [b"..".to_vec(), b"realdir".to_vec()]);
     assert_eq!(guest.call("FindClose", &[search]), 1);
+}
+
+/// The find data carries the entry times in the three FILETIME slots at
+/// offsets 4, 12 and 20 of either width: a guest reading them there - the
+/// whole mingw lstat chain of a real binary does - answers real times
+/// rather than the zero a missing serialization leaves, which no CRT
+/// time conversion of the guest survives.
+#[test]
+fn the_find_data_carries_real_times_at_the_documented_offsets() {
+    const NAME: u64 = SCRATCH;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    narrow_at(&mut guest, NAME, "timed.txt");
+    let handle = guest.call(
+        "CreateFileA",
+        &[NAME, GENERIC_WRITE, 3, 0, CREATE_ALWAYS, 0, 0],
+    );
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+    // SetFileTime plants distinctive nonzero times: the harness clock is
+    // zero, so only a serialization of the one time store can answer them.
+    const STAMP: u64 = SCRATCH + 0x200;
+    for (index, stamp) in [
+        0x1111_2222_3333_4444u64,
+        0x5555_6666_7777_8888,
+        0x9999_aaaa_bbbb_cccc,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        guest
+            .memory
+            .write_bytes(STAMP + index as u64 * 8, &stamp.to_le_bytes())
+            .unwrap();
+    }
+    assert_eq!(
+        guest.call("SetFileTime", &[handle, STAMP, STAMP + 8, STAMP + 16]),
+        1
+    );
+    assert_eq!(guest.call("CloseHandle", &[handle]), 1);
+    // The wide enumeration answers nonzero times at 4, 12 and 20.
+    let pattern = wide(&mut guest, "\\*");
+    let search = guest.call("FindFirstFileW", &[pattern, SCRATCH + 0x600]);
+    assert_ne!(search, INVALID_HANDLE_VALUE);
+    let wide_name = |guest: &mut Guest| {
+        (0..9u64)
+            .map(|index| {
+                guest
+                    .memory
+                    .read_u16(SCRATCH + 0x600 + 44 + index * 2)
+                    .unwrap() as u8
+            })
+            .take_while(|unit| *unit != 0)
+            .collect::<Vec<u8>>()
+    };
+    while wide_name(&mut guest) != b"timed.txt" {
+        assert_eq!(guest.call("FindNextFileW", &[search, SCRATCH + 0x600]), 1);
+    }
+    let wide_times: Vec<u64> = [4u64, 12, 20]
+        .into_iter()
+        .map(|offset| guest.u64_at(SCRATCH + 0x600 + offset))
+        .collect();
+    assert_eq!(guest.call("FindClose", &[search]), 1);
+    // The attribute query reads the one time store the find data serializes,
+    // so the times compare equal whatever the harness clock answers.
+    let pattern = wide(&mut guest, "timed.txt");
+    assert_eq!(
+        guest.call("GetFileAttributesExW", &[pattern, 0, SCRATCH + 0x400]),
+        1
+    );
+    let attribute_times: Vec<u64> = [4u64, 12, 20]
+        .into_iter()
+        .map(|offset| guest.u64_at(SCRATCH + 0x400 + offset))
+        .collect();
+    assert_eq!(
+        wide_times, attribute_times,
+        "the wide find data carries the times the attribute store tracks"
+    );
+    assert_eq!(
+        wide_times,
+        [
+            0x1111_2222_3333_4444u64,
+            0x5555_6666_7777_8888,
+            0x9999_aaaa_bbbb_cccc
+        ],
+        "the find data answers the planted times at the documented offsets"
+    );
+    // The narrow enumeration answers the same times at the same offsets.
+    narrow_at(&mut guest, NAME, "\\*");
+    let search = guest.call("FindFirstFileA", &[NAME, SCRATCH + 0x900]);
+    assert_ne!(search, INVALID_HANDLE_VALUE);
+    loop {
+        let name = (0..9u64)
+            .map(|index| guest.memory.read_u8(SCRATCH + 0x900 + 44 + index).unwrap())
+            .take_while(|unit| *unit != 0)
+            .collect::<Vec<u8>>();
+        if name == b"timed.txt" {
+            break;
+        }
+        assert_eq!(guest.call("FindNextFileA", &[search, SCRATCH + 0x900]), 1);
+    }
+    let narrow_times: Vec<u64> = [4u64, 12, 20]
+        .into_iter()
+        .map(|offset| guest.u64_at(SCRATCH + 0x900 + offset))
+        .collect();
+    assert_eq!(guest.call("FindClose", &[search]), 1);
+    // Both widths answer the one time the drive tracks for the file.
+    assert_eq!(wide_times, narrow_times);
 }
 
 /// The hosted machine has one fixed disk, letter C: bit 2 of the drive mask,
@@ -577,6 +685,65 @@ fn crt_working_directory_resolution_and_validation() {
     let mut verify = [0u8; 8];
     guest.memory.read_bytes(OUT, &mut verify).unwrap();
     assert_eq!(&verify[..3], b"c:\\");
+}
+
+/// A null `_getcwd` buffer allocates exactly the answer, the contract
+/// busybox-w32's ash leans on when it tracks the working directory.
+#[test]
+fn crt_getcwd_null_buffer_allocates() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    // The root answer is `c:\` - three bytes and a terminator.
+    let allocated = guest.call("_getcwd", &[0, 0]);
+    assert_ne!(allocated, 0);
+    let mut verify = [0u8; 8];
+    guest.memory.read_bytes(allocated, &mut verify).unwrap();
+    assert_eq!(&verify[..4], b"c:\\\0");
+    // The size argument is no constraint on the allocating form.
+    let again = guest.call("_getcwd", &[0, 1]);
+    assert_ne!(again, 0);
+    let mut verify = [0u8; 8];
+    guest.memory.read_bytes(again, &mut verify).unwrap();
+    assert_eq!(&verify[..4], b"c:\\\0");
+}
+
+/// The kernel32 path services resolve anchored absolute paths without
+/// acquiring a second working-directory prefix: the regression form of the
+/// reader stripping the root anchor before the resolution ran.
+#[test]
+fn kernel32_anchored_paths_resolve_without_double_prefix() {
+    const DIR: u64 = SCRATCH + 0x500;
+    const PATH: u64 = SCRATCH + 0x580;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    narrow_at(&mut guest, DIR, "c:\\testdir");
+    assert_eq!(guest.call("CreateDirectoryA", &[DIR, 0]), 1);
+    narrow_at(&mut guest, PATH, "c:\\testdir\\inner");
+    assert_eq!(guest.call("CreateDirectoryA", &[PATH, 0]), 1);
+    // From inside the subdirectory, the anchored absolute form names the
+    // same directories the drive prefix form does.
+    assert_eq!(guest.call("_chdir", &[PATH]), 0);
+    narrow_at(&mut guest, PATH, "\\testdir");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
+    narrow_at(&mut guest, PATH, "\\testdir\\inner");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
+    // The drive-prefixed form stays idempotent, and a relative name still
+    // resolves against the working directory.
+    narrow_at(&mut guest, PATH, "c:\\testdir");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
+    // No doubled prefix appears anywhere: `testdir\testdir` exists nowhere.
+    narrow_at(&mut guest, PATH, "..\\inner");
+    assert_eq!(
+        guest.call("GetFileAttributesA", &[PATH]) & 0xFFFF_FFFF,
+        0x10
+    );
 }
 
 /// The string search family: substring scans, span counts, the stateful

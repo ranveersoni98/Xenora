@@ -21,6 +21,7 @@ struct tm {
 IMPORT struct tm *_gmtime64(const i64 *time);
 IMPORT struct tm *_localtime64(const i64 *time);
 IMPORT char *_ctime64(const i64 *time);
+IMPORT int _ctime64_s(char *buffer, u64 size, const i64 *time);
 IMPORT u64 CreateEventW(void *security, int manual_reset, int initial, const unsigned short *name);
 IMPORT int SetEvent(u64 event);
 IMPORT u32 WaitForSingleObject(u64 handle, u32 milliseconds);
@@ -59,6 +60,35 @@ static int same_text(const char *result, const char *expected) {
         ++expected;
     }
     return *result == *expected;
+}
+
+static u32 secure_ctime_checks(void) {
+    const i64 before_epoch = -1;
+    const int invalid_argument = 22;
+    char output[27];
+    u32 failures = 0;
+
+    output[26] = '!';
+    output[0] = '!';
+    if (_ctime64_s(output, 26, 0) != invalid_argument || output[0] != 0 || output[26] != '!')
+        failures |= 16;
+    output[0] = '!';
+    if (_ctime64_s(output, 26, &before_epoch) != invalid_argument ||
+        output[0] != 0 || output[26] != '!')
+        failures |= 32;
+
+    output[0] = '!';
+    output[1] = '!';
+    if (_ctime64_s(output, 1, &epoch) != invalid_argument || output[0] != 0 || output[1] != '!')
+        failures |= 64;
+    output[0] = '!';
+    if (_ctime64_s(output, 0, &epoch) != invalid_argument || output[0] != '!')
+        failures |= 128;
+
+    if (_ctime64_s(output, 26, &epoch) != 0 ||
+        !same_text(output, "Thu Jan  1 00:00:00 1970\n") || output[26] != '!')
+        failures |= 256;
+    return failures;
 }
 
 static u32 worker(void *argument) {
@@ -105,5 +135,5 @@ void entry(void) {
     if (!matches(main_result, &main_ctime) || !CloseHandle(thread) ||
         !CloseHandle(worker_ready) || !CloseHandle(release_worker))
         ExitProcess(8);
-    ExitProcess(0);
+    ExitProcess(secure_ctime_checks());
 }

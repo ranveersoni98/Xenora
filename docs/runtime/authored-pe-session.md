@@ -80,6 +80,21 @@ wins under ASCII case-insensitive comparison. The launcher starts each
 session without the host environment. The [XTRE environment limits](xtre.md#host-contract)
 also apply.
 
+Use `--export-guest-file <guest-path> <host-path>` to save a single file of
+up to 16 MiB from the synthetic drive when the session finishes. The host
+destination must be new, in an existing directory.
+
+```sh
+printf '10\n21\n10\n' | xenora-pe-session --experimental --deterministic-clock \
+    --pe authored-session.exe --export-guest-file 'C:\authored-session.bin' ./journal.bin
+```
+
+The supervisor publishes the file after the worker completes the guest
+shutdown and exits successfully. The reported `done` follows publication.
+A guest or worker failure, a missing guest file or an occupied destination
+prevents publication. Once a file is published, it remains available if the
+output stream closes before receiving `done`.
+
 ## Xenora.app
 
 Open **Authored PE Session** in the main window. Select the authored EXE,

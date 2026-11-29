@@ -11,8 +11,10 @@
 //!
 //! Input layout: byte 0 holds the initial status flags (bits 0-5), DF (bit 6)
 //! and whether the code page is writable (bit 7, for self-modifying code).
-//! Byte 1 picks where a split run stops and resumes. The rest is guest code,
-//! followed by HLT.
+//! Byte 1 picks where a split run stops and resumes. The next 16 bytes pick
+//! the initial value of each general register (RSP excepted): bit 7 clear is
+//! a pointer into the data page, bit 7 set is one of [`EDGES`]. The rest is
+//! guest code, followed by HLT.
 
 use libfuzzer_sys::fuzz_target;
 use xenora_loader::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, RFlags, Register};
@@ -22,8 +24,29 @@ use xenora_loader::memory::{GuestMemory, MemoryPermissions};
 const CODE: u64 = 0x40_0000;
 const DATA: u64 = 0x50_0000;
 const PAGE: usize = 0x1000;
-// `scripts/fuzz.sh` passes `-max_len=4096`; two bytes are the header.
-const MAX_CODE: usize = 4094;
+const HEADER: usize = 2 + 16;
+// `scripts/fuzz.sh` passes `-max_len=4096`.
+const MAX_CODE: usize = 4096 - HEADER;
+const STACK: u64 = DATA + PAGE as u64 - 0x100;
+// Operand values at the width, sign and shift-count boundaries.
+const EDGES: [u64; 16] = [
+    0,
+    1,
+    2,
+    7,
+    0x1f,
+    0x3f,
+    0x40,
+    0x7f,
+    0x80,
+    0xff,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff,
+    0x7fff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000,
+    u64::MAX,
+];
 const BUDGET: usize = 256;
 // The production translation cache size (`startup.rs`).
 const JIT_CAPACITY: usize = 1 << 20;
@@ -31,19 +54,20 @@ const JIT_CAPACITY: usize = 1 << 20;
 struct Input<'a> {
     flags: u8,
     split: usize,
+    registers: &'a [u8],
     code: &'a [u8],
 }
 
 impl<'a> Input<'a> {
     fn parse(data: &'a [u8]) -> Option<Self> {
-        let (&flags, rest) = data.split_first()?;
-        let (&split, code) = rest.split_first()?;
-        if code.is_empty() || code.len() > MAX_CODE {
+        if data.len() <= HEADER || data.len() - HEADER > MAX_CODE {
             return None;
         }
+        let (header, code) = data.split_at(HEADER);
         Some(Self {
-            flags,
-            split: 1 + usize::from(split) % (BUDGET - 1),
+            flags: header[0],
+            split: 1 + usize::from(header[1]) % (BUDGET - 1),
+            registers: &header[2..],
             code,
         })
     }
@@ -72,15 +96,17 @@ impl<'a> Input<'a> {
     }
 
     fn cpu(&self) -> CpuState {
-        let mut cpu = CpuState::new(CODE, DATA + PAGE as u64 - 0x100);
-        // Most registers point into the data page, so memory operands built
-        // from them usually reach mapped memory.
-        for (index, register) in cpu.gpr.iter_mut().enumerate() {
-            *register = DATA + 0x40 * index as u64;
+        let mut cpu = CpuState::new(CODE, STACK);
+        // A pointer keeps memory operands built from the register inside the
+        // data page; an edge value exercises arithmetic boundaries.
+        for (register, &choice) in cpu.gpr.iter_mut().zip(self.registers) {
+            *register = if choice & 0x80 == 0 {
+                DATA + u64::from(choice) * 0x20
+            } else {
+                EDGES[usize::from(choice & 0x0f)]
+            };
         }
-        cpu.set(Register::Rsp, DATA + PAGE as u64 - 0x100);
-        cpu.gpr[0] = 0x8000_0000_0000_0001;
-        cpu.gpr[1] = 7;
+        cpu.set(Register::Rsp, STACK);
         cpu.xmm = std::array::from_fn(|i| {
             0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128.rotate_left(i as u32 * 9)
         });

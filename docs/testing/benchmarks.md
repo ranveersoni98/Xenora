@@ -219,3 +219,39 @@ back to per-unit reads only when a block crosses unmapped or unreadable
 memory, so the existing exact-fault tests still pass. The other rows differ by up to 11 percent between runs on this loaded
 machine; that is run-to-run variation, not a measured change. Raw logs are kept locally under
 `artifacts/system-runtime/bench/`. No comparison with native Windows is made.
+
+## Initial package TLS peak memory
+
+Run the comparison on Apple Silicon with native Rust, Clang, and Python 3.11
+or later. Use absolute paths to clean baseline and candidate worktrees. The
+runner records each commit, builds its release loader, builds two original
+Win64 images once, and links the same probe separately against each loader.
+
+```sh
+python3 fixtures/pe/module-tls-rss/compare.py \
+  /path/to/baseline /path/to/candidate artifacts/module-tls-rss/run-1
+```
+
+The probe maps 0, 32, or 96 MiB of guest payload before preparing the initial
+module's thread-local storage (TLS). It writes and checks one marker every
+4 KiB. For the TLS image, it seeds the writable index with `0xCAFE_BABE`,
+then checks the reported index and slot, the exact twelve template bytes,
+and the empty callback list. The same entry point in the no-TLS image
+checks that preparation leaves the TLS array unmapped. Each successful
+child prints one line, for example `correct payload_mib=96 tls=true`.
+
+The runner starts fresh processes in baseline, candidate, candidate, baseline
+order, twice for each payload and image. It keeps the raw `wait4` peak RSS
+field and process output in `samples/` and writes `summary.tsv` after all 48
+correctness checks. The summary reports the median maximum resident set size (RSS) in
+bytes for each variant. `metadata.json` records the revisions, toolchain, and
+image and loader hashes. The comparison measures peak process memory during
+the initial-module TLS operation. Runtime attachment and elapsed-time
+performance require separate measurements. [Apple process accounting](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/kern/kern_resource.c)
+
+To exercise validation and rollback separately from measurement, run these
+loader regressions in each worktree.
+
+```sh
+cargo test --locked --target aarch64-apple-darwin -p xenora-loader --lib module_tls::
+```

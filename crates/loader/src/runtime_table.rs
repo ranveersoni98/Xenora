@@ -2744,9 +2744,9 @@ pub static SERVICES: [ServiceMetadata; 304] = [
         result: "f32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
-        failure: "range events do not set errno or floating-point exception flags",
-        reference: "math.h nextafterf (ISO C Annex F)",
-        tests: &["crt_math_binary32_nextafterf_steps_to_adjacent_values"],
+        failure: "finite overflow returns signed infinity and sets errno to ERANGE. Floating-point exception flags remain unsupported",
+        reference: "https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions",
+        tests: &["crt_math_binary32_nextafterf_steps_to_adjacent_values", "runtime_crt_nextafterf::nextafterf_sets_erange_when_finite_inputs_step_to_infinity", "runtime_crt_nextafterf::nextafterf_preserves_errno_when_no_overflow_occurs"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -3891,6 +3891,11 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u32(2)?;
+        // A pipe the deferred CreateProcess child feeds cannot answer until
+        // the child has run: the synchronous world runs it exactly here.
+        if a0 >= 0 {
+            crate::services::crt::run_pending_writer_for_fd(&s, a0 as u32, memory);
+        }
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_read(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))

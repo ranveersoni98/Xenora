@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A hosted guest that drives the compressor shape of issue #1426 through
+// CreateProcessA: the parent writes a payload file, opens it, reads the
+// two bytes a seamless decompressor inspects and seeks back over them,
+// then starts the child with the file's kernel handle as its standard
+// input and a pipe as its standard output - exactly the wiring busybox-w32
+// builds in mingw_popen_internal. The parent drains the pipe before it
+// waits, as popen does, and collects the child's status through an
+// OpenProcess alias of the process id rather than the original handle.
+// A second mode closes the original before opening a replacement by PID.
+// The child copies its standard input to its standard output and exits 42.
+//
+// Every expectation is stated next to the code that produces it: the
+// payload is a literal, the status is the child's constant. Nothing is
+// taken from a run.
+
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+
+#define PAYLOAD "0123456789abcdef"
+#define PAYLOAD_LEN 16
+
+static int wait_for_child(HANDLE alias) {
+    DWORD wait = WaitForSingleObject(alias, INFINITE);
+    if (wait != WAIT_OBJECT_0) {
+        DWORD error = GetLastError();
+        printf("guest cp: alias wait returned %lu, error %lu\n",
+               (unsigned long)wait, (unsigned long)error);
+        return 0;
+    }
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "child") == 0) {
+        char buffer[128];
+        for (;;) {
+            int n = _read(0, buffer, sizeof buffer);
+            if (n <= 0) {
+                break;
+            }
+            int written = 0;
+            while (written < n) {
+                int w = _write(1, buffer + written, n - written);
+                if (w <= 0) {
+                    return 1;
+                }
+                written += w;
+            }
+        }
+        if (argc >= 3 && strcmp(argv[2], "shared-output") == 0) {
+            if (_close(1) != 0 || _write(2, "!", 1) != 1) {
+                return 1;
+            }
+        }
+        return 42;
+    }
+
+    const int capacity = argc >= 2 && strcmp(argv[1], "capacity") == 0;
+    const int bad_arguments = argc >= 2 && strcmp(argv[1], "bad-arguments") == 0;
+    const int wait_first = capacity || bad_arguments ||
+                           (argc >= 2 && strcmp(argv[1], "wait-first") == 0);
+    FILE *out = fopen("cp-payload.bin", "wb");
+    if (out == NULL) {
+        printf("guest cp: parent could not write the payload\n");
+        return 1;
+    }
+    fputs(PAYLOAD, out);
+    fclose(out);
+
+    /* The seamless-decompressor shape: inspect two magic bytes, then seek
+     * back over them so the transformer child starts at the beginning. */
+    int fd = _open("cp-payload.bin", _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        printf("guest cp: parent could not open the payload\n");
+        return 1;
+    }
+    char magic[2];
+    if (_read(fd, magic, 2) != 2) {
+        printf("guest cp: parent could not read the magic\n");
+        return 1;
+    }
+    if (_lseek(fd, -2, SEEK_CUR) != 0) {
+        printf("guest cp: parent could not seek back\n");
+        return 1;
+    }
+
+    HANDLE read_end, write_end;
+    SECURITY_ATTRIBUTES attributes;
+    attributes.nLength = sizeof attributes;
+    attributes.lpSecurityDescriptor = NULL;
+    attributes.bInheritHandle = TRUE;
+    if (!CreatePipe(&read_end, &write_end, &attributes, 0)) {
+        printf("guest cp: CreatePipe failed\n");
+        return 1;
+    }
+    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFO startup;
+    PROCESS_INFORMATION process;
+    ZeroMemory(&startup, sizeof startup);
+    startup.cb = sizeof startup;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = (HANDLE)_get_osfhandle(fd);
+    startup.hStdOutput = write_end;
+    startup.hStdError = wait_first ? write_end : GetStdHandle(STD_ERROR_HANDLE);
+
+    char command[520];
+    snprintf(command, sizeof command, "\"%s\" child%s", argv[0],
+             wait_first ? " shared-output" : "");
+    static HANDLE fillers[2048];
+    unsigned filled = 0;
+    if (capacity || bad_arguments) {
+        while (filled < sizeof fillers / sizeof fillers[0]) {
+            HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL);
+            if (event == NULL) break;
+            fillers[filled++] = event;
+        }
+        if (filled < 4 || filled == sizeof fillers / sizeof fillers[0] ||
+            !CloseHandle(fillers[--filled]) || !CloseHandle(fillers[--filled]) ||
+            !CloseHandle(fillers[--filled])) {
+            printf("guest cp: could not leave three free handle slots\n");
+            return 1;
+        }
+    }
+    if (capacity) {
+        memset(&process, 0x5a, sizeof process);
+        PROCESS_INFORMATION before = process;
+        if (CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           &startup, &process) ||
+            GetLastError() != ERROR_NOT_ENOUGH_MEMORY ||
+            memcmp(&process, &before, sizeof process) != 0 ||
+            !CloseHandle(fillers[--filled])) {
+            printf("guest cp: a rejected launch changed its output or handle table\n");
+            return 1;
+        }
+    }
+    if (bad_arguments) {
+        /* Leave exactly enough room for the valid retry. Each failed call
+         * must leave all four slots available. */
+        if (!CloseHandle(fillers[--filled])) {
+            return 1;
+        }
+        memset(&process, 0x5a, sizeof process);
+        PROCESS_INFORMATION before = process;
+        STARTUPINFOA *inaccessible = (STARTUPINFOA *)(UINTPTR_MAX - 32);
+        PROCESS_INFORMATION *unwritable = (PROCESS_INFORMATION *)(UINTPTR_MAX - 16);
+        if (CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           inaccessible, &process) || GetLastError() != ERROR_NOACCESS ||
+            CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           NULL, &process) || GetLastError() != ERROR_INVALID_PARAMETER ||
+            CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           &startup, NULL) || GetLastError() != ERROR_INVALID_PARAMETER ||
+            CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                           &startup, unwritable) || GetLastError() != ERROR_NOACCESS ||
+            memcmp(&process, &before, sizeof process) != 0) {
+            printf("guest cp: invalid arguments did not fail without modifying output\n");
+            return 1;
+        }
+    }
+    if (!CreateProcessA(argv[0], command, NULL, NULL, TRUE, 0, NULL, NULL,
+                        &startup, &process)) {
+        printf("guest cp: CreateProcess failed\n");
+        return 1;
+    }
+    while (filled != 0) {
+        if (!CloseHandle(fillers[--filled])) {
+            printf("guest cp: could not release a capacity control handle\n");
+            return 1;
+        }
+    }
+    if (!CloseHandle(write_end)) {
+        printf("guest cp: closing the parent pipe handle failed, error %lu\n",
+               (unsigned long)GetLastError());
+        return 1;
+    }
+    if (CloseHandle(write_end) || GetLastError() != ERROR_INVALID_HANDLE) {
+        printf("guest cp: the original parent pipe handle survived its close\n");
+        return 1;
+    }
+
+    const DWORD pid = process.dwProcessId;
+    const DWORD query_wait = SYNCHRONIZE | PROCESS_QUERY_INFORMATION;
+    HANDLE alias = NULL;
+    if (wait_first) {
+        if (!CloseHandle(process.hProcess)) {
+            printf("guest cp: could not close the original process handle\n");
+            return 1;
+        }
+        alias = OpenProcess(query_wait, FALSE, pid);
+        if (alias == NULL) {
+            printf("guest cp: could not reopen the pending PID, error %lu\n",
+                   (unsigned long)GetLastError());
+            return 1;
+        }
+        DWORD active = 0;
+        if (GetProcessId(alias) != pid || !GetExitCodeProcess(alias, &active) ||
+            active != STILL_ACTIVE) {
+            printf("guest cp: reopened pending PID did not preserve identity and status\n");
+            return 1;
+        }
+        if (!wait_for_child(alias)) {
+            return 1;
+        }
+    }
+
+    /* In the ordinary popen mode, the pipe read itself starts the child. */
+    char collected[256];
+    int total = 0;
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(read_end, collected + total,
+                      (DWORD)(sizeof collected) - (DWORD)total, &got, NULL)) {
+            DWORD error = GetLastError();
+            if (error != ERROR_BROKEN_PIPE) {
+                printf("guest cp: pipe did not reach EOF, error %lu\n", (unsigned long)error);
+                return 1;
+            }
+            break;
+        }
+        if (got == 0) {
+            break;
+        }
+        total += (int)got;
+    }
+    CloseHandle(read_end);
+
+    if (!wait_first) {
+        alias = OpenProcess(query_wait, FALSE, pid);
+        if (alias == NULL || !CloseHandle(process.hProcess) ||
+            !wait_for_child(alias)) {
+            printf("guest cp: could not wait on the read-first alias\n");
+            return 1;
+        }
+    }
+    DWORD code = 0;
+    if (!GetExitCodeProcess(alias, &code)) {
+        printf("guest cp: could not read the alias exit status\n");
+        return 1;
+    }
+    if (wait_first) {
+        HANDLE exited = OpenProcess(query_wait, FALSE, pid);
+        HANDLE duplicate = NULL;
+        DWORD status = 0;
+        if (exited == NULL || GetProcessId(exited) != pid ||
+            !GetExitCodeProcess(exited, &status) || status != 42 ||
+            !DuplicateHandle(GetCurrentProcess(), exited, GetCurrentProcess(),
+                             &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+            !CloseHandle(exited) || !CloseHandle(alias)) {
+            printf("guest cp: could not reopen or duplicate the exited PID\n");
+            return 1;
+        }
+        alias = duplicate;
+        status = 0;
+        if (GetProcessId(alias) != pid || !GetExitCodeProcess(alias, &status) || status != 42) {
+            printf("guest cp: duplicate did not retain the exited PID and status\n");
+            return 1;
+        }
+    }
+    if (!CloseHandle(alias) || !CloseHandle(process.hThread)) {
+        printf("guest cp: could not close the remaining child handles\n");
+        return 1;
+    }
+    if (wait_first && (OpenProcess(query_wait, FALSE, pid) != NULL ||
+                       GetLastError() != ERROR_INVALID_PARAMETER)) {
+        printf("guest cp: the exited PID survived its last handle\n");
+        return 1;
+    }
+
+    if (total != PAYLOAD_LEN + wait_first || memcmp(collected, PAYLOAD, PAYLOAD_LEN) != 0 ||
+        (wait_first && collected[PAYLOAD_LEN] != '!')) {
+        printf("guest cp: wrong payload, %d bytes\n", total);
+        return 1;
+    }
+    /* expected: "guest cp: payload intact, status 42\n" */
+    if (capacity) {
+        printf("guest cp: capacity recovered, payload intact, status %u\n", (unsigned)code);
+    } else if (bad_arguments) {
+        printf("guest cp: invalid arguments rejected, payload intact, status %u\n", (unsigned)code);
+    } else if (wait_first) {
+        printf("guest cp: alias waited first, payload intact, status %u\n", (unsigned)code);
+    } else {
+        printf("guest cp: payload intact, status %u\n", (unsigned)code);
+    }
+    return code == 42 ? 0 : 1;
+}

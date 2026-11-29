@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Added an original three-module COM guest that checks task-memory ownership across DLLs and COM import aliases, including failed growth, caller release, and clearing an owned UTF-16 property variant (#1457).
 - An original authored PE session fixture keeps a Windows guest worker alive between frames. It checks event handoff, thread-local state, deterministic clock readings in a worker-written journal, exact RGBA output, and a clean join on Stop at zero and 64 inputs. A 65th input is rejected without a completion report (#1449).
 - Added an original GNU C++ guest that checks per-thread initialization and mutation of a compiler-generated thread-local scalar across a two-worker condition-variable rendezvous, including timeout and lock reacquisition (#1445).
 - The exact `vcruntime140.dll!__C_specific_handler` import resolves to the existing partial C structured exception handler. Compiled guests verify both unwind into a catch and resumption without unwind when a filter continues execution (#1438).

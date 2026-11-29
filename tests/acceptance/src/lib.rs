@@ -18,6 +18,7 @@ pub mod backend;
 pub mod concurrency;
 pub mod cpu;
 pub mod cpu_oracle;
+pub mod interactive;
 pub mod lifecycle;
 pub mod modules;
 pub mod raster;

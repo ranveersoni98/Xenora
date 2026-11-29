@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- V6 vertical acceptance runs an original interactive scene for 64 inputs on the shared persistent-session ABI, on the software reference and native Metal, checking state and frames against a host model, replay, concurrent isolation, refused sessions and agreement with `xenora-pe-session`. It records that the software reference does not apply the top-left fill rule (#1631). Local Apple M4 verification only; no independent acceptance.
 - V4 vertical acceptance runs an original application through its whole XTRE lifecycle, from static compatibility report and relocation through configuration, workers, frames and teardown, with bad-configuration and refused-startup controls. It reports as blocked that `ReadFile` cannot read standard input (#1626). Local Apple M4 verification only; no independent acceptance.
 - C-locale `strftime` and `wcsftime` format the ISO week-based year, week number and weekday using `%G`, `%g`, `%V` and `%u`. The shared guest fixture checks dates that fall in the previous or next ISO year (#1620).
 - V3 vertical acceptance runs an original threaded guest through XTRE at four scheduler quanta, checking synchronization, TLS and FLS, address waits, handle ownership, task-queue cancellation, deterministic replay and deadlock reporting. Local Apple M4 verification only; no independent acceptance.

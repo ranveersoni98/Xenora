@@ -11,9 +11,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use xenora::hosted_graphics::Backend;
+use xenora::startup_environment::EnvironmentOptions;
 use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
 
-const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock]";
+const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock]";
 const DEFAULT_STEPS: usize = 2_000_000;
 const MAX_STEPS: usize = 10_000_000;
 const DEFAULT_SECONDS: u64 = 15;
@@ -36,6 +37,7 @@ impl GuestImage {
 struct Options {
     executable: GuestImage,
     companions: Vec<GuestImage>,
+    environment: EnvironmentOptions,
     backend: Backend,
     phase_limit: Duration,
     steps: usize,
@@ -51,6 +53,7 @@ impl Options {
         let (mut experimental, mut pixels, mut worker) = (false, false, false);
         let mut deterministic_clock = false;
         let mut companions = Vec::new();
+        let mut environment = EnvironmentOptions::default();
         let mut backend = None;
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -89,6 +92,7 @@ impl Options {
                             .ok_or("--graphics-backend needs reference or metal")?,
                     );
                 }
+                Some("--env") => environment.push(args.next())?,
                 Some("--phase-seconds") if seconds.is_none() => {
                     seconds = Some(
                         args.next()
@@ -115,12 +119,14 @@ impl Options {
         if !experimental {
             return Err("a PE session requires --experimental".into());
         }
+        environment.validate()?;
         Ok(Self {
             executable: GuestImage {
                 path: path.ok_or("missing --pe path")?,
                 digest,
             },
             companions,
+            environment,
             backend: backend.unwrap_or(Backend::Reference),
             phase_limit: Duration::from_secs(seconds.unwrap_or(DEFAULT_SECONDS)),
             steps: steps.unwrap_or(DEFAULT_STEPS),

@@ -22,16 +22,27 @@ service ucrtbase.dll sqrt(x: f64) -> f64
     fails NaN for a negative argument
     ref math.h sqrt
     test crt_math_guest_dispatch
+
+service ucrtbase.dll _read(fd: i32, buffer: ptr, count: u32) -> i32
+    handler crt_read
+    before run_pending_writer_for_fd(fd)
+    status implemented
+    test read_reports_bad_descriptors
 """
 
 
 class RuntimeInventory(unittest.TestCase):
     def test_parse_separates_aliases(self):
         services = parse_services_text(SAMPLE)
-        self.assertEqual(len(services), 2)
+        self.assertEqual(len(services), 3)
         self.assertEqual(services[0].status, "implemented")
         self.assertEqual(services[0].aliases, ["api-ms-win-core-processthreads-l1-1-0.dll"])
         self.assertEqual(services[1].library, "ucrtbase.dll")
+        self.assertEqual(services[2].before, "run_pending_writer_for_fd(fd)")
+
+    def test_parse_still_rejects_unknown_fields(self):
+        with self.assertRaisesRegex(ValueError, "unknown field 'after'"):
+            parse_services_text(SAMPLE + "    after unknown_hook(fd)\n")
 
     def test_live_registry(self):
         inv = build_runtime_inventory(ROOT)
@@ -47,6 +58,8 @@ class RuntimeInventory(unittest.TestCase):
         # Aliases are separate records pointing at canonical services.
         self.assertTrue(all("canonical" in a and "alias" in a for a in inv.aliases))
         self.assertTrue(all("!" in a["canonical"] for a in inv.aliases))
+        hooks = [s["before"] for s in inv.services if s["before"]]
+        self.assertEqual(hooks, ["run_pending_writer_for_fd(fd)"])
         text = compact_runtime(inv)
         self.assertIn(f"services={inv.service_count}", text)
         self.assertIn("verified=0", text)

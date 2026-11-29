@@ -29,6 +29,7 @@ class ServiceRecord:
     fails: str = ""
     ref: str = ""
     tests: list[str] = field(default_factory=list)
+    before: str = ""
 
     @property
     def key(self) -> str:
@@ -86,6 +87,10 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
         key, value = line.split(None, 1)
         if key == "handler":
             current.handler = value
+        elif key == "before":
+            # The typed generator validates hook names and parameter kinds; this
+            # inventory records the authoritative catalogued value as written.
+            current.before = value
         elif key == "status":
             if value not in STATUS_VALUES:
                 raise ValueError(f"unknown status {value!r}")

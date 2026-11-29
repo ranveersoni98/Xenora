@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -12,14 +13,16 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use xenora::hosted_graphics as graphics;
+use xenora_loader::module_graph::{MAX_PACKAGE_MODULES, ModuleGraphError, PackageModule};
+use xenora_loader::module_store::{MAX_PROVISIONED_MODULES, MAX_PROVISIONED_TOTAL_BYTES};
 use xenora_loader::scheduler::DEFAULT_QUANTUM;
 use xenora_loader::startup::{
     StartupEvent, StartupLayout, run_synthetic_startup_scheduled_with_budget,
     run_synthetic_startup_with_observer,
 };
 use xenora_loader::{
-    ExitReason, ImportRegistry, ParsedPe, Register, ServicesState, SystemClock,
-    register_standard_services,
+    ExitReason, ImportRegistry, PackageStartupError, ParsedPe, ProvisionedModuleStore, Register,
+    ServicesState, SystemClock, register_standard_services,
 };
 use xenora_metal::NativeCompute;
 use xenora_shader::{PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT};
@@ -58,6 +61,7 @@ const FAILURE_CODE: u8 = 125;
 const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
+       companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
        a hosted export copies up to 16 MiB from the synthetic C: drive to a new UTF-8 filename in an existing directory
        an embedded fixture takes --metal-hud instead of --wall-seconds, and its --max-steps is in 1..=10000";
@@ -702,6 +706,72 @@ fn read_program_snapshot(file: &mut impl Read, budget: u64) -> Result<Vec<u8>, B
     Ok(bytes)
 }
 
+fn check_module_counts(options: &Options) -> Result<(), Box<dyn Error>> {
+    let max_companions = MAX_PACKAGE_MODULES - 1;
+    if options.package.len() > max_companions {
+        return Err(format!("--package accepts at most {max_companions} companions").into());
+    }
+    if options.modules.len() > MAX_PROVISIONED_MODULES {
+        return Err(format!(
+            "--module accepts at most {MAX_PROVISIONED_MODULES} provisioned modules"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+struct ModuleSnapshots<'a> {
+    companions: Vec<(&'a str, Vec<u8>)>,
+    provisioned: ProvisionedModuleStore,
+}
+
+fn read_modules<'a>(
+    options: &'a Options,
+    program_name: &str,
+    imports: &ImportRegistry,
+) -> Result<ModuleSnapshots<'a>, Box<dyn Error>> {
+    let mut names = BTreeSet::from([program_name.to_ascii_lowercase()]);
+    let mut companions = Vec::with_capacity(options.package.len());
+    for path in &options.package {
+        let file_name = path
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .ok_or("a package module's file name must be UTF-8")?;
+        if !names.insert(file_name.to_ascii_lowercase()) {
+            return Err(format!("package module {file_name:?} is named more than once").into());
+        }
+        companions.push((file_name, Vec::new()));
+    }
+
+    // Provisioning retains the snapshots for later runtime lookup.
+    let mut provisioned = ProvisionedModuleStore::new();
+    for module in &options.modules {
+        if !names.insert(module.name.to_ascii_lowercase()) {
+            return Err(format!(
+                "module name {:?} collides with the program or another admitted image",
+                module.name
+            )
+            .into());
+        }
+        let limit = options
+            .executable_budget
+            .min(provisioned.remaining_budget());
+        let bytes = read_program(&module.path, None, limit)?;
+        provisioned.insert(module.name.clone(), bytes, imports)?;
+    }
+
+    // Explicit companions use the same raw-snapshot budget as the provisioned store.
+    let mut remaining = MAX_PROVISIONED_TOTAL_BYTES;
+    for (path, (_, bytes)) in options.package.iter().zip(&mut companions) {
+        *bytes = read_program(path, None, options.executable_budget.min(remaining))?;
+        remaining -= bytes.len() as u64;
+    }
+    Ok(ModuleSnapshots {
+        companions,
+        provisioned,
+    })
+}
+
 /// The host exit code for a guest exit status. A host exit code has eight
 /// bits and a guest status thirty-two: the low eight are kept, except that a
 /// status other than zero never becomes zero.
@@ -724,6 +794,8 @@ fn run_program(
     wall: Duration,
     reporter: &Reporter,
 ) -> Result<ExitCode, Box<dyn Error>> {
+    check_module_counts(options)
+        .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     let guest_export = if let Some(GuestExport::Worker {
         guest_path,
         descriptor,
@@ -799,31 +871,11 @@ fn run_program(
     let mut imports = ImportRegistry::new();
     register_standard_services(&mut imports, Arc::clone(&state));
 
-    // `--module` admits an image to the closed-world store. It does not load
-    // or execute the image: later lifecycle work may only name these entries.
-    let mut provisioned = xenora_loader::ProvisionedModuleStore::new();
-    let mut reserved_names = vec![name.to_ascii_lowercase()];
-    for path in &options.package {
-        if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
-            reserved_names.push(file_name.to_ascii_lowercase());
-        }
-    }
-    for module in &options.modules {
-        let canonical = module.name.to_ascii_lowercase();
-        if reserved_names.contains(&canonical) {
-            return Err(format!(
-                "module name {:?} collides with the program or another admitted image",
-                module.name
-            )
-            .into());
-        }
-        let bytes = read_program(&module.path, None, options.executable_budget)
-            .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
-        provisioned
-            .insert(module.name.clone(), bytes, &imports)
-            .map_err(|error| -> Box<dyn Error> { Box::new(error) })?;
-        reserved_names.push(canonical);
-    }
+    let ModuleSnapshots {
+        companions,
+        provisioned,
+    } = read_modules(options, name, &imports)
+        .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     if options.trace && !provisioned.is_empty() {
         eprintln!(
             "trace provisioned-modules={} store-bytes={}",
@@ -832,23 +884,17 @@ fn run_program(
         );
     }
 
-    let mut module_bytes = Vec::with_capacity(options.package.len());
-    for module in &options.package {
-        module_bytes.push(
-            read_program(module, None, options.executable_budget)
-                .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?,
-        );
-    }
     if let Some(graphics::Backend::Metal) = options.graphics_backend {
         graphics::install_metal(&state)
             .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
     }
 
-    let packaged = !options.package.is_empty();
+    let packaged = !companions.is_empty();
     let mut entered = false;
     let mut left_entry = false;
     let mut package_initialization_started = false;
-    let execution = if options.package.is_empty() {
+    let mut failure_phase = FailurePhase::Startup;
+    let execution = if !packaged {
         // The entry point runs under the deterministic cooperative scheduler,
         // so a program that creates threads with CreateThread runs them all,
         // one guest thread at a time. A program that creates none behaves as
@@ -875,26 +921,16 @@ fn run_program(
         )
         .map(|startup| startup.execution)
     } else {
-        let mut package = Vec::with_capacity(1 + module_bytes.len());
-        package.push(xenora_loader::module_graph::PackageModule {
+        let mut package = Vec::with_capacity(1 + companions.len());
+        package.push(PackageModule {
             file_name: name,
             bytes: &bytes,
         });
-        let mut names = vec![name];
-        for (path, module_bytes) in options.package.iter().zip(&module_bytes) {
-            let file_name = path
-                .file_name()
-                .and_then(|file_name| file_name.to_str())
-                .ok_or("a package module's file name must be UTF-8")?;
-            if names.contains(&file_name) {
-                return Err(format!("package module {file_name:?} is named more than once").into());
-            }
-            names.push(file_name);
-            package.push(xenora_loader::module_graph::PackageModule {
-                file_name,
-                bytes: module_bytes,
-            });
-        }
+        package.extend(
+            companions
+                .iter()
+                .map(|(file_name, bytes)| PackageModule { file_name, bytes }),
+        );
         if options.trace {
             eprintln!(
                 "trace package modules={} entry={name} entry_step_limit={} wall_limit_ms={}",
@@ -929,11 +965,16 @@ fn run_program(
             },
         )
         .map_err(|error| {
-            if matches!(
-                error,
-                xenora_loader::PackageStartupError::Initialization { .. }
-            ) {
-                report_package_startup_stages(reporter, false);
+            match &error {
+                PackageStartupError::Graph(
+                    ModuleGraphError::InvalidPe { module, .. }
+                    | ModuleGraphError::TruncatedDataDirectory { module, .. },
+                ) if module.index == 0 => {}
+                PackageStartupError::Graph(_) => failure_phase = FailurePhase::Admission,
+                PackageStartupError::Initialization { .. } => {
+                    report_package_startup_stages(reporter, false);
+                }
+                _ => {}
             }
             Box::new(error) as Box<dyn Error>
         })
@@ -952,7 +993,7 @@ fn run_program(
     // Whatever the program wrote is shown, however the run ended. From here
     // the deadline no longer writes it.
     let _turn = finishing.lock();
-    let execution = execution.inspect_err(|error| reporter.failed(FailurePhase::Startup, error));
+    let execution = execution.inspect_err(|error| reporter.failed(failure_phase, error));
     if execution.is_ok() {
         if package_initialization_started && !entered {
             report_package_startup_stages(reporter, false);

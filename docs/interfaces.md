@@ -971,6 +971,24 @@ with a NULL target frame) and the `ExceptionNestedException` and
 `ExitReason::InvalidUnwind`. Nothing here was compared with Windows or with an
 Xbox console.
 
+### CaptureStackBackTrace
+
+`RtlCaptureStackBackTrace` is a Partial service under `kernel32.dll` and the
+[Microsoft-documented RTL support API sets](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlcapturestackbacktrace),
+including `ntdll.dll`. The guest passes the number of frames to skip, the
+number to capture, an output array of pointers and an optional hash output.
+Xenora records the return address at the service call first, then follows saved
+return addresses in mapped guest memory. It stops at a sentinel dispatcher
+return, a zero pointer, or a pointer that is not readable. At most 64 frames are
+examined, including skipped ones. The returned count is the number of pointers
+written; a zero count writes no pointers. The optional hash is a stable FNV-1a
+over the captured pointer bytes. Microsoft documents that the hash is derived
+from those pointers but does not publish its algorithm, so Xenora's value is a
+synthetic diagnostic and is not Windows-compatible. Unwind codes, frame-pointer
+chains, chained unwind data and host stacks are not interpreted. A null hash
+pointer suppresses the hash, and an unwritable output address faults before any
+pointer is stored.
+
 ### CRT strings and byte memory
 
 The standard registry provides `strlen` and `strnlen` under UCRT and the CRT
@@ -1670,372 +1688,29 @@ present. SSE, SSE2, AVX, AVX2 and unrecognized feature values answer false
 because the synthetic CPUID does not advertise them as complete features.
 Nothing was compared with Windows.
 
-### Cryptography API: Next Generation random generator
+`FlushProcessWriteBuffers` is a partial synthetic barrier. Microsoft asks for
+the write queues of the processors running the current process and promises
+visibility between them. The guest runs on a deterministic cooperative
+scheduler with no simultaneous processors, and the host has no processor queue
+for Xenora to flush, so the service orders host-visible guest memory accesses
+with a sequential-consistency fence and increments a process-local generation
+counter. It does not issue an interprocessor interrupt or claim hardware memory
+ordering. Nothing was compared with Windows.
 
-The standard `bcrypt.dll` registry supports the user-mode `RNG` algorithm.
-`BCryptOpenAlgorithmProvider` accepts the default provider or the exact
-`Microsoft Primitive Provider` name. Each guest registry holds up to 64
-live provider tokens. Closing a token invalidates it and frees one slot.
-Tokens cannot be used in another guest registry or after process exit.
+### Threadpool work objects
 
-`BCryptGenRandom` accepts an open RNG token, the Windows 10 RNG pseudo-handle,
-or a null handle with the system-preferred flag. The Windows 8 and later
-entropy-in-buffer flag is accepted and ignored. A request can write up to
-the 64 MiB guest dynamic memory budget. Larger requests return
-`STATUS_INVALID_PARAMETER`. The runtime validates the complete writable span
-before allocating a temporary buffer or reading host entropy. If that allocation
-fails, it returns `STATUS_NO_MEMORY`. The runtime writes the guest buffer only
-after a complete entropy read. A zero-length request with a nonnull pointer
-writes nothing. The three APIs return an NTSTATUS value and leave the caller's
-Win32 last error intact.
-Provider registration, kernel flags and other algorithms are outside the
-supported subset.
-
-### WinHTTP synchronous cleartext subset
-
-`winhttp.dll` has a partial, synchronous object and cleartext HTTP/1.1
-transport model. `WinHttpOpen` copies the optional agent string and creates a
-session handle. The direct and default access modes are accepted; because the
-synthetic machine has no proxy configuration, the default mode currently means
-direct access. Named and automatic proxy modes and every nonzero session flag,
-including asynchronous operation, fail with `ERROR_NOT_SUPPORTED`. Proxy
-strings are not dereferenced in the accepted modes because Microsoft's
-documentation makes them inputs to the named-proxy mode.
-
-`WinHttpCrackUrl` splits canonical HTTP and HTTPS URLs without opening a
-connection. The Win64 `URL_COMPONENTS` record takes counted or terminated
-UTF-16 input up to 32,768 units. An output field can borrow a pointer into
-the input or copy a NUL-terminated component into a caller-provided buffer.
-The result reports the scheme, port and UTF-16 units written before the
-terminator. A zero extra-info length keeps query and fragment text in the
-path. An empty view returns a null pointer and zero units. Short, invalid or
-overlapping output spans fail before any output changes. The raw mode and
-`ICU_REJECT_USERPWD` preserve percent escapes. `ICU_DECODE` converts `%xx`
-sequences once in each copied component, using one wide unit per escaped
-byte. Caller-provided buffers are sized against the decoded lengths,
-including the trailing terminator. A requested view with `ICU_DECODE`
-fails with `ERROR_INVALID_PARAMETER`. Xenora finds component boundaries in
-the original canonical URL and keeps incomplete escape sequences literal
-in accepted path and extra text. Other transformation flags, including
-`ICU_ESCAPE` on `WinHttpCrackUrl`, remain unsupported.
-[Microsoft `WinHttpCrackUrl`](https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpcrackurl).
-
-`WinHttpCreateUrl` composes a URL from the same record without opening a
-connection. A null component pointer omits the component; a zero length reads
-a zero-terminated string and a nonzero length counts units exactly, as the
-`URL_COMPONENTS` remarks document. A scheme string wins over `nScheme`,
-mirroring the precedence the WinINet twin documents; either must resolve to
-HTTP or HTTPS because WinHTTP recognizes no other scheme. `ICU_REJECT_USERPWD`
-fails credential input with `ERROR_WINHTTP_INVALID_URL`, and `ICU_ESCAPE`
-escapes the unsafe set the public URL page lists - control characters, DEL,
-space, percent, `"< > # { } | \ ^ ~ [ ] ` '"` - in path and extra info, even
-inside an existing escape triplet. The sizing contract follows the documented
-example: an insufficient or absent buffer reports the required wide-character
-count including the terminator through the length pointer and fails with
-`ERROR_INSUFFICIENT_BUFFER` without touching output, while success writes the
-count excluding the terminator. Choices the public text leaves silent are
-Xenora canonical decisions: scheme text is emitted verbatim, host verbatim, a
-port equal to the scheme default or zero is elided so canonical URLs round
-trip, a nonempty path without a leading slash gains one, empty components
-contribute nothing, a password without a user name is an invalid URL,
-non-ASCII characters percent-encode as UTF-8 because Xenora models no system
-code page, and unpaired surrogates are invalid URLs. Unknown flags fail with
-`ERROR_NOT_SUPPORTED`. No network use occurs in either direction.
-
-`WinHttpConnect` requires a live session handle of the correct type, a
-nonempty ASCII host or address string rather than a URL, a zero reserved field
-and a 16-bit `INTERNET_PORT`; only the low sixteen bits of the Win64 argument
-register are consumed. It creates a connection object but, as on Windows,
-establishes no network connection. `WinHttpOpenRequest` requires a live
-connection handle of the correct type. Validation and insertion happen under
-the same handle-table lock, so another thread cannot close the parent between
-the two steps. Null verb and version strings default to `GET` and `HTTP/1.1`;
-a null object name is transmitted as `/`. The request copies its strings and
-accept types out of guest memory. Its initial header collection includes the
-configured User-Agent, Accept and Referer values. A request accepts zero
-flags or `WINHTTP_FLAG_SECURE`. The latter records that HTTPS was requested.
-Sending that request fails with `ERROR_NOT_SUPPORTED` before network use.
-
-`WinHttpSetStatusCallback` installs a guest function for handle creation and
-closing. A successful call returns the previous pointer, or zero if none
-was installed. A null pointer removes the callback. A new handle inherits
-its parent's callback and mask. Later changes apply to the selected handle.
-Unsupported notification bits for a non-null callback or a nonzero reserved
-argument fail with `ERROR_INVALID_PARAMETER` and return the invalid callback
-sentinel. A non-null callback must point to executable guest memory.
-
-Xenora delivers these notifications synchronously. Creation supplies the
-parent handle and its current context, with the new handle in the payload.
-Closing supplies the explicitly closed handle, its nonzero context and the
-same handle in the payload. The payload points to an eight-byte guest
-`HINTERNET` valid during the callback. The handle table is unlocked during
-guest execution. An admitted `WinHttpSendRequest` with a nonzero context
-sets the request's callback context.
-
-`WinHttpAddRequestHeaders` updates a live request before sending begins. It
-copies a counted or null-terminated UTF-16 header block and accepts CRLF between
-fields, with an optional trailing CRLF. Add, add-if-new, replace, remove and
-comma or semicolon coalescing operate on case-insensitive field names.
-Coalescing and unindexed replacement affect the first match. Replacement
-can select a later zero-based occurrence of that name in wire order using
-the low eight modifier bits. An empty value removes the selected
-occurrence. A missing nonzero occurrence fails with
-`ERROR_WINHTTP_HEADER_NOT_FOUND` even with ADD. The index-zero ADD
-fallback still appends a nonempty value when the field is absent.
-Each update is atomic. The configured collection is bounded at 256 fields,
-64 KiB serialized and 8 KiB per field line. Index bits on other operations,
-reserved bits, conflicting modifiers and changes to transport-managed
-framing fields fail explicitly.
-
-`WinHttpSendRequest` performs one synchronous cleartext HTTP/1.1 exchange.
-The request includes configured fields followed by the call's additional
-header block.
-It validates and copies additional headers and the optional request body out
-of guest memory before network use. A header length of `-1` means a
-null-terminated UTF-16 header block; otherwise the documented length is a
-count of UTF-16 units. Header lines must use CRLF and a printable ASCII field
-name and value. `Host`, `Content-Length`, `Connection` and
-`Transfer-Encoding` are generated by the transport. `Host`, `Content-Length`
-and `Connection` are refused in the additional-header block; a
-`Transfer-Encoding` line is accepted only when its value is exactly
-`chunked`, the one upload coding the synchronous transport supports. Xenora
-emits `Connection: close`; there is no connection reuse or keep-alive pool.
-When the declared total length exceeds the optional body, the remainder
-streams synchronously through `WinHttpWriteData`, which copies bytes verbatim,
-refuses writes beyond the declared length and completes the upload when the
-accounting reaches zero. Chunked upload follows the public Windows Server
-2008 contract: the request carries the `Transfer-Encoding: chunked` header,
-optional data must be absent and no total length may be declared — the
-`WinHttpSendRequest` reference forbids optional data with the header, and the
-Content-Length the total length specifies cannot combine with it. As public
-.NET WinHttpHandler usage documents, WinHTTP does not frame the chunks; the
-caller writes the chunk framing itself and the bytes pass through verbatim.
-Because the framing carries no completion signal the transport can recognize,
-`WinHttpReceiveResponse` is accepted directly from the writing phase for a
-chunked upload; reads before any writing remain invalid. This is a Xenora
-choice the public text leaves silent. The pre-send copy is bounded at 16 MiB;
-larger inline bodies fail with `ERROR_OUTOFMEMORY`.
-
-`WinHttpSetTimeouts` accepts session and not-yet-sent request handles. Its
-signed millisecond values follow the public contract: zero or minus one means
-no API-level timeout, positive values are finite timeouts and other negative
-values fail with `ERROR_INVALID_PARAMETER`. Sessions start with the documented
-defaults: infinite resolution, 60-second connect, 30-second send and 30-second
-receive timeouts. A request inherits a snapshot of the session values when it
-is created; later session changes do not rewrite that request, while a request
-override applies only to that request. Connect, send and receive timeouts are
-applied to the blocking TCP operations. Rust's host resolver is blocking and
-cannot be cancelled once entered, so a finite resolution timeout is enforced
-with a detached helper thread: the caller fails with `ERROR_WINHTTP_TIMEOUT`,
-while a late resolver result is discarded. Resolution therefore has the
-documented helper-thread cost and is not true cancellation of the operating
-system resolver. A request may connect to whatever address the resolver
-returns; loopback tests are evidence of the transport mechanics only, not of
-general Internet reachability.
-
-`WinHttpSetOption` takes a four-byte guest DWORD for resolve, connect, send or
-receive timeouts on a session or a request before sending begins. It preserves
-the full unsigned range. Zero and `0xffffffff` disable the timer in this
-transport, and `WinHttpQueryOption` returns the stored DWORD unchanged.
-Querying implements the required-size contract by writing four to
-`lpdwBufferLength` when the output buffer is null or too small and failing
-with `ERROR_INSUFFICIENT_BUFFER`; success writes exactly four bytes. Connection
-handles fail with the incorrect-handle-type error, unknown options fail with
-`ERROR_WINHTTP_INVALID_OPTION`, and arbitrary other options remain unsupported.
-
-`WinHttpReceiveResponse` parses HTTP/1.0 and HTTP/1.1 status lines and a
-bounded response header block. It preserves the status line and headers for
-the supported `WinHttpQueryHeaders` forms: `WINHTTP_QUERY_STATUS_CODE` as a
-UTF-16 string or combined with `WINHTTP_QUERY_FLAG_NUMBER` as a 32-bit number,
-`WINHTTP_QUERY_STATUS_TEXT` as a UTF-16 string, `WINHTTP_QUERY_CONTENT_TYPE`,
-`WINHTTP_QUERY_CONTENT_LENGTH` as a UTF-16 string or 32-bit number, and
-`WINHTTP_QUERY_SERVER`. Named response-header lookup is case-insensitive and
-returns the occurrence `lpdwIndex` selects, zero-based and defaulting to
-zero, advancing by one on success only, as the public implementation evidence
-contracts the enumeration loop. A missing supported header fails with
-`ERROR_WINHTTP_HEADER_NOT_FOUND`. String forms implement the documented
-required-size contract and report the successful byte length without the
-terminating null. Request-header queries and all other info levels remain
-unsupported. Bodies with
-`Content-Length` are bounded by
-that length; responses without one are read until close. `HEAD`, informational,
-204 and 304 responses have no body. Chunked transfer coding is decoded incrementally; other transfer codings are
-rejected rather than decoded incorrectly.
-
-`WinHttpQueryDataAvailable` reports bytes available without consuming them,
-waiting for more cleartext body data in the synchronous subset when the end
-has not been reached. `WinHttpReadData` zeroes its count output before other
-work, validates the destination span before consuming network data, returns a
-bounded partial read, reports EOF with a zero count and propagates malformed
-responses, timeouts and reset connections as documented WinHTTP errors.
-Responses whose only transfer coding is exactly `chunked` are decoded
-incrementally: chunk sizes and extensions are bounded and validated, chunk
-data is exposed without the framing bytes, trailers are validated and
-discarded, and malformed framing or premature EOF fails the request rather
-than being exposed as body data. Other transfer codings and combinations
-remain unsupported.
-Operations on one request handle are serialized by its transport lock;
-independent handles may proceed independently. Closing a handle while another
-thread is using it remains caller misuse, but the implementation retains the
-in-flight object rather than corrupting the table.
-
-`WinHttpCloseHandle` closes exactly one session, connection or request handle.
-Operations on that value or its descendants fail with `ERROR_INVALID_HANDLE`.
-Descendants retain their copied state until explicitly closed, including the
-context for their terminal notification. Guest process exit discards the
-remaining process-local handles.
-
-`WinHttpQueryHeaders` also answers `WINHTTP_QUERY_RAW_HEADERS_CRLF` with the
-exact wire text of the final response head: the status line and every header
-line in received order, each CRLF-terminated, with no trailing blank line,
-and `WINHTTP_QUERY_RAW_HEADERS` with the same head transcribed into the
-NUL-separated form — every line ending becoming the line's terminator, the
-trailing empty string's own terminator appended exactly as the public
-implementation evidence lays the form out.
-Interim informational responses are not included. It answers
-`WINHTTP_QUERY_CUSTOM` by matching the caller-supplied header name
-case-insensitively against the final response headers and returning the first
-value. The name must be a nonempty printable-ASCII field name; a missing
-header fails with `ERROR_WINHTTP_HEADER_NOT_FOUND`. Both forms share the
-textual sizing contract: insufficient or absent buffers report the required
-byte count including the terminator through the length parameter and fail
-with `ERROR_INSUFFICIENT_BUFFER` without writing, while success reports the
-byte count excluding the terminator.
-
-`WinHttpReceiveResponse` follows redirects automatically, as the public
-implementation evidence describes: statuses 301, 302, 307 and 308 with a
-required `Location` header, absolute targets cracked by the same parser as the
-public cracking service, `/`-rooted locations replacing the path and other
-relative locations resolving against the parent directory of the current
-path. POST rewrites to GET with the body dropped for 301 and 302 only; 307
-and 308 preserve the verb. Body bytes are retained as sent — bounded at the
-same 16 MiB as inline bodies — so verb-preserving redirects replay them
-exactly; retention overflow fails the redirect. HTTPS targets fail with
-`ERROR_WINHTTP_REDIRECT_FAILED` because TLS is unsupported, a missing
-`Location` fails with `ERROR_WINHTTP_HEADER_NOT_FOUND`, and following stops
-with `ERROR_WINHTTP_REDIRECT_FAILED` past ten redirects — a Xenora bound the
-public text leaves silent. Redirect-disabling options, policies and callbacks
-remain unsupported.
-
-TLS certificate validation, HTTPS, asynchronous callbacks, in-flight cancellation,
-authentication, proxy resolution, connection
-reuse, transfer codings other than exactly `chunked` and their combinations, chunk
-framing generated by the transport, and libcurl-compatible interfaces
-remain unsupported. Tests
-use independently authored controlled loopback servers and synthetic guest
-memory on Apple Silicon only. They are not Windows comparison evidence,
-independent review or proof of Internet connectivity.
-
-### Encoding conversions and code pages
-
-`MultiByteToWideChar` and `WideCharToMultiByte` convert between the narrow
-and wide forms of three documented public pages: UTF-8 exactly (surrogate
-pairs and the malformed sequences of the Unicode standard's substitution
-included), Windows-1252 and IBM 437. `GetACP` answers UTF-8 — Xenora's
-choice, the value of a Windows installation in its documented UTF-8 mode,
-coherent with the UTF-8 process arguments — and `GetOEMCP` answers 437.
-`IsValidCodePage` is true for exactly the three numbers; `GetCPInfo`
-reports their widest characters and default bytes. Malformed input is
-replaced with U+FFFD unless the caller passes the strict flag, which fails
-with `ERROR_NO_UNICODE_TRANSLATION`; a character the target page cannot
-represent becomes the default byte and raises the caller's flag. A zero
-byte count is the documented failure Microsoft's pages describe, not an
-empty conversion. Nothing was compared with Windows.
-
-### Locale identity
-
-One locale exists: English (United States), which is Xenora's choice. The
-LCID and LANGID getters answer its `0x0409`, `GetUserDefaultLocaleName`
-answers `en-US`, and the `GetLocaleInfo` forms serve its documented public
-strings — the decimal point, the date and time formats, the currency — in
-wide and narrow output. Another locale, an unknown type or the number form
-fails with `ERROR_INVALID_PARAMETER` rather than answering wrong. Nothing
-was compared with Windows.
-
-### String comparison
-
-`lstrcmp`, `CompareString` and the insensitive forms compare in byte order -
-ordinal, not the linguistic order Windows en-US uses - with an ASCII-only
-case fold when insensitivity is requested. Flags Xenora does not implement
-are refused with `ERROR_INVALID_PARAMETER` rather than silently ignored.
-`GetStringTypeW` answers `CT_CTYPE1` classification of ASCII input and
-refuses the other types; `LCMapStringW` maps ASCII case and refuses sort
-keys. Nothing was compared with Windows.
-
-### The console and the standard handles
-
-The three standard devices answer fixed pseudo-handles. `WriteConsole` and
-`printf` append to the same capture in call order; the console code pages
-are UTF-8, coherent with the process code page. `SetStdHandle` changes what
-`GetStdHandle` answers, but console writes and reads still belong to the
-fixed console devices: a redirected handle that is no console fails with
-`ERROR_INVALID_HANDLE`. The console mode bits round-trip without altering
-the capture behavior yet. `ReadConsoleA` hands one input line back with CR
-LF restored. Nothing was compared with Windows.
-
-### The narrow file services
-
-The narrow forms of the directory, move, copy and find services read UTF-8
-paths, coherent with the process code page, and share one implementation
-and one drive with the wide forms: a file written through one width is the
-file read through the other. `CopyFile` onto itself is a sharing violation,
-`GetFullPathName` resolves relative names against the synthetic root -
-there is no current directory yet - `SetFileAttributes` accepts only the
-normal and archive bits because the drive keeps no attribute state, and
-`GetTempFileName` answers unique names within a run. Nothing was compared
-with Windows.
-
-### The legacy memory services
-
-The [legacy memory services](#the-legacy-memory-services) cover fixed
-process-heap pointers and movable local handles, including discarded objects
-and the exact heap API-set binding for `LocalFree`.
-
-### Error reporting
-
-`FormatMessage` reads the system table for the error codes the synthetic
-services produce, in en-US, with the trailing newline real messages carry.
-Insert sequences expand string and numeric specifiers; the arguments are
-read as a flat array of machine words, so floating point inserts are not
-formatted. The allocate form allocates from the process heap and the memory
-is released with `LocalFree`, as documented. Unknown identifiers fail with
-the missing-message error; module tables do not exist yet and
-`FORMAT_MESSAGE_FROM_HMODULE` is refused as unsupported. `SetErrorMode`
-stores and exchanges the mode even though no error dialogs exist. Nothing
-was compared with Windows.
-
-### The environment block
-
-The environment is empty, so expansion is the identity - the documented
-result when no variable is defined. `ExpandEnvironmentStrings` counts the
-terminator in both its success return and its required-size answer.
-`GetEnvironmentStringsW` hands each caller its own copy of the empty block
-from the process heap, because the documentation requires the caller to
-free it.
-
-### The simulated machine
-
-`GetVersionEx` reports a Windows 10 era NT workstation, coherent with the
-GDK-era programs the runtime hosts; it is simulated, not measured.
-`GetWindowsDirectory` and `GetSystemDirectory` answer the synthetic drive's
-layout, the computer name is XENORA, and the processor topology is one core
-in one package in one group, coherent with the count `GetSystemInfo`
-reports. Numa, cache and group relationships are not modeled yet:
-enumerating them alone answers zero entries.
-
-`GetLogicalProcessorInformation` returns the legacy topology array for the
-same simulated one-processor machine: one NUMA node, one core and one package,
-each with a processor mask containing only processor zero. It writes the
-required 96-byte array length before reporting `ERROR_INSUFFICIENT_BUFFER`
-when the caller's buffer is too small. Cache records are absent because the
-fixed guest CPUID table publishes no cache data.
-
-`IsProcessorFeaturePresent` answers from that fixed guest CPUID table, never
-from the Apple host. The documented compare-exchange-double, time-stamp
-counter and compare-exchange128 values answer true when their CPUID bits are
-present. SSE, SSE2, AVX, AVX2 and unrecognized feature values answer false
-because the synthetic CPUID does not advertise them as complete features.
-Nothing was compared with Windows.
+`CreateThreadpoolWork`, `SubmitThreadpoolWork`,
+`WaitForThreadpoolWorkCallbacks` and `CloseThreadpoolWork` are registered as
+partial synthetic services through `kernel32.dll` and the documented threadpool
+API sets. The documented callback form is `Callback(Instance, Context, Work)`.
+Submission queues work; waiting runs pending callbacks synchronously on the
+calling guest scheduler thread in FIFO order. `fCancelPendingCallbacks` cancels
+queued callbacks before waiting. The model ignores `PTP_CALLBACK_ENVIRON`,
+creates no host worker threads, runs no callbacks in parallel, and does not
+model Windows threadpool scheduling or priority behavior. Original byte-built
+PE guests cover callback sequencing, cancel-on-wait, invalid arguments, and
+API-set binding. No Windows comparison, game execution, or independent
+acceptance is claimed.
 
 ### Threadpool work objects
 
@@ -2093,6 +1768,15 @@ grammar, are limited to eight edges, and may terminate in another registered
 guest module or in a captured built-in service export; only the service terminal
 produces a service trampoline. `GetModuleFileName` answers the logical module
 name, never a host path.
+
+`RtlPcToFileHeader` searches the same loaded image ranges. A PC inside the
+program image or a registered guest module's half-open image range answers that
+image's base in both the return value and the output pointer; an address outside
+those ranges answers null and clears the output pointer. A null output pointer
+asks only for the return value, and an unwritable output pointer faults rather
+than being ignored. Built-in service handles are identities without images and
+are deliberately not PC containers. The API sets listed for the function on
+Microsoft's page resolve to the same partial service.
 
 Dynamic modules are process-resident in the current lifecycle model. Registration
 adds one loader-owned reference and pins the image because unloading, unmapping

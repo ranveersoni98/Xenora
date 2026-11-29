@@ -508,6 +508,102 @@ fn guest_protocol_and_cleanup_failures_never_publish_done() {
     }
 }
 
+struct CleanupExportDirectory(PathBuf);
+
+impl Drop for CleanupExportDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn check_graphics_cleanup(backend: &str) {
+    let directory = std::env::temp_dir().join(format!(
+        "xenora-graphics-cleanup-{}-{backend}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let directory = CleanupExportDirectory(directory);
+    for (image, retained) in [
+        ("authored-session", false),
+        ("authored-session-retained-device", true),
+        ("authored-session-late-device", true),
+    ] {
+        let destination = directory.0.join(format!("{image}-journal.bin"));
+        let mut session = Session::start(
+            command(&fixture(image), None)
+                .args(["--graphics-backend", backend, "--pixels"])
+                .args(["--export-guest-file", r"C:\authored-session.bin"])
+                .arg(&destination),
+        );
+        assert_eq!(session.next_line(), "ready");
+        session.send(10);
+        assert_eq!(session.next_line(), expected_frame(1, 10, true));
+
+        let completed = session.finish();
+        if retained {
+            completed.assert_code(125);
+            assert!(completed.lines.is_empty(), "{:?}", completed.lines);
+            assert!(
+                completed
+                    .diagnostics
+                    .contains("guest retained 1 live graphics device(s)"),
+                "{}",
+                completed.diagnostics,
+            );
+            assert!(
+                !destination.exists(),
+                "refused session published its journal"
+            );
+        } else {
+            completed.assert_code(0);
+            assert_eq!(completed.lines, ["done frames=1"]);
+            let journal = std::fs::read(&destination).unwrap();
+            assert_eq!(journal, [1, 0, 0, 0, 10, 0, 0, 0]);
+        }
+    }
+}
+
+#[test]
+fn retained_graphics_device_prevents_clean_reference_completion() {
+    check_graphics_cleanup("reference");
+}
+
+#[test]
+#[ignore = "requires native Metal on Apple Silicon"]
+fn retained_graphics_device_prevents_clean_native_metal_completion() {
+    check_graphics_cleanup("metal");
+}
+
+fn check_trailing_viewport(backend: &str) {
+    for image in [
+        "authored-session-small-trailing-viewport",
+        "authored-session-equal-area-trailing-viewport",
+    ] {
+        let mut session = Session::start(command(&fixture(image), None).args([
+            "--graphics-backend",
+            backend,
+            "--pixels",
+        ]));
+        assert_eq!(session.next_line(), "ready", "{image}");
+        session.send(10);
+        assert_eq!(session.next_line(), expected_frame(1, 10, true), "{image}");
+        let completed = session.finish();
+        completed.assert_code(0);
+        assert_eq!(completed.lines, ["done frames=1"], "{image}");
+    }
+}
+
+#[test]
+fn trailing_viewport_keeps_reference_draw_dimensions_and_pixels() {
+    check_trailing_viewport("reference");
+}
+
+#[test]
+#[ignore = "requires native Metal on Apple Silicon"]
+fn trailing_viewport_keeps_native_metal_draw_dimensions_and_pixels() {
+    check_trailing_viewport("metal");
+}
+
 #[test]
 fn a_frame_phase_deadline_terminates_the_worker() {
     let path = fixture("authored-session-stall-frame");

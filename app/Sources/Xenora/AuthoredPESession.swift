@@ -6,7 +6,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-struct AuthoredPESessionImage: Sendable {
+struct AuthoredPESessionImage: Equatable, Sendable {
     let url: URL
     let sha256: String
 
@@ -21,7 +21,7 @@ enum AuthoredPESessionBackend: String, CaseIterable, Sendable {
     case metal
 }
 
-struct AuthoredPESessionConfiguration: Sendable {
+struct AuthoredPESessionConfiguration: Equatable, Sendable {
     let executable: AuthoredPESessionImage
     let companions: [AuthoredPESessionImage]
     let backend: AuthoredPESessionBackend
@@ -383,6 +383,7 @@ final class AuthoredPESessionModel: ObservableObject {
     }
 
     @Published private(set) var phase = Phase.idle
+    @Published private(set) var launchConfiguration: AuthoredPESessionConfiguration?
     @Published private(set) var frame: AuthoredPESessionFrame?
     @Published private(set) var frames = 0
     @Published private(set) var statusText = ""
@@ -413,6 +414,8 @@ final class AuthoredPESessionModel: ObservableObject {
         guard process == nil else { return }
         frames = 0
         frame = nil
+        statusText = ""
+        launchConfiguration = configuration
         receivedDone = false
         cancelled = false
         failure = nil

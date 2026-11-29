@@ -21,7 +21,8 @@ const STARTUP: &[u8] = include_bytes!("../../../fixtures/pe/xtre-startup.exe");
 const SERVICE_CALLS: &[u8] =
     include_bytes!("../../../fixtures/pe/acceptance-bench/service-calls.exe");
 const LOCAL_CALLS: &[u8] = include_bytes!("../../../fixtures/pe/acceptance-bench/local-calls.exe");
-/// Calls made by each of the two call-loop images.
+const EMPTY_LOOP: &[u8] = include_bytes!("../../../fixtures/pe/acceptance-bench/empty-calls.exe");
+/// Iterations of each call-loop image.
 const CALLS: f64 = 100_000.0;
 const BUDGET: usize = 5_000_000;
 
@@ -271,21 +272,39 @@ fn service_group(quick: bool) -> Vec<Metric> {
         config
     };
     let run = |bytes: &[u8]| launch_time(image(bytes), "");
+    let difference = |bytes: &'static [u8]| -> Result<f64, String> {
+        Ok((run(bytes)? - run(EMPTY_LOOP)?) * 1e3 / CALLS)
+    };
     vec![
         plan.metric(
-            "service/call-loop",
+            "service/service-loop",
             "us",
-            "100000 GetCurrentProcessId calls",
+            "100000 GetCurrentProcessId calls, whole run",
             || run(SERVICE_CALLS),
         ),
-        plan.metric("service/local-loop", "us", "100000 local calls", || {
-            run(LOCAL_CALLS)
-        }),
         plan.metric(
-            "service/dispatch-per-call",
+            "service/local-call-loop",
+            "us",
+            "100000 local calls, whole run",
+            || run(LOCAL_CALLS),
+        ),
+        plan.metric(
+            "service/empty-loop",
+            "us",
+            "100000 iterations without a call, whole run",
+            || run(EMPTY_LOOP),
+        ),
+        plan.metric(
+            "service/added-per-service-call",
             "ns",
-            "paired difference of the two loops divided by 100000",
-            || Ok((run(SERVICE_CALLS)? - run(LOCAL_CALLS)?) * 1e3 / CALLS),
+            "paired (service loop - empty loop) / 100000",
+            || difference(SERVICE_CALLS),
+        ),
+        plan.metric(
+            "service/added-per-local-call",
+            "ns",
+            "paired (local-call loop - empty loop) / 100000",
+            || difference(LOCAL_CALLS),
         ),
     ]
 }

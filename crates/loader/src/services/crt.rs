@@ -819,9 +819,51 @@ pub(crate) fn run_pending_writer_for_fd(
                 }) => Some(std::sync::Arc::clone(pipe)),
                 _ => None,
             })
+            .or_else(|| {
+                // A `_fdopen` stream owns the pipe end the descriptor wrapped:
+                // the shared entry resolves to the stream's backing instead.
+                let file = streams.shared_file_of(fd)?;
+                let (pipe, write) = streams.stream_pipe(file)?;
+                (!write).then_some(pipe)
+            })
     };
     if let Some(pipe) = pipe {
         run_pending_writer_for_pipe(state, &pipe, memory);
+    }
+}
+
+/// The stream half of the pipe trigger: a CRT stream reads through its
+/// descriptor, so resolving the file to the descriptor and firing the
+/// descriptor trigger runs the deferred child feeding it, exactly as the
+/// `_read` wiring does. The real CRT pulls stream input through `_read`;
+/// Xenora's stream reads go straight to the descriptor layer, so the
+/// trigger fires here instead.
+pub(crate) fn run_pending_writer_for_stream(
+    state: &Arc<ServicesState>,
+    file: u64,
+    memory: &mut GuestMemory,
+) {
+    // A pipe-backed `_fdopen` stream drains its pipe directly; anything
+    // else resolves through the descriptor exactly as `_read` does.
+    let direct = {
+        let streams = state.crt_streams();
+        streams
+            .stream_pipe(file)
+            .and_then(|(pipe, write)| (!write).then_some(pipe))
+    };
+    if let Some(pipe) = direct {
+        run_pending_writer_for_pipe(state, &pipe, memory);
+        return;
+    }
+    let fd = {
+        let mut streams = state.crt_streams();
+        match streams.descriptor_of(file) {
+            Ok(Ok(fd)) => fd,
+            _ => return,
+        }
+    };
+    if fd >= 0 {
+        run_pending_writer_for_fd(state, fd as u32, memory);
     }
 }
 

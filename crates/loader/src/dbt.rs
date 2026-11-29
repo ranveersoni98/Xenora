@@ -10,8 +10,12 @@ use crate::arm64::{
     X19, X20, X21, X29, X30, XZR,
 };
 use crate::cpu::{CpuState, ExecutionResult, ExitReason, RFlags, Register};
+use crate::dbt_cache::{
+    CacheBenchmarkSnapshot, CacheError, CacheIdentity, CachedTranslation,
+    PersistentTranslationCache,
+};
 use crate::jit::{JitError, JitMemory};
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, MemoryPermissions};
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment, decode};
 use crate::x86_exec;
 use crate::x86_table::{FORMS, Op};
@@ -408,6 +412,25 @@ struct CachedBlock {
     native_bytes: usize,
 }
 
+/// One decoded basic block and exactly the guest bytes its decoder consumed.
+struct DecodedBlock {
+    insns: Box<[Insn]>,
+    next_rip: u64,
+    source: Box<[u8]>,
+}
+
+/// Result of translating decoded instructions into ARM64 words.
+///
+/// The same emission path serves a cold translation and the fresh translation
+/// that validates a persistent-cache entry. Validation passes no link records,
+/// so it rejects any entry whose words would require host addresses.
+struct EmittedWords {
+    /// Word offset of the first guest instruction, for a link target body.
+    body: usize,
+    /// Whether every emitted word is free of host pointers and direct links.
+    portable: bool,
+}
+
 /// A block the dispatcher selected: its entry point, link records and the
 /// identity and translation sizes needed by optional profiling.
 struct SelectedBlock {
@@ -490,6 +513,11 @@ pub struct DbtEngine {
     profiling: bool,
     /// Exit status of a guest that ended its process on this engine.
     exited: Option<u32>,
+    /// Optional on-disk translations. Only blocks the emitter proved portable
+    /// are stored, and every restored block is verified before publication.
+    persistent_cache: Option<PersistentTranslationCache>,
+    cache_identity: Option<CacheIdentity>,
+    last_persistent_cache_error: Option<String>,
 }
 
 impl DbtEngine {
@@ -515,6 +543,9 @@ impl DbtEngine {
             profile: DbtProfile::default(),
             profiling: false,
             exited: None,
+            persistent_cache: None,
+            cache_identity: None,
+            last_persistent_cache_error: None,
         })
     }
 
@@ -525,6 +556,97 @@ impl DbtEngine {
     /// be measured; disabling profiling restores this preference.
     pub fn set_block_linking(&mut self, enabled: bool) {
         self.linking = enabled;
+    }
+
+    /// Attach a bounded persistent cache. The identity must describe the
+    /// current translator revision and guest image; the engine will not use
+    /// entries made under any other identity.
+    pub fn attach_persistent_cache(
+        &mut self,
+        cache: PersistentTranslationCache,
+        identity: CacheIdentity,
+    ) {
+        self.persistent_cache = Some(cache);
+        self.cache_identity = Some(identity);
+        self.last_persistent_cache_error = None;
+    }
+
+    /// Stop using a persistent cache. Already published blocks in the in-memory
+    /// code cache are unaffected.
+    pub fn detach_persistent_cache(&mut self) {
+        self.persistent_cache = None;
+        self.cache_identity = None;
+    }
+
+    /// Stable benchmark seam: process-local cache counters, or `None` when no
+    /// cache is attached. The counters are not guest timing or host speed.
+    pub fn persistent_cache_snapshot(&self) -> Option<CacheBenchmarkSnapshot> {
+        self.persistent_cache
+            .as_ref()
+            .map(|cache| cache.stats().snapshot())
+    }
+
+    /// Human-readable detail of the most recent persistent-cache rejection.
+    pub fn persistent_cache_error(&self) -> Option<&str> {
+        self.last_persistent_cache_error.as_deref()
+    }
+
+    fn reject_persistent_cache(&mut self, error: crate::dbt_cache::CacheError) -> ExitReason {
+        self.reject_persistent_cache_message(error.to_string())
+    }
+
+    fn reject_persistent_cache_message(&mut self, message: String) -> ExitReason {
+        self.last_persistent_cache_error = Some(message);
+        ExitReason::PersistentCacheRejected
+    }
+
+    /// Re-derive the stored ARM64 words from the entry's verified guest source.
+    ///
+    /// The file digest and both content digests are integrity checks, not
+    /// authority: an attacker who can rewrite them must still produce words
+    /// equal to a fresh translation of the bytes that are currently mapped in
+    /// guest memory. Link stubs and helper-call words are rejected because a
+    /// portable entry can never legitimately contain them.
+    fn validate_cached_translation(
+        &self,
+        translation: &CachedTranslation,
+        start_rip: u64,
+        block_limit: usize,
+    ) -> Result<(), CacheError> {
+        let source = translation.source();
+        let mut source_memory = GuestMemory::new();
+        source_memory
+            .map_region_with_data(
+                start_rip,
+                source.len(),
+                MemoryPermissions::READ_EXECUTE,
+                source,
+            )
+            .map_err(|_| CacheError::TranslationValidation)?;
+        let decoded = decode_block(&source_memory, start_rip, block_limit)
+            .map_err(|_| CacheError::TranslationValidation)?;
+        if decoded.source.as_ref() != source {
+            return Err(CacheError::TranslationValidation);
+        }
+        if block_limit == MAX_BLOCK_INSTRUCTIONS
+            && static_successors(&decoded.insns, decoded.next_rip).1 > 0
+        {
+            return Err(CacheError::TranslationValidation);
+        }
+        let mut asm = Arm64Assembler::new();
+        let mut fault_guards = Vec::new();
+        let emitted = emit_translation_words(
+            &mut asm,
+            &mut fault_guards,
+            &decoded.insns,
+            decoded.next_rip,
+            block_limit,
+            None,
+        );
+        if !emitted.portable || asm.instructions() != translation.native() {
+            return Err(CacheError::TranslationValidation);
+        }
+        Ok(())
     }
 
     /// Enable or disable bounded hot-block execution profiling.
@@ -991,130 +1113,100 @@ impl DbtEngine {
         memory: &GuestMemory,
         block_limit: usize,
     ) -> Result<CachedBlock, ExitReason> {
+        let lookup = self
+            .persistent_cache
+            .as_ref()
+            .zip(self.cache_identity.as_ref())
+            .map(|(cache, identity)| cache.lookup(identity, start_rip, block_limit, memory));
+        if let Some(lookup) = lookup {
+            match lookup {
+                Ok(Some(translation)) => {
+                    // Digest checks alone are not authority to execute bytes.
+                    // Re-derive the ARM64 words from the verified guest source
+                    // before the code reaches the executable cache.
+                    if let Err(error) =
+                        self.validate_cached_translation(&translation, start_rip, block_limit)
+                    {
+                        if let Some(cache) = self.persistent_cache.as_ref() {
+                            cache.record_validation_rejection();
+                        }
+                        return Err(self.reject_persistent_cache(error));
+                    }
+                    let source = translation.source().to_vec().into_boxed_slice();
+                    let native_bytes = translation.native().len() * 4;
+                    let emitted = self
+                        .jit
+                        .emit_block(translation.native())
+                        .map_err(|_| ExitReason::JitCacheExhausted)?;
+                    self.metrics.native_bytes_emitted += native_bytes;
+                    self.profile.verified_cache_bytes += source.len() as u64;
+                    self.code_start = self.code_start.min(start_rip);
+                    self.code_end = self
+                        .code_end
+                        .max(start_rip.wrapping_add(source.len() as u64));
+                    return Ok(CachedBlock {
+                        code: emitted,
+                        start: start_rip,
+                        source,
+                        // Restored blocks never carry direct links. Their
+                        // successors go through the dispatcher, which repeats
+                        // the source check on every entry.
+                        links: std::ptr::null_mut(),
+                        native_bytes,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => return Err(self.reject_persistent_cache(error)),
+            }
+        }
+
         // Decode the whole block first: lowering needs to know whether a later
         // instruction observes the flags an earlier one produces.
         let decode_started = self.profiling.then(Instant::now);
-        let mut decoded = Vec::with_capacity(block_limit);
-        // Record each byte as the decoder fetches it. Its cursor fetches
-        // exactly the bytes of the instruction in order, so this replaces the
-        // second pass over guest memory that previously rebuilt `source`.
-        let mut fetched = Vec::with_capacity(block_limit * 8);
-        let mut rip = start_rip;
-        while decoded.len() < block_limit {
-            let insn = decode(rip, |address| {
-                let byte = memory.fetch_instruction_byte(address)?;
-                fetched.push(byte);
-                Ok(byte)
-            })
-            .map_err(ExitReason::from)?;
-            if !is_translatable(&insn) {
-                return Err(ExitReason::IllegalInstruction(0x05));
-            }
-            rip = insn.next_rip();
-            decoded.push(insn);
-            if insn.op.is_terminator() {
-                break;
-            }
-        }
+        let decoded_block = decode_block(memory, start_rip, block_limit)?;
         if let Some(started) = decode_started {
             self.profile.decode_ns += started.elapsed().as_nanos();
         }
-        let expected_source_len = rip.wrapping_sub(start_rip) as usize;
-        let source = if fetched.len() == expected_source_len {
-            fetched.into_boxed_slice()
-        } else {
-            // Keep the contract exact if a decoder form ever consumes bytes
-            // outside its reported length.
-            (0..expected_source_len)
-                .map(|offset| memory.fetch_instruction_byte(start_rip.wrapping_add(offset as u64)))
-                .collect::<Result<Box<[u8]>, _>>()
-                .map_err(ExitReason::MemoryFault)?
-        };
+        let DecodedBlock {
+            insns,
+            next_rip: rip,
+            source,
+        } = decoded_block;
 
         let codegen_started = self.profiling.then(Instant::now);
-        // Emitted code holds pointers to these instructions for helper calls,
-        // so the allocation lives as long as the engine's code cache.
-        let insns = decoded.into_boxed_slice();
+        // Emitted code holds pointers into `insns` for helper calls, so the
+        // decoded block lives as long as the engine's code cache.
 
         // Reuse the emission buffer across cold block translations.
         let asm = &mut self.assembler;
         asm.clear();
 
-        // Function Prologue:
-        // Inputs: X0 = &mut CpuState.gpr[0], X1 = &mut BlockContext
-        // We preserve host callee-saved registers X19, X20, X21, X29 (FP), X30 (LR)
-        asm.stp_pre_64(X29, X30, SP, -48);
-        asm.str_uoff_64(X19, SP, 16);
-        asm.str_uoff_64(X20, SP, 24);
-        asm.str_uoff_64(X21, SP, 32);
-
-        // Keep CPU GPR pointer in callee-saved X19
-        asm.mov_reg_64(X19, X0);
-        // Keep BlockContext pointer in callee-saved X20
-        asm.mov_reg_64(X20, X1);
-        // A link enters here, in the frame and with the X19 and X20 of the
-        // first block of its chain. Every block has the same prologue and
-        // epilogue, so any of them can return from that frame.
-        let body = asm.current_offset();
-
-        let mut emitter = Emitter {
-            asm,
-            fault_guards: std::mem::take(&mut self.fault_guard_scratch),
-        };
-        debug_assert!(emitter.fault_guards.is_empty());
-        for (index, insn) in insns.iter().enumerate() {
-            let flags = flags_live_after(&insns, index);
-            if is_native(insn) {
-                emitter.lower(insn, index, flags);
-            } else {
-                emitter.call_semantics(insn, index);
-            }
-        }
-        let Emitter { asm, fault_guards } = emitter;
-        let mut fault_guards = fault_guards;
-
-        if !insns.last().is_some_and(|insn| insn.op.is_terminator()) {
-            // End of basic block quota, update RIP.
-            asm.load_imm_64(X9, rip);
-            asm.str_uoff_64(X9, X19, RIP_OFFSET);
-        }
-
         // Only full blocks link, from and to: a budget-limited block is
         // selected only when less than a full block of budget is left. Every
         // full block can be a target, whatever its own last instruction.
         let links = if block_limit == MAX_BLOCK_INSTRUCTIONS {
-            let links = self.links.allocate(start_rip);
-            let (successors, count) = static_successors(&insns, rip);
-            if count > 0 {
-                emit_link_exit(asm, links, &successors[..count], insns.len() as u64);
-            }
-            links
+            self.links.allocate(start_rip)
         } else {
             std::ptr::null_mut()
         };
-
-        // Return number of guest instructions executed in this block in X0
-        asm.load_imm_64(X0, insns.len() as u64);
-
-        // Epilogue: faulting paths jump here with X0 already set to the number
-        // of instructions that completed before the fault.
-        let epilogue = asm.current_offset();
-        // A translatable x86 instruction has at most one memory operand, and
-        // its read-modify-write forms can therefore emit at most two guards.
-        debug_assert!(fault_guards.len() <= MAX_BLOCK_INSTRUCTIONS * 2);
-        for &index in &fault_guards {
-            asm.patch_b(index, epilogue as i32 - index as i32);
-        }
-        fault_guards.clear();
-        self.fault_guard_scratch = fault_guards;
-        asm.ldr_uoff_64(X19, SP, 16);
-        asm.ldr_uoff_64(X20, SP, 24);
-        asm.ldr_uoff_64(X21, SP, 32);
-        asm.ldp_post_64(X29, X30, SP, 48);
-        asm.ret();
+        let link_ref = if links.is_null() {
+            None
+        } else {
+            // SAFETY: allocated by `self.links` and not reachable elsewhere.
+            Some(unsafe { &mut *links })
+        };
+        let emitted_words = emit_translation_words(
+            asm,
+            &mut self.fault_guard_scratch,
+            &insns,
+            rip,
+            block_limit,
+            link_ref,
+        );
         if let Some(started) = codegen_started {
             self.profile.codegen_ns += started.elapsed().as_nanos();
         }
+        let EmittedWords { body, portable } = emitted_words;
 
         let native_bytes = asm.instructions().len() * 4;
         let publish_started = self.profiling.then(Instant::now);
@@ -1140,6 +1232,31 @@ impl DbtEngine {
                 (*links).target.verified_epoch = self.epoch;
             }
         }
+
+        let write_error = if portable {
+            self.persistent_cache
+                .as_ref()
+                .zip(self.cache_identity.as_ref())
+                .and_then(|(cache, identity)| {
+                    let translation = CachedTranslation::new(
+                        start_rip,
+                        block_limit,
+                        source.clone(),
+                        asm.instructions().to_vec().into_boxed_slice(),
+                        true,
+                    );
+                    cache
+                        .insert(identity, &translation)
+                        .err()
+                        .map(|error| error.to_string())
+                })
+        } else {
+            None
+        };
+        if let Some(message) = write_error {
+            return Err(self.reject_persistent_cache_message(message));
+        }
+
         Ok(CachedBlock {
             code: emitted,
             start: start_rip,
@@ -1148,6 +1265,145 @@ impl DbtEngine {
             native_bytes,
         })
     }
+}
+
+/// Decode one bounded block and keep the exact bytes the decoder consumed.
+///
+/// The same routine serves cold translation and cache validation. The fetched
+/// bytes are authoritative only for the decode that produced them, so a stored
+/// source string can never be compared with words decoded from a different
+/// byte sequence.
+fn decode_block(
+    memory: &GuestMemory,
+    start_rip: u64,
+    block_limit: usize,
+) -> Result<DecodedBlock, ExitReason> {
+    let mut decoded = Vec::with_capacity(block_limit);
+    let mut fetched = Vec::with_capacity(block_limit * 8);
+    let mut rip = start_rip;
+    while decoded.len() < block_limit {
+        let insn = decode(rip, |address| {
+            let byte = memory.fetch_instruction_byte(address)?;
+            fetched.push(byte);
+            Ok(byte)
+        })
+        .map_err(ExitReason::from)?;
+        if !is_translatable(&insn) {
+            return Err(ExitReason::IllegalInstruction(0x05));
+        }
+        rip = insn.next_rip();
+        decoded.push(insn);
+        if insn.op.is_terminator() {
+            break;
+        }
+    }
+    let expected_source_len = rip.wrapping_sub(start_rip) as usize;
+    let source = if fetched.len() == expected_source_len {
+        fetched.into_boxed_slice()
+    } else {
+        // Keep the contract exact if a decoder form ever consumes bytes
+        // outside its reported length.
+        (0..expected_source_len)
+            .map(|offset| memory.fetch_instruction_byte(start_rip.wrapping_add(offset as u64)))
+            .collect::<Result<Box<[u8]>, _>>()
+            .map_err(ExitReason::MemoryFault)?
+    };
+    Ok(DecodedBlock {
+        insns: decoded.into_boxed_slice(),
+        next_rip: rip,
+        source,
+    })
+}
+
+/// Emit one ARM64 block. Link records are optional: cold translation supplies
+/// them, while cache validation passes none and therefore cannot reproduce a
+/// word sequence that would embed host addresses.
+fn emit_translation_words(
+    asm: &mut Arm64Assembler,
+    fault_guards: &mut Vec<usize>,
+    insns: &[Insn],
+    rip: u64,
+    block_limit: usize,
+    links: Option<&mut BlockLinks>,
+) -> EmittedWords {
+    // Function Prologue:
+    // Inputs: X0 = &mut CpuState.gpr[0], X1 = &mut BlockContext
+    // We preserve host callee-saved registers X19, X20, X21, X29 (FP), X30 (LR)
+    asm.stp_pre_64(X29, X30, SP, -48);
+    asm.str_uoff_64(X19, SP, 16);
+    asm.str_uoff_64(X20, SP, 24);
+    asm.str_uoff_64(X21, SP, 32);
+
+    // Keep CPU GPR pointer in callee-saved X19
+    asm.mov_reg_64(X19, X0);
+    // Keep BlockContext pointer in callee-saved X20
+    asm.mov_reg_64(X20, X1);
+    // A link enters here, in the frame and with the X19 and X20 of the
+    // first block of its chain. Every block has the same prologue and
+    // epilogue, so any of them can return from that frame.
+    let body = asm.current_offset();
+
+    let guards = std::mem::take(fault_guards);
+    let mut emitter = Emitter {
+        asm,
+        fault_guards: guards,
+        portable: true,
+    };
+    debug_assert!(emitter.fault_guards.is_empty());
+    for (index, insn) in insns.iter().enumerate() {
+        let flags = flags_live_after(insns, index);
+        if is_native(insn) {
+            emitter.lower(insn, index, flags);
+        } else {
+            emitter.call_semantics(insn, index);
+        }
+    }
+    let Emitter {
+        asm,
+        fault_guards: mut guards,
+        portable,
+    } = emitter;
+    let mut portable = portable;
+
+    if !insns.last().is_some_and(|insn| insn.op.is_terminator()) {
+        // End of basic block quota, update RIP.
+        asm.load_imm_64(X9, rip);
+        asm.str_uoff_64(X9, X19, RIP_OFFSET);
+    }
+
+    // Only full blocks link, from and to: a budget-limited block is selected
+    // only when less than a full block of budget is left. A portable cache
+    // entry cannot contain this stub because it embeds host slot addresses.
+    if block_limit == MAX_BLOCK_INSTRUCTIONS
+        && let Some(links) = links
+    {
+        let (successors, count) = static_successors(insns, rip);
+        if count > 0 {
+            portable = false;
+            emit_link_exit(asm, links, &successors[..count], insns.len() as u64);
+        }
+    }
+
+    // Return number of guest instructions executed in this block in X0
+    asm.load_imm_64(X0, insns.len() as u64);
+
+    // Epilogue: faulting paths jump here with X0 already set to the number
+    // of instructions that completed before the fault.
+    let epilogue = asm.current_offset();
+    // A translatable x86 instruction has at most one memory operand, and its
+    // read-modify-write forms can therefore emit at most two guards.
+    debug_assert!(guards.len() <= MAX_BLOCK_INSTRUCTIONS * 2);
+    for &index in &guards {
+        asm.patch_b(index, epilogue as i32 - index as i32);
+    }
+    guards.clear();
+    *fault_guards = guards;
+    asm.ldr_uoff_64(X19, SP, 16);
+    asm.ldr_uoff_64(X20, SP, 24);
+    asm.ldr_uoff_64(X21, SP, 32);
+    asm.ldp_post_64(X29, X30, SP, 48);
+    asm.ret();
+    EmittedWords { body, portable }
 }
 
 /// Guest addresses a block's last instruction passes control to that are
@@ -1178,9 +1434,8 @@ fn static_successors(insns: &[Insn], next: u64) -> ([u64; 2], usize) {
 /// link of the successor that the guest RIP names when the conditions in the
 /// [`DbtEngine`] documentation hold. Otherwise it records that slot for the
 /// dispatcher and falls through to the block's ordinary return of `len`.
-fn emit_link_exit(asm: &mut Arm64Assembler, links: *mut BlockLinks, successors: &[u64], len: u64) {
-    // SAFETY: `links` is live and nothing else refers to its slots yet.
-    let slots = unsafe { &mut (*links).slots };
+fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: &[u64], len: u64) {
+    let slots = &mut links.slots;
     asm.ldr_uoff_64(X9, X19, RIP_OFFSET);
     // With two successors, the first (a Jcc's target) is tested and the
     // second is taken otherwise. The start check below still requires the
@@ -1455,10 +1710,14 @@ fn flags_live_after(insns: &[Insn], index: usize) -> bool {
 struct Emitter<'a> {
     asm: &'a mut Arm64Assembler,
     fault_guards: Vec<usize>,
+    /// False as soon as a host address, helper pointer or decoded-instruction
+    /// pointer is emitted. Only portable blocks may enter the on-disk cache.
+    portable: bool,
 }
 
 impl Emitter<'_> {
     fn call_helper(&mut self, helper: u64) {
+        self.portable = false;
         self.asm.mov_reg_64(X0, X20);
         self.asm.load_imm_64(X4, helper);
         self.asm.blr(X4);
@@ -2592,6 +2851,9 @@ extern "C" fn set_exit_reason_helper(ctx: *mut BlockContext, code: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dbt_cache::{
+        CacheLimits, PersistentTranslationCache, default_identity, tamper_native_with_valid_digests,
+    };
     use crate::memory::{MemoryError, MemoryPermissions};
 
     const ENTRY: u64 = 0x1000;
@@ -2655,6 +2917,216 @@ mod tests {
         );
         assert!(profile.translation_ns > 0);
         assert!(profile.dispatch_ns > 0);
+    }
+
+    /// `mov eax, 1`: no helper call, memory operand or static successor. With
+    /// a one-instruction block limit the emitted code is position-independent
+    /// and safe to persist.
+    fn portable_program() -> [u8; 5] {
+        [0xB8, 1, 0, 0, 0]
+    }
+
+    fn portable_result(engine: &mut DbtEngine, memory: &mut GuestMemory) -> ExecutionResult {
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, memory, 1);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(cpu.get(Register::Rax), 1);
+        result
+    }
+
+    fn cache_root(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "xenora-dbt-engine-cache-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn persistent_cache_restores_a_verified_block_with_equal_results() {
+        let root = cache_root("warm-equivalence");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        let cold_result = portable_result(&mut cold, &mut memory);
+        assert_eq!(cold.persistent_cache_snapshot().unwrap().writes, 1);
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let warm_result = portable_result(&mut warm, &mut memory);
+        assert_eq!(warm_result.exit_reason, cold_result.exit_reason);
+        assert_eq!(
+            warm_result.instructions_executed,
+            cold_result.instructions_executed
+        );
+        assert_eq!(warm.persistent_cache_snapshot().unwrap().hits, 1);
+        assert_eq!(warm.persistent_cache_snapshot().unwrap().writes, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn modified_guest_code_rejects_the_cached_block() {
+        let root = cache_root("modified-code");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                ENTRY,
+                code.len(),
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &code,
+            )
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        portable_result(&mut cold, &mut memory);
+        memory.write_u8(ENTRY, 0x90).unwrap();
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        assert_eq!(
+            warm.run(&mut cpu, &mut memory, 1).exit_reason,
+            ExitReason::PersistentCacheRejected
+        );
+        assert!(warm.persistent_cache_error().unwrap().contains("changed"));
+        assert_eq!(warm.persistent_cache_snapshot().unwrap().rejections, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_cached_code_is_rejected_instead_of_executed() {
+        let root = cache_root("corrupt-code");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        portable_result(&mut cold, &mut memory);
+        let entry = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "bin"))
+            .unwrap();
+        let mut bytes = std::fs::read(&entry).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&entry, bytes).unwrap();
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        assert_eq!(
+            warm.run(&mut cpu, &mut memory, 1).exit_reason,
+            ExitReason::PersistentCacheRejected
+        );
+        assert!(warm.persistent_cache_error().unwrap().contains("malformed"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tampered_native_words_with_recomputed_digests_are_not_executed() {
+        let root = cache_root("tampered-recomputed");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        portable_result(&mut cold, &mut memory);
+        let entry = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "bin"))
+            .unwrap();
+        let mut bytes = std::fs::read(&entry).unwrap();
+        tamper_native_with_valid_digests(&mut bytes);
+        std::fs::write(&entry, bytes).unwrap();
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = warm.run(&mut cpu, &mut memory, 1);
+        assert_eq!(result.exit_reason, ExitReason::PersistentCacheRejected);
+        assert_eq!(result.instructions_executed, 0);
+        assert!(
+            warm.persistent_cache_error()
+                .unwrap()
+                .contains("fresh translation")
+        );
+        let snapshot = warm.persistent_cache_snapshot().unwrap();
+        assert_eq!(snapshot.hits, 0);
+        assert_eq!(snapshot.rejections, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocks_with_host_helpers_are_not_persisted() {
+        // mov eax, [0x2000]; add eax, 1; mov [0x2000], eax; hlt. Every
+        // guest-memory access calls a host helper, so the emitted words hold
+        // host code pointers and cannot be written to the portable cache.
+        let root = cache_root("helpers");
+        let code = [
+            0x8B, 0x05, 0xFA, 0x0F, 0x00, 0x00, 0x83, 0xC0, 0x01, 0x89, 0x05, 0xF1, 0x0F, 0x00,
+            0x00, 0xF4,
+        ];
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region(0x2000, 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u32(0x2000, 0x1122_3344).unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        engine.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 0x1122_3345);
+        assert_eq!(engine.persistent_cache_snapshot().unwrap().writes, 0);
+        assert_eq!(engine.persistent_cache_error(), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

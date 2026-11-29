@@ -5154,11 +5154,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "atanf",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "atanf"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "cbrt",
       "kind": "name",
       "library": "api-ms-win-crt-math-l1-1-0.dll",
       "status": "partial",
       "symbol": "cbrt"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "cbrtf",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "cbrtf"
     },
     {
       "api_set": true,
@@ -16915,6 +16935,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "atanf"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "atexit"
     },
     {
@@ -16976,6 +17006,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "cbrt"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "cbrtf"
     },
     {
       "data_import": false,
@@ -21359,17 +21399,17 @@
     }
   ],
   "summary": {
-    "aliases": 1004,
-    "api_set_aliases": 792,
-    "canonical_services": 1072,
+    "aliases": 1006,
+    "api_set_aliases": 794,
+    "canonical_services": 1074,
     "data_import_services": 15,
     "duplicate_registrations": 0,
     "implemented": 260,
     "implicit_status_services": 83,
     "libraries": 31,
-    "manual_services": 768,
+    "manual_services": 770,
     "ordinal_aliases": 35,
-    "partial": 812,
+    "partial": 814,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

@@ -9,6 +9,7 @@ pub mod arm64;
 pub mod compat_report;
 pub mod cpu;
 pub mod dbt;
+pub mod dbt_cache;
 pub(crate) mod exceptions;
 pub mod export_table;
 pub mod graphics;

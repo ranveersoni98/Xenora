@@ -46,6 +46,35 @@ struct AuthoredPESessionTests {
         #expect(throws: (any Error).self) { try config.arguments() }
     }
 
+    @Test func exportArgumentsKeepGuestAndHostPathsAsSeparateTokens() throws {
+        let root = AuthoredPESessionImage(url: URL(fileURLWithPath: "/tmp/root image.exe"))
+        let companion = AuthoredPESessionImage(url: URL(fileURLWithPath: "/tmp/extra module.dll"))
+        let destination = URL(fileURLWithPath: "/tmp/host output with spaces.bin")
+        let guestPath = #"c:/Guest Folder/session journal.bin"#
+        var config = AuthoredPESessionConfiguration(
+            executable: root, companions: [companion], backend: .reference,
+            environment: [GuestEnvironmentEntry(name: "MODE", value: "one=two")],
+            guestFileExport: ProgramGuestFileExport(guestPath: guestPath, destination: destination)
+        )
+        #expect(try config.arguments() == [
+            "--experimental", "--pe", root.url.path, "--graphics-backend", "reference", "--pixels",
+            "--package", companion.url.path, "--env", "MODE=one=two",
+            "--export-guest-file", guestPath, destination.path, "--deterministic-clock",
+        ])
+
+        for invalid in [
+            ProgramGuestFileExport(guestPath: "relative.bin", destination: destination),
+            ProgramGuestFileExport(guestPath: #"D:\journal.bin"#, destination: destination),
+            ProgramGuestFileExport(guestPath: #"C:\folder\"#, destination: destination),
+            ProgramGuestFileExport(
+                guestPath: guestPath, destination: URL(string: "https://example.invalid/export.bin")!
+            ),
+        ] {
+            config.guestFileExport = invalid
+            #expect(throws: AuthoredPESessionError.self) { try config.arguments() }
+        }
+    }
+
     @Test func transcriptAcceptsSplitAndCoalescedRecords() throws {
         var transcript = AuthoredPESessionTranscript()
         var records: [AuthoredPESessionRecord] = []
@@ -204,6 +233,34 @@ struct AuthoredPESessionTests {
         try await wait(for: .ready, in: model)
         model.cancel()
         try await wait(for: .cancelled, in: model)
+    }
+
+    @Test func cancellationStillDeliversInputEOFAfterTheLauncherClosesOutput() async throws {
+        let worker = try sample("""
+            printf 'ready\\n'
+            exec 1>&-
+            printf 'closed' > "$0.stdout-closed"
+            if IFS= read -r unexpected; then exit 4; fi
+            printf 'graceful EOF' > "$0.received-eof"
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let closed = worker.appendingPathExtension("stdout-closed")
+        let received = worker.appendingPathExtension("received-eof")
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 3)
+        defer { model.cancel() }
+        model.start(configuration())
+        try await wait(for: .ready, in: model)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !FileManager.default.fileExists(atPath: closed.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(FileManager.default.fileExists(atPath: closed.path))
+        // Give the background reader time to observe EOF before cancelling.
+        try await Task.sleep(for: .seconds(1))
+        model.cancel()
+        try await wait(for: .cancelled, in: model)
+        #expect(try String(contentsOf: received, encoding: .utf8) == "graceful EOF")
     }
 
     @Test func cancellationAndInvalidOutputReapAStuckLauncher() async throws {

@@ -10,6 +10,9 @@ use crate::arm64::{
     X19, X20, X21, X29, X30, XZR,
 };
 use crate::cpu::{CpuState, ExecutionResult, ExitReason, RFlags, Register};
+use crate::dbt_cache::{
+    CacheBenchmarkSnapshot, CacheIdentity, CachedTranslation, PersistentTranslationCache,
+};
 use crate::jit::{JitError, JitMemory};
 use crate::memory::GuestMemory;
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment, decode};
@@ -490,6 +493,11 @@ pub struct DbtEngine {
     profiling: bool,
     /// Exit status of a guest that ended its process on this engine.
     exited: Option<u32>,
+    /// Optional on-disk translations. Only blocks the emitter proved portable
+    /// are stored, and every restored block is verified before publication.
+    persistent_cache: Option<PersistentTranslationCache>,
+    cache_identity: Option<CacheIdentity>,
+    last_persistent_cache_error: Option<String>,
 }
 
 impl DbtEngine {
@@ -515,6 +523,9 @@ impl DbtEngine {
             profile: DbtProfile::default(),
             profiling: false,
             exited: None,
+            persistent_cache: None,
+            cache_identity: None,
+            last_persistent_cache_error: None,
         })
     }
 
@@ -525,6 +536,48 @@ impl DbtEngine {
     /// be measured; disabling profiling restores this preference.
     pub fn set_block_linking(&mut self, enabled: bool) {
         self.linking = enabled;
+    }
+
+    /// Attach a bounded persistent cache. The identity must describe the
+    /// current translator revision and guest image; the engine will not use
+    /// entries made under any other identity.
+    pub fn attach_persistent_cache(
+        &mut self,
+        cache: PersistentTranslationCache,
+        identity: CacheIdentity,
+    ) {
+        self.persistent_cache = Some(cache);
+        self.cache_identity = Some(identity);
+        self.last_persistent_cache_error = None;
+    }
+
+    /// Stop using a persistent cache. Already published blocks in the in-memory
+    /// code cache are unaffected.
+    pub fn detach_persistent_cache(&mut self) {
+        self.persistent_cache = None;
+        self.cache_identity = None;
+    }
+
+    /// Stable benchmark seam: process-local cache counters, or `None` when no
+    /// cache is attached. The counters are not guest timing or host speed.
+    pub fn persistent_cache_snapshot(&self) -> Option<CacheBenchmarkSnapshot> {
+        self.persistent_cache
+            .as_ref()
+            .map(|cache| cache.stats().snapshot())
+    }
+
+    /// Human-readable detail of the most recent persistent-cache rejection.
+    pub fn persistent_cache_error(&self) -> Option<&str> {
+        self.last_persistent_cache_error.as_deref()
+    }
+
+    fn reject_persistent_cache(&mut self, error: crate::dbt_cache::CacheError) -> ExitReason {
+        self.reject_persistent_cache_message(error.to_string())
+    }
+
+    fn reject_persistent_cache_message(&mut self, message: String) -> ExitReason {
+        self.last_persistent_cache_error = Some(message);
+        ExitReason::PersistentCacheRejected
     }
 
     /// Enable or disable bounded hot-block execution profiling.
@@ -991,6 +1044,42 @@ impl DbtEngine {
         memory: &GuestMemory,
         block_limit: usize,
     ) -> Result<CachedBlock, ExitReason> {
+        let lookup = self
+            .persistent_cache
+            .as_ref()
+            .zip(self.cache_identity.as_ref())
+            .map(|(cache, identity)| cache.lookup(identity, start_rip, block_limit, memory));
+        if let Some(lookup) = lookup {
+            match lookup {
+                Ok(Some(translation)) => {
+                    let source = translation.source().to_vec().into_boxed_slice();
+                    let native_bytes = translation.native().len() * 4;
+                    let emitted = self
+                        .jit
+                        .emit_block(translation.native())
+                        .map_err(|_| ExitReason::JitCacheExhausted)?;
+                    self.metrics.native_bytes_emitted += native_bytes;
+                    self.profile.verified_cache_bytes += source.len() as u64;
+                    self.code_start = self.code_start.min(start_rip);
+                    self.code_end = self
+                        .code_end
+                        .max(start_rip.wrapping_add(source.len() as u64));
+                    return Ok(CachedBlock {
+                        code: emitted,
+                        start: start_rip,
+                        source,
+                        // Restored blocks never carry direct links. Their
+                        // successors go through the dispatcher, which repeats
+                        // the source check on every entry.
+                        links: std::ptr::null_mut(),
+                        native_bytes,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => return Err(self.reject_persistent_cache(error)),
+            }
+        }
+
         // Decode the whole block first: lowering needs to know whether a later
         // instruction observes the flags an earlier one produces.
         let decode_started = self.profiling.then(Instant::now);
@@ -1060,6 +1149,7 @@ impl DbtEngine {
         let mut emitter = Emitter {
             asm,
             fault_guards: std::mem::take(&mut self.fault_guard_scratch),
+            portable: true,
         };
         debug_assert!(emitter.fault_guards.is_empty());
         for (index, insn) in insns.iter().enumerate() {
@@ -1070,7 +1160,12 @@ impl DbtEngine {
                 emitter.call_semantics(insn, index);
             }
         }
-        let Emitter { asm, fault_guards } = emitter;
+        let Emitter {
+            asm,
+            fault_guards,
+            portable,
+        } = emitter;
+        let mut portable = portable;
         let mut fault_guards = fault_guards;
 
         if !insns.last().is_some_and(|insn| insn.op.is_terminator()) {
@@ -1086,6 +1181,8 @@ impl DbtEngine {
             let links = self.links.allocate(start_rip);
             let (successors, count) = static_successors(&insns, rip);
             if count > 0 {
+                // The exit stub embeds host addresses of link slots.
+                portable = false;
                 emit_link_exit(asm, links, &successors[..count], insns.len() as u64);
             }
             links
@@ -1140,6 +1237,31 @@ impl DbtEngine {
                 (*links).target.verified_epoch = self.epoch;
             }
         }
+
+        let write_error = if portable {
+            self.persistent_cache
+                .as_ref()
+                .zip(self.cache_identity.as_ref())
+                .and_then(|(cache, identity)| {
+                    let translation = CachedTranslation::new(
+                        start_rip,
+                        block_limit,
+                        source.clone(),
+                        asm.instructions().to_vec().into_boxed_slice(),
+                        true,
+                    );
+                    cache
+                        .insert(identity, &translation)
+                        .err()
+                        .map(|error| error.to_string())
+                })
+        } else {
+            None
+        };
+        if let Some(message) = write_error {
+            return Err(self.reject_persistent_cache_message(message));
+        }
+
         Ok(CachedBlock {
             code: emitted,
             start: start_rip,
@@ -1455,10 +1577,14 @@ fn flags_live_after(insns: &[Insn], index: usize) -> bool {
 struct Emitter<'a> {
     asm: &'a mut Arm64Assembler,
     fault_guards: Vec<usize>,
+    /// False as soon as a host address, helper pointer or decoded-instruction
+    /// pointer is emitted. Only portable blocks may enter the on-disk cache.
+    portable: bool,
 }
 
 impl Emitter<'_> {
     fn call_helper(&mut self, helper: u64) {
+        self.portable = false;
         self.asm.mov_reg_64(X0, X20);
         self.asm.load_imm_64(X4, helper);
         self.asm.blr(X4);
@@ -2592,6 +2718,7 @@ extern "C" fn set_exit_reason_helper(ctx: *mut BlockContext, code: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dbt_cache::{CacheLimits, PersistentTranslationCache, default_identity};
     use crate::memory::{MemoryError, MemoryPermissions};
 
     const ENTRY: u64 = 0x1000;
@@ -2655,6 +2782,172 @@ mod tests {
         );
         assert!(profile.translation_ns > 0);
         assert!(profile.dispatch_ns > 0);
+    }
+
+    /// `mov eax, 1`: no helper call, memory operand or static successor. With
+    /// a one-instruction block limit the emitted code is position-independent
+    /// and safe to persist.
+    fn portable_program() -> [u8; 5] {
+        [0xB8, 1, 0, 0, 0]
+    }
+
+    fn portable_result(engine: &mut DbtEngine, memory: &mut GuestMemory) -> ExecutionResult {
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, memory, 1);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(cpu.get(Register::Rax), 1);
+        result
+    }
+
+    fn cache_root(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "xenora-dbt-engine-cache-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn persistent_cache_restores_a_verified_block_with_equal_results() {
+        let root = cache_root("warm-equivalence");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        let cold_result = portable_result(&mut cold, &mut memory);
+        assert_eq!(cold.persistent_cache_snapshot().unwrap().writes, 1);
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let warm_result = portable_result(&mut warm, &mut memory);
+        assert_eq!(warm_result.exit_reason, cold_result.exit_reason);
+        assert_eq!(
+            warm_result.instructions_executed,
+            cold_result.instructions_executed
+        );
+        assert_eq!(warm.persistent_cache_snapshot().unwrap().hits, 1);
+        assert_eq!(warm.persistent_cache_snapshot().unwrap().writes, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn modified_guest_code_rejects_the_cached_block() {
+        let root = cache_root("modified-code");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                ENTRY,
+                code.len(),
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &code,
+            )
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        portable_result(&mut cold, &mut memory);
+        memory.write_u8(ENTRY, 0x90).unwrap();
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        assert_eq!(
+            warm.run(&mut cpu, &mut memory, 1).exit_reason,
+            ExitReason::PersistentCacheRejected
+        );
+        assert!(warm.persistent_cache_error().unwrap().contains("changed"));
+        assert_eq!(warm.persistent_cache_snapshot().unwrap().rejections, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_cached_code_is_rejected_instead_of_executed() {
+        let root = cache_root("corrupt-code");
+        let code = portable_program();
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut cold = DbtEngine::new(64 * 1024).unwrap();
+        cold.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        portable_result(&mut cold, &mut memory);
+        let entry = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "bin"))
+            .unwrap();
+        let mut bytes = std::fs::read(&entry).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&entry, bytes).unwrap();
+
+        let mut warm = DbtEngine::new(64 * 1024).unwrap();
+        warm.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        assert_eq!(
+            warm.run(&mut cpu, &mut memory, 1).exit_reason,
+            ExitReason::PersistentCacheRejected
+        );
+        assert!(warm.persistent_cache_error().unwrap().contains("malformed"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocks_with_host_helpers_are_not_persisted() {
+        // mov eax, [0x2000]; add eax, 1; mov [0x2000], eax; hlt. Every
+        // guest-memory access calls a host helper, so the emitted words hold
+        // host code pointers and cannot be written to the portable cache.
+        let root = cache_root("helpers");
+        let code = [
+            0x8B, 0x05, 0xFA, 0x0F, 0x00, 0x00, 0x83, 0xC0, 0x01, 0x89, 0x05, 0xF1, 0x0F, 0x00,
+            0x00, 0xF4,
+        ];
+        let identity = default_identity(&code);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region(0x2000, 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u32(0x2000, 0x1122_3344).unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        engine.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity,
+        );
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 0x1122_3345);
+        assert_eq!(engine.persistent_cache_snapshot().unwrap().writes, 0);
+        assert_eq!(engine.persistent_cache_error(), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

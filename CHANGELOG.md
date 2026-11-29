@@ -86,6 +86,7 @@ exact revision and known limitations.
 - The macOS inspector exports the compatibility report that was visible when Save opened and displays destination write errors so the export can be retried (#1697).
 - Guest file streams now set `feof` when `fgetws` encounters the end of input, including the text-mode `Ctrl+Z` marker. The hosted C fixture checks the indicator, exact-capacity reads, and reset after `clearerr` and seek (#1494).
 - Removed the obsolete CRT input helper left by the stdin redirection change so the loader builds with strict Clippy again (#1590).
+- Default bounded wide formatting reserves space for a terminator, reports insufficient capacity, and supports null-buffer sizing. Original guest controls distinguish the default, legacy and explicit sizing forms (#1748).
 - Wide CRT `printf` formatting uses UTF-16 arguments for `%lC`, `%wC`, `%lS` and `%wS`. Original PE controls check non-ASCII output, explicit precision and exact buffer capacity (#1662).
 
 - The CRT spawn re-parses the flattened child command line instead of passing the parent's argv verbatim: the CRT flattening is verbatim on Windows and busybox-w32 pre-quotes every argument for it, so only the reparse consumes the caller's quote layer. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: `make` runs Makefile recipes through the shell and multi-target dependency builds complete, while scripts, pipes and command substitution are unchanged.

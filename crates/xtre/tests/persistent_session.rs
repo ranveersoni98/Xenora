@@ -11,13 +11,14 @@ use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use xenora::persistent_session::MAX_FRAMES;
 use xenora_loader::graphics::GraphicsBackendId;
 use xenora_xtre::{
-    ApplicationConfig, FailurePhase, GraphicsBackend, PersistentInputs, PersistentReport,
-    PersistentSession,
+    ApplicationConfig, FailurePhase, GraphicsBackend, PersistentFrame, PersistentInputs,
+    PersistentReport, PersistentSession, SessionRequest,
 };
 
 const JOURNAL: &str = r"C:\authored-session.bin";
@@ -174,6 +175,173 @@ fn replay_clock_matches_reference_on_native_metal() {
     let metal = check_clock_replay(GraphicsBackend::Metal, &REPLAY_INPUTS);
     for (reference, actual) in reference.frames.iter().zip(&metal.frames) {
         assert_eq!(reference.rgba, actual.rgba);
+    }
+}
+
+fn feedback_session(backend: GraphicsBackend, replay: bool) -> PersistentReport {
+    let config = config("authored-session-package", backend);
+    let expected_backend = match backend {
+        GraphicsBackend::Reference => GraphicsBackendId::SoftwareReference,
+        GraphicsBackend::Metal => GraphicsBackendId::MetalNative,
+        GraphicsBackend::None => unreachable!("feedback requires a graphics backend"),
+    };
+    let mut requests = 0;
+    let callback = move |last: Option<&PersistentFrame>| {
+        requests += 1;
+        match (requests, last) {
+            (1, None) => Ok(SessionRequest::Input(10)),
+            (2, Some(frame)) => {
+                assert_eq!(frame.sequence, 1);
+                assert_eq!((frame.width, frame.height, frame.draw_count), (4, 3, 1));
+                assert_eq!(frame.backend, Some(expected_backend));
+                assert_eq!(frame.rgba, expected_rgba(1, 10, 74));
+                // Reuse the value encoded by the guest's background pixel.
+                Ok(SessionRequest::Input(u32::from(frame.rgba[4]) + 11))
+            }
+            (3, Some(frame)) => {
+                assert_eq!(frame.sequence, 2);
+                assert_eq!((frame.width, frame.height, frame.draw_count), (4, 3, 1));
+                assert_eq!(frame.backend, Some(expected_backend));
+                assert_eq!(frame.rgba, expected_rgba(2, 21, 95));
+                assert_eq!(&frame.rgba[12..16], &[255, 0, 0, 255]);
+                Ok(SessionRequest::Stop)
+            }
+            _ => Err("unexpected frame offered to the host callback".to_owned()),
+        }
+    };
+    let session = if replay {
+        PersistentSession::new_with_replay_input_callback(config, callback)
+    } else {
+        PersistentSession::new_with_input_callback(config, callback)
+    }
+    .expect("prepare the callback session");
+    let state = session.state();
+    let report = session
+        .launch()
+        .expect("run the original package with frame feedback");
+    assert_eq!(report.startup.exit_status, Some(0));
+    assert_eq!(report.startup.modules, 1);
+    assert_eq!(report.startup.open_handles, 0);
+    assert_eq!(report.frames.len(), 2);
+    assert_eq!(report.frames[0].rgba, expected_rgba(1, 10, 74));
+    assert_eq!(report.frames[1].rgba, expected_rgba(2, 21, 95));
+    assert_journal(&state, &[10, 21]);
+    if replay {
+        assert_eq!(state.clock.now_filetime(), REPLAY_FILETIME + 320_000);
+    }
+    report
+}
+
+#[test]
+fn callbacks_drive_the_original_package_from_validated_frames_and_replay() {
+    let live = feedback_session(GraphicsBackend::Reference, false);
+    let replay = feedback_session(GraphicsBackend::Reference, true);
+    assert_eq!(live.frames, replay.frames);
+    assert_eq!(
+        replay.frames,
+        feedback_session(GraphicsBackend::Reference, true).frames
+    );
+}
+
+#[test]
+#[ignore = "requires a native Metal device"]
+fn frame_feedback_matches_reference_on_native_metal() {
+    let reference = feedback_session(GraphicsBackend::Reference, true);
+    let metal = feedback_session(GraphicsBackend::Metal, true);
+    for (reference, actual) in reference.frames.iter().zip(&metal.frames) {
+        assert_eq!(reference.rgba, actual.rgba);
+    }
+}
+
+#[test]
+fn a_callback_can_stop_before_the_first_frame() {
+    let session = PersistentSession::new_with_replay_input_callback(
+        config("authored-session-package", GraphicsBackend::Reference),
+        |last: Option<&PersistentFrame>| {
+            assert!(last.is_none());
+            Ok(SessionRequest::Stop)
+        },
+    )
+    .expect("prepare a Stop-only callback session");
+    let state = session.state();
+    let report = session.launch().expect("finish without a frame");
+    assert!(report.frames.is_empty());
+    assert_eq!(report.startup.exit_status, Some(0));
+    assert_eq!(report.startup.open_handles, 0);
+    assert_journal(&state, &[]);
+    assert_eq!(state.clock.now_filetime(), REPLAY_FILETIME);
+}
+
+#[test]
+fn a_callback_error_after_a_frame_stops_before_another_input() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    let session = PersistentSession::new_with_replay_input_callback(
+        config("authored-session-package", GraphicsBackend::Reference),
+        move |last: Option<&PersistentFrame>| match (
+            callback_calls.fetch_add(1, Ordering::Relaxed),
+            last,
+        ) {
+            (0, None) => Ok(SessionRequest::Input(10)),
+            (1, Some(frame)) if frame.sequence == 1 => Err("feedback rejected frame 1".to_owned()),
+            _ => panic!("the callback was invoked at an unexpected boundary"),
+        },
+    )
+    .expect("prepare a failing callback session");
+    let state = session.state();
+    let failure = session
+        .launch()
+        .expect_err("the callback rejects the first frame");
+    assert_eq!(failure.phase, FailurePhase::Execution);
+    assert_eq!(failure.code, "persistent-session-abi");
+    assert!(
+        failure.message.contains("feedback rejected frame 1"),
+        "{failure}"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_journal(&state, &[10]);
+    assert_eq!(state.clock.now_filetime(), REPLAY_FILETIME + 160_000);
+}
+
+#[test]
+fn the_callback_can_stop_after_64_frames_but_cannot_pass_a_65th_input() {
+    for stop in [true, false] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let session = PersistentSession::new_with_replay_input_callback(
+            config("authored-session-package", GraphicsBackend::Reference),
+            move |last: Option<&PersistentFrame>| {
+                let calls = callback_calls.fetch_add(1, Ordering::Relaxed) as u64;
+                assert_eq!(
+                    last.map(|frame| frame.sequence),
+                    (calls != 0).then_some(calls)
+                );
+                if stop && calls == MAX_FRAMES {
+                    Ok(SessionRequest::Stop)
+                } else {
+                    Ok(SessionRequest::Input(10))
+                }
+            },
+        )
+        .expect("prepare a frame-limit callback session");
+        let state = session.state();
+        let outcome = session.launch();
+        if stop {
+            let report = outcome.expect("Stop is still accepted at the frame limit");
+            assert_eq!(report.frame_count(), MAX_FRAMES);
+            assert_eq!(report.startup.open_handles, 0);
+        } else {
+            let failure = outcome.expect_err("an extra Input is rejected at the limit");
+            assert_eq!(failure.phase, FailurePhase::Execution);
+            assert_eq!(failure.code, "persistent-session-abi");
+            assert!(failure.message.contains("64 inputs"), "{failure}");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), MAX_FRAMES as usize + 1);
+        assert_journal(&state, &[10; MAX_FRAMES as usize]);
+        assert_eq!(
+            state.clock.now_filetime(),
+            REPLAY_FILETIME + MAX_FRAMES * 160_000
+        );
     }
 }
 

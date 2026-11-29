@@ -153,6 +153,8 @@ impl Input {
             }
             None => self.take(limit),
         };
+        // The captured input is finite, so a short stdio read has met EOF.
+        self.eof |= bytes.len() < limit;
         self.read_from_stdio |= !bytes.is_empty();
         bytes
     }

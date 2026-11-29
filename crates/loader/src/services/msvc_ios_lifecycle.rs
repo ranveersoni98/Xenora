@@ -34,6 +34,8 @@ use crate::memory::{GuestMemory, MemoryError};
 const MODULE: &str = "msvcp140.dll";
 const BASIC_IOS_CTOR: &str = "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ";
 const BASIC_IOS_DTOR: &str = "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ";
+const WIDE_BASIC_IOS_CTOR: &str = "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ";
+const WIDE_BASIC_IOS_DTOR: &str = "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ";
 const BASIC_IOS_INIT: &str = "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z";
 const BASIC_ISTREAM_CTOR: &str = "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z";
 const BASIC_ISTREAM_DTOR: &str = "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ";
@@ -327,6 +329,18 @@ pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared
     registry.register_with_status(
         MODULE,
         BASIC_IOS_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| destroy_basic_ios(memory, args.rcx),
+    );
+    registry.register_with_status(
+        MODULE,
+        WIDE_BASIC_IOS_CTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| construct_basic_ios(memory, args.rcx),
+    );
+    registry.register_with_status(
+        MODULE,
+        WIDE_BASIC_IOS_DTOR,
         ServiceStatus::Partial,
         move |args, _, memory| destroy_basic_ios(memory, args.rcx),
     );

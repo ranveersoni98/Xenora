@@ -92,7 +92,7 @@ A coding agent claims in the name of the person it works for and follows the sam
 - Check generated status tables: `python3 scripts/audit/status.py --check`.
 - Check the generated runtime-service inventory: `python3 scripts/audit/runtime_inventory.py --check`.
 - Check claims and dependency direction: `scripts/audit/claims.sh` and `scripts/audit/dependencies.sh`
-- Fuzz one target at a time: `scripts/fuzz.sh <instruction_stream|fixture|reference|runtime_services|cpu_engines>` (600 seconds by default). `runtime_services` drives the standard guest service registry. `cpu_engines` runs the same x86-64 bytes on the interpreter and the ARM64 DBT and stops at the first disagreement.
+- Fuzz one target at a time: `scripts/fuzz.sh <instruction_stream|fixture|reference|runtime_services|cpu_engines|pe_parse|pe_startup>` (600 seconds by default). `runtime_services` drives the standard guest service registry. `cpu_engines` runs the same x86-64 bytes on the interpreter and the ARM64 DBT and stops at the first disagreement. `pe_parse` and `pe_startup` start from `fixtures/pe/*.exe`; `pe_startup` runs each input through the same startup path as `xenora run`.
 
 Keep generated and gate logs under ignored `artifacts/`. Use at most four Cargo build jobs across two simultaneous CPU-heavy jobs, with one GPU job and one fuzz or mutation campaign at a time.
 

@@ -15,6 +15,7 @@ IMPORT int ungetc(int, FILE *);
 IMPORT int _read(int, void *, unsigned int);
 IMPORT int _write(int, const void *, unsigned int);
 IMPORT int _pipe(int *, unsigned int, int);
+IMPORT int _dup(int);
 IMPORT int _dup2(int, int);
 IMPORT int _close(int);
 IMPORT size_t fread(void *, size_t, size_t, FILE *);
@@ -56,11 +57,40 @@ static void check_input_eof(FILE *stream, char mode) {
     ExitProcess(0);
 }
 
+static void check_zero_descriptor_read(FILE *stream, int duplicate) {
+    const int descriptor = duplicate ? _dup(0) : 0;
+    if (descriptor < 0 || feof(stream) || ferror(stream))
+        ExitProcess(37);
+
+    char guard = '!';
+    if (_read(descriptor, &guard, 0) != 0 || guard != '!' || feof(stream))
+        ExitProcess(38);
+    if (fgetc(stream) != 'a' || feof(stream) || ungetc('Q', stream) != 'Q')
+        ExitProcess(39);
+    if (_read(descriptor, &guard, 0) != 0 || guard != '!' || feof(stream))
+        ExitProcess(40);
+    if (fgetc(stream) != 'Q' || feof(stream) || fgetc(stream) != EOF ||
+        !feof(stream) || ferror(stream))
+        ExitProcess(41);
+    if (_read(descriptor, &guard, 0) != 0 || guard != '!' || !feof(stream))
+        ExitProcess(42);
+
+    clearerr(stream);
+    if (feof(stream) || _read(descriptor, &guard, 1) != 0 ||
+        guard != '!' || !feof(stream) || ferror(stream))
+        ExitProcess(43);
+    if (duplicate && _close(descriptor) != 0)
+        ExitProcess(44);
+    ExitProcess(0);
+}
+
 void entry(void) {
     FILE *stream = __acrt_iob_func(0);
     char raw = 0;
     if (_read(0, &raw, 1) != 1)
         ExitProcess(22);
+    if (raw == 'z' || raw == 'd')
+        check_zero_descriptor_read(stream, raw == 'd');
     if (raw == 'e' || raw == 's' || raw == 'p')
         check_input_eof(stream, raw);
     if (raw != 'w')

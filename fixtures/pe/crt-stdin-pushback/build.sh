@@ -30,6 +30,7 @@ EXPORTS
     __acrt_iob_func
     __stdio_common_vfscanf
     _close
+    _dup
     _dup2
     _pipe
     _read

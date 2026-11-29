@@ -204,8 +204,8 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     protocol.expect_finished()?;
     if let Some(diagnostics) = diagnostics {
         check_package_shutdown(&diagnostics)?;
-        check_open_handles(&services)?;
     }
+    check_open_handles(&services)?;
     protocol.check_frame_index()?;
     if let Some((guest_path, file)) = guest_export {
         stage_copy(file, &services, guest_path)

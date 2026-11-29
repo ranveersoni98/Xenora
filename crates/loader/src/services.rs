@@ -43,9 +43,13 @@ mod graphics;
 mod heap;
 mod locale;
 pub(crate) mod modules;
+mod msvc_ctype;
 mod msvc_ios_lifecycle;
+mod msvc_lockit;
+mod msvc_locale;
 mod msvc_ostream_lifecycle;
 mod msvc_stl;
+mod msvc_xtime;
 mod platform_fixture;
 mod pointer;
 mod process;
@@ -472,6 +476,10 @@ pub struct ServicesState {
     pub(crate) cxx_guards: Mutex<cxx_abi::GuardTable>,
     /// The status the guest process exited with. Set once.
     exit_status: Mutex<Option<u32>>,
+    /// How many process write-barrier points the guest has requested. It is
+    /// Xenora's observable record of `FlushProcessWriteBuffers`, not a model
+    /// of an interprocessor interrupt or other hardware write queues.
+    pub(crate) process_barrier_epoch: AtomicU64,
     // A spawned child shares the machine-wide object table: its exit must
     // not wipe objects the parent and siblings still reference. The root
     // process owns the table and closes everything when it ends.
@@ -580,6 +588,7 @@ impl ServicesState {
             emutls: Mutex::default(),
             cxx_guards: Mutex::default(),
             exit_status: Mutex::default(),
+            process_barrier_epoch: AtomicU64::new(0),
             shares_object_table: false,
             crt_startup: Mutex::default(),
             winhttp: Mutex::default(),
@@ -801,6 +810,14 @@ impl ServicesState {
     /// The status the guest process exited with, once it has exited.
     pub fn exit_status(&self) -> Option<u32> {
         *self.exit_status.lock().expect("guest exit status")
+    }
+
+    /// Record one synthetic process write-barrier request and return the new
+    /// generation. The sequential-consistency fence orders host-visible guest
+    /// memory operations; no host processor is asked to flush a write queue.
+    pub(crate) fn flush_process_write_buffers(&self) -> u64 {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.process_barrier_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// How many guest handles are open: kernel objects, WinHTTP objects,
@@ -1032,8 +1049,12 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     threads::register(registry, &state);
     static_cxx::register(registry, &state);
     msvc_stl::register(registry, &state);
+    msvc_lockit::register(registry, &state);
+    msvc_ctype::register(registry);
     msvc_ios_lifecycle::register(registry);
+    msvc_locale::register(registry);
     msvc_ostream_lifecycle::register(registry);
+    msvc_xtime::register(registry, &state);
     msvc_stl::register_stream_buffer_pointers(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);

@@ -16,7 +16,9 @@ use crate::memory::{GuestMemory, PROCESS_HEAP};
 use std::sync::{Arc, Mutex};
 
 const PROCESSENV_API: &str = "api-ms-win-core-processenvironment-l1-1-0.dll";
-const MAX_WIDE_VALUE_UNITS: usize = 32_767;
+const MAX_VALUE_UNITS: usize = 32_767;
+// A UTF-16 unit takes at most three bytes in valid UTF-8.
+const MAX_VALUE_UTF8_BYTES: usize = 3 * MAX_VALUE_UNITS;
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     for (symbol, wide) in [
@@ -154,7 +156,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let name = if wide {
                 String::from_utf16_lossy(&read_wide(memory, name_ptr, 32_768)?)
             } else {
-                read_narrow(memory, name_ptr)?
+                let bytes = read_narrow_bytes(memory, name_ptr, 32_768)?;
+                String::from_utf8_lossy(&bytes).into_owned()
             };
             if name.is_empty() || name.contains('=') {
                 return service_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
@@ -162,13 +165,20 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let value = if value_ptr == 0 {
                 None
             } else if wide {
-                let units = read_wide(memory, value_ptr, MAX_WIDE_VALUE_UNITS)?;
-                if units.len() > MAX_WIDE_VALUE_UNITS {
+                let units = read_wide(memory, value_ptr, MAX_VALUE_UNITS)?;
+                if units.len() > MAX_VALUE_UNITS {
                     return service_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
                 }
                 Some(String::from_utf16_lossy(&units))
             } else {
-                Some(read_narrow(memory, value_ptr)?)
+                let bytes = read_narrow_bytes(memory, value_ptr, MAX_VALUE_UTF8_BYTES)?;
+                let value = String::from_utf8_lossy(&bytes);
+                if bytes.len() > MAX_VALUE_UTF8_BYTES
+                    || value.encode_utf16().count() > MAX_VALUE_UNITS
+                {
+                    return service_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+                }
+                Some(value.into_owned())
             };
             service_state.set_environment_variable(&name, value.as_deref());
             Ok(1)
@@ -303,12 +313,12 @@ fn read_wide(memory: &GuestMemory, address: u64, limit: usize) -> Result<Vec<u16
     Ok(units)
 }
 
-/// Read a null-terminated narrow string as text; the console code page is
-/// UTF-8, so narrow text is UTF-8.
-fn read_narrow(
-    memory: &crate::memory::GuestMemory,
+/// Read narrow bytes through the first terminator or one past the byte limit.
+fn read_narrow_bytes(
+    memory: &GuestMemory,
     address: u64,
-) -> Result<String, crate::cpu::ExitReason> {
+    limit: usize,
+) -> Result<Vec<u8>, ExitReason> {
     let mut bytes = Vec::new();
     loop {
         let byte = memory
@@ -318,9 +328,9 @@ fn read_narrow(
             break;
         }
         bytes.push(byte);
-        if bytes.len() > 32768 {
+        if bytes.len() > limit {
             break;
         }
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }

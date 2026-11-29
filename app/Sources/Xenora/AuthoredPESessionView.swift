@@ -12,7 +12,7 @@ struct AuthoredPESessionView: View {
     }
 
     private enum PickerTarget {
-        case executable, companions, replay
+        case executable, companions, replay, standardInput
     }
 
     private static let maxCompanions = 255
@@ -23,11 +23,14 @@ struct AuthoredPESessionView: View {
     @State private var companions: [Companion] = []
     @State private var environment: [GuestEnvironmentEntry] = []
     @State private var replayInputFile: URL?
+    @State private var programArguments: [ProgramArgument] = []
+    @State private var standardInputFile: URL?
     @State private var guestFilePath = ""
     @State private var guestFileDestination: URL?
     @State private var exportSelection: UUID?
     @State private var backend: AuthoredPESessionBackend = .reference
     @State private var pickerTarget: PickerTarget = .executable
+    @State private var pickerExecutable: URL?
     @State private var picking = false
     @State private var selectionError: String?
     @State private var exportingResult = false
@@ -68,7 +71,9 @@ struct AuthoredPESessionView: View {
             guestFileExport: guestFileDestination.map {
                 ProgramGuestFileExport(guestPath: guestFilePath, destination: $0)
             },
-            replayInputFile: replayInputFile
+            replayInputFile: replayInputFile,
+            programArguments: programArguments.map(\.value),
+            standardInputFile: standardInputFile
         )
     }
 
@@ -120,6 +125,18 @@ struct AuthoredPESessionView: View {
                             .help(replay.path)
                             .textSelection(.enabled)
                     }
+                }
+                if let standardInput = launch.standardInputFile {
+                    LabeledContent("Run guest standard input") {
+                        Text(verbatim: standardInput.path)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(standardInput.path)
+                            .textSelection(.enabled)
+                    }
+                }
+                if !launch.programArguments.isEmpty {
+                    LabeledContent("Run guest arguments", value: String(launch.programArguments.count))
                 }
                 if !launch.companions.isEmpty {
                     DisclosureGroup("Run companion DLLs (\(launch.companions.count))") {
@@ -250,10 +267,46 @@ struct AuthoredPESessionView: View {
                 }
             }
             .disabled(executable == nil)
+            startupInputEditor
+                .disabled(executable == nil)
             GuestEnvironmentEditor(entries: $environment)
                 .disabled(executable == nil)
             guestFileExportEditor
                 .disabled(executable == nil)
+        }
+    }
+
+    private var startupInputEditor: some View {
+        DisclosureGroup("Guest startup inputs") {
+            ForEach($programArguments) { $argument in
+                let id = argument.id
+                let position = programArguments.firstIndex(where: { $0.id == id }) ?? 0
+                HStack {
+                    TextField("Argument \(position + 1)", text: $argument.value)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Remove") {
+                        programArguments.removeAll { $0.id == id }
+                    }
+                    .accessibilityLabel("Remove argument \(position + 1)")
+                }
+            }
+            Button("Add argument") { programArguments.append(ProgramArgument()) }
+            if !programArguments.isEmpty {
+                Text("A blank row passes an empty argument.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent("Guest standard input") {
+                HStack {
+                    Text(standardInputFile?.lastPathComponent ?? "No input file")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("Choose input file…") { choose(.standardInput) }
+                    if standardInputFile != nil {
+                        Button("Clear input file") { standardInputFile = nil }
+                    }
+                }
+            }
         }
     }
 
@@ -301,12 +354,18 @@ struct AuthoredPESessionView: View {
 
     private func choose(_ target: PickerTarget) {
         pickerTarget = target
+        pickerExecutable = executable
         selectionError = nil
         picking = true
     }
 
     private func picked(_ result: Result<[URL], Error>) {
+        let launchedPickerFor = pickerExecutable
+        pickerExecutable = nil
         guard !active else { return }
+        if pickerTarget != .executable {
+            guard let launchedPickerFor, launchedPickerFor == executable else { return }
+        }
         switch result {
         case .success(let urls):
             switch pickerTarget {
@@ -319,6 +378,8 @@ struct AuthoredPESessionView: View {
                 addCompanions(urls)
             case .replay:
                 if let url = urls.first { replayInputFile = url }
+            case .standardInput:
+                if let url = urls.first { standardInputFile = url }
             }
         case .failure(let error):
             if (error as? CocoaError)?.code != .userCancelled {
@@ -350,9 +411,12 @@ struct AuthoredPESessionView: View {
     }
 
     private func resetSelection() {
+        pickerExecutable = nil
         companions = []
         environment = []
         replayInputFile = nil
+        programArguments = []
+        standardInputFile = nil
         clearGuestFileExport()
         selectionError = nil
         input = ""

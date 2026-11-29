@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+typedef unsigned int u32;
+typedef union { u32 bits; float value; } Float;
+
+_Static_assert(sizeof(u32) == 4 && sizeof(float) == 4, "Win64 binary32 width");
+
+__declspec(dllimport) float acosf(float);
+__declspec(dllimport) float asinf(float);
+__declspec(dllimport) int *_errno(void);
+__declspec(dllimport) __declspec(noreturn) void ExitProcess(u32);
+int _fltused;
+
+static int near(u32 result, u32 expected) {
+    return result >= expected - 1 && result <= expected + 1;
+}
+
+#define BITS_OF(call, input) ((Float){.value = call(((Float){.bits = (input)}).value)}.bits)
+#define CHECK(expr) do { if (!(expr)) ExitProcess(__LINE__); } while (0)
+#define DOMAIN(call, input) do { \
+    *error = 7; \
+    CHECK(BITS_OF(call, input) == 0xffc00000u); \
+    CHECK(*error == 33); \
+} while (0)
+
+void entry(void) {
+    int *error = _errno();
+    *error = 7;
+
+    CHECK(BITS_OF(asinf, 0x00000000u) == 0x00000000u);
+    CHECK(BITS_OF(asinf, 0x80000000u) == 0x80000000u);
+    // Binary32 encodings of ±pi/6 and ±pi/2.
+    CHECK(near(BITS_OF(asinf, 0x3f000000u), 0x3f060a92u));
+    CHECK(near(BITS_OF(asinf, 0xbf000000u), 0xbf060a92u));
+    CHECK(near(BITS_OF(asinf, 0x3f800000u), 0x3fc90fdbu));
+    CHECK(near(BITS_OF(asinf, 0xbf800000u), 0xbfc90fdbu));
+    CHECK(*error == 7);
+
+    // Binary32 encodings of pi/2, pi/3, 2*pi/3 and pi.
+    CHECK(near(BITS_OF(acosf, 0x00000000u), 0x3fc90fdbu));
+    CHECK(near(BITS_OF(acosf, 0x80000000u), 0x3fc90fdbu));
+    CHECK(near(BITS_OF(acosf, 0x3f000000u), 0x3f860a92u));
+    CHECK(near(BITS_OF(acosf, 0xbf000000u), 0x40060a92u));
+    CHECK(BITS_OF(acosf, 0x3f800000u) == 0x00000000u);
+    CHECK(near(BITS_OF(acosf, 0xbf800000u), 0x40490fdbu));
+    CHECK(*error == 7);
+
+    // Xenora preserves the sign and payload of a quiet input NaN.
+    CHECK(BITS_OF(asinf, 0xffc01234u) == 0xffc01234u);
+    CHECK(BITS_OF(acosf, 0x7fc05678u) == 0x7fc05678u);
+
+    DOMAIN(asinf, 0x3f800001u);
+    DOMAIN(asinf, 0xbf800001u);
+    DOMAIN(asinf, 0x7f800000u);
+    DOMAIN(asinf, 0xff800000u);
+    DOMAIN(acosf, 0x3f800001u);
+    DOMAIN(acosf, 0xbf800001u);
+    DOMAIN(acosf, 0x7f800000u);
+    DOMAIN(acosf, 0xff800000u);
+    ExitProcess(0);
+}

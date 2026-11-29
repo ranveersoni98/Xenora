@@ -1032,6 +1032,99 @@ fn accumulation_vertices() -> [[f32; 4]; 6] {
 }
 
 #[test]
+fn test_presentation_uses_the_last_draw_viewport() {
+    use xenora_loader::memory::MemoryPermissions;
+
+    const VB_ADDR: u64 = 0xa_0000;
+    let mut ctx = GraphicsContext::new();
+    let device = ctx.create_device().unwrap();
+    let queue = ctx
+        .create_command_queue(device, CommandListType::Direct)
+        .unwrap();
+    let allocator = ctx
+        .create_command_allocator(device, CommandListType::Direct)
+        .unwrap();
+    let list = ctx
+        .create_command_list(device, allocator, CommandListType::Direct)
+        .unwrap();
+    let buffer = ctx
+        .create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Buffer,
+                width: 48,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            },
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            Some(VB_ADDR),
+        )
+        .unwrap();
+    let vertices: [[f32; 4]; 3] = [
+        [-1.0, -1.0, 0.5, 1.0],
+        [3.0, -1.0, 0.5, 1.0],
+        [-1.0, 3.0, 0.5, 1.0],
+    ];
+    let vertex_bytes: Vec<_> = vertices
+        .into_iter()
+        .flatten()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(VB_ADDR, 0x1000, MemoryPermissions::READ_ONLY, &vertex_bytes)
+        .unwrap();
+
+    // Every pixel center of the 4×3 viewport lies inside the full-screen triangle.
+    let drawn_pixels = [255, 0, 0, 255].repeat(12);
+    let clear = [19, 43, 93, 251];
+    for (sequence, trailing_viewport) in [(2, 3), (3, 4)].into_iter().enumerate() {
+        ctx.cmd_set_viewport(list, 4, 3).unwrap();
+        ctx.cmd_set_render_targets(list, None, clear).unwrap();
+        ctx.cmd_set_vertex_buffer(list, buffer, 0, 16).unwrap();
+        ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        ctx.cmd_set_viewport(list, trailing_viewport.0, trailing_viewport.1)
+            .unwrap();
+        ctx.close_command_list(list).unwrap();
+
+        let outcome = ctx.execute_command_list(queue, list, &memory).unwrap();
+        assert_eq!(
+            (outcome.width, outcome.height),
+            (4, 3),
+            "{trailing_viewport:?}"
+        );
+        assert_eq!(outcome.draw_count, 1);
+        assert_eq!(outcome.pixels, drawn_pixels);
+        {
+            let presentation = ctx.last_presentation.lock().unwrap();
+            assert_eq!((presentation.width, presentation.height), (4, 3));
+            assert_eq!(presentation.draw_count, 1);
+            assert_eq!(presentation.frame_index, sequence as u64 + 1);
+            assert_eq!(presentation.pixels, drawn_pixels);
+        }
+        ctx.reset_command_list(list, allocator).unwrap();
+    }
+
+    // With no draw, the latest viewport still sizes the clear-only output.
+    ctx.cmd_set_viewport(list, 4, 3).unwrap();
+    ctx.cmd_set_render_targets(list, None, clear).unwrap();
+    ctx.cmd_set_viewport(list, 2, 3).unwrap();
+    ctx.close_command_list(list).unwrap();
+    let outcome = ctx.execute_command_list(queue, list, &memory).unwrap();
+    let clear_pixels = clear.repeat(6);
+    assert_eq!((outcome.width, outcome.height), (2, 3));
+    assert_eq!(outcome.draw_count, 0);
+    assert_eq!(outcome.pixels, clear_pixels);
+    let presentation = ctx.last_presentation.lock().unwrap();
+    assert_eq!((presentation.width, presentation.height), (2, 3));
+    assert_eq!(presentation.draw_count, 0);
+    assert_eq!(presentation.frame_index, 3);
+    assert_eq!(presentation.pixels, clear_pixels);
+}
+
+#[test]
 fn test_draws_accumulate_until_an_explicit_clear() {
     use xenora_loader::memory::MemoryPermissions;
 

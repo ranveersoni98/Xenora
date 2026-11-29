@@ -66,6 +66,7 @@ exact revision and known limitations.
 - `CreateHardLinkA`/`CreateHardLinkW` create hard links in the virtual drive: several names share the one file's content, times, attributes and locks exactly as the directory entries of Windows do, writes through any name are visible through all of them, deleting one name keeps the file alive through the others with a surviving alias taking over the canonical entry, and `GetFileInformationByHandle` reports the true link count. busybox `ln` now creates working hard links, measured with the public mingw64 binary on Apple Silicon.
 
 ### Fixed
+- A zero-byte `_read` on captured standard input preserves the stream’s EOF indicator and input position, including through a duplicate descriptor (#1726).
 - A short `fread` from captured standard input sets `feof` immediately, including when the read consumes a byte saved by `ungetc`. Exact-length and zero-length reads leave the EOF indicator unchanged (#1721).
 - `ungetc` on captured standard input retains one byte for the next byte-oriented stdio read and clears EOF. Raw descriptor and console reads use the underlying input cursor (#1672).
 - Narrow CRT `scanf` stops at an incomplete fixed-width character field and returns the number of completed assignments. It leaves the incomplete field’s destination untouched (#1657).

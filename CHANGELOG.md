@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- `scripts/audit/compare_import_bindings.py` compares a fixed wanted-import list across two saved registry snapshots (#1417). Both report formats include per-DLL counts, exact binding changes and SHA-256 digests that identify the snapshots and the normalized wanted set.
 - Added an original CLI fixture showing that provisioning a DLL leaves it unavailable to the guest, while explicit packaging runs its process-attach initializer and exposes its export (#1408).
 - An authored PE session test interleaves two launches that use the same guest journal path. After the second fails cleanup, the first finishes with the expected frames and virtual clock, and a fresh launch restarts both counters (#1407).
 - `vcruntime140.dll` exposes `__intrinsic_setjmp` and `longjmp` for AMD64 null-frame C callers (#1409). The original guest exercises nonlocal continuation and saved register state. Calls requesting unwind-backed cleanup stop with a guest unwind failure.

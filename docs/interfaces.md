@@ -2625,20 +2625,25 @@ caller-supplied PE32+ executable with no companion modules. Callers may add
 `ModuleImage` values, choose a `GuestLayout`, set an entry `step_budget` of
 `1..=10_000_000`, set an optional cooperative quantum of `1..=4096`, opt into
 the synthetic Gaming Runtime with `gaming_runtime`, select an optional logical
-storage scope with `with_storage_scope`, and declare the expected process exit
-status. A storage scope is 1 to 64 ASCII letters, digits, hyphens or
-underscores. `validate` rejects empty or path-like names, duplicate image
-names, wrong PE kind, images over 64 MiB, a package over 256 MiB, an unaligned
-or overflowing guest layout, an invalid storage scope and out-of-range budgets
-before any session exists. Bytes come from the host; this layer performs no
-host filesystem search, console-container inference or title authentication.
+storage scope with `with_storage_scope`, select a graphics backend with
+`with_graphics_backend`, and declare the expected process exit status. A
+storage scope is 1 to 64 ASCII letters, digits, hyphens or underscores.
+`GraphicsBackend` is `none`, `reference` or `metal`. `validate` rejects empty
+or path-like names, duplicate image names, wrong PE kind, images over 64 MiB, a
+package over 256 MiB, an unaligned or overflowing guest layout, an invalid
+storage scope and out-of-range budgets before any session exists. Bytes come
+from the host; this layer performs no host filesystem search,
+console-container inference or title authentication.
 
 `RuntimeSession::new(config)` creates one isolated `ServicesState` with a
 deterministic clock and the logical application name as the guest command
 line. A selected storage scope is published to the guest as the
 `XENORA_STORAGE_SCOPE` environment variable; it remains a logical name and is
-never converted to a host path. `RuntimeSession::state()` exposes that same
-state to host integrations.
+never converted to a host path. A selected `Metal` backend installs the
+existing `xenora::hosted_graphics::install_metal` adapter before launch and
+fails session creation if no native device is available; `Reference` selects
+the deterministic software rasterizer. `RuntimeSession::state()` exposes that
+same state to host integrations.
 `RuntimeSession::launch(self)` or the convenience function `run(config)`
 register standard services, optionally register `register_synthetic_lifecycle`,
 select single-image or explicit-package startup, and stop at the first
@@ -2647,13 +2652,14 @@ fresh session, and one session cannot observe another's handles, task queues,
 command line or Gaming Runtime state.
 
 `StartupReport` records the application name, module count, Gaming Runtime
-flag, optional storage scope, ordered milestones, total bound imports,
-completed TLS callbacks, instructions executed, final `ExitReason`, numeric
-exit status, open-handle count and captured standard streams.
-`Milestone::kind()` uses stable strings: `config-validated`,
+flag, optional storage scope, graphics backend, ordered milestones, total
+bound imports, completed TLS callbacks, instructions executed, final
+`ExitReason`, numeric exit status, open-handle count and captured standard
+streams. `Milestone::kind()` uses stable strings: `config-validated`,
 `services-prepared`, `storage-scope-prepared` when a scope is selected,
-`parsed`, `mapped`, `relocated`, `imports-bound`, `tls-completed`, `entering`,
-`exited` and, for a package, `package-initialized` and `package-shutdown`. The
+`graphics-prepared` when a backend is selected, `parsed`, `mapped`,
+`relocated`, `imports-bound`, `tls-completed`, `entering`, `exited` and, for a
+package, `package-initialized` and `package-shutdown`. The
 single-image path reports
 all loader bindings, including host services. The package path adds host-service
 dispositions to the loader's package-export slot count because those bindings
@@ -2691,13 +2697,21 @@ names. The fixture declares
 seven imports: `GetEnvironmentVariableA` and `ExitProcess` from `kernel32.dll`,
 plus `_mkdir`, `_open`, `_write`, `_read` and `_close` from `ucrtbase.dll`.
 
+The existing original `fixtures/pe/package-scene` package is the graphics
+acceptance fixture. Its executable and provider DLL draw two frames through the
+standard graphics services and export 96 bytes to `C:\package-frames.bin`; the
+host checks the export and the last `FramePresentation` through
+`ServicesState`. `crates/xtre/tests/graphics_startup.rs` covers the reference
+backend twice, the native Metal backend behind an `ignored` GPU test, a rejected
+provider DLL and backend-name validation. The reference case ran locally in the
+ordinary CPU suite and the native Metal case passed locally on Apple Silicon.
+
 This slice has no native launcher, CLI command or app UI. Scoped storage is a
 directory on the synthetic in-memory `C:` drive, not a host filesystem mapping;
 it has no persistence beyond the session and no quota separate from the drive.
-Metal initialization and first-frame milestones remain in the separate graphics
-lane; the persistent interactive session remains in `xenora-pe-session`;
-dynamic module load/unload and wider C/C++ runtime completion remain with their
-owners. The full loader
+Headless Metal startup is covered; a native window, a first-frame host loop and
+the persistent interactive session remain in their separate lanes; dynamic
+module load/unload and wider C/C++ runtime completion remain with their owners. The full loader
 robustness suite still fails in debug on merged XAsync unchecked pointer
 arithmetic at `crates/loader/src/services/xasync.rs:269`, whose fix belongs to
 the runtime owner's lane. The XTRE fixture uses valid guest pointers and does

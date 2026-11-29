@@ -1063,13 +1063,19 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.alias(PROCESS_THREADS_V1, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
-    for symbol in [
-        "GetCurrentThreadStackLimits",
-        "GetThreadGroupAffinity",
-        "SetThreadGroupAffinity",
-    ] {
+    for symbol in ["GetThreadGroupAffinity", "SetThreadGroupAffinity"] {
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
+        registry.alias(
+            "api-ms-win-core-processtopology-l1-1-0.dll",
+            KERNEL32,
+            symbol,
+        );
     }
+    registry.set_status(
+        KERNEL32,
+        "GetCurrentThreadStackLimits",
+        ServiceStatus::Partial,
+    );
     registry.alias(
         "api-ms-win-core-processthreads-l1-1-1.dll",
         KERNEL32,

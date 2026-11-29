@@ -20,17 +20,46 @@ pub type Triangle = [(i64, i64); 3];
 pub const A: Triangle = [(17, 25), (233, 41), (49, 221)];
 pub const B: Triangle = [(241, 237), (33, 209), (161, 17)];
 
-/// Whether the centre of pixel (`x`, `y`) is inside `triangle`.
-pub fn covers(triangle: &Triangle, x: usize, y: usize) -> bool {
+/// Where a pixel centre lies relative to a triangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    Inside,
+    Outside,
+    /// On an edge, where the rasteriser's tie rule decides.
+    Edge,
+}
+
+/// Coverage of the centre of pixel (`x`, `y`). A degenerate triangle covers
+/// nothing.
+pub fn coverage(triangle: &Triangle, x: usize, y: usize) -> Coverage {
     let (px, py) = (4 * x as i64 + 2, 4 * y as i64 + 2);
-    let side = |a: (i64, i64), b: (i64, i64)| {
-        let value = (b.0 - a.0) * (py - a.1) - (b.1 - a.1) * (px - a.0);
-        assert!(value != 0, "pixel ({x}, {y}) lies on a fixture edge");
-        value > 0
+    let edge = |a: (i64, i64), b: (i64, i64), p: (i64, i64)| {
+        (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
     };
     let [a, b, c] = *triangle;
-    let first = side(a, b);
-    side(b, c) == first && side(c, a) == first
+    let area = edge(a, b, c).signum();
+    if area == 0 {
+        return Coverage::Outside;
+    }
+    // Signed so that positive means inside, whichever the winding.
+    let sides = [(a, b), (b, c), (c, a)].map(|(from, to)| edge(from, to, (px, py)) * area);
+    if sides.iter().any(|&side| side < 0) {
+        Coverage::Outside
+    } else if sides.contains(&0) {
+        Coverage::Edge
+    } else {
+        Coverage::Inside
+    }
+}
+
+/// Whether the centre of pixel (`x`, `y`) is inside `triangle`, for fixtures
+/// built so that no centre lies on an edge.
+pub fn covers(triangle: &Triangle, x: usize, y: usize) -> bool {
+    match coverage(triangle, x, y) {
+        Coverage::Inside => true,
+        Coverage::Outside => false,
+        Coverage::Edge => panic!("pixel ({x}, {y}) lies on a fixture edge"),
+    }
 }
 
 /// A frame of `clear` where `shade` returns `None`.
@@ -123,6 +152,17 @@ mod tests {
             }
         }
         assert!(only_a > 100 && only_b > 100 && both > 100);
+    }
+
+    #[test]
+    fn edge_centres_and_degenerate_triangles_are_reported_as_such() {
+        // The hypotenuse x + y = 4 px passes through centres such as (0.5, 3.5).
+        let triangle: Triangle = [(0, 0), (16, 0), (0, 16)];
+        assert_eq!(coverage(&triangle, 0, 3), Coverage::Edge);
+        assert_eq!(coverage(&triangle, 0, 0), Coverage::Inside);
+        assert_eq!(coverage(&triangle, 3, 3), Coverage::Outside);
+        let line: Triangle = [(0, 0), (8, 8), (16, 16)];
+        assert_eq!(coverage(&line, 0, 0), Coverage::Outside);
     }
 
     #[test]

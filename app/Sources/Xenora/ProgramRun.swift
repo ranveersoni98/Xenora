@@ -62,6 +62,22 @@ struct ProgramRunResult: Equatable, Sendable {
     /// Why the worker could not run, when it never started.
     let launchError: String?
     let hostMilliseconds: Double
+    /// The additive runtime-observed report, when the worker emitted a valid one.
+    let sessionCompatibility: SessionCompatibilityReport?
+
+    init(exitStatus: Int32?, guestExitStatus: UInt32?, standardOutput: String, standardError: String,
+         truncated: Bool, lastStage: String?, launchError: String?, hostMilliseconds: Double,
+         sessionCompatibility: SessionCompatibilityReport? = nil) {
+        self.exitStatus = exitStatus
+        self.guestExitStatus = guestExitStatus
+        self.standardOutput = standardOutput
+        self.standardError = standardError
+        self.truncated = truncated
+        self.lastStage = lastStage
+        self.launchError = launchError
+        self.hostMilliseconds = hostMilliseconds
+        self.sessionCompatibility = sessionCompatibility
+    }
 
     var summary: String {
         if let launchError { return "Could not start the runner: \(launchError)" }
@@ -306,11 +322,16 @@ enum ProgramRunner {
         var stderr = captured.stderr
         let status = captured.status
         let guestStatus = StartupReport.consumeFinalRecord(from: &stderr, exitStatus: status)
+        let session = reportStartup
+            ? SessionCompatibilityReport.consumeFinalRecord(from: &stderr, exitStatus: status,
+                                                             guestExitStatus: guestStatus)
+            : nil
         return ProgramRunResult(
             exitStatus: status, guestExitStatus: guestStatus, standardOutput: stdout.text, standardError: stderr.text,
             truncated: stdout.truncated || stderr.truncated,
             lastStage: trace || !reportStartup ? lastStage(in: stderr.text) : nil, launchError: nil,
-            hostMilliseconds: Date().timeIntervalSince(started) * 1000)
+            hostMilliseconds: Date().timeIntervalSince(started) * 1000,
+            sessionCompatibility: session)
     }
 
     private struct RunnerOutput {
@@ -476,7 +497,7 @@ private struct StartupReport: Decodable {
     }
 }
 
-private struct CapturedOutput {
+struct CapturedOutput {
     var prefix = Data()
     var tail = Data()
     var byteCount = 0
@@ -500,6 +521,11 @@ private struct CapturedOutput {
     mutating func removeSuffix(byteCount length: Int) {
         byteCount -= length
         if prefix.count > byteCount { prefix.removeLast(prefix.count - byteCount) }
+        if tail.count > length {
+            tail.removeLast(length)
+        } else {
+            tail.removeAll(keepingCapacity: true)
+        }
     }
 }
 
@@ -699,6 +725,17 @@ struct ProgramRunView: View {
                         "last stage \(result.lastStage ?? "none traced")",
                         "no Metal frame: program runs have no draw path yet",
                     ])
+                }
+                if let session = result.sessionCompatibility {
+                    Text("Session compatibility").font(.caption).foregroundStyle(.secondary)
+                    ScrollView {
+                        Text(session.summary())
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 80, maxHeight: 240)
+                    .accessibilityIdentifier("program-session-compatibility")
                 }
                 output("Standard output", result.standardOutput)
                 output("Standard error", result.standardError)

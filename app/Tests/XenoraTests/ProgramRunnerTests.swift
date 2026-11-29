@@ -291,6 +291,68 @@ struct ProgramRunnerTests {
         }
     }
 
+    private static func sessionReport(guest: UInt64, code: Int32) -> String {
+        let categories = [
+            "runtime_initialization", "image_admission", "image_mapping", "relocation",
+            "import_binding", "cpu_execution", "graphics_submission", "frame_presentation",
+            "session_shutdown",
+        ]
+        let states = [
+            "observed_completed", "observed_completed", "observed_completed", "observed_completed",
+            "observed_completed", "observed_completed", "unsupported", "unsupported", "not_observed",
+        ]
+        let stages = zip(categories, states).map { category, state in
+            #"{"category":"\#(category)","state":"\#(state)","detail":null}"#
+        }.joined(separator: ",")
+        return #"{"schema_version":1,"kind":"session_compatibility_report","status":"completed","scope":"runtime_observed","source":"cli","protocol":"complete","application":null,"graphics_backend":null,"stages":[\#(stages)],"unsupported_capabilities":["graphics_submission","frame_presentation"],"outcome":{"kind":"guest_exit","guest_status":\#(guest),"phase":null,"message":null,"message_truncated":false,"worker_code":\#(code),"worker_signal":null,"exit_reason":null,"exit_status":null},"resources":{"open_handles":null},"interpretation":"Stages are runtime observations; absence is not success."}"#
+    }
+
+    @Test func aValidSessionReportIsConsumedAfterTheStartupReport() throws {
+        let session = Self.sessionReport(guest: 256, code: 1)
+        let startup = Self.guestReport(256, code: 1)
+        try Self.withWorker(script: """
+            printf 'diagnostic\\n' >&2
+            printf '%s\\n' '\(session)' >&2
+            printf '\\n%s\\n' '\(startup)' >&2
+            exit 1
+            """) { _, worker, program, _ in
+            let result = ProgramRunner.run(program, trace: false, worker: worker)
+            #expect(result.exitStatus == 1)
+            #expect(result.guestExitStatus == 256)
+            let report = try #require(result.sessionCompatibility)
+            #expect(report.status == "completed")
+            #expect(report.summary.contains("cpu_execution: observed_completed"))
+            #expect(report.summary.contains("graphics_submission: unsupported"))
+            #expect(report.summary.contains("frame_presentation: unsupported"))
+            #expect(result.standardError == "diagnostic\n")
+        }
+    }
+
+    @Test func anInvalidSessionReportStaysVisibleAndIsNotDisplayed() throws {
+        let valid = Self.sessionReport(guest: 256, code: 1)
+        let startup = Self.guestReport(256, code: 1)
+        let invalid = [
+            valid.replacingOccurrences(of: "\"schema_version\":1", with: "\"schema_version\":2"),
+            valid.replacingOccurrences(of: "\"worker_code\":1", with: "\"worker_code\":125"),
+            valid.replacingOccurrences(of: "\"guest_status\":256", with: "\"guest_status\":257"),
+            valid.replacingOccurrences(of: "\"image_admission\"", with: "\"bogus_stage\""),
+            valid.replacingOccurrences(of: "\"status\":\"completed\"", with: "\"status\":\"failed\""),
+        ]
+        for session in invalid {
+            try Self.withWorker(script: """
+                printf '%s\\n' '\(session)' >&2
+                printf '\\n%s\\n' '\(startup)' >&2
+                exit 1
+                """) { _, worker, program, _ in
+                let result = ProgramRunner.run(program, trace: false, worker: worker)
+                #expect(result.exitStatus == 1)
+                #expect(result.guestExitStatus == 256)
+                #expect(result.sessionCompatibility == nil)
+                #expect(result.standardError == "\(session)\n")
+            }
+        }
+    }
+
     @Test func environmentOverrideUsesTheLegacyCommandLine() throws {
         let report = Self.guestReport(125, code: 125)
         for trace in [false, true] {

@@ -4,7 +4,10 @@
 
 use std::fmt;
 
-use xenora_loader::ExitReason;
+use xenora_loader::{
+    ExitReason, SessionCompatibilityInput, SessionOutcome, SessionOutcomeKind, SessionStage,
+    SessionStageState, session_compat_report_json,
+};
 
 use crate::config::GraphicsBackend;
 
@@ -196,6 +199,100 @@ impl StartupReport {
             json_string(&error),
             json_string(&phases),
         )
+    }
+
+    /// The same additive schema the CLI worker emits, built from milestones
+    /// that this application session already recorded.
+    pub fn compatibility_report_json(&self) -> String {
+        let kinds: Vec<&'static str> = self.milestones.iter().map(Milestone::kind).collect();
+        let mut initialization = Vec::new();
+        for kind in [
+            "config-validated",
+            "services-prepared",
+            "storage-scope-prepared",
+            "graphics-prepared",
+            "tls-completed",
+            "package-initialized",
+        ] {
+            if kinds.contains(&kind) {
+                initialization.push(kind);
+            }
+        }
+        let initialization_detail = initialization.join(",");
+        let mut stages = Vec::new();
+        if !initialization_detail.is_empty() {
+            stages.push(SessionStage {
+                category: "runtime_initialization",
+                state: SessionStageState::ObservedCompleted,
+                detail: Some(initialization_detail.as_str()),
+            });
+        }
+        for (kind, category) in [
+            ("parsed", "image_admission"),
+            ("mapped", "image_mapping"),
+            ("relocated", "relocation"),
+            ("imports-bound", "import_binding"),
+        ] {
+            if kinds.contains(&kind) {
+                stages.push(SessionStage::completed(category, kind));
+            }
+        }
+        if kinds.contains(&"exited") {
+            stages.push(SessionStage::completed("cpu_execution", "exited"));
+        } else if kinds.contains(&"entering") {
+            stages.push(SessionStage::incomplete("cpu_execution", "entering"));
+        }
+        if kinds.contains(&"package-shutdown") {
+            stages.push(SessionStage::completed(
+                "session_shutdown",
+                "package-shutdown",
+            ));
+        }
+
+        let backend = self.graphics_backend.name();
+        let unsupported: &[&str] = if backend == "none" {
+            &["graphics_submission", "frame_presentation"]
+        } else {
+            // Preparing a backend is not evidence of a presented frame.
+            &["frame_presentation"]
+        };
+        if backend == "none" {
+            stages.push(SessionStage::unsupported(
+                "graphics_submission",
+                "no graphics backend selected",
+            ));
+        }
+        stages.push(SessionStage::unsupported(
+            "frame_presentation",
+            "XTRE does not present frames to a window",
+        ));
+        let outcome = match self.exit_reason {
+            ExitReason::ProcessExit(_) => {
+                let mut outcome = SessionOutcome::new(SessionOutcomeKind::GuestExit);
+                outcome.guest_status = self.exit_status;
+                outcome.exit_status = self.exit_status;
+                outcome.exit_reason = Some(exit_reason_code(self.exit_reason));
+                outcome
+            }
+            other => {
+                let mut outcome = SessionOutcome::new(SessionOutcomeKind::KnownFailure);
+                outcome.phase = Some("execution");
+                outcome.exit_reason = Some(exit_reason_code(other));
+                outcome.exit_status = self.exit_status;
+                outcome
+            }
+        };
+
+        session_compat_report_json(&SessionCompatibilityInput {
+            source: "xtre",
+            protocol: "complete",
+            stages: &stages,
+            unsupported_capabilities: unsupported,
+            outcome,
+            application: Some(self.application.as_str()),
+            graphics_backend: Some(backend),
+            open_handles: Some(self.open_handles),
+        })
     }
 }
 

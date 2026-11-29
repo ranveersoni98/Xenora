@@ -132,6 +132,13 @@ limit, rejected plans, companion state, presentation and cleanup errors,
 and a native Metal comparison against reference output. The Metal case is
 `ignored` in the ordinary suite and is run by `scripts/test-gpu.sh`.
 
+Use `PersistentSession::new_with_replay_clock(config, inputs)` to replay the
+CLI's `--deterministic-clock` workload through XTRE. Each session starts at
+the Unix epoch, advances guest time by 16 ms per accepted input and advances
+that same clock for a guest sleep. Stop and idle host time consume no guest
+time. The original clock fixture verifies the frame bytes, file journal and
+orderly shutdown on an independent replay.
+
 Run locally on native Apple Silicon:
 
 ```sh

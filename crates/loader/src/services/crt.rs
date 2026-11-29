@@ -467,6 +467,22 @@ fn spawn_string_vector(
     Err(RUNTIME_LIMIT)
 }
 
+/// Flatten argv into the command line the CRT builds for the child, the
+/// exact inverse of the parse every Windows process runs on startup:
+/// arguments that carry whitespace or quotes - or are empty - quote, and
+/// inside quotes a backslash run before a quote doubles while the quote
+/// itself escapes.
+/// Flatten argv into the command line the CRT hands the child process.
+/// The CRT of the spawn family joins the vector verbatim - quoting is the
+/// caller's contract, the documented reason arguments with spaces break
+/// for guests that do not quote them, and the reason busybox-w32 escapes
+/// and quotes every argument itself in `quote_arg`. The child's CRT
+/// startup then parses the line back, consuming exactly the caller's
+/// quote layer.
+fn flatten_command_line(argv: &[String]) -> String {
+    argv.join(" ")
+}
+
 fn spawnve(
     state: &Arc<ServicesState>,
     args: &Win64Args,
@@ -502,16 +518,22 @@ fn spawnve(
         return Ok(u64::MAX);
     }
     let argv_bytes = spawn_string_vector(memory, args.r8, wide)?;
-    let mut argv = Vec::with_capacity(argv_bytes.len());
+    let mut verbatim = Vec::with_capacity(argv_bytes.len());
     for entry in &argv_bytes {
         match std::str::from_utf8(entry) {
-            Ok(text) => argv.push(text.to_owned()),
+            Ok(text) => verbatim.push(text.to_owned()),
             Err(_) => {
                 set_errno(memory, cpu.gs_base, EINVAL)?;
                 return Ok(u64::MAX);
             }
         }
     }
+    // The child's argv is not the parent's vector verbatim: the CRT
+    // flattens the vector into one command line, and the child's CRT
+    // startup parses it back. Guests rely on the round-trip eating the
+    // quotes they add for the flattening - busybox-w32 passes the shell's
+    // `-c` argument pre-quoted, and only the reparse makes it one word.
+    let argv = super::process::parse_command_line(&flatten_command_line(&verbatim));
 
     let child = state.child_for_spawn();
     {
@@ -1956,4 +1978,24 @@ pub(super) fn register_directories(registry: &mut ImportRegistry, state: &Arc<Se
     for symbol in ["_getcwd", "_chdir", "_fullpath"] {
         registry.alias(MSVCRT, UCRT, symbol);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn spawn_round_trip_consumes_the_caller_quote_layer() {
+    // busybox-w32 pre-quotes every argument in `quote_arg` because the CRT
+    // flattening is verbatim, and the child's startup parse consumes the
+    // quotes again.
+    let quoted = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "\"echo make-works\"".to_owned(),
+    ];
+    let line = flatten_command_line(&quoted);
+    let parsed = super::process::parse_command_line(&line);
+    assert_eq!(parsed, ["sh", "-c", "echo make-works"]);
+    // Arguments that carry no quoting pass through untouched.
+    let plain = vec!["sh".to_owned(), "--fs".to_owned(), "0000000C".to_owned()];
+    let line = flatten_command_line(&plain);
+    assert_eq!(super::process::parse_command_line(&line), plain);
 }

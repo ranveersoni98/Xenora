@@ -201,6 +201,20 @@ fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
     // against the working directory, dot segments included.
     let stripped = name.replace('/', "\\");
     let body = stripped.strip_prefix("c:").unwrap_or(&stripped);
+    // `resolve_directory` deliberately drops empty segments while resolving
+    // dot components against the working directory. Validate the raw shape
+    // first so that a single leading separator stays the drive-root anchor,
+    // but a second separator, an interior double separator or a trailing
+    // separator still names no object. This restores the rejection the
+    // object-key entrance applied before kernel32 paths were resolved with
+    // their anchor intact (#1562).
+    let mut components = body.split('\\');
+    if body.starts_with('\\') {
+        components.next();
+    }
+    if !components.all(|part| !part.is_empty()) {
+        return None;
+    }
     let resolved = super::crt::resolve_directory(&cwd, body);
     if resolved
         .split('\\')

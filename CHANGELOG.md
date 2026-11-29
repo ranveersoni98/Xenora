@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Added an original GNU C++ package fixture for nested exceptions across two DLLs and an EXE (#1424). It checks inner cleanup before rethrow, outer object identity across both typed handlers, and exact guard and destructor order. The fixture exercises the installed shared SEH unwinder at two optimization levels, with pre-entry refusal when the unwinder is omitted and a fresh successful replay.
 - `scripts/audit/compare_import_bindings.py` compares a fixed wanted-import list across two saved registry snapshots (#1417). Both report formats include per-DLL counts, exact binding changes and SHA-256 digests that identify the snapshots and the normalized wanted set.
 - Added an original CLI fixture showing that provisioning a DLL leaves it unavailable to the guest, while explicit packaging runs its process-attach initializer and exposes its export (#1408).
 - An authored PE session test interleaves two launches that use the same guest journal path. After the second fails cleanup, the first finishes with the expected frames and virtual clock, and a fresh launch restarts both counters (#1407).

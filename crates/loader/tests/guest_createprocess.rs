@@ -167,6 +167,31 @@ fn a_popen_shaped_fread_capture_runs_the_deferred_child() {
 }
 
 #[test]
+fn createprocess_environment_encoding_follows_the_creation_flag() {
+    for (mode, status) in [
+        ("env-matrix-aa", 42),
+        ("env-matrix-au", 42),
+        ("env-matrix-wa", 42),
+        ("env-matrix-wu", 42),
+        ("env-matrix-aun", 41),
+        ("env-matrix-wan", 41),
+    ] {
+        let (result, state) = run(Some(mode));
+        assert_eq!(
+            result.execution.exit_reason,
+            ExitReason::ProcessExit(0),
+            "{mode}"
+        );
+        assert_eq!(
+            output(&state),
+            format!("guest cp: environment status {status}\r\n"),
+            "{mode}"
+        );
+        assert_eq!(state.open_handle_count(), 0, "{mode}");
+    }
+}
+
+#[test]
 fn createprocess_wide_preserves_a_quoted_unicode_argument() {
     let (result, state) = run(Some("wide"));
     assert_eq!(

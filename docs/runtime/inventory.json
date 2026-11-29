@@ -884,11 +884,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetDiskFreeSpaceExW",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetDiskFreeSpaceExW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetDiskFreeSpaceW",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "GetDiskFreeSpaceW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetFileAttributesA",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetFileAttributesA"
     },
     {
       "api_set": true,
@@ -1229,6 +1249,16 @@
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "WriteFile"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "MoveFileExW",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l2-1-0.dll",
+      "status": "implemented",
+      "symbol": "MoveFileExW"
     },
     {
       "api_set": true,
@@ -3024,6 +3054,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetCurrentProcess",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
@@ -3274,6 +3314,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetCurrentThreadStackLimits",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-1.dll",
@@ -3299,6 +3349,26 @@
       "library": "api-ms-win-core-processthreads-l1-1-1.dll",
       "status": "partial",
       "symbol": "GetStartupInfoW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "IsProcessorFeaturePresent",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "IsProcessorFeaturePresent"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-2.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
     },
     {
       "api_set": true,
@@ -3344,6 +3414,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-3.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetStartupInfoA",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-3.dll",
@@ -3359,6 +3439,16 @@
       "library": "api-ms-win-core-processthreads-l1-1-3.dll",
       "status": "partial",
       "symbol": "GetStartupInfoW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-4.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
     },
     {
       "api_set": true,
@@ -3384,6 +3474,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-5.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetStartupInfoA",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-5.dll",
@@ -3399,6 +3499,16 @@
       "library": "api-ms-win-core-processthreads-l1-1-5.dll",
       "status": "partial",
       "symbol": "GetStartupInfoW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-6.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
     },
     {
       "api_set": true,
@@ -3424,6 +3534,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-7.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetStartupInfoA",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-7.dll",
@@ -3439,6 +3559,16 @@
       "library": "api-ms-win-core-processthreads-l1-1-7.dll",
       "status": "partial",
       "symbol": "GetStartupInfoW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-8.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
     },
     {
       "api_set": true,
@@ -3609,6 +3739,46 @@
       "library": "api-ms-win-core-registry-l1-1-0.dll",
       "status": "partial",
       "symbol": "RegQueryValueExW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlPcToFileHeader",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RtlPcToFileHeader"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlPcToFileHeader",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "RtlPcToFileHeader"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlPcToFileHeader",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-2-1.dll",
+      "status": "partial",
+      "symbol": "RtlPcToFileHeader"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlPcToFileHeader",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-2-2.dll",
+      "status": "partial",
+      "symbol": "RtlPcToFileHeader"
     },
     {
       "api_set": true,
@@ -4299,6 +4469,16 @@
       "library": "api-ms-win-core-sysinfo-l1-1-0.dll",
       "status": "partial",
       "symbol": "GetLocalTime"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetLogicalProcessorInformation",
+      "kind": "name",
+      "library": "api-ms-win-core-sysinfo-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetLogicalProcessorInformation"
     },
     {
       "api_set": true,
@@ -7954,6 +8134,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlushProcessWriteBuffers",
+      "kind": "name",
+      "library": "kernelbase.dll",
+      "status": "partial",
+      "symbol": "FlushProcessWriteBuffers"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FreeLibrary",
       "kind": "name",
       "library": "kernelbase.dll",
@@ -9493,6 +9683,16 @@
     {
       "api_set": false,
       "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlCaptureStackBackTrace",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "status": "partial",
+      "symbol": "RtlCaptureStackBackTrace"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
       "canonical_library": "combase.dll",
       "canonical_symbol": "CLSIDFromString",
       "kind": "name",
@@ -10153,13 +10353,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetDiskFreeSpaceExW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetDriveTypeA"
       },
       {
@@ -10168,13 +10361,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "GetDriveTypeW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetFileAttributesA"
       },
       {
         "kind": "name",
@@ -11875,6 +12061,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "FlushProcessWriteBuffers"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "FlushViewOfFile"
     },
     {
@@ -12173,8 +12369,8 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetDiskFreeSpaceExW"
     },
     {
@@ -12283,8 +12479,8 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetFileAttributesA"
     },
     {
@@ -12436,6 +12632,16 @@
       "status": "implemented",
       "status_explicit": false,
       "symbol": "GetLogicalDrives"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetLogicalProcessorInformation"
     },
     {
       "data_import": false,
@@ -13152,6 +13358,16 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IsProcessorFeaturePresent"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -13763,9 +13979,29 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlCaptureStackBackTrace"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "RtlLookupFunctionEntry"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlPcToFileHeader"
     },
     {
       "data_import": false,
@@ -15205,6 +15441,26 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?rdstate@ios_base@std@@QEBAHXZ"
     },
     {
@@ -15215,7 +15471,47 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?set_rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Getctype"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Tolower"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Toupper"
     },
     {
       "data_import": false,
@@ -21522,14 +21818,20 @@
     "aliases": 1007,
     "api_set_aliases": 795,
     "canonical_services": 1085,
+    "aliases": 1012,
+    "api_set_aliases": 800,
+    "canonical_services": 1079,
     "data_import_services": 15,
     "duplicate_registrations": 0,
-    "implemented": 260,
-    "implicit_status_services": 83,
+    "implemented": 258,
+    "implicit_status_services": 81,
     "libraries": 31,
     "manual_services": 781,
     "ordinal_aliases": 35,
     "partial": 825,
+    "manual_services": 775,
+    "ordinal_aliases": 35,
+    "partial": 821,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

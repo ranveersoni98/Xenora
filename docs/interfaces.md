@@ -21,11 +21,12 @@ The native backend exposes `NativeCompute::new()` and `run_words(source, entry, 
 
 ## Synthetic guest experiment
 
-The separate [X1–X4 driver](../experiments/x1/README.md) loads fixed-base
-PE32+ fixtures, interprets a bounded x86-64 subset and dispatches synthetic
-services. X3 and X4 validate fixed-size command records from read-only
-guest bytes before issuing compute or draw work. Their command formats and
-Metal shaders are authored for the experiment.
+The retired X1–X4 prototype loaded fixed-base PE32+ fixtures, interpreted a
+bounded x86-64 subset and dispatched synthetic services. Its fixed-size
+compute and draw command records and Metal shaders are superseded by the
+production guest graphics and native Metal contracts described below. The
+[retirement record](testing/x1-retirement.md) maps the prototype files to
+their production equivalents and retains its byte-built fixtures.
 
 The multi-function guest fixture (X6) maps PE32+ sections with separate
 read, write and execute permissions. Its interpreter tracks the expected
@@ -333,6 +334,38 @@ attribute bit, is truncated, or uses the earlier virtual-address descriptor form
 is reported in `delay_import_error` and in the Markdown report, together with
 the entries read before it.
 
+### Static compatibility reports (#410)
+
+`xenora inspect <path> --format compat-json` and the additive C function
+`xenora_compat_report_executable` produce one versioned JSON object with
+`schema_version: 1`. The interface is versioned additively: it reuses the
+existing `ProbeReport`, `ParsedPe`, import table and coverage labels, starts no
+second PE parser, and changes neither the text `xenora inspect` output nor the
+existing Swift ABI. The native app decodes the same JSON, presents the same
+counts and findings, and can copy or export the object. No output includes the
+supplied absolute path by default.
+
+The accepted record carries the file size and SHA-256, PE metadata, sections,
+strict `ParsedPe::parse` validation, independent ordinary and delayed import
+counts, import-table truncation flags, relocation types, TLS callback count and
+bounded decoder counts. Ordinary and delayed totals stay apart; name and
+ordinal counts and the `implemented`, `partial`, `stub`, `missing` and
+`unsupported` coverage labels are distinct. A strict-loader veto is a blocking
+finding even while the read-only inventory remains available. Every finding is
+labelled a static potential blocker, including the first unsupported decode
+record: that record is not an observed execution order or the first runtime
+failure. A rejected file produces a schema-v1 JSON record with status
+`rejected`, not a bare error string.
+
+The golden files `fixtures/golden/compat-report-delay-imports.json` and
+`fixtures/golden/compat-report-rejected.json` pin the schema. The original
+`fixtures/pe/delay-imports.exe` witness checks AMD64 metadata, strict rejection
+of a truncated image, two ordinary and three delayed slots, named and ordinal
+imports and missing coverage. An original compiler-built fixture checks a
+static first-unsupported decode finding; a coverage record checks the five
+status labels. These are read-only static facts, not compatibility percentages,
+game execution or independent acceptance.
+
 ### Microsoft atomic-wait deadlines (#1163)
 
 `msvcp140_atomic_wait.dll` exposes deadline creation and remaining-time
@@ -525,6 +558,27 @@ The service-level witness checks Win64 nonvolatile-register preservation. This
 is local evidence for the narrow constructor and destructor only: no Microsoft
 headers or binaries, wide streams, stream operations, full locale semantics,
 C++ unwinding, Xbox execution or independent acceptance is claimed.
+
+### Microsoft `basic_iostream<wchar_t>` construction (#1539)
+
+`msvcp140.dll` also resolves the exact public x64 `basic_iostream<wchar_t>`
+constructor taking a `basic_streambuf<wchar_t>*` and its virtual destructor.
+The element type changes the decorated symbols and the two-byte Windows
+`wchar_t` fill member, not the documented x64 offsets shared with the narrow
+form. Xenora zeroes the character count, initializes the single virtual
+`basic_ios` subobject once, leaves guest-owned virtual-table, vbtable and
+vtordisp words unchanged, and releases the synthetic locale on destruction.
+Standard-stream slots, sparse arrays and callbacks stay explicit refusals.
+
+Original ARM64-built guests compiled for the Microsoft x64 ABI verify both a
+present and a null stream buffer, every initialized field, storage reuse,
+locale ownership, invalid object pointers and the two refusal paths. The
+service-level witness checks Win64 nonvolatile-register preservation and that
+only the two-byte fill member is written; its six trailing padding bytes remain
+guest owned. This is local evidence for the wide constructor and destructor
+only: no wide stream insertion or extraction, Microsoft headers or binaries,
+locale facets, C++ unwinding, Xbox execution or independent acceptance is
+claimed.
 
 ### Microsoft STL initialization count (#1163)
 
@@ -2375,7 +2429,7 @@ native compute submission and staged texture upload. It cross-references the
 contracts](#graphics-draw-and-blend-contracts), and the
 [guest graphics service ABI](runtime/guest-graphics.md). The source of truth is
 the validation code and named constants in `crates/loader/src/graphics.rs`,
-`crates/loader/src/services/graphics.rs`, `experiments/x1/src/x9.rs`,
+`crates/loader/src/services/graphics.rs`,
 `crates/metal/src/compute.rs`, `crates/metal/src/render.rs`,
 `crates/metal/src/texture_pipeline.rs` and `crates/texture/src/upload.rs`;
 this section collects their existing contracts, not a new API. The limits are

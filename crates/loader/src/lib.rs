@@ -6,6 +6,7 @@
 //! execution bootstrap, and read-only binary triage.
 
 pub mod arm64;
+pub mod compat_report;
 pub mod cpu;
 pub mod dbt;
 pub(crate) mod exceptions;
@@ -49,6 +50,10 @@ pub mod x86_strings;
 pub mod x86_table;
 
 pub use arm64::Arm64Assembler;
+pub use compat_report::{
+    COMPAT_REPORT_SCHEMA_VERSION, compat_report_error_json, compat_report_json,
+    render_compat_report,
+};
 pub use cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, RFlags, Register};
 pub use dbt::{DbtEngine, DbtMetrics};
 pub use graphics::{

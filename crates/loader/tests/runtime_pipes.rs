@@ -22,6 +22,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "ReadFile"),
     (KERNEL32, "WriteFile"),
     (KERNEL32, "CloseHandle"),
+    (KERNEL32, "DuplicateHandle"),
     (KERNEL32, "PeekNamedPipe"),
     (KERNEL32, "CreateFileA"),
     (UCRTBASE, "_open_osfhandle"),
@@ -29,6 +30,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (UCRTBASE, "_read"),
     (UCRTBASE, "_write"),
     (UCRTBASE, "_close"),
+    (UCRTBASE, "_errno"),
 ];
 
 const READ_END: u64 = SCRATCH;
@@ -87,6 +89,86 @@ fn closing_the_write_end_is_the_end_of_the_stream() {
     assert_eq!(read(&mut guest, read_end, 8), 1);
     assert_eq!(guest.u32_at(COUNT), 2);
     assert_eq!(read(&mut guest, read_end, 8), 1);
+    assert_eq!(guest.u32_at(COUNT), 0);
+    assert_eq!(guest.call("CloseHandle", &[read_end]), 1);
+}
+
+fn duplicate(guest: &mut Guest, handle: u64) -> u64 {
+    const CURRENT_PROCESS: u64 = u64::MAX;
+    const DUPLICATE_SAME_ACCESS: u64 = 2;
+    const OUTPUT: u64 = SCRATCH + 16;
+    assert_eq!(
+        guest.call(
+            "DuplicateHandle",
+            &[
+                CURRENT_PROCESS,
+                handle,
+                CURRENT_PROCESS,
+                OUTPUT,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS
+            ],
+        ),
+        1
+    );
+    let duplicate = guest.u64_at(OUTPUT);
+    assert_ne!(handle, duplicate);
+    duplicate
+}
+
+#[test]
+fn duplicate_reader_keeps_kernel_and_crt_writes_alive() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let (read_end, write_end) = pipe(&mut guest);
+    let reader = duplicate(&mut guest, read_end);
+    let crt_writer = duplicate(&mut guest, write_end);
+    let writer_fd = guest.call("_open_osfhandle", &[crt_writer, 0x8000]) & 0xffff_ffff;
+    assert_ne!(writer_fd, u32::MAX as u64);
+    assert_eq!(guest.call("CloseHandle", &[read_end]), 1);
+
+    assert_eq!(write(&mut guest, write_end, b"K"), 1);
+    guest.memory.write_bytes(BUFFER, b"C").unwrap();
+    assert_eq!(guest.call("_write", &[writer_fd, BUFFER, 1]), 1);
+    assert_eq!(read(&mut guest, reader, 2), 1);
+    assert_eq!(guest.u32_at(COUNT), 2);
+    let mut bytes = [0; 2];
+    guest.memory.read_bytes(BUFFER, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"KC");
+
+    assert_eq!(guest.call("CloseHandle", &[reader]), 1);
+    assert_eq!(write(&mut guest, write_end, b"K"), 0);
+    assert_eq!(guest.error(), 109); // ERROR_BROKEN_PIPE
+    assert_eq!(
+        guest.call("_write", &[writer_fd, BUFFER, 1]) & 0xffff_ffff,
+        0xffff_ffff
+    );
+    let errno = guest.call("_errno", &[]);
+    assert_eq!(guest.u32_at(errno), 32); // EPIPE
+    assert_eq!(guest.call("_close", &[writer_fd]), 0);
+    assert_eq!(guest.call("CloseHandle", &[write_end]), 1);
+}
+
+#[test]
+fn closing_a_crt_writer_keeps_the_duplicated_writer_connected_until_its_close() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let (read_end, write_end) = pipe(&mut guest);
+    let writer = duplicate(&mut guest, write_end);
+    let writer_fd = guest.call("_open_osfhandle", &[write_end, 0x8000]) & 0xffff_ffff;
+    assert_ne!(writer_fd, u32::MAX as u64);
+    assert_eq!(guest.call("_close", &[writer_fd]), 0);
+
+    // An empty connected pipe follows the runtime's nonblocking policy.
+    assert_eq!(read(&mut guest, read_end, 1), 0);
+    assert_eq!(guest.error(), 50); // ERROR_NOT_SUPPORTED
+    assert_eq!(write(&mut guest, writer, b"Z"), 1);
+    assert_eq!(guest.call("CloseHandle", &[writer]), 1);
+
+    // The last close permits the buffered byte to drain, then reports EOF.
+    assert_eq!(read(&mut guest, read_end, 1), 1);
+    assert_eq!(guest.u32_at(COUNT), 1);
+    assert_eq!(guest.memory.read_u8(BUFFER).unwrap(), b'Z');
+    assert_eq!(read(&mut guest, read_end, 1), 1);
     assert_eq!(guest.u32_at(COUNT), 0);
     assert_eq!(guest.call("CloseHandle", &[read_end]), 1);
 }

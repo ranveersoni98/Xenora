@@ -167,6 +167,8 @@ dependencies = [
 name = "xenora-acceptance"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "objc2-metal",
  "sha2",
  "xenora-loader",
  "xenora-metal",

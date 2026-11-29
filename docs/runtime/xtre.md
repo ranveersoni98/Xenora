@@ -72,6 +72,19 @@ more than 256 entries in a batch or in the resulting environment, names or
 values over 32,767 UTF-16 units, and a resulting UTF-16 block larger than
 1 MiB. It validates the batch before installing any entries.
 
+Use repeated `--env NAME=VALUE` options to run the same kind of configuration
+through the command line.
+
+```sh
+xenora run --experimental --pe application.exe --env APP_MODE=demo --env APP_LABEL= -- arg
+```
+
+Place the options before the guest argument separator. Only the first equals
+sign separates the name from its value. Both the program and authored
+persistent runners use the same validation as XTRE and install the entries
+before guest initialization. The command-line launchers also use the host
+command line, so its argument size limits apply.
+
 ## Observable milestones
 
 A successful report records these milestones in observed order:

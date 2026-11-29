@@ -52,6 +52,7 @@ impl WorkerProcess {
         if options.deterministic_clock {
             command.arg("--deterministic-clock");
         }
+        options.environment.forward(&mut command);
         let mut child = command.spawn()?;
         let requests = child.stdin.take().expect("worker stdin was piped");
         let stdout = child.stdout.take().expect("worker stdout was piped");

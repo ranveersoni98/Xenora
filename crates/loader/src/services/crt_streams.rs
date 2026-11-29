@@ -2212,7 +2212,10 @@ impl StandardStreams {
             return Ok(Err(Failed(-1, ENOENT)));
         };
         Ok(match drive.drive_entry(&path) {
-            DriveEntry::File => {
+            // `remove` unlinks the symlink itself, exactly as the reparse
+            // point of Windows dies rather than anything it names - the
+            // drive remove resolves the matrix.
+            DriveEntry::File | DriveEntry::Link => {
                 drive.drive_remove(&path);
                 Ok(0)
             }
@@ -2242,7 +2245,9 @@ impl StandardStreams {
             return Ok(Err(Failed(-1, EINVAL)));
         };
         match drive.drive_entry(&from) {
-            DriveEntry::File => {}
+            // Renaming a symlink renames the link itself, exactly as the
+            // reparse point of Windows moves rather than its target.
+            DriveEntry::File | DriveEntry::Link => {}
             DriveEntry::Directory => return Err(RUNTIME_LIMIT),
             DriveEntry::Missing { .. } => return Ok(Err(Failed(-1, ENOENT))),
         }
@@ -2255,8 +2260,9 @@ impl StandardStreams {
             // its rename is MoveFile-based, and the error mapping of the
             // refusal is what a guest fallback chain - busybox-w32's own
             // mingw_rename - reads to decide that replacing through
-            // MoveFileEx is still worth attempting.
-            DriveEntry::File => Err(Failed(-1, EEXIST)),
+            // MoveFileEx is still worth attempting. A symlink at the target
+            // is an existing name exactly as the file is.
+            DriveEntry::File | DriveEntry::Link => Err(Failed(-1, EEXIST)),
             _ => Err(Failed(-1, EACCES)),
         })
     }
@@ -2544,7 +2550,7 @@ impl StandardStreams {
             return Ok(Err(Failed(-1, EINVAL)));
         };
         Ok(match drive.drive_entry(&path) {
-            DriveEntry::File => {
+            DriveEntry::File | DriveEntry::Link => {
                 if drive.drive_remove(&path) {
                     Ok(0)
                 } else {
@@ -2579,6 +2585,10 @@ impl StandardStreams {
         let Some(Some(path)) = resolved else {
             return Ok(Err(Failed(-1, EINVAL)));
         };
+        // `_access` follows symlinks exactly as access on Windows does:
+        // the link answers what its target answers, and a dangling one
+        // answers nothing.
+        let path = drive.drive_follow(&path, true).unwrap_or(path);
         Ok(match drive.drive_entry(&path) {
             DriveEntry::File | DriveEntry::Directory => {
                 if mode & 2 != 0 && drive.drive_is_readonly(&path) {
@@ -2587,7 +2597,7 @@ impl StandardStreams {
                     Ok(0)
                 }
             }
-            DriveEntry::Missing { .. } => Err(Failed(-1, ENOENT)),
+            DriveEntry::Link | DriveEntry::Missing { .. } => Err(Failed(-1, ENOENT)),
         })
     }
 
@@ -2674,6 +2684,9 @@ impl StandardStreams {
         if output == 0 {
             return Ok(Err(Failed(-1, EINVAL)));
         };
+        // `stat` follows symlinks exactly as Windows does: the block
+        // answers what the target is, and a dangling link answers nothing.
+        let path = drive.drive_follow(&path, true).unwrap_or(path);
         let entry = drive.drive_entry(&path);
         let (present, directory, size) = match entry {
             DriveEntry::File => (
@@ -2682,7 +2695,7 @@ impl StandardStreams {
                 drive.drive_file(&path).map_or(0, |f| f.len() as u64),
             ),
             DriveEntry::Directory => (true, true, 0),
-            DriveEntry::Missing { .. } => (false, false, 0),
+            DriveEntry::Link | DriveEntry::Missing { .. } => (false, false, 0),
         };
         if !present {
             return Ok(Err(Failed(-1, ENOENT)));

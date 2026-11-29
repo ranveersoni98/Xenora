@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An original PE executable and two DLLs exercise the opt-in COM factory, server locking, same-thread interface ownership and independent STA and MTA cleanup in one package. The fixture also checks unload eligibility and refusal when the opt-in service is absent (#1372).
 - Movable local-memory objects now have stable handles across lock, resize, discard and rehydration. The existing heap API-set `LocalFree` binding releases them, and an original guest PE checks relocation, failed-resize rollback and stale-handle errors (#1366).
 - Added an original GNU C++ guest whose exception unwinds through two independently compiled C DLL frames. The executable checks the typed catch and destructor order, and a missing inner DLL fails before entry (#1365).
 - Authored PE guests can register a bounded ANSI window class, create a headless window, post and dispatch messages to the guest procedure, change visibility and retire the window. An original scheduled PE exercises the seven RTCore imports, including failed and reentrant creation and cleanup after the owner thread exits (#1357).

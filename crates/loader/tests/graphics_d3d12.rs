@@ -1341,9 +1341,12 @@ fn test_draws_accumulate_until_an_explicit_clear() {
         let at = (y * 16 + x) * 4;
         pixels[at..at + 4].try_into().unwrap()
     };
-    assert_eq!(pixel(&first.pixels, 2, 2), [255, 0, 0, 255]);
-    assert_eq!(pixel(&first.pixels, 12, 12), [255, 0, 0, 255]);
+    assert_eq!(pixel(&first.pixels, 1, 1), [255, 0, 0, 255]);
+    assert_eq!(pixel(&first.pixels, 11, 11), [255, 0, 0, 255]);
     assert_eq!(pixel(&first.pixels, 8, 8), [0, 0, 0, 255]);
+    // (2.5, 2.5) lies on the hypotenuse x + y = 5, a right edge, which the
+    // top-left fill rule leaves uncovered (#1777).
+    assert_eq!(pixel(&first.pixels, 2, 2), [0, 0, 0, 255]);
 
     ctx.reset_command_list(list, alloc).unwrap();
     ctx.cmd_set_viewport(list, 16, 16).unwrap();
@@ -1355,6 +1358,6 @@ fn test_draws_accumulate_until_an_explicit_clear() {
     let second = ctx.execute_command_list(queue, list, &memory).unwrap();
     assert_eq!(second.draw_count, 1);
     assert_eq!(second.pixels, ctx.resource_bytes(rt).unwrap());
-    assert_eq!(pixel(&second.pixels, 2, 2), [7, 8, 9, 255]);
-    assert_eq!(pixel(&second.pixels, 12, 12), [255, 0, 0, 255]);
+    assert_eq!(pixel(&second.pixels, 1, 1), [7, 8, 9, 255]);
+    assert_eq!(pixel(&second.pixels, 11, 11), [255, 0, 0, 255]);
 }

@@ -98,6 +98,7 @@ exact revision and known limitations.
 - The C-locale `strftime` and `wcsftime` formatters emit the two-digit century for `%C`. The shared guest fixture checks the 1999 to 2000 boundary for both widths (#1605).
 - Explicit PE packages now record each completed TLS detach callback and the callback that fails. The native regression checks callback order, the exact guest fault, and the subsequent `DllMain` record (#1733).
 - One-shot PE package runs report a fault in a detach callback even when the root program has already exited successfully. The startup report retains the entry-returned stage and includes the root exit status in the diagnostic. A run with a detach fault publishes no guest file export (#1769).
+- Documented how package consumers read entry and shutdown evidence, with commands to reproduce callback ordering and the one-shot export check (#1796).
 - The Ascension tracker preserves verified work during GitHub synchronization and excludes completed or superseded packages from remaining implementation counts (#1278).
 - The macOS inspector exports the compatibility report that was visible when Save opened and displays destination write errors so the export can be retried (#1697).
 - Guest file streams now set `feof` when `fgetws` encounters the end of input, including the text-mode `Ctrl+Z` marker. The hosted C fixture checks the indicator, exact-capacity reads, and reset after `clearerr` and seek (#1494).

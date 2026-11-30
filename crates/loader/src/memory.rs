@@ -1204,6 +1204,39 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn occupied_intervals_coalesce_committed_regions_inside_reservations() {
+        use crate::memory::MemoryPermissions;
+        let mut memory = crate::memory::GuestMemory::new();
+        // Committed headers and sections inside the retained module span, as
+        // batch mapping leaves them.
+        memory
+            .map_region(0x180_0000_0000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x180_0000_1000, 4096, MemoryPermissions::READ_EXECUTE)
+            .unwrap();
+        memory
+            .reserve_module_image_span(0x180_0000_0000, 0x180_0000_8000)
+            .unwrap();
+        // An adjacent unrelated allocation and a disjoint one.
+        memory
+            .map_region(0x180_0000_8000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let intervals = memory.occupied_intervals();
+        // No two emitted intervals overlap, and the union is exact: the small
+        // disjoint region stays its own interval, while everything inside or
+        // adjacent to the reservation merges into one span.
+        assert!(intervals.contains(&(0x10000, 0x11000)));
+        assert!(intervals.contains(&(0x180_0000_0000, 0x180_0000_9000)));
+        for pair in intervals.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "overlapping emission: {pair:?}");
+        }
+    }
+
+    #[test]
     fn release_module_image_reclaims_the_span_and_keeps_unrelated_regions() {
         use crate::memory::MemoryPermissions;
         let mut memory = crate::memory::GuestMemory::new();
@@ -2931,6 +2964,19 @@ impl GuestMemory {
             .collect();
         intervals.extend_from_slice(&self.module_reservations);
         intervals.sort_unstable();
-        intervals
+        // Coalesce overlapping and adjacent intervals into their union.
+        // Committed module headers and sections lie inside their retained
+        // reservation span by design, and the layout planner requires a
+        // non-overlapping view of unusable memory.
+        let mut union: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            match union.last_mut() {
+                Some((_, last_end)) if start <= *last_end => {
+                    *last_end = (*last_end).max(end);
+                }
+                _ => union.push((start, end)),
+            }
+        }
+        union
     }
 }

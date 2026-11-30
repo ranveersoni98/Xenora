@@ -136,6 +136,11 @@ loop = { terminator = true, ref = "sdm LOOP/LOOPcc" }
 jrcxz = { terminator = true, ref = "sdm Jcc" }
 ret = { terminator = true, ref = "sdm RET" }
 nop = { ref = "sdm NOP" }
+# PREFETCHh is a cache hint: it accesses no guest memory and can be ignored.
+prefetchnta = { ref = "sdm PREFETCHh" }
+prefetcht0 = { ref = "sdm PREFETCHh" }
+prefetcht1 = { ref = "sdm PREFETCHh" }
+prefetcht2 = { ref = "sdm PREFETCHh" }
 hlt = { terminator = true, ref = "sdm HLT" }
 syscall = { terminator = true, ref = "sdm SYSCALL" }
 clc = { writes = "cf", ref = "sdm CLC" }
@@ -3193,6 +3198,44 @@ digit = 3
 enc = "rm"
 size = "n"
 src = "d"
+memory_only = true
+
+# PREFETCHh: four memory-only forms under 0F 18 /0../3. The address is decoded
+# but never read, faulted or written, which is all the hint permits here.
+[[form]]
+op = "prefetchnta"
+map = "0f"
+opcode = 0x18
+digit = 0
+enc = "rm_unread"
+size = "n"
+memory_only = true
+
+[[form]]
+op = "prefetcht0"
+map = "0f"
+opcode = 0x18
+digit = 1
+enc = "rm_unread"
+size = "n"
+memory_only = true
+
+[[form]]
+op = "prefetcht1"
+map = "0f"
+opcode = 0x18
+digit = 2
+enc = "rm_unread"
+size = "n"
+memory_only = true
+
+[[form]]
+op = "prefetcht2"
+map = "0f"
+opcode = 0x18
+digit = 3
+enc = "rm_unread"
+size = "n"
 memory_only = true
 
 # The fences are the register forms of digits 5 to 7; the r/m field is ignored.

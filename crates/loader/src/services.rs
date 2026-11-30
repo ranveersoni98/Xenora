@@ -456,6 +456,13 @@ pub struct ServicesState {
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
+    /// The MSVC ios_base::Init machinery: the initialization count cell and
+    /// the two standard ostream object slots, lazily allocated in guest
+    /// memory exactly as the handwritten providers allocated them. The
+    /// ostream slots are shared Arc-wise with the still-handwritten flush
+    /// and write registrations until those migrate in turn.
+    pub(crate) ios_init_count: Mutex<Option<u64>>,
+    pub(crate) msvc_standard_ostreams: Arc<Mutex<[Option<u64>; 2]>>,
     crt_clock: Mutex<crt_clock::ClockServices>,
     pub(crate) threads: Mutex<threads::ThreadTable>,
     pub(crate) hooks: Arc<threads::SchedulerHooks>,
@@ -621,6 +628,8 @@ impl ServicesState {
             startup: Mutex::default(),
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
+            ios_init_count: Mutex::new(None),
+            msvc_standard_ostreams: Arc::new(Mutex::new([None; 2])),
             crt_clock: Mutex::default(),
             exit_notifications: Mutex::new(Vec::new()),
             console: Mutex::default(),
@@ -1674,6 +1683,276 @@ pub(crate) mod handlers {
         co_task_mem_realloc, co_uninitialize, iid_from_string, prop_variant_clear,
         string_from_guid2,
     };
+
+    /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
+    pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::synch::tls_alloc(context.state, context.teb)
+    }
+
+    /// TlsFree: release a slot and every thread's value in it.
+    pub fn tls_free(context: &mut ServiceContext<'_>, index: u32) -> Outcome<u32> {
+        super::synch::tls_free(context.state, context.teb, index)
+    }
+
+    /// TlsGetValue: the caller thread's value, clearing the last error on
+    /// success so zero is distinguishable.
+    pub fn tls_get_value(context: &mut ServiceContext<'_>, index: u32) -> Outcome<u64> {
+        super::synch::tls_get_value(context.state, context.teb, index)
+    }
+
+    /// TlsGetValue2: the same read, leaving the last error untouched.
+    pub fn tls_get_value2(context: &mut ServiceContext<'_>, index: u32) -> Outcome<u64> {
+        super::synch::tls_get_value2(context.state, context.teb, index)
+    }
+
+    /// TlsSetValue: write the caller thread's value, zero clearing the slot.
+    pub fn tls_set_value(context: &mut ServiceContext<'_>, index: u32, value: u64) -> Outcome<u32> {
+        super::synch::tls_set_value(context.state, context.teb, index, value)
+    }
+
+    /// FlsAlloc: allocate a fiber slot carrying its cleanup callback.
+    pub fn fls_alloc(context: &mut ServiceContext<'_>, callback: u64) -> Outcome<u64> {
+        super::synch::fls_alloc(context.state, context.teb, callback)
+    }
+
+    /// FlsGetValue: the caller thread's fiber value, clearing the last error
+    /// on success.
+    pub fn fls_get_value(context: &mut ServiceContext<'_>, index: u32) -> Outcome<u64> {
+        super::synch::fls_get_value(context.state, context.teb, index)
+    }
+
+    /// FlsSetValue: write the caller thread's fiber value, zero clearing the
+    /// slot.
+    pub fn fls_set_value(context: &mut ServiceContext<'_>, index: u32, value: u64) -> Outcome<u32> {
+        super::synch::fls_set_value(context.state, context.teb, index, value)
+    }
+
+    /// _Cnd_init_in_situ: initialize the caller-owned storage.
+    pub fn cnd_init_in_situ(context: &mut ServiceContext<'_>, cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_init_in_situ_typed(context.memory, cnd)
+    }
+
+    /// _Cnd_destroy_in_situ: in-situ destruction is a no-op.
+    pub fn cnd_destroy_in_situ(_context: &mut ServiceContext<'_>, _cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_destroy_in_situ_typed()
+    }
+
+    /// _Cnd_init: allocate and initialize the object.
+    pub fn cnd_init(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_init_typed(context.memory, out)
+    }
+
+    /// _Cnd_destroy: release the object.
+    pub fn cnd_destroy(context: &mut ServiceContext<'_>, cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_destroy_typed(context.memory, cnd)
+    }
+
+    /// _Cnd_wait: sleep on the variable until a wake.
+    pub fn cnd_wait(context: &mut ServiceContext<'_>, cnd: u64, mtx: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_wait_typed(context.state, context.memory, context.teb, cnd, mtx)
+    }
+
+    /// _Cnd_timedwait: the deadline form.
+    pub fn cnd_timedwait(
+        context: &mut ServiceContext<'_>,
+        cnd: u64,
+        mtx: u64,
+        target: u64,
+    ) -> Outcome<u64> {
+        super::msvc_condition::cnd_timedwait_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            cnd,
+            mtx,
+            target,
+        )
+    }
+
+    /// _Cnd_signal: wake one sleeper.
+    pub fn cnd_signal(context: &mut ServiceContext<'_>, cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_signal_typed(context.state, context.memory, cnd)
+    }
+
+    /// _Cnd_broadcast: wake every sleeper.
+    pub fn cnd_broadcast(context: &mut ServiceContext<'_>, cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_broadcast_typed(context.state, context.memory, cnd)
+    }
+
+    /// _Cnd_register_at_thread_exit: record the exit-notification triple.
+    pub fn cnd_register_at_thread_exit(
+        context: &mut ServiceContext<'_>,
+        cnd: u64,
+        mtx: u64,
+        res: u64,
+    ) -> Outcome<u64> {
+        super::msvc_xnotify::cnd_register_at_thread_exit_typed(
+            context.state,
+            context.teb,
+            cnd,
+            mtx,
+            res,
+        )
+    }
+
+    /// _Cnd_unregister_at_thread_exit: drop the registrations for the mutex.
+    pub fn cnd_unregister_at_thread_exit(
+        context: &mut ServiceContext<'_>,
+        mtx: u64,
+    ) -> Outcome<u64> {
+        super::msvc_xnotify::cnd_unregister_at_thread_exit_typed(context.state, mtx)
+    }
+
+    /// _Cnd_do_broadcast_at_thread_exit: drain the calling thread's registrations.
+    pub fn cnd_do_broadcast_at_thread_exit(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_xnotify::cnd_do_broadcast_at_thread_exit_typed(
+            context.state,
+            context.memory,
+            context.teb,
+        )
+    }
+
+    /// operator<< for a boolean value.
+    pub fn ostream_insert_bool(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_bool_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a signed 16-bit value.
+    pub fn ostream_insert_i16(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_i16_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a unsigned 16-bit value.
+    pub fn ostream_insert_u16(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_u16_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a signed 32-bit value.
+    pub fn ostream_insert_i32(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_i32_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a unsigned 32-bit value.
+    pub fn ostream_insert_u32(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_u32_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a signed 64-bit value.
+    pub fn ostream_insert_i64(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_i64_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a unsigned 64-bit value.
+    pub fn ostream_insert_u64(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_u64_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a single-precision floating-point value.
+    pub fn ostream_insert_float(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: Float32,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_float_typed(
+            context.memory,
+            ostream,
+            f32::from_bits(value.0),
+        )
+    }
+
+    /// operator<< for a double-precision floating-point value.
+    pub fn ostream_insert_double(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: Float64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_double_typed(
+            context.memory,
+            ostream,
+            f64::from_bits(value.0),
+        )
+    }
+
+    /// operator<< for a pointer value.
+    pub fn ostream_insert_ptr(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_ptr_typed(context.memory, ostream, value)
+    }
+
+    /// _Init_cnt data provider: the initialization count cell.
+    pub fn init_cnt_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        super::msvc_stl::init_cnt_data(state, memory)
+    }
+
+    /// cout data provider: the standard output stream object cell.
+    pub fn cout_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        super::msvc_stl::cout_data(state, memory)
+    }
+
+    /// clog data provider: the standard log stream object cell.
+    pub fn clog_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        super::msvc_stl::clog_data(state, memory)
+    }
+
+    /// _Init_cnt_func: the initialization count cell's address.
+    pub fn init_cnt_func(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_stl::init_cnt_func_typed(context.state, context.memory)
+    }
+
+    /// Init constructor, static form: increment the initialization count.
+    pub fn init_static_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_stl::init_static_ctor_typed(context.state, context.memory, object)
+    }
+
+    /// Init constructor, public form: increment, answering the object.
+    pub fn init_public_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_stl::init_public_ctor_typed(context.state, context.memory, object)
+    }
+
+    /// Init destructor, both forms: decrement, flushing the standards at zero.
+    pub fn init_dtor(context: &mut ServiceContext<'_>, _object: u64) -> Outcome<u64> {
+        super::msvc_stl::init_dtor_typed(context.state, context.memory)
+    }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};

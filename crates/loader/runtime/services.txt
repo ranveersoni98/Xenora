@@ -2899,3 +2899,98 @@ service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
     fails never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires
     ref xnotify.cpp _Cnd_do_broadcast_at_thread_exit
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
+
+# The MSVCP ostream insertion surface, following the public STL contract:
+# formatted output honoring the stream's flags, width and precision through
+# the guest streambuf.
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_bool
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_i16
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_u16
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_i32
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_u32
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_i32
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_u32
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_i64
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_u64
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z(ostream: ptr, value: f32) -> u64
+    handler ostream_insert_float
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z(ostream: ptr, value: f64) -> u64
+    handler ostream_insert_double
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z(ostream: ptr, value: f64) -> u64
+    handler ostream_insert_double
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z(ostream: ptr, value: u64) -> u64
+    handler ostream_insert_ptr
+    status partial
+    fails with the memory fault the write answers on invalid object or buffer storage
+    ref ostream operator<<
+    test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write

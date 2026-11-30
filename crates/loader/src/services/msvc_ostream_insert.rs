@@ -4,7 +4,7 @@
 //! (`operator<<`) for integer and boolean types (#1513).
 
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use crate::services::msvc_ios_lifecycle::{BASIC_IOS_LAST_FIELD, field};
 
@@ -315,44 +315,89 @@ fn insert_value(
     Ok(ostream)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
-    for &(symbol, kind) in EXPORTS {
-        registry.register_with_status(
-            MSVCP140,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| insert_value(memory, args.rcx, args.rdx, kind),
-        );
-    }
-    registry.register_with_status(
-        MSVCP140,
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z",
-        ServiceStatus::Partial,
-        |args, cpu, memory| {
-            let val = f32::from_bits(cpu.xmm[1] as u32);
-            insert_float(memory, args.rcx, f64::from(val))
-        },
-    );
-    for symbol in [
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z",
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z",
-    ] {
-        registry.register_with_status(
-            MSVCP140,
-            symbol,
-            ServiceStatus::Partial,
-            |args, cpu, memory| {
-                let val = f64::from_bits(cpu.xmm[1] as u64);
-                insert_float(memory, args.rcx, val)
-            },
-        );
-    }
-    registry.register_with_status(
-        MSVCP140,
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z",
-        ServiceStatus::Partial,
-        |args, _, memory| insert_ptr(memory, args.rcx, args.rdx),
-    );
+pub(super) fn register(_registry: &mut ImportRegistry) {
+    // Every service in this module lives in the typed runtime-service
+    // catalog: the insertion operators for the integral, floating-point and
+    // pointer value families.
+}
+
+// ---- typed implementations, one per catalog handler ----
+
+macro_rules! insert_integral {
+    ($name:ident, $kind:expr, $doc:literal) => {
+        #[doc = $doc]
+        pub(super) fn $name(
+            memory: &mut GuestMemory,
+            ostream: u64,
+            value: u64,
+        ) -> Result<u64, ExitReason> {
+            insert_value(memory, ostream, value, $kind)
+        }
+    };
+}
+
+insert_integral!(
+    insert_bool_typed,
+    InsertKind::Bool,
+    "Insertion of a boolean value through the integral formatting path."
+);
+insert_integral!(
+    insert_i16_typed,
+    InsertKind::I16,
+    "Insertion of a signed 16-bit value."
+);
+insert_integral!(
+    insert_u16_typed,
+    InsertKind::U16,
+    "Insertion of an unsigned 16-bit value."
+);
+insert_integral!(
+    insert_i32_typed,
+    InsertKind::I32,
+    "Insertion of a signed 32-bit value."
+);
+insert_integral!(
+    insert_u32_typed,
+    InsertKind::U32,
+    "Insertion of an unsigned 32-bit value."
+);
+insert_integral!(
+    insert_i64_typed,
+    InsertKind::I64,
+    "Insertion of a signed 64-bit value."
+);
+insert_integral!(
+    insert_u64_typed,
+    InsertKind::U64,
+    "Insertion of an unsigned 64-bit value."
+);
+
+/// Insertion of a single-precision floating-point value, arriving through
+/// the typed floating-point ABI exactly as the compiled library passes it.
+pub(super) fn insert_float_typed(
+    memory: &mut GuestMemory,
+    ostream: u64,
+    value: f32,
+) -> Result<u64, ExitReason> {
+    insert_float(memory, ostream, f64::from(value))
+}
+
+/// Insertion of a double-precision floating-point value.
+pub(super) fn insert_double_typed(
+    memory: &mut GuestMemory,
+    ostream: u64,
+    value: f64,
+) -> Result<u64, ExitReason> {
+    insert_float(memory, ostream, value)
+}
+
+/// Insertion of a pointer value through the void-pointer formatting path.
+pub(super) fn insert_ptr_typed(
+    memory: &mut GuestMemory,
+    ostream: u64,
+    value: u64,
+) -> Result<u64, ExitReason> {
+    insert_ptr(memory, ostream, value)
 }
 
 fn format_float_parts(val: f64, flags: u32, precision: usize) -> (String, String) {

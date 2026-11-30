@@ -15,11 +15,13 @@ use crate::cpu::ExitReason;
 use crate::jit::JitError;
 use crate::memory::GuestMemory;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// On-disk format revision. Any incompatible layout change must increment it.
@@ -38,7 +40,7 @@ pub const MAX_NATIVE_WORDS: usize = 16 * 1024;
 /// Translator identity for the portable, link-free ARM64 blocks this cache
 /// may store. The version is part of the identity: any emitter change that
 /// alters machine code must change this string.
-pub const TRANSLATOR_ID: &[u8] = b"xenora-dbt-portable-v1-aarch64";
+pub const TRANSLATOR_ID: &[u8] = b"xenora-dbt-portable-v2-aarch64";
 
 /// Build the identity for one guest image using the portable translator.
 pub fn default_identity(guest_code: &[u8]) -> CacheIdentity {
@@ -424,11 +426,22 @@ impl CacheStats {
     }
 }
 
+/// Most entry keys one handle remembers as absent. Reaching it forgets them
+/// all, so a guest that probes many addresses cannot grow host memory.
+const MAX_REMEMBERED_MISSES: usize = 4096;
+
 /// A bounded directory of verified ARM64 translations.
+///
+/// A handle remembers the entry keys it found absent, so a block that misses
+/// again costs no file system call. An entry another process publishes later
+/// is therefore not seen by this handle; that only costs a translation, never
+/// trust, because every hit is still fully verified. Inserting or
+/// invalidating a key through this handle forgets it.
 pub struct PersistentTranslationCache {
     root: PathBuf,
     limits: CacheLimits,
     stats: CacheStats,
+    misses: Mutex<HashSet<u64>>,
 }
 
 impl PersistentTranslationCache {
@@ -439,6 +452,7 @@ impl PersistentTranslationCache {
             root,
             limits,
             stats: CacheStats::default(),
+            misses: Mutex::default(),
         })
     }
 
@@ -454,6 +468,25 @@ impl PersistentTranslationCache {
         self.root.join(format!("{key:016x}.bin"))
     }
 
+    fn remembered_miss(&self, key: u64) -> bool {
+        self.misses.lock().is_ok_and(|misses| misses.contains(&key))
+    }
+
+    fn remember_miss(&self, key: u64) {
+        if let Ok(mut misses) = self.misses.lock() {
+            if misses.len() >= MAX_REMEMBERED_MISSES {
+                misses.clear();
+            }
+            misses.insert(key);
+        }
+    }
+
+    fn forget_miss(&self, key: u64) {
+        if let Ok(mut misses) = self.misses.lock() {
+            misses.remove(&key);
+        }
+    }
+
     /// Store or replace one entry atomically. A partially written temporary
     /// file from an interrupted earlier run is removed while holding the lock.
     pub fn insert(
@@ -467,6 +500,7 @@ impl PersistentTranslationCache {
         self.recover_temporaries()?;
         self.enforce_limits(bytes.len() as u64)?;
         let key = identity.file_key(translation.start_rip, translation.block_limit);
+        self.forget_miss(key);
         let final_path = self.entry_path(key);
         let temporary = self.root.join(format!(
             ".tmp-{key:016x}-{}-{}",
@@ -498,10 +532,22 @@ impl PersistentTranslationCache {
             return Err(error);
         }
         let key = identity.file_key(start_rip, block_limit);
-        let path = self.entry_path(key);
-        let _lock = FileLock::new(&self.lock_path(), false)?;
         self.stats.reads.fetch_add(1, Ordering::Relaxed);
+        if self.remembered_miss(key) {
+            return Ok(None);
+        }
+        let path = self.entry_path(key);
+        // Entries appear only by atomic rename, so an entry found absent at
+        // any instant is a valid miss and needs no lock. A present one is
+        // read under the shared lock, which keeps eviction from removing it
+        // between the check below and the read.
         if !path.exists() {
+            self.remember_miss(key);
+            return Ok(None);
+        }
+        let _lock = FileLock::new(&self.lock_path(), false)?;
+        if !path.exists() {
+            self.remember_miss(key);
             return Ok(None);
         }
         let mut bytes = Vec::new();
@@ -538,7 +584,9 @@ impl PersistentTranslationCache {
     ) -> Result<(), CacheError> {
         identity.current()?;
         let _lock = FileLock::new(&self.lock_path(), true)?;
-        let path = self.entry_path(identity.file_key(start_rip, block_limit));
+        let key = identity.file_key(start_rip, block_limit);
+        self.forget_miss(key);
+        let path = self.entry_path(key);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -724,6 +772,134 @@ mod tests {
             cache.lookup(&identity, 0x1000, 16, &memory),
             Err(CacheError::SourceChanged)
         ));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    fn nop_translation(start_rip: u64) -> CachedTranslation {
+        CachedTranslation::new(
+            start_rip,
+            16,
+            vec![0x90].into(),
+            vec![0xD503_201F].into(),
+            true,
+        )
+    }
+
+    fn nop_memory(start_rip: u64) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                start_rip,
+                1,
+                crate::memory::MemoryPermissions::READ_EXECUTE,
+                &[0x90],
+            )
+            .unwrap();
+        memory
+    }
+
+    #[test]
+    fn a_miss_is_remembered_until_this_handle_inserts_the_key() {
+        let path = root("remembered-miss");
+        let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        let identity = identity();
+        let memory = nop_memory(0x3000);
+        for _ in 0..3 {
+            assert!(
+                cache
+                    .lookup(&identity, 0x3000, 16, &memory)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Another handle publishes the entry; this one keeps its miss, which
+        // costs a translation but never trust.
+        let other = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        other.insert(&identity, &nop_translation(0x3000)).unwrap();
+        assert!(
+            cache
+                .lookup(&identity, 0x3000, 16, &memory)
+                .unwrap()
+                .is_none()
+        );
+        // A fresh handle sees the published entry, fully verified.
+        let fresh = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        assert_eq!(
+            fresh.lookup(&identity, 0x3000, 16, &memory).unwrap(),
+            Some(nop_translation(0x3000))
+        );
+        // Inserting through the handle that missed forgets the miss.
+        cache.insert(&identity, &nop_translation(0x3000)).unwrap();
+        assert_eq!(
+            cache.lookup(&identity, 0x3000, 16, &memory).unwrap(),
+            Some(nop_translation(0x3000))
+        );
+        // Every lookup is a read, remembered misses included.
+        assert_eq!(
+            cache.stats().snapshot(),
+            CacheBenchmarkSnapshot {
+                writes: 1,
+                reads: 5,
+                hits: 1,
+                rejections: 0,
+                evictions: 0,
+            }
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_present_damaged_entry_is_still_rejected_on_every_lookup() {
+        let path = root("damaged-not-remembered");
+        let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        let identity = identity();
+        let memory = nop_memory(0x4000);
+        cache.insert(&identity, &nop_translation(0x4000)).unwrap();
+        let file = cache.entry_path(identity.file_key(0x4000, 16));
+        let mut bytes = fs::read(&file).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&file, &bytes).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.lookup(&identity, 0x4000, 16, &memory),
+                Err(CacheError::Format(_))
+            ));
+        }
+        assert_eq!(cache.stats().rejections(), 2);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn invalidation_forgets_a_miss_and_the_remembered_set_is_bounded() {
+        let path = root("bounded-misses");
+        let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        let identity = identity();
+        let memory = GuestMemory::new();
+        for start in 0..(MAX_REMEMBERED_MISSES as u64 + 10) {
+            assert!(
+                cache
+                    .lookup(&identity, start, 16, &memory)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let remembered = cache.misses.lock().unwrap().len();
+        assert!(
+            (1..=MAX_REMEMBERED_MISSES).contains(&remembered),
+            "{remembered}"
+        );
+
+        let key = identity.file_key(0x5000, 16);
+        assert!(
+            cache
+                .lookup(&identity, 0x5000, 16, &memory)
+                .unwrap()
+                .is_none()
+        );
+        assert!(cache.remembered_miss(key));
+        cache.invalidate(&identity, 0x5000, 16).unwrap();
+        assert!(!cache.remembered_miss(key));
         fs::remove_dir_all(path).unwrap();
     }
 

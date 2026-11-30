@@ -5624,11 +5624,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "acosf",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "acosf"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "asin",
       "kind": "name",
       "library": "api-ms-win-crt-math-l1-1-0.dll",
       "status": "partial",
       "symbol": "asin"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "asinf",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "asinf"
     },
     {
       "api_set": true,
@@ -17232,7 +17252,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "__argc"
@@ -17242,7 +17262,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "__argv"
@@ -17262,7 +17282,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "__initenv"
@@ -17322,7 +17342,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_commode"
@@ -17342,7 +17362,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_environ"
@@ -17352,7 +17372,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_fmode"
@@ -17432,7 +17452,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_timezone"
@@ -18942,6 +18962,16 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "acosf"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
@@ -18966,6 +18996,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "asin"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "asinf"
     },
     {
       "data_import": false,
@@ -23689,21 +23729,21 @@
     }
   ],
   "summary": {
-    "aliases": 1077,
-    "api_set_aliases": 863,
-    "canonical_services": 1232,
+    "aliases": 1079,
+    "api_set_aliases": 865,
+    "canonical_services": 1234,
     "data_import_services": 16,
     "duplicate_registrations": 0,
     "implemented": 268,
     "implicit_status_services": 83,
     "libraries": 38,
-    "manual_services": 928,
+    "manual_services": 923,
     "ordinal_aliases": 35,
-    "partial": 964,
+    "partial": 966,
     "structural_consistency_findings": 0,
     "stub": 0,
-    "typed_registry_entries": 304,
-    "typed_services": 304,
+    "typed_registry_entries": 311,
+    "typed_services": 311,
     "wanted_imports": null,
     "wanted_missing": null
   },

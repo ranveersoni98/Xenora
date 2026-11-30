@@ -1,0 +1,3 @@
+rva,va,bytes,mnemonic,dbt_supported,interp_supported,notes
+0x00001000,0x0000000140001000,"c3","ret",true,true,""
+0x00002000,0x0000000140002000,"0f 01","0f_01",false,false,"unsupported two-byte opcode"

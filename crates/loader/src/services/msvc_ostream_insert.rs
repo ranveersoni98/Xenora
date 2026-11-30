@@ -320,14 +320,14 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         registry.register_with_status(
             MSVCP140,
             symbol,
-            ServiceStatus::Implemented,
+            ServiceStatus::Partial,
             move |args, _, memory| insert_value(memory, args.rcx, args.rdx, kind),
         );
     }
     registry.register_with_status(
         MSVCP140,
         "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z",
-        ServiceStatus::Implemented,
+        ServiceStatus::Partial,
         |args, cpu, memory| {
             let val = f32::from_bits(cpu.xmm[1] as u32);
             insert_float(memory, args.rcx, f64::from(val))
@@ -340,7 +340,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         registry.register_with_status(
             MSVCP140,
             symbol,
-            ServiceStatus::Implemented,
+            ServiceStatus::Partial,
             |args, cpu, memory| {
                 let val = f64::from_bits(cpu.xmm[1] as u64);
                 insert_float(memory, args.rcx, val)
@@ -350,7 +350,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
     registry.register_with_status(
         MSVCP140,
         "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z",
-        ServiceStatus::Implemented,
+        ServiceStatus::Partial,
         |args, _, memory| insert_ptr(memory, args.rcx, args.rdx),
     );
 }
@@ -402,6 +402,7 @@ fn format_float_parts(val: f64, flags: u32, precision: usize) -> (String, String
     (prefix, body)
 }
 
+#[allow(clippy::too_many_arguments)] // Stream state is read once and shared by all padding paths.
 fn emit_padded(
     memory: &mut GuestMemory,
     ostream: u64,

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 394] = [
+pub static SERVICES: [ServiceMetadata; 400] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4261,6 +4261,72 @@ pub static SERVICES: [ServiceMetadata; 394] = [
     },
     ServiceMetadata {
         library: "msvcp140.dll",
+        symbol: "_Xtime_get_ticks",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: reading the clock always succeeds",
+        reference: "xtime.cpp _Xtime_get_ticks",
+        tests: &["guest_msvc_xtime::xtime_and_performance_clock_follow_the_guest_clocks"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Xtime_diff_to_millis",
+        parameters: &[Parameter { name: "target", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault unmapped timespec storage answers",
+        reference: "xtime.cpp _Xtime_diff_to_millis",
+        tests: &["guest_msvc_xtime::xtime_diff_read_from_unmapped_memory_faults_the_guest"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Xtime_diff_to_millis2",
+        parameters: &[Parameter { name: "target", kind: "ptr" }, Parameter { name: "now", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault unmapped timespec storage answers",
+        reference: "xtime.cpp _Xtime_diff_to_millis2",
+        tests: &["guest_msvc_xtime::xtime_diff_read_from_unmapped_memory_faults_the_guest"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "xtime_get",
+        parameters: &[Parameter { name: "out", kind: "ptr" }, Parameter { name: "base", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: a zero answer for an unsupported base is the documented contract, not a failure",
+        reference: "xtime.cpp xtime_get",
+        tests: &["guest_msvc_xtime::xtime_get_write_into_unmapped_memory_faults_the_guest"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Query_perf_counter",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: reading the performance counter always succeeds",
+        reference: "xtime.cpp _Query_perf_counter",
+        tests: &["guest_msvc_xtime::xtime_and_performance_clock_follow_the_guest_clocks"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Query_perf_frequency",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: the frequency is a documented constant",
+        reference: "xtime.cpp _Query_perf_frequency",
+        tests: &["guest_msvc_xtime::xtime_and_performance_clock_follow_the_guest_clocks"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
         symbol: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z",
         parameters: &[Parameter { name: "istream", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }],
         result: "u64",
@@ -7674,6 +7740,53 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_getconcrtcs(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Xtime_get_ticks", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::xtime_get_ticks(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Xtime_diff_to_millis", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::xtime_diff_to_millis(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Xtime_diff_to_millis2", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::xtime_diff_to_millis2(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "xtime_get", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::xtime_get(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Query_perf_counter", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::query_perf_counter(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Query_perf_frequency", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::query_perf_frequency(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

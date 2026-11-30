@@ -27,6 +27,7 @@ mod crt_fpenv;
 mod crt_jump;
 mod crt_legacy;
 mod crt_math;
+mod crt_probe_strings;
 mod crt_scan;
 mod crt_startup;
 mod crt_streams;
@@ -1126,6 +1127,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_ostream_insert::register(registry);
+    crt_probe_strings::register(registry);
     msvc_ios_storage::register(registry, &ios_storage);
     msvc_streambuf::register(registry, locale_state);
     msvc_xtime::register(registry, &state);

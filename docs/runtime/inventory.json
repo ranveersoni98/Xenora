@@ -5084,6 +5084,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "atoll",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "atoll"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "mblen",
       "kind": "name",
       "library": "api-ms-win-crt-convert-l1-1-0.dll",
@@ -5139,6 +5149,16 @@
       "library": "api-ms-win-crt-convert-l1-1-0.dll",
       "status": "partial",
       "symbol": "strtod"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strtof",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "strtof"
     },
     {
       "api_set": true,
@@ -7544,6 +7564,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_wcsicoll",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "_wcsicoll"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_wcsnicmp",
       "kind": "name",
       "library": "api-ms-win-crt-string-l1-1-0.dll",
@@ -7824,6 +7854,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strcat_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "strcat_s"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "strchr",
       "kind": "name",
       "library": "api-ms-win-crt-string-l1-1-0.dll",
@@ -7859,6 +7899,16 @@
       "library": "api-ms-win-crt-string-l1-1-0.dll",
       "status": "partial",
       "symbol": "strcpy"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strcpy_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "strcpy_s"
     },
     {
       "api_set": true,
@@ -7904,6 +7954,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strncpy_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "strncpy_s"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "strnlen",
       "kind": "name",
       "library": "api-ms-win-crt-string-l1-1-0.dll",
@@ -7919,6 +7979,16 @@
       "library": "api-ms-win-crt-string-l1-1-0.dll",
       "status": "partial",
       "symbol": "strrchr"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strtok_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "strtok_s"
     },
     {
       "api_set": true,
@@ -7969,6 +8039,16 @@
       "library": "api-ms-win-crt-string-l1-1-0.dll",
       "status": "implemented",
       "symbol": "towupper"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "wcscat_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "wcscat_s"
     },
     {
       "api_set": true,
@@ -8029,6 +8109,16 @@
       "library": "api-ms-win-crt-string-l1-1-0.dll",
       "status": "partial",
       "symbol": "wcsncmp"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "wcsncpy",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "wcsncpy"
     },
     {
       "api_set": true,
@@ -20002,6 +20092,16 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_wcsicoll"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
@@ -20226,6 +20326,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "atoi"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "atoll"
     },
     {
       "data_import": false,
@@ -21675,6 +21785,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "strcat_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "strchr"
     },
     {
@@ -21706,6 +21826,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "strcpy"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "strcpy_s"
     },
     {
       "data_import": false,
@@ -21783,6 +21913,16 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "strncpy_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strnlen"
@@ -21844,8 +21984,28 @@
       "library": "ucrtbase.dll",
       "source": "manual",
       "status": "implemented",
+      "status_explicit": true,
+      "symbol": "strtof"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
       "status_explicit": false,
       "symbol": "strtok"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "strtok_s"
     },
     {
       "data_import": false,
@@ -22043,6 +22203,16 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "wcscat_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcscmp"
@@ -22106,6 +22276,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcsncmp"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "wcsncpy"
     },
     {
       "data_import": false,
@@ -24929,15 +25109,15 @@
     }
   ],
   "summary": {
-    "aliases": 1086,
-    "api_set_aliases": 871,
-    "canonical_services": 1335,
+    "aliases": 1095,
+    "api_set_aliases": 880,
+    "canonical_services": 1356,
     "data_import_services": 17,
     "duplicate_registrations": 0,
-    "implemented": 314,
+    "implemented": 335,
     "implicit_status_services": 83,
     "libraries": 38,
-    "manual_services": 1024,
+    "manual_services": 1045,
     "ordinal_aliases": 35,
     "partial": 1021,
     "structural_consistency_findings": 0,

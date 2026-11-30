@@ -4,7 +4,7 @@
 //! `sh fixtures/pe/msvc-exception-witness/build.sh artifacts/msvc-exception-witness`.
 //! The typed throw compiles to COFF and retains its compiler-emitted reference
 //! to runtime type data. The linked catch-all/rethrow image needs only function
-//! imports and probes the loader's refusal. The normal-return image checks RAII
+//! imports and checks that its unused catch metadata no longer blocks startup. The normal-return image checks RAII
 //! destructor order without invoking exception handling.
 //! Run `cargo test --locked -p xenora-loader --test guest_msvc_exception_boundary`
 //! on Apple Silicon. To inspect compiler evidence, pass `--symbols --relocations
@@ -24,9 +24,7 @@ use xenora_loader::services::{MockClock, ServicesState, register_standard_servic
 use xenora_loader::startup::{
     StartupEvent, StartupLayout, run_synthetic_startup, run_synthetic_startup_with_observer,
 };
-use xenora_loader::{
-    ExitReason, ImportError, ImportRegistry, ProbeConfig, ProbeReport, probe_pe_bytes,
-};
+use xenora_loader::{ExitReason, ImportRegistry, ProbeConfig, ProbeReport, probe_pe_bytes};
 
 const IMAGE_BASE: u64 = 0x1_4000_0000;
 const RUNTIME: &str = "vcruntime140.dll";
@@ -129,7 +127,7 @@ fn normal_scope_exit_destroys_inner_before_outer() {
 }
 
 #[test]
-fn compiler_emitted_cxx_exception_imports_require_unsupported_runtime_before_entry() {
+fn compiler_emitted_cxx_exception_imports_bind_before_entry() {
     let bytes = fixture("rethrow.exe");
     let probe = probe_pe_bytes(&bytes, &ProbeConfig::default()).unwrap();
     assert!(probe.import_error.is_none());
@@ -145,8 +143,8 @@ fn compiler_emitted_cxx_exception_imports_require_unsupported_runtime_before_ent
             .collect::<Vec<_>>(),
         [
             ("kernel32.dll", "ExitProcess", true),
-            (RUNTIME, THROW, false),
-            (RUNTIME, HANDLER, false),
+            (RUNTIME, THROW, true),
+            (RUNTIME, HANDLER, true),
         ]
     );
     const UNW_FLAG_EHANDLER: u8 = 1;
@@ -159,28 +157,14 @@ fn compiler_emitted_cxx_exception_imports_require_unsupported_runtime_before_ent
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));
-    let error =
-        match run_synthetic_startup_with_observer(&bytes, layout(), registry, 200_000, |event| {
-            assert!(
-                !matches!(
-                    event,
-                    StartupEvent::ImportsBound { .. }
-                        | StartupEvent::TlsCompleted { .. }
-                        | StartupEvent::Entering { .. }
-                ),
-                "startup ran past the unresolved C++ exception import"
-            )
-        }) {
-            Err(error) => error,
-            Ok(_) => panic!("startup accepted unresolved C++ exception imports"),
-        };
-    assert_eq!(
-        error.downcast_ref::<ImportError>(),
-        Some(&ImportError::UnresolvedImport {
-            module: RUNTIME.to_owned(),
-            symbol: THROW.to_owned(),
+    let mut entered = false;
+    let result =
+        run_synthetic_startup_with_observer(&bytes, layout(), registry, 200_000, |event| {
+            entered |= matches!(event, StartupEvent::Entering { .. });
         })
-    );
-    assert_eq!(state.exit_status(), None);
+        .expect("the retained but unexecuted rethrow witness starts normally");
+    assert!(entered);
+    assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+    assert_eq!(state.exit_status(), Some(0));
     assert_eq!(state.open_handle_count(), 0);
 }

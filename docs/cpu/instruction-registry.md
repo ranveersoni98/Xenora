@@ -4,10 +4,10 @@ The static PE probe, the interpreter and the native ARM64 dynamic binary transla
 
 | Part | File | Role |
 | --- | --- | --- |
-| Registry | `crates/loader/x86/instructions.toml` | Opcode map, opcode, ModRM digit, operand encoding, size, immediate, flag effects and public reference. Data only. |
-| Generator | `crates/loader/generate_x86.py` | `validate`, `generate` and `--check`. Rejects overlapping encodings, opcodes that are prefixes, contradictory operand rules, a fixed r/m field on a form that could take memory, unknown vocabulary and flags both written and undefined. |
-| Tables | `crates/loader/src/x86_table.rs` | Generated static tables. No metadata is parsed at run time. |
-| Semantics | `crates/loader/src/x86_exec.rs`, `x86_simd.rs`, `x86_strings.rs`, `x86_avx.rs`, `x86_float.rs`, `softfloat.rs` | Rust primitives for integer, vector and floating-point forms. Every instruction is all-or-nothing. |
+| Registry | `crates/loader/x86/instructions.toml` | Opcode map, opcode, ModRM digit, operand encoding, size, immediate, flag effects, lane-wise execution rules and public reference. Data only. |
+| Generator | `crates/loader/generate_x86.py` | `validate`, `generate` and `--check`. Rejects overlapping encodings, opcodes that are prefixes, contradictory operand rules, a fixed r/m field on a form that could take memory, malformed lane-wise execution rules, unknown vocabulary and flags both written and undefined. |
+| Tables | `crates/loader/src/x86_table.rs` | Generated static decode and execution tables. No metadata is parsed at run time. |
+| Semantics | `crates/loader/src/x86_exec.rs`, `x86_simd.rs`, `x86_strings.rs`, `x86_avx.rs`, `x86_float.rs`, `softfloat.rs` | Rust primitives for integer, vector and floating-point forms. Lane-wise packed integer operations select their primitive through generated rules. Every instruction is all-or-nothing. |
 | Lowering | `crates/loader/src/dbt.rs` | ARM64 for the forms `is_native` accepts. Every other form calls the shared semantics and is counted in `DbtMetrics::interpreter_fallbacks`. |
 
 ## Adding a form
@@ -19,6 +19,12 @@ The static PE probe, the interpreter and the native ARM64 dynamic binary transla
 5. Lower it natively only if the ARM64 result and flags match. The same tests require native forms never to call the helper, and helper forms always to.
 
 A declared form is decodable, not implemented. Count a form as supported only when the tests above cover it. The ARM64 fixture-verification CI job re-runs `assemble.py --check`, so a checked-in fixture cannot drift silently from the public LLVM assembler output.
+
+## Lane-wise packed integer rules
+
+A `[[lane_binary]]` row is execution metadata for a lane-wise packed integer operation. It names the operation, lane width, one reviewed primitive kind and, when exact, the ARM64 NEON base word and source-order inversion. The generator emits that row into `x86_table.rs`; `x86_simd.rs` uses it to select the shared lane primitive, while `dbt.rs` uses the same row to decide the exact NEON lowering. This removes duplicate per-operation registration for simple arithmetic, bitwise logic, comparisons, min/max, averaging and low multiplication.
+
+The closed primitive set is deliberately narrow. Packing, unpacking, horizontal arithmetic, byte shuffles, variable/immediate shifts, blends, AES, string compares, floating-point operations and AVX-only semantics remain handwritten until their own rule families can represent the whole behavior. A lane row alone is never evidence of implementation: decode forms and independent fixtures still prove coverage.
 
 ## Independence
 

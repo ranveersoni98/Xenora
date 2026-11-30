@@ -205,6 +205,34 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(len(report["findings"]["conflicting_resolution_keys"]), 1)
         self.assertEqual(report["summary"]["duplicate_registrations"], 1)
 
+    def test_api_set_canonical_services_are_migration_candidate_findings(self):
+        snapshot = tiny_snapshot()
+        # A service registered canonically on an API-set module: the forwarder
+        # surface carries what belongs on a canonical host plus an alias.
+        snapshot["services"].append(
+            service("api-ms-win-crt-math-l1-1-0.dll", "nexttowardf", "partial")
+        )
+        snapshot["keys"].append(
+            key(
+                "api-ms-win-crt-math-l1-1-0.dll",
+                "nexttowardf",
+                "api-ms-win-crt-math-l1-1-0.dll",
+                "nexttowardf",
+                canonical=True,
+                api=True,
+            )
+        )
+        report = build_report(parse_snapshot(snapshot_bytes(snapshot)))
+        rows = report["findings"]["api_set_canonical_services"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["symbol"], "nexttowardf")
+        # Canonical host-module services are never flagged.
+        self.assertFalse(
+            any(row["library"] == "ucrtbase.dll" for row in rows)
+        )
+        report = build_report(parsed_tiny())
+        self.assertEqual(report["findings"]["api_set_canonical_services"], [])
+
     def test_missing_target_detection_remains_a_reporting_check(self):
         snapshot = parsed_tiny()
         snapshot["keys"].append(key("missing.dll", "Gone", "absent.dll", "Gone"))

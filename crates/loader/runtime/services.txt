@@ -3589,3 +3589,31 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The open-or-create pair: security attributes and template files are
+# unsupported, BACKUP_SEMANTICS and OPEN_REPARSE_POINT are the only modeled
+# flag bits, relative names resolve against the working directory, the NUL
+# device exists under every disposition, a symlink follows its chain
+# unless opened as a reparse point, directories open only with backup
+# semantics, hard links canonicalize so the sharing checks compare the
+# file rather than the name, and CREATE_ALWAYS and OPEN_ALWAYS report
+# ALREADY_EXISTS through the last-error channel of a successful open —
+# exactly as documented.
+
+service kernel32.dll CreateFileW(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64
+    handler create_file_w
+    status partial
+    alias api-ms-win-core-file-l1-1-0.dll
+    fails the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for a path the guest cannot read or resolve, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, exactly as documented
+    ref fileapi.h CreateFileW
+    test runtime_file_types::create_file_of_the_narrow_width_shares_the_drive
+    test runtime_file_types::create_file_opens_directories_only_with_backup_semantics
+    test crt_files::a_file_written_through_win32_is_read_through_a_c_stream
+
+service kernel32.dll CreateFileA(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64
+    handler create_file_a
+    status partial
+    fails the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for a path the guest cannot read or resolve, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, exactly as documented
+    ref fileapi.h CreateFileA
+    test runtime_file_types::create_file_of_the_narrow_width_shares_the_drive
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones

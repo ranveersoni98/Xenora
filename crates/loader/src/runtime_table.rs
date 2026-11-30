@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 322] = [
+pub static SERVICES: [ServiceMetadata; 330] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3554,6 +3554,94 @@ pub static SERVICES: [ServiceMetadata; 322] = [
         reference: "fibersapi.h FlsSetValue",
         tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
     },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_init_in_situ",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault unmapped storage answers",
+        reference: "cond.cpp _Cnd_init_in_situ",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_destroy_in_situ",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: in-situ destruction is a no-op, as the object carries no owning resources",
+        reference: "cond.cpp _Cnd_destroy_in_situ",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_init",
+        parameters: &[Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: THRD_NOMEM is the documented allocation answer, not a failure",
+        reference: "cond.cpp _Cnd_init",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_destroy",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault storage the heap does not carry answers",
+        reference: "cond.cpp _Cnd_destroy",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_wait",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }, Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: the wait parks the caller through the cooperative machinery, and an unowned mutex meets the documented boundary",
+        reference: "cond.cpp _Cnd_wait",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract", "guest_msvc_condition::condition_wait_on_an_unowned_mutex_meets_the_boundary"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_timedwait",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }, Parameter { name: "mtx", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: THRD_TIMEDOUT is the documented expiration answer, not a failure",
+        reference: "cond.cpp _Cnd_timedwait",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract", "guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_signal",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault malformed object storage answers",
+        reference: "cond.cpp _Cnd_signal",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_broadcast",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault malformed object storage answers",
+        reference: "cond.cpp _Cnd_broadcast",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -6355,6 +6443,73 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::fls_set_value(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_init_in_situ", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_init_in_situ(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_destroy_in_situ", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_destroy_in_situ(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_init", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_init(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_destroy", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_destroy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_wait", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_wait(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_timedwait", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_timedwait(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_signal", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_signal(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_broadcast", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_broadcast(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

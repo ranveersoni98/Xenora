@@ -22,8 +22,6 @@ use std::sync::Arc;
 const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
 const SYNCH_API_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
 const SLIST_API: &str = "api-ms-win-core-interlocked-l1-1-0.dll";
-const TLS_API: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
-const TLS_GET_VALUE_2_API: &str = "api-ms-win-core-processthreads-l1-1-8.dll";
 const FLS_API: &str = "api-ms-win-core-fibers-l1-1-0.dll";
 
 const ERROR_GEN_FAILURE: u32 = 31;
@@ -1286,7 +1284,7 @@ pub(super) fn tls_set_value(
 /// `FlsAlloc`: allocate a fiber slot carrying its cleanup callback.
 pub(super) fn fls_alloc(state: &ServicesState, teb: u64, callback: u64) -> Result<u64, ExitReason> {
     let mut synch = state.synch.lock().expect("guest synchronization state");
-    let Some(index) = (0..FLS_MAX_INDEXES).find(|i| !synch.fls_slots.contains_key(&i)) else {
+    let Some(index) = (0..FLS_MAX_INDEXES).find(|i| !synch.fls_slots.contains_key(i)) else {
         drop(synch);
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, FLS_OUT_OF_INDEXES);
     };

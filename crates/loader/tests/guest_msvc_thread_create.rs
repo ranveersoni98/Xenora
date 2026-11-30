@@ -7,8 +7,8 @@
 //! `sh fixtures/pe/msvc-thread-create/build.sh OUTPUT`.
 //!
 //! The witness covers the startup handoff, a worker waiting for the creator
-//! to continue, the signed exit status consumed through the descriptor as
-//! `_Thrd_join` would, the automatic condition notification delivery, the
+//! to continue, the signed exit status consumed through the descriptor through
+//! `_Thrd_join`, the automatic condition notification delivery, the
 //! descriptor lifetime and the failure answers for invalid arguments.
 
 use std::path::Path;
@@ -42,13 +42,14 @@ fn thrd_create_handoff_and_completion_follow_the_microsoft_contract() {
     let image = std::fs::read(output.join("msvc-thread-create.exe")).expect("read the compiled PE");
     let probe = probe_pe_bytes(&image, &ProbeConfig::default()).expect("inspect PE imports");
     assert_eq!(probe.import_error, None);
-    assert!(
-        probe
-            .imports
-            .iter()
-            .any(|import| import.symbol == "_Thrd_create"),
-        "missing import _Thrd_create"
-    );
+    for symbol in ["_Thrd_create", "_Thrd_join"] {
+        assert!(
+            probe.imports.iter().any(|import| {
+                import.dll.eq_ignore_ascii_case("msvcp140.dll") && import.symbol == symbol
+            }),
+            "missing msvcp140.dll!{symbol}"
+        );
+    }
 
     // Several quanta: the handoff and the notification drain hold however
     // the scheduler interleaves the creator and the worker.
@@ -80,6 +81,7 @@ fn thrd_create_handoff_and_completion_follow_the_microsoft_contract() {
             String::from_utf8_lossy(&state.standard_error())
         );
         assert_eq!(state.exit_status(), Some(0), "quantum {quantum}");
+        assert_eq!(state.open_handle_count(), 0, "quantum {quantum}");
     }
 
     std::fs::remove_dir_all(&output).expect("remove generated fixture images");

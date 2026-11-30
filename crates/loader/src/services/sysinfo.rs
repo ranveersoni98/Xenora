@@ -16,8 +16,6 @@ use std::sync::Arc;
 
 const SYSINFO_API: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
 const SYSINFO_API_2: &str = "api-ms-win-core-sysinfo-l1-2-0.dll";
-const GEO_API: &str = "api-ms-win-core-localization-l1-2-3.dll";
-const LOCALE_API_2: &str = "api-ms-win-core-localization-l1-2-0.dll";
 const TIMEZONE_API: &str = "api-ms-win-core-timezone-l1-1-0.dll";
 const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
 const SYNCH_API_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
@@ -679,50 +677,50 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.alias(api_set, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
+}
 
-    // Bounded locale/geo probes for probe 220445; only en-US/US modeled.
-    registry.register_with_status(
-        LOCALE_API_2,
-        "LocaleNameToLCID",
-        ServiceStatus::Partial,
-        move |args, _cpu, memory| {
-            let ptr = args.rcx;
-            if ptr == 0 {
-                return Ok(u64::from(super::locale::EN_US));
-            }
-            let mut units = Vec::new();
-            for i in 0..64u64 {
-                let u = memory
-                    .read_u16(ptr + i * 2)
-                    .map_err(ExitReason::MemoryFault)?;
-                if u == 0 {
-                    break;
-                }
-                units.push(u);
-            }
-            let name = String::from_utf16_lossy(&units);
-            Ok(u64::from(super::locale::locale_name_to_lcid(&name)))
-        },
-    );
-    registry.register_with_status(
-        GEO_API,
-        "GetUserDefaultGeoName",
-        ServiceStatus::Partial,
-        move |args, _cpu, memory| {
-            let buf = args.rcx;
-            let len = args.rdx as usize;
-            let name: Vec<u16> = "US".encode_utf16().chain([0]).collect();
-            if len < name.len() {
-                return Ok(0);
-            }
-            for (i, u) in name.iter().enumerate() {
-                memory
-                    .write_u16(buf + (i as u64) * 2, *u)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(name.len() as u64)
-        },
-    );
+/// `LocaleNameToLCID`: the locale identifier of the wide-string name. Only the
+/// en-US locale is modeled, as the module documentation bounds the probe;
+/// a null name is the user default, which is that one locale.
+pub(super) fn locale_name_to_lcid_service(
+    memory: &mut crate::memory::GuestMemory,
+    name: u64,
+) -> Result<u32, ExitReason> {
+    if name == 0 {
+        return Ok(super::locale::EN_US);
+    }
+    let mut units = Vec::new();
+    for i in 0..64u64 {
+        let u = memory
+            .read_u16(name + i * 2)
+            .map_err(ExitReason::MemoryFault)?;
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    let text = String::from_utf16_lossy(&units);
+    Ok(super::locale::locale_name_to_lcid(&text))
+}
+
+/// `GetUserDefaultGeoName`: the two-letter geo name of the one modeled region,
+/// returning three on success or zero when the count is below three. A zero
+/// count does not perform the Windows size query; last error is not set.
+pub(super) fn get_user_default_geo_name(
+    memory: &mut crate::memory::GuestMemory,
+    buffer: u64,
+    count: i32,
+) -> Result<i32, ExitReason> {
+    let name: Vec<u16> = "US".encode_utf16().chain([0]).collect();
+    if count < name.len() as i32 {
+        return Ok(0);
+    }
+    for (i, u) in name.iter().enumerate() {
+        memory
+            .write_u16(buffer + (i as u64) * 2, *u)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(name.len() as i32)
 }
 
 #[cfg(test)]

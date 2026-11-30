@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 418] = [
+pub static SERVICES: [ServiceMetadata; 420] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4260,6 +4260,30 @@ pub static SERVICES: [ServiceMetadata; 418] = [
         tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
     },
     ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "LocaleNameToLCID",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        // returns 0x0409 for en-US or a null name, and zero for an unknown or unsupported locale name
+        aliases: &["api-ms-win-core-localization-l1-2-0.dll"],
+        failure: "returns zero for an unmodeled locale; last error is not set",
+        reference: "winnls.h LocaleNameToLCID",
+        tests: &["runtime_probe220445::locale_name_and_geo_answers_are_bounded"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetUserDefaultGeoName",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "i32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        // writes US and a terminator and returns three when count is sufficient; count zero returns zero rather than the Windows size query
+        aliases: &["api-ms-win-core-localization-l1-2-3.dll"],
+        failure: "returns zero when count is less than three; last error is not set",
+        reference: "winnls.h GetUserDefaultGeoName",
+        tests: &["runtime_probe220445::locale_name_and_geo_answers_are_bounded"],
+    },
+    ServiceMetadata {
         library: "msvcp140.dll",
         symbol: "_Mtxinit",
         parameters: &[Parameter { name: "object", kind: "ptr" }],
@@ -7938,6 +7962,24 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_getconcrtcs(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "LocaleNameToLCID", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::locale_name_to_lcid(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetUserDefaultGeoName", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.i32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::get_user_default_geo_name(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

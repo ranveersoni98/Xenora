@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 418 |
+| Services with a declared ABI | 420 |
 | Data exports (variables, not functions) | 11 |
-| Generated adapters | 407 |
-| Unique handler implementations | 380 |
+| Generated adapters | 409 |
+| Unique handler implementations | 382 |
 | Implemented | 141 |
-| Partial | 277 |
+| Partial | 279 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 418 |
-| API-set aliases (not services) | 394 |
+| Conformance-tested through guest dispatch | 420 |
+| API-set aliases (not services) | 396 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -405,6 +405,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Mtx_unlock` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_current_owns` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_getconcrtcs` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
+| `kernel32.dll!LocaleNameToLCID` | `(name: ptr, flags: u32) -> u32` | partial | returns zero for an unmodeled locale; last error is not set |
+| `kernel32.dll!GetUserDefaultGeoName` | `(buffer: ptr, count: i32) -> i32` | partial | returns zero when count is less than three; last error is not set |
 | `msvcp140.dll!_Mtxinit` | `(object: ptr) -> u64` | partial | unsupported for storage the critical-section machinery rejects |
 | `msvcp140.dll!_Mtxdst` | `(object: ptr) -> u64` | partial | with the critical-section machinery's answer for storage it does not carry |
 | `msvcp140.dll!_Mtxlock` | `(object: ptr) -> u64` | partial | never of its own: contention parks the caller through the cooperative machinery, exactly as the documented blocking behavior requires |

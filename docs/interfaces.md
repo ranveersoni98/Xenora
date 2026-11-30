@@ -599,6 +599,32 @@ The original synthetic-layout guests test callbacks, failure state and refusal
 paths with a guest-provided stream object. The bounded `std::cout` object below
 uses the CRT stream directly; neither validates general iostream ABI.
 
+### Microsoft wide formatted ostream insertion (#2036)
+
+The standard registry also binds the thirteen public Microsoft x64
+`basic_ostream<wchar_t, char_traits<wchar_t>>` formatted `operator<<` exports
+for the integral, floating-point and pointer value families. They share the
+narrow formatting implementation's guest `ios_base` flags, precision, width,
+fill and stream-buffer put area. The wide specialization reads the two-byte
+fill member and writes every fill, sign, prefix and digit unit as UTF-16 code
+units. Formatting follows the public Microsoft STL
+[ostream](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/__msvc_ostream.hpp)
+and [ios](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/ios)
+sources at the pinned commit, copyright Microsoft Corporation, Apache-2.0 WITH
+LLVM-exception.
+
+These entries remain `Partial`: they format directly into the guest put area
+and set `badbit` on a short write, but they do not implement sentry or
+unit-buffer construction, virtual overflow through `sputc`, tied-stream
+flushing, locale-dependent grouping or C++ exception unwinding. Those cases
+are not silently reported as successful. An original compiled guest declares
+the stream layout without vendor headers or binaries and checks the exact
+decorated imports, two-byte fill and digits, width reset and UTF-16 output;
+service unit tests cover both specializations, buffer exhaustion and the
+reported status. This is local Apple Silicon evidence only: no Microsoft
+headers or binaries, Windows or Xbox execution, game execution or independent
+acceptance is claimed.
+
 ### Microsoft locale facet primitives (#1163)
 
 The Microsoft x64 `locale::facet` increment and decrement exports update the

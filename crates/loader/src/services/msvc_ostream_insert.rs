@@ -14,6 +14,7 @@ const OSTREAM_IOS: u64 = 16;
 // ios_base / basic_ios x64 offsets
 const IOS_STATE_OFFSET: u64 = 16;
 const IOS_FLAGS_OFFSET: u64 = 24;
+const IOS_PRECISION_OFFSET: u64 = 32;
 const IOS_WIDTH_OFFSET: u64 = 40;
 const IOS_RDBUF_OFFSET: u64 = 72;
 const IOS_FILL_OFFSET: u64 = 88;
@@ -27,6 +28,7 @@ const BADBIT: u32 = 4;
 const SHOWBASE: u32 = 0x0002;
 const SHOWPOS: u32 = 0x0004;
 const UPPERCASE: u32 = 0x0008;
+const SHOWPOINT: u32 = 0x0010;
 const LEFT: u32 = 0x0040;
 const RIGHT: u32 = 0x0080;
 const INTERNAL: u32 = 0x0100;
@@ -35,6 +37,9 @@ const DEC: u32 = 0x0200;
 const OCT: u32 = 0x0400;
 const HEX: u32 = 0x0800;
 const BASEFIELD: u32 = DEC | OCT | HEX;
+const SCIENTIFIC: u32 = 0x1000;
+const FIXED: u32 = 0x2000;
+const FLOATFIELD: u32 = SCIENTIFIC | FIXED;
 const BOOLALPHA: u32 = 0x4000;
 
 // basic_streambuf<char> put-pointer offsets
@@ -319,6 +324,249 @@ pub(super) fn register(registry: &mut ImportRegistry) {
             move |args, _, memory| insert_value(memory, args.rcx, args.rdx, kind),
         );
     }
+    registry.register_with_status(
+        MSVCP140,
+        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z",
+        ServiceStatus::Implemented,
+        |args, cpu, memory| {
+            let val = f32::from_bits(cpu.xmm[1] as u32);
+            insert_float(memory, args.rcx, f64::from(val))
+        },
+    );
+    for symbol in [
+        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z",
+        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z",
+    ] {
+        registry.register_with_status(
+            MSVCP140,
+            symbol,
+            ServiceStatus::Implemented,
+            |args, cpu, memory| {
+                let val = f64::from_bits(cpu.xmm[1] as u64);
+                insert_float(memory, args.rcx, val)
+            },
+        );
+    }
+    registry.register_with_status(
+        MSVCP140,
+        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z",
+        ServiceStatus::Implemented,
+        |args, _, memory| insert_ptr(memory, args.rcx, args.rdx),
+    );
+}
+
+fn format_float_parts(val: f64, flags: u32, precision: usize) -> (String, String) {
+    let upper = (flags & UPPERCASE) != 0;
+    let mut prefix = String::new();
+    if val.is_nan() {
+        if val.is_sign_negative() {
+            prefix.push('-');
+        } else if (flags & SHOWPOS) != 0 {
+            prefix.push('+');
+        }
+        return (prefix, if upper { "NAN" } else { "nan" }.to_owned());
+    }
+    if val.is_infinite() {
+        if val.is_sign_negative() {
+            prefix.push('-');
+        } else if (flags & SHOWPOS) != 0 {
+            prefix.push('+');
+        }
+        return (prefix, if upper { "INF" } else { "inf" }.to_owned());
+    }
+    if val.is_sign_negative() {
+        prefix.push('-');
+    } else if (flags & SHOWPOS) != 0 {
+        prefix.push('+');
+    }
+    let abs = val.abs();
+    let mut body = match flags & FLOATFIELD {
+        FIXED => format!("{abs:.prec$}", prec = precision),
+        SCIENTIFIC => {
+            let s = format!("{abs:.prec$e}", prec = precision);
+            if upper { s.replace('e', "E") } else { s }
+        }
+        _ => {
+            let prec = precision.max(1);
+            let s = format!("{abs:.prec$}", prec = prec);
+            if (flags & SHOWPOINT) == 0 && s.contains('.') {
+                s.trim_end_matches('0').trim_end_matches('.').to_owned()
+            } else {
+                s
+            }
+        }
+    };
+    if (flags & SHOWPOINT) != 0 && !body.contains('.') {
+        body.push('.');
+    }
+    (prefix, body)
+}
+
+fn emit_padded(
+    memory: &mut GuestMemory,
+    ostream: u64,
+    ios: u64,
+    rdbuf: u64,
+    flags: u32,
+    width: i64,
+    fill: u8,
+    mut state: u32,
+    prefix: &str,
+    body: &str,
+) -> Result<u64, ExitReason> {
+    let total_len = (prefix.len() + body.len()) as i64;
+    let pad = if width > total_len {
+        (width - total_len) as usize
+    } else {
+        0
+    };
+    let mut ok = true;
+    match flags & ADJUSTFIELD {
+        LEFT => {
+            for b in prefix.bytes().chain(body.bytes()) {
+                if !sputc(memory, rdbuf, b)? {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for _ in 0..pad {
+                    if !sputc(memory, rdbuf, fill)? {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        INTERNAL => {
+            for b in prefix.bytes() {
+                if !sputc(memory, rdbuf, b)? {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for _ in 0..pad {
+                    if !sputc(memory, rdbuf, fill)? {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for b in body.bytes() {
+                    if !sputc(memory, rdbuf, b)? {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {
+            for _ in 0..pad {
+                if !sputc(memory, rdbuf, fill)? {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for b in prefix.bytes().chain(body.bytes()) {
+                    if !sputc(memory, rdbuf, b)? {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    memory
+        .write_u64(field(ios, IOS_WIDTH_OFFSET)?, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    if !ok {
+        state |= BADBIT;
+        memory
+            .write_u32(field(ios, IOS_STATE_OFFSET)?, state)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(ostream)
+}
+
+fn insert_float(memory: &mut GuestMemory, ostream: u64, val: f64) -> Result<u64, ExitReason> {
+    let ios = field(ostream, OSTREAM_IOS)?;
+    memory
+        .read_u64(field(ios, BASIC_IOS_LAST_FIELD)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let mut state = memory
+        .read_u32(field(ios, IOS_STATE_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let flags = memory
+        .read_u32(field(ios, IOS_FLAGS_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let precision = (memory
+        .read_u64(field(ios, IOS_PRECISION_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)? as i64)
+        .max(0) as usize;
+    let width = memory
+        .read_u64(field(ios, IOS_WIDTH_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)? as i64;
+    let rdbuf = memory
+        .read_u64(field(ios, IOS_RDBUF_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let fill = memory
+        .read_u8(field(ios, IOS_FILL_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let fill = if fill == 0 { b' ' } else { fill };
+
+    if state != GOODBIT || rdbuf == 0 {
+        state |= FAILBIT;
+        memory
+            .write_u32(field(ios, IOS_STATE_OFFSET)?, state)
+            .map_err(ExitReason::MemoryFault)?;
+        return Ok(ostream);
+    }
+    let (prefix, body) = format_float_parts(val, flags, precision);
+    emit_padded(
+        memory, ostream, ios, rdbuf, flags, width, fill, state, &prefix, &body,
+    )
+}
+
+fn insert_ptr(memory: &mut GuestMemory, ostream: u64, ptr: u64) -> Result<u64, ExitReason> {
+    let ios = field(ostream, OSTREAM_IOS)?;
+    memory
+        .read_u64(field(ios, BASIC_IOS_LAST_FIELD)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let mut state = memory
+        .read_u32(field(ios, IOS_STATE_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let flags = memory
+        .read_u32(field(ios, IOS_FLAGS_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let width = memory
+        .read_u64(field(ios, IOS_WIDTH_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)? as i64;
+    let rdbuf = memory
+        .read_u64(field(ios, IOS_RDBUF_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let fill = memory
+        .read_u8(field(ios, IOS_FILL_OFFSET)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let fill = if fill == 0 { b' ' } else { fill };
+
+    if state != GOODBIT || rdbuf == 0 {
+        state |= FAILBIT;
+        memory
+            .write_u32(field(ios, IOS_STATE_OFFSET)?, state)
+            .map_err(ExitReason::MemoryFault)?;
+        return Ok(ostream);
+    }
+    let body = if (flags & UPPERCASE) != 0 {
+        format!("{ptr:016X}")
+    } else {
+        format!("{ptr:016x}")
+    };
+    emit_padded(
+        memory, ostream, ios, rdbuf, flags, width, fill, state, "", &body,
+    )
 }
 
 #[cfg(test)]

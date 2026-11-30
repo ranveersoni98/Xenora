@@ -2501,9 +2501,11 @@ that every backend performs every check in the same place.
 ### Guest-visible resource limits
 
 - The `xenora_graphics.dll` command path exposes opaque, generation-checked
-  handles, not host pointers. One draw is at most one triangle with one
-  instance: `DrawInstanced` accepts three vertices and one instance, and
-  `DrawIndexedInstanced` accepts three indices and one instance. A nonempty
+  handles, not host pointers. One draw is one instance: `DrawInstanced`
+  accepts three vertices, and `DrawIndexedInstanced` draws an indexed
+  triangle list, each complete group of three indices from `startIndex` in
+  order, discarding a trailing partial triangle and checking every triangle
+  before drawing any (#2125). A nonempty
   flat draw also requires zero `startVertex` and `startInstance`; a textured
   draw requires zero `startInstance` and allows any `startVertex`. The
   non-indexed paths skip zero vertex or instance counts, and the indexed path

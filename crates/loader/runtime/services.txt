@@ -3127,6 +3127,31 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
+# The MSVCP classic ctype surface: the _Getctype structure answer with its
+# freshly allocated table and canonical fallback, plus the ASCII case
+# conversions with the locale-vector rejection quirk.
+
+service msvcp140.dll _Getctype(result: ptr) -> u64
+    handler ctype_getctype
+    status partial
+    fails with the limit answer a null result pointer meets, exactly as the handwritten body did
+    ref iostream ctype
+    test msvc_ctype::getctype_answers_the_documented_structure_with_a_classic_table
+
+service msvcp140.dll _Tolower(c: u64, locale: u64) -> u64
+    handler ctype_tolower
+    status partial
+    fails with the limit answer a named locale vector meets, exactly as the documented quirk requires
+    ref iostream ctype
+    test msvc_ctype::case_conversion_converts_ascii_and_passes_other_values_through
+
+service msvcp140.dll _Toupper(c: u64, locale: u64) -> u64
+    handler ctype_toupper
+    status partial
+    fails with the limit answer a named locale vector meets, exactly as the documented quirk requires
+    ref iostream ctype
+    test msvc_ctype::case_conversion_rejects_a_named_locale_vector
+
 # The ucrtbase stream buffer pointers accessor: the documented out-pointer
 # triple for a standard stream, with the null-file errno answer.
 

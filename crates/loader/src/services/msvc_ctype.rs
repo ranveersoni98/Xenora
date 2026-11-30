@@ -15,12 +15,11 @@
 //! naming a non-classic locale and storage exhaustion are explicit
 //! boundaries, never silent misbehavior.
 
+use super::ServicesState;
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-const MODULE: &str = "msvcp140.dll";
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
 const TABLE_ENTRIES: usize = 256;
 const TABLE_BYTES: usize = TABLE_ENTRIES * 2;
@@ -143,23 +142,39 @@ fn case_convert(
     Ok(converted as i64 as u64)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
-    let canonical = Arc::new(Canonical::new(None));
-    let gettype_state = Arc::clone(&canonical);
-    registry.register_with_status(
-        MODULE,
-        "_Getctype",
-        ServiceStatus::Partial,
-        move |args, _, memory| getctype(&gettype_state, args.rcx, memory),
-    );
-    for (symbol, lower) in [("_Tolower", true), ("_Toupper", false)] {
-        registry.register_with_status(
-            MODULE,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| case_convert(args.rcx, args.rdx, memory, lower),
-        );
-    }
+// ---- typed implementations, one per catalog handler ----
+
+/// _Getctype: write the documented ctype structure at the result address,
+/// allocating a fresh table with the canonical fallback exactly as the
+/// handwritten body did.
+pub(super) fn getctype_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    result: u64,
+) -> Result<u64, ExitReason> {
+    getctype(&state.msvc_ctype_canonical, result, memory)
+}
+
+/// _Tolower: ASCII lowercasing with the locale-vector rejection quirk.
+pub(super) fn tolower_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    c: u64,
+    locale: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    case_convert(c, locale, memory, true)
+}
+
+/// _Toupper: ASCII uppercasing with the locale-vector rejection quirk.
+pub(super) fn toupper_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    c: u64,
+    locale: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    case_convert(c, locale, memory, false)
 }
 
 #[cfg(test)]

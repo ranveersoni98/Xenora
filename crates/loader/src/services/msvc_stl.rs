@@ -1113,7 +1113,7 @@ fn register_ostream_write(
 
 /// Expose the standard UCRT streams' live, unbuffered pointer fields. Opened
 /// file streams still use a different representation and stop explicitly.
-
+///
 /// `_get_stream_buffer_pointers`: the documented out-pointer triple for a
 /// standard stream, with the null-file errno answer exactly as the
 /// handwritten body did.

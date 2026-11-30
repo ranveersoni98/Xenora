@@ -456,6 +456,9 @@ pub struct ServicesState {
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
+    /// The MSVC classic ctype canonical table fallback, lazily allocated in
+    /// guest memory exactly as the handwritten provider allocated it.
+    pub(crate) msvc_ctype_canonical: Mutex<Option<u64>>,
     /// The MSVC ios_base::Init machinery: the initialization count cell and
     /// the two standard ostream object slots, lazily allocated in guest
     /// memory exactly as the handwritten providers allocated them. The
@@ -628,6 +631,7 @@ impl ServicesState {
             startup: Mutex::default(),
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
+            msvc_ctype_canonical: Mutex::new(None),
             ios_init_count: Mutex::new(None),
             msvc_standard_ostreams: Arc::new(Mutex::new([None; 2])),
             crt_clock: Mutex::default(),
@@ -1155,7 +1159,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_condition::register(registry, &state);
     msvc_thread_create::register(registry, &state);
     msvc_xnotify::register(registry, &state);
-    msvc_ctype::register(registry);
     let locale_state = msvc_locale::shared_state();
     let ios_storage = msvc_ios_storage::Storage::new();
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
@@ -2007,6 +2010,21 @@ pub(crate) mod handlers {
     /// _Mtx_getconcrtcs: the critical-section storage address inside the object.
     pub fn mtx_getconcrtcs(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
         super::msvc_mutex::mtx_getconcrtcs_typed(context.memory, mtx)
+    }
+
+    /// _Getctype: the documented ctype structure with a classic table.
+    pub fn ctype_getctype(context: &mut ServiceContext<'_>, result: u64) -> Outcome<u64> {
+        super::msvc_ctype::getctype_typed(context.state, context.memory, result)
+    }
+
+    /// _Tolower ASCII case conversion.
+    pub fn ctype_tolower(context: &mut ServiceContext<'_>, c: u64, locale: u64) -> Outcome<u64> {
+        super::msvc_ctype::tolower_typed(context.state, context.memory, c, locale)
+    }
+
+    /// _Toupper ASCII case conversion.
+    pub fn ctype_toupper(context: &mut ServiceContext<'_>, c: u64, locale: u64) -> Outcome<u64> {
+        super::msvc_ctype::toupper_typed(context.state, context.memory, c, locale)
     }
 
     /// _get_stream_buffer_pointers: the standard-stream field triple.

@@ -5715,6 +5715,48 @@ fn crt_file_mode_variables_are_guest_memory() {
     assert!(fmode.abs_diff(commode) >= 4);
 }
 
+/// `_set_fmode` (Microsoft Learn) writes the same process `_fmode` cell that
+/// `__p__fmode` exposes. The page accepts `_O_TEXT`, `_O_BINARY` and
+/// `_O_WTEXT`; success returns zero, and an unsupported value returns `EINVAL`
+/// with `errno` set after leaving the cell untouched. The high halves of the
+/// Win64 argument registers are not part of the `int`.
+#[test]
+fn set_fmode_updates_the_guest_file_mode_cell() {
+    let mut guest = Guest::new();
+    let fmode = guest.call("__p__fmode", &[]);
+    let commode = guest.call("__p__commode", &[]);
+    assert_eq!(guest.memory.read_u32(fmode).unwrap(), 0x4000);
+    assert_eq!(guest.errno(), 0);
+
+    assert_eq!(guest.call("_set_fmode", &[0x8000 | JUNK_HIGH]), 0);
+    assert_eq!(guest.memory.read_u32(fmode).unwrap(), 0x8000);
+    assert_eq!(guest.memory.read_u32(commode).unwrap(), 0);
+    assert_eq!(guest.errno(), 0);
+
+    assert_eq!(guest.call("_set_fmode", &[0x4000]), 0);
+    assert_eq!(guest.memory.read_u32(fmode).unwrap(), 0x4000);
+
+    assert_eq!(guest.call("_set_fmode", &[0x1_0000]), 0);
+    assert_eq!(guest.memory.read_u32(fmode).unwrap(), 0x1_0000);
+
+    guest.set_errno(0);
+    let before = guest.memory.read_u32(fmode).unwrap();
+    assert_eq!(guest.call("_set_fmode", &[0x1234 | JUNK_HIGH]), 22);
+    assert_eq!(guest.errno(), 22);
+    assert_eq!(guest.memory.read_u32(fmode).unwrap(), before);
+    assert_eq!(guest.memory.read_u32(commode).unwrap(), 0);
+
+    let (registry, _) = standard(0);
+    let canonical = registry
+        .resolve("ucrtbase.dll", &named("_set_fmode"))
+        .unwrap();
+    let api_set = registry
+        .resolve("api-ms-win-crt-stdio-l1-1-0.dll", &named("_set_fmode"))
+        .unwrap();
+    assert!(std::ptr::eq(api_set, canonical));
+    assert_eq!(canonical.status, ServiceStatus::Partial);
+}
+
 /// `_set_app_type` and `__setusermatherr` (corecrt_startup.h) return nothing.
 /// What they were given is visible to the host only.
 #[test]

@@ -82,7 +82,7 @@ const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
 /// between the global cell and the classic wrapper exactly as the public
 /// runtime shares it; both are created lazily on the first `_Init` or
 /// `classic()` call and live for the rest of the process.
-pub(super) struct LocaleState {
+pub(crate) struct LocaleState {
     /// The raw global locale cell behind `_Getgloballocale`.
     global: u64,
     /// The classic wrapper object: one pointer-sized slot holding the shared
@@ -115,7 +115,7 @@ impl LocaleState {
     }
 }
 
-pub(super) type Shared = Arc<Mutex<LocaleState>>;
+pub(crate) type Shared = Arc<Mutex<LocaleState>>;
 
 /// Create the process-local state shared by the locale exports and the stream
 /// lifecycles that allocate and release `std::locale` wrappers.

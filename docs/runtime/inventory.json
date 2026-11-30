@@ -2784,6 +2784,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocaleNameToLCID",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "LocaleNameToLCID"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetUserDefaultGeoName",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-3.dll",
+      "status": "partial",
+      "symbol": "GetUserDefaultGeoName"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "CreateFileMappingA",
       "kind": "name",
       "library": "api-ms-win-core-memory-l1-1-0.dll",
@@ -5614,6 +5634,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_lock_locales",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_lock_locales"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_unlock_locales",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_unlock_locales"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "localeconv",
       "kind": "name",
       "library": "api-ms-win-crt-locale-l1-1-0.dll",
@@ -7179,6 +7219,16 @@
       "library": "api-ms-win-crt-stdio-l1-1-0.dll",
       "status": "implemented",
       "symbol": "_read"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_set_fmode",
+      "kind": "name",
+      "library": "api-ms-win-crt-stdio-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_set_fmode"
     },
     {
       "api_set": true,
@@ -11036,20 +11086,6 @@
     "api_set_canonical_services": [
       {
         "kind": "name",
-        "library": "api-ms-win-core-localization-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "LocaleNameToLCID"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-localization-l1-2-3.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "GetUserDefaultGeoName"
-      },
-      {
-        "kind": "name",
         "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
         "source": "manual",
         "status": "partial",
@@ -11103,20 +11139,6 @@
         "source": "manual",
         "status": "partial",
         "symbol": "WerRegisterFile"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-locale-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_lock_locales"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-locale-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_unlock_locales"
       },
       {
         "kind": "name",
@@ -11950,26 +11972,6 @@
       "data_import": false,
       "family": "windows-system",
       "kind": "name",
-      "library": "api-ms-win-core-localization-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "LocaleNameToLCID"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-localization-l1-2-3.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "GetUserDefaultGeoName"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
       "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
       "source": "manual",
       "status": "partial",
@@ -12045,26 +12047,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "WerRegisterFile"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-locale-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_lock_locales"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-locale-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_unlock_locales"
     },
     {
       "data_import": false,
@@ -14014,6 +13996,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "GetUserDefaultGeoName"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetUserDefaultLCID"
     },
     {
@@ -14575,6 +14567,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "LocalUnlock"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LocaleNameToLCID"
     },
     {
       "data_import": false,
@@ -16371,7 +16373,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0_Locinfo@std@@QEAA@HPEBD@Z"
@@ -16381,7 +16383,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0_Lockit@std@@QEAA@H@Z"
@@ -16391,7 +16393,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0_Lockit@std@@QEAA@XZ"
@@ -16541,7 +16543,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1_Locinfo@std@@QEAA@XZ"
@@ -16551,7 +16553,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1_Lockit@std@@QEAA@XZ"
@@ -16631,7 +16633,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z"
@@ -16641,7 +16643,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z"
@@ -16651,7 +16653,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z"
@@ -16661,7 +16663,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z"
@@ -16671,7 +16673,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAJ@Z"
@@ -16681,7 +16683,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAK@Z"
@@ -16691,7 +16693,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z"
@@ -16701,7 +16703,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z"
@@ -16711,7 +16713,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAO@Z"
@@ -16721,7 +16723,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAPEAX@Z"
@@ -16731,7 +16733,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z"
@@ -16741,7 +16743,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z"
@@ -16751,7 +16753,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_N@Z"
@@ -17181,7 +17183,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z"
@@ -17251,7 +17253,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Index@ios_base@std@@0HA"
@@ -17371,7 +17373,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_ctor@_Lockit@std@@SAXH@Z"
@@ -17381,7 +17383,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z"
@@ -17391,7 +17393,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z"
@@ -17401,7 +17403,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_dtor@_Lockit@std@@SAXH@Z"
@@ -17411,7 +17413,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z"
@@ -17741,7 +17743,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z"
@@ -17751,7 +17753,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?flags@ios_base@std@@QEAAHH@Z"
@@ -17861,7 +17863,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?iword@ios_base@std@@QEAAAEAJH@Z"
@@ -17931,7 +17933,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?precision@ios_base@std@@QEAA_J_J@Z"
@@ -17951,7 +17953,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?pword@ios_base@std@@QEAAAEAPEAXH@Z"
@@ -18051,7 +18053,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setf@ios_base@std@@QEAAHH@Z"
@@ -18061,7 +18063,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setf@ios_base@std@@QEAAHHH@Z"
@@ -18231,7 +18233,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?unsetf@ios_base@std@@QEAAXH@Z"
@@ -18241,7 +18243,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?width@ios_base@std@@QEAA_J_J@Z"
@@ -18261,7 +18263,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?xalloc@ios_base@std@@SAHXZ"
@@ -18421,7 +18423,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Getctype"
@@ -18531,7 +18533,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Mtxdst"
@@ -18541,7 +18543,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Mtxinit"
@@ -18551,7 +18553,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Mtxlock"
@@ -18561,7 +18563,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Mtxunlock"
@@ -18571,7 +18573,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Query_perf_counter"
@@ -18581,7 +18583,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Query_perf_frequency"
@@ -18711,7 +18713,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Tolower"
@@ -18721,7 +18723,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Toupper"
@@ -18731,7 +18733,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Xtime_diff_to_millis"
@@ -18741,7 +18743,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Xtime_diff_to_millis2"
@@ -18751,7 +18753,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Xtime_get_ticks"
@@ -18761,7 +18763,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_lock_locales"
@@ -18771,7 +18773,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_unlock_locales"
@@ -18781,7 +18783,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "xtime_get"
@@ -18931,7 +18933,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18941,7 +18943,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18951,7 +18953,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18961,7 +18963,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A"
@@ -19971,7 +19973,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_stream_buffer_pointers"
@@ -20161,7 +20163,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_lock_locales"
@@ -20364,6 +20366,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "_set_fmode"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_set_invalid_parameter_handler"
     },
     {
@@ -20551,7 +20563,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_unlock_locales"
@@ -25638,21 +25650,21 @@
     }
   ],
   "summary": {
-    "aliases": 1103,
-    "api_set_aliases": 888,
-    "canonical_services": 1393,
+    "aliases": 1108,
+    "api_set_aliases": 893,
+    "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 322,
     "implicit_status_services": 78,
-    "libraries": 38,
-    "manual_services": 985,
+    "libraries": 35,
+    "manual_services": 924,
     "ordinal_aliases": 35,
-    "partial": 1071,
-    "structural_consistency_findings": 16,
+    "partial": 1070,
+    "structural_consistency_findings": 12,
     "stub": 0,
-    "typed_registry_entries": 408,
-    "typed_services": 408,
+    "typed_registry_entries": 468,
+    "typed_services": 468,
     "wanted_imports": null,
     "wanted_missing": null
   },

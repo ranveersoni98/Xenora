@@ -124,6 +124,8 @@ pub enum GraphicsError {
     EmptyCommandList,
     InvalidDescriptor,
     InvalidViewport,
+    /// A scissor rectangle with `right < left` or `bottom < top`.
+    InvalidScissorRect,
     Memory(MemoryError),
     DeviceCreationFailure(String),
     BackendError(String),
@@ -134,6 +136,9 @@ pub enum GraphicsError {
     /// after applying the base vertex, outside its vertex buffer, or a flat
     /// draw reads its vertices outside the vertex buffer.
     IndexOutOfRange,
+    /// A buffer copy range outside the source or destination buffer, or one
+    /// whose end overflows.
+    CopyOutOfRange,
     /// A descriptor heap, view, sampler, root signature, binding or draw
     /// outside the supported subset. Nothing is drawn.
     Unsupported(&'static str),
@@ -164,6 +169,7 @@ impl std::fmt::Display for GraphicsError {
             Self::EmptyCommandList => write!(f, "attempted to submit an empty command list"),
             Self::InvalidDescriptor => write!(f, "invalid descriptor or descriptor range"),
             Self::InvalidViewport => write!(f, "invalid viewport extent or bounds"),
+            Self::InvalidScissorRect => write!(f, "invalid scissor rectangle bounds"),
             Self::Memory(e) => write!(f, "guest memory error: {e}"),
             Self::DeviceCreationFailure(msg) => write!(f, "device creation failure: {msg}"),
             Self::BackendError(msg) => write!(f, "metal backend error: {msg}"),
@@ -175,6 +181,10 @@ impl std::fmt::Display for GraphicsError {
                 write!(f, "unsupported index buffer format {format}")
             }
             Self::IndexOutOfRange => write!(f, "draw outside its index or vertex buffer"),
+            Self::CopyOutOfRange => write!(
+                f,
+                "buffer copy range outside the source or destination buffer"
+            ),
             Self::Unsupported(what) => write!(f, "unsupported graphics operation: {what}"),
         }
     }
@@ -264,6 +274,11 @@ pub const D3D12_TEXTURE_ADDRESS_MODE_WRAP: u32 = 1;
 pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR: u32 = 2;
 /// `D3D12_TEXTURE_ADDRESS_MODE_CLAMP`.
 pub const D3D12_TEXTURE_ADDRESS_MODE_CLAMP: u32 = 3;
+/// `D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE`: coordinates are mirrored once
+/// about zero and then clamped, so a coordinate below zero reads the texel
+/// its absolute value selects and coordinates past the far edge clamp to the
+/// last texel.
+pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE: u32 = 5;
 
 /// Largest image the software reference draws for a textured draw.
 pub const MAX_SOFTWARE_TEXTURED_PIXELS: usize = 4096;
@@ -399,8 +414,8 @@ pub struct SamplerDesc {
 }
 
 impl SamplerDesc {
-    /// Point filtering with clamp addressing. Wrap and mirror addressing are
-    /// supported as well; see [`SamplerDesc::validate`].
+    /// Point filtering with clamp addressing. Wrap, mirror and mirror-once
+    /// addressing are supported as well; see [`SamplerDesc::validate`].
     pub const fn point_clamp() -> Self {
         Self {
             filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -427,11 +442,12 @@ impl SamplerDesc {
                     D3D12_TEXTURE_ADDRESS_MODE_WRAP
                         | D3D12_TEXTURE_ADDRESS_MODE_MIRROR
                         | D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+                        | D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE
                 )
             })
         {
             return Err(GraphicsError::Unsupported(
-                "sampler address mode other than wrap, mirror or clamp",
+                "sampler address mode other than wrap, mirror, mirror-once or clamp",
             ));
         }
         if self.mip_lod_bias != 0.0
@@ -653,10 +669,25 @@ pub enum GraphicsCommand {
         width: usize,
         height: usize,
     },
+    /// `RSSetScissorRects` with one rectangle; a later one replaces it.
+    SetScissorRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    },
     SetVertexBuffer {
         resource: GraphicsHandle,
         offset: usize,
         stride: usize,
+    },
+    /// `CopyBufferRegion`: copy bytes from one buffer into another.
+    CopyBufferRegion {
+        dst: GraphicsHandle,
+        dst_offset: u64,
+        src: GraphicsHandle,
+        src_offset: u64,
+        num_bytes: u64,
     },
     DrawInstanced {
         vertex_count_per_instance: u32,
@@ -1298,6 +1329,39 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Record a scissor rectangle.
+    ///
+    /// The rectangle limits every later draw in the list to the pixels it
+    /// covers. `left` and `top` are inclusive, `right` and `bottom` are
+    /// exclusive, as in D3D12. A rectangle with `right < left` or
+    /// `bottom < top` is refused and nothing is recorded.
+    pub fn cmd_set_scissor_rect(
+        &mut self,
+        list: GraphicsHandle,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        if right < left || bottom < top {
+            return Err(GraphicsError::InvalidScissorRect);
+        }
+        cmd_list.commands.push(GraphicsCommand::SetScissorRect {
+            left,
+            top,
+            right,
+            bottom,
+        });
+        Ok(())
+    }
+
     /// Record a vertex-buffer binding backed by a buffer resource.
     pub fn cmd_set_vertex_buffer(
         &mut self,
@@ -1330,6 +1394,67 @@ impl GraphicsContext {
             resource,
             offset,
             stride,
+        });
+        Ok(())
+    }
+
+    /// Record a copy of bytes between two buffers. The copy runs in command
+    /// order, so the draws around it observe the copied bytes. Both buffers
+    /// must be buffers, they must differ, the destination must not be backed
+    /// by guest memory, and the range must lie inside both buffers.
+    pub fn cmd_copy_buffer_region(
+        &mut self,
+        list: GraphicsHandle,
+        dst: GraphicsHandle,
+        dst_offset: u64,
+        src: GraphicsHandle,
+        src_offset: u64,
+        num_bytes: u64,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let dst_res = self
+            .resources
+            .get(&dst)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let src_res = self
+            .resources
+            .get(&src)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if dst_res.desc.dimension != ResourceDimension::Buffer
+            || src_res.desc.dimension != ResourceDimension::Buffer
+        {
+            return Err(GraphicsError::Unsupported(
+                "copy between non-buffer resources",
+            ));
+        }
+        if dst == src {
+            return Err(GraphicsError::Unsupported("copy within one buffer"));
+        }
+        if dst_res.guest_backing_addr.is_some() {
+            return Err(GraphicsError::Unsupported(
+                "copy into a guest-backed buffer",
+            ));
+        }
+        let in_range = |offset: u64, len: usize| {
+            offset
+                .checked_add(num_bytes)
+                .is_some_and(|end| end <= len as u64)
+        };
+        if !in_range(dst_offset, dst_res.data.len()) || !in_range(src_offset, src_res.data.len()) {
+            return Err(GraphicsError::CopyOutOfRange);
+        }
+        cmd_list.commands.push(GraphicsCommand::CopyBufferRegion {
+            dst,
+            dst_offset,
+            src,
+            src_offset,
+            num_bytes,
         });
         Ok(())
     }
@@ -1912,6 +2037,9 @@ impl GraphicsContext {
             GraphicsCommand::SetIndexBuffer {
                 resource: named, ..
             } => *named == resource,
+            GraphicsCommand::CopyBufferRegion { dst, src, .. } => {
+                *dst == resource || *src == resource
+            }
             _ => false,
         }
     }
@@ -1992,6 +2120,9 @@ impl GraphicsContext {
 
         // State machine parsing recorded commands
         let mut viewport = (4usize, 3usize);
+        // The list's current scissor rectangle; a later one replaces it, and
+        // without one the draws are not clipped.
+        let mut scissor: Option<(i32, i32, i32, i32)> = None;
         let mut clear_color = [0u8, 0u8, 0u8, 255u8];
         let mut target_handle: Option<GraphicsHandle> = None;
         let mut vertex_resource: Option<GraphicsHandle> = None;
@@ -2046,10 +2177,25 @@ impl GraphicsContext {
                     }
                 }
                 pending_clear = false;
-                for (offset, covered) in (0..total).step_by(4).zip(coverage.iter()) {
-                    if *covered {
-                        frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
+                for (index, covered) in coverage.iter().enumerate() {
+                    if !*covered {
+                        continue;
                     }
+                    // A pixel is written only when it is covered and inside
+                    // the scissor rectangle, when the list set one.
+                    if let Some((left, top, right, bottom)) = scissor {
+                        let x = (index % viewport.0) as i64;
+                        let y = (index / viewport.0) as i64;
+                        if x < left as i64
+                            || x >= right as i64
+                            || y < top as i64
+                            || y >= bottom as i64
+                        {
+                            continue;
+                        }
+                    }
+                    let offset = index * 4;
+                    frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
                 }
                 if let Some(resource) = target {
                     if let Some(width) = target_width {
@@ -2089,6 +2235,14 @@ impl GraphicsContext {
                 GraphicsCommand::SetViewport { width, height } => {
                     viewport = (*width, *height);
                 }
+                GraphicsCommand::SetScissorRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                } => {
+                    scissor = Some((*left, *top, *right, *bottom));
+                }
                 GraphicsCommand::SetVertexBuffer {
                     resource,
                     offset,
@@ -2097,6 +2251,39 @@ impl GraphicsContext {
                     vertex_resource = Some(*resource);
                     vertex_offset = *offset;
                     vertex_stride = *stride;
+                }
+                GraphicsCommand::CopyBufferRegion {
+                    dst,
+                    dst_offset,
+                    src,
+                    src_offset,
+                    num_bytes,
+                } => {
+                    // The handles are re-checked here: a resource may have
+                    // been destroyed after the list was recorded.
+                    let bytes =
+                        usize::try_from(*num_bytes).map_err(|_| GraphicsError::CopyOutOfRange)?;
+                    let src_offset =
+                        usize::try_from(*src_offset).map_err(|_| GraphicsError::CopyOutOfRange)?;
+                    let mut buf = vec![0u8; bytes];
+                    {
+                        let src_resource = self
+                            .resources
+                            .get(src)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        Self::read_resource(src_resource, memory, src_offset, &mut buf)?;
+                    }
+                    let dst_resource = self
+                        .resources
+                        .get_mut(dst)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let dst_offset =
+                        usize::try_from(*dst_offset).map_err(|_| GraphicsError::CopyOutOfRange)?;
+                    let end = dst_offset
+                        .checked_add(bytes)
+                        .filter(|&end| end <= dst_resource.data.len())
+                        .ok_or(GraphicsError::CopyOutOfRange)?;
+                    dst_resource.data[dst_offset..end].copy_from_slice(&buf);
                 }
                 GraphicsCommand::SetIndexBuffer {
                     resource,
@@ -2509,7 +2696,9 @@ impl GraphicsContext {
     /// D3D12 address mode is applied to it in texel space: wrap is
     /// `index rem_euclid(size)`, mirror is `index rem_euclid(2 * size)`
     /// reflected around the far edge, and clamp is
-    /// `index.clamp(0, size - 1)`.
+    /// `index.clamp(0, size - 1)`. Mirror-once is the absolute value of the
+    /// coordinate, so the texel index is `floor(|coord| * size)`, clamped to
+    /// the texture.
     /// BC1 levels are decoded with `xenora_texture::decode_bc1`. Positions
     /// must have `w == 1`.
     pub fn execute_software_reference_textured_draw(
@@ -2565,6 +2754,12 @@ impl GraphicsContext {
                     } else {
                         2 * extent - 1 - mirrored
                     }
+                }
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => {
+                    // The coordinate is mirrored once about zero, so the
+                    // absolute value of the scaled coordinate picks the
+                    // texel before the clamp.
+                    scaled.abs().floor().clamp(0.0, (extent - 1) as f64) as i64
                 }
                 // The sampler was validated, so this is the clamp mode.
                 _ => index.clamp(0, extent - 1),
@@ -2820,6 +3015,7 @@ mod tests {
             D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
             D3D12_TEXTURE_ADDRESS_MODE_WRAP,
             D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+            D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
         ] {
             let mut sampler = SamplerDesc::point_clamp();
             sampler.address_u = mode;

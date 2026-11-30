@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use super::ServicesState;
 
+use super::crt_callbacks::start_invalid_parameter_null;
 use super::crt_files;
 use super::crt_streams::{Failed, Outcome};
 
@@ -993,7 +994,7 @@ pub(super) fn register_errno(registry: &mut ImportRegistry) {
     }
 }
 
-pub(super) fn register_heap(registry: &mut ImportRegistry) {
+pub(super) fn register_heap(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register(UCRT, "malloc", |args, cpu, memory| {
         let result = memory.map_heap_allocation(PROCESS_HEAP, args.rcx.max(1) as usize);
         allocation_result(memory, cpu.gs_base, result)
@@ -1025,7 +1026,31 @@ pub(super) fn register_heap(registry: &mut ImportRegistry) {
         Ok(0)
     });
 
-    for symbol in ["malloc", "calloc", "realloc", "free"] {
+    // `_expand` never moves the block: growth that a live neighbour prevents
+    // fails in place and leaves the allocation untouched. A null block runs
+    // the invalid-parameter dispatch exactly like the documented CRT.
+    let expand_state = Arc::clone(state);
+    registry.register_callback_task(
+        UCRT,
+        "_expand",
+        ServiceStatus::Partial,
+        move |args, teb, memory, scratch| {
+            let address = args.rcx;
+            let size = args.rdx;
+            if address == 0 {
+                return start_invalid_parameter_null(&expand_state, memory, scratch);
+            }
+            match memory.resize_heap_allocation(PROCESS_HEAP, address, size as usize, true) {
+                Ok(base) => Ok(crate::imports::CallbackStart::Return(base)),
+                Err(MemoryError::AllocationFailed) => {
+                    set_errno(memory, teb, ENOMEM)?;
+                    Ok(crate::imports::CallbackStart::Return(0))
+                }
+                Err(error) => Err(ExitReason::MemoryFault(error)),
+            }
+        },
+    );
+    for symbol in ["malloc", "calloc", "realloc", "free", "_expand"] {
         registry.alias("api-ms-win-crt-heap-l1-1-0.dll", UCRT, symbol);
         // The legacy CRT exports the heap forms under the same names.
         registry.alias(MSVCRT, UCRT, symbol);
@@ -1242,10 +1267,15 @@ pub fn wcrtomb(
 fn errno_isolated_by_guest_teb_on_one_host_thread() {
     use crate::cpu::{CpuState, Register};
     use crate::import_table::ImportName;
+    use crate::services::MockClock;
+    use std::sync::Arc;
 
     let mut registry = ImportRegistry::new();
     register_errno(&mut registry);
-    register_heap(&mut registry);
+    register_heap(
+        &mut registry,
+        &Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+    );
     let mut memory = GuestMemory::new();
     let mut first = CpuState {
         gs_base: 0x10000,

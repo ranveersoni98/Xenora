@@ -23,9 +23,12 @@ use crate::memory::{GuestMemory, MemoryError};
 use crate::pe::{MappedImageBacking, ParsedPe};
 
 mod faults;
+mod msvc_eh3;
+mod msvc_eh3_metadata;
 mod scope;
 
 pub(crate) use faults::dispatch_fault;
+pub(crate) use msvc_eh3::{EH3_CATCH, EH3_RETURN, Eh3Catch, Eh3Frame, eh3_catch, eh3_resume};
 pub(crate) use scope::{SCOPE_RETURN, ScopeWalk, scope_resume};
 
 const KERNEL32: &str = "kernel32.dll";
@@ -50,7 +53,7 @@ const UNW_FLAG_EHANDLER: u8 = 0x1;
 const UNW_FLAG_UHANDLER: u8 = 0x2;
 const UNW_FLAG_CHAININFO: u8 = 0x4;
 
-const EXCEPTION_NONCONTINUABLE: u32 = 0x1;
+pub(crate) const EXCEPTION_NONCONTINUABLE: u32 = 0x1;
 const EXCEPTION_UNWINDING: u32 = 0x2;
 const EXCEPTION_EXIT_UNWIND: u32 = 0x4;
 const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
@@ -109,7 +112,7 @@ pub(crate) struct FunctionTable {
     count: u64,
 }
 
-fn fault(error: MemoryError) -> ExitReason {
+pub(crate) fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
 }
 
@@ -144,7 +147,7 @@ fn fixed_unwind_span(header: u32) -> u64 {
     4 + 2 * codes + trailing
 }
 
-fn at(base: u64, offset: u64) -> Result<u64, ExitReason> {
+pub(crate) fn at(base: u64, offset: u64) -> Result<u64, ExitReason> {
     base.checked_add(offset).ok_or(fault(MemoryError::Overflow))
 }
 
@@ -306,7 +309,7 @@ pub(crate) struct Frame {
     pub establisher: u64,
 }
 
-fn read_u64(memory: &GuestMemory, address: u64) -> Result<u64, ExitReason> {
+pub(crate) fn read_u64(memory: &GuestMemory, address: u64) -> Result<u64, ExitReason> {
     memory.read_u64(address).map_err(fault)
 }
 
@@ -720,10 +723,10 @@ fn load_registers(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Target {
-    frame: u64,
-    ip: u64,
-    value: u64,
+pub(crate) struct Target {
+    pub(crate) frame: u64,
+    pub(crate) ip: u64,
+    pub(crate) value: u64,
 }
 
 /// A dispatch waiting for a guest language handler to return.
@@ -778,7 +781,7 @@ fn caller(cpu: &CpuState, memory: &GuestMemory) -> Result<(CpuState, u64), ExitR
 }
 
 /// A writable dispatcher scratch area, and room for a handler call, below `rsp`.
-fn scratch_below(rsp: u64, memory: &GuestMemory) -> Result<u64, ExitReason> {
+pub(crate) fn scratch_below(rsp: u64, memory: &GuestMemory) -> Result<u64, ExitReason> {
     let scratch = rsp
         .checked_sub(SCRATCH)
         .ok_or(fault(MemoryError::Overflow))?
@@ -830,6 +833,16 @@ fn walk(
             // the stack continues at that handler's own caller.
             let walk = memory
                 .scope_frames
+                .get(&(teb, frame.get(Register::Rsp)))
+                .ok_or(ExitReason::InvalidUnwind)?;
+            dispatch.next = walk.caller(memory)?;
+            continue;
+        }
+        if frame.rip == EH3_RETURN {
+            // An EH3 cleanup or catch funclet: the stack continues at the
+            // language-handler call that entered it.
+            let walk = memory
+                .eh3_frames
                 .get(&(teb, frame.get(Register::Rsp)))
                 .ok_or(ExitReason::InvalidUnwind)?;
             dispatch.next = walk.caller(memory)?;
@@ -969,7 +982,9 @@ fn install(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    memory.fetch_instruction_byte(target.ip).map_err(fault)?;
+    if target.ip != EH3_CATCH {
+        memory.fetch_instruction_byte(target.ip).map_err(fault)?;
+    }
     frame.rip = target.ip;
     frame.set(Register::Rax, target.value);
     let teb = cpu.gs_base;
@@ -982,6 +997,9 @@ fn install(
         .retain(|&(t, key), _| t != teb || key >= rsp);
     memory
         .scope_frames
+        .retain(|&(t, key), _| t != teb || key >= rsp);
+    memory
+        .eh3_frames
         .retain(|&(t, key), _| t != teb || key >= rsp);
     *cpu = frame;
     Ok(())
@@ -1156,6 +1174,44 @@ pub(crate) fn debug_break(
     raise_exception(&breakpoint, cpu, memory)
 }
 
+/// Raise an exception with parameters already loaded into host memory.
+pub(crate) fn raise_record(
+    code: u32,
+    flags: u32,
+    parameters: &[u64],
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+) -> Result<(), ExitReason> {
+    if parameters.len() as u64 > EXCEPTION_MAXIMUM_PARAMETERS {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let (origin, scratch) = caller(cpu, memory)?;
+    let record = scratch + RECORD_AT;
+    memory
+        .write_bytes(record, &[0; RECORD_SIZE as usize])
+        .map_err(fault)?;
+    // Bit 28 of the code is reserved for the system.
+    memory
+        .write_u32(record, code & !0x1000_0000)
+        .map_err(fault)?;
+    memory
+        .write_u32(record + 4, flags & EXCEPTION_NONCONTINUABLE)
+        .map_err(fault)?;
+    memory.write_u64(record + 0x10, origin.rip).map_err(fault)?;
+    memory
+        .write_u32(record + 0x18, parameters.len() as u32)
+        .map_err(fault)?;
+    for (index, &value) in parameters.iter().enumerate() {
+        memory
+            .write_u64(record + 0x20 + index as u64 * 8, value)
+            .map_err(fault)?;
+    }
+    write_context(memory, scratch + EXCEPTION_CONTEXT_AT, &origin)?;
+    let mut dispatch = Dispatch::search(origin, scratch, false);
+    dispatch.raised = true;
+    walk(dispatch, cpu, memory)
+}
+
 /// `RaiseException(code, flags, count, arguments)`.
 fn raise_exception(
     args: &Win64Args,
@@ -1171,32 +1227,11 @@ fn raise_exception(
     if count > EXCEPTION_MAXIMUM_PARAMETERS {
         return Err(ExitReason::InvalidUnwind);
     }
-    let (origin, scratch) = caller(cpu, memory)?;
-    let record = scratch + RECORD_AT;
-    memory
-        .write_bytes(record, &[0; RECORD_SIZE as usize])
-        .map_err(fault)?;
-    // Bit 28 of the code is reserved for the system.
-    memory
-        .write_u32(record, args.rcx as u32 & !0x1000_0000)
-        .map_err(fault)?;
-    memory
-        .write_u32(record + 4, args.rdx as u32 & EXCEPTION_NONCONTINUABLE)
-        .map_err(fault)?;
-    memory.write_u64(record + 0x10, origin.rip).map_err(fault)?;
-    memory
-        .write_u32(record + 0x18, count as u32)
-        .map_err(fault)?;
+    let mut parameters = Vec::with_capacity(count as usize);
     for index in 0..count {
-        let value = read_u64(memory, at(args.r9, index * 8)?)?;
-        memory
-            .write_u64(record + 0x20 + index * 8, value)
-            .map_err(fault)?;
+        parameters.push(read_u64(memory, at(args.r9, index * 8)?)?);
     }
-    write_context(memory, scratch + EXCEPTION_CONTEXT_AT, &origin)?;
-    let mut dispatch = Dispatch::search(origin, scratch, false);
-    dispatch.raised = true;
-    walk(dispatch, cpu, memory)
+    raise_record(args.rcx as u32, args.rdx as u32, &parameters, cpu, memory)
 }
 
 /// `RtlUnwindEx(target_frame, target_ip, record, return_value, context, history)`.
@@ -1224,7 +1259,7 @@ fn unwind_ex(
 /// Start an unwind to `target` from `origin`, using the scratch area at
 /// `scratch`, with a copy of the record at `source` (or a `STATUS_UNWIND`
 /// record when it is 0).
-fn unwind(
+pub(crate) fn unwind(
     origin: CpuState,
     scratch: u64,
     target: Target,
@@ -1253,7 +1288,12 @@ fn unwind(
 /// Sentinel return addresses that mark the end of a guest call stack,
 /// including the dispatcher callbacks this module installs.
 fn backtrace_end(pc: u64) -> bool {
-    pc == 0 || end_of_stack(pc) || matches!(pc, EXCEPTION_RETURN | FILTER_RETURN | SCOPE_RETURN)
+    pc == 0
+        || end_of_stack(pc)
+        || matches!(
+            pc,
+            EXCEPTION_RETURN | FILTER_RETURN | SCOPE_RETURN | EH3_RETURN | EH3_CATCH
+        )
 }
 
 /// Synthetic hash over the captured pointers. Windows documents that the hash
@@ -1358,6 +1398,7 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
     );
     registry.register_context_service(KERNEL32, "RtlUnwindEx", ServiceStatus::Partial, unwind_ex);
     scope::register(registry);
+    msvc_eh3::register(registry);
     registry.register_with_status(
         KERNEL32,
         "RtlCaptureContext",

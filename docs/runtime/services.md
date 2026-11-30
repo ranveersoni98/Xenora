@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 354 |
+| Services with a declared ABI | 364 |
 | Data exports (variables, not functions) | 10 |
-| Generated adapters | 344 |
-| Unique handler implementations | 322 |
-| Implemented | 112 |
+| Generated adapters | 354 |
+| Unique handler implementations | 332 |
+| Implemented | 122 |
 | Partial | 242 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 354 |
+| Conformance-tested through guest dispatch | 364 |
 | API-set aliases (not services) | 390 |
 | Independently accepted | 0 |
 
@@ -373,3 +373,13 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!??0Init@ios_base@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the limit answer a count overflow meets |
 | `msvcp140.dll!?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z` | `(object: ptr) -> u64` | partial | with the limit answer a count underflow meets |
 | `msvcp140.dll!??1Init@ios_base@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the limit answer a count underflow meets |
+| `msvcp140.dll!_Mtx_init_in_situ` | `(mtx: ptr, kind: u32) -> u64` | implemented | with the memory fault unmapped storage answers |
+| `msvcp140.dll!_Mtx_destroy_in_situ` | `(mtx: ptr) -> u64` | implemented | never: release-semantics destruction is a no-op, as the object carries no owning resources |
+| `msvcp140.dll!_Mtx_init` | `(out: ptr, kind: u32) -> u64` | implemented | never of its own: THRD_NOMEM is the documented allocation answer, not a failure |
+| `msvcp140.dll!_Mtx_destroy` | `(mtx: ptr) -> u64` | implemented | with the memory fault storage the heap does not carry answers |
+| `msvcp140.dll!_Mtx_lock` | `(mtx: ptr) -> u64` | implemented | never of its own: contention parks the caller through the cooperative machinery, exactly as the documented blocking behavior requires |
+| `msvcp140.dll!_Mtx_trylock` | `(mtx: ptr) -> u64` | implemented | never of its own: THRD_BUSY is the documented contention answer, not a failure |
+| `msvcp140.dll!_Mtx_timedlock` | `(mtx: ptr, target: ptr) -> u64` | implemented | never of its own: THRD_TIMEDOUT is the documented expiration answer, not a failure |
+| `msvcp140.dll!_Mtx_unlock` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
+| `msvcp140.dll!_Mtx_current_owns` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
+| `msvcp140.dll!_Mtx_getconcrtcs` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 314 |
+| Services with a declared ABI | 333 |
 | Data exports (variables, not functions) | 7 |
-| Generated adapters | 307 |
-| Unique handler implementations | 289 |
-| Implemented | 101 |
-| Partial | 213 |
+| Generated adapters | 326 |
+| Unique handler implementations | 308 |
+| Implemented | 112 |
+| Partial | 221 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 314 |
-| API-set aliases (not services) | 382 |
+| Conformance-tested through guest dispatch | 333 |
+| API-set aliases (not services) | 390 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -333,3 +333,22 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcrt.dll!_timezone` | `variable` | partial | never called |
 | `kernel32.dll!GetDateFormatEx` | `(locale: ptr, flags: u32, time: ptr, picture: ptr, buffer: ptr, capacity: u32) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unsupported flags, a longdate or alt-calendar request, an unsupported locale or an invalid date; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small |
 | `kernel32.dll!GetTimeFormatEx` | `(locale: ptr, flags: u32, time: ptr, picture: ptr, buffer: ptr, capacity: u32) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unsupported flags, an unsupported locale or an invalid time; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small |
+| `kernel32.dll!TlsAlloc` | `() -> u64` | partial | TLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated |
+| `kernel32.dll!TlsFree` | `(index: u32) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot |
+| `kernel32.dll!TlsGetValue` | `(index: u32) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot; success clears the last error so a zero value is distinguishable |
+| `kernel32.dll!TlsGetValue2` | `(index: u32) -> u64` | partial | never: an invalid index is the documented zero answer and the last error is untouched in both cases |
+| `kernel32.dll!TlsSetValue` | `(index: u32, value: u64) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot |
+| `kernel32.dll!FlsAlloc` | `(callback: ptr) -> u64` | partial | FLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated |
+| `kernel32.dll!FlsGetValue` | `(index: u32) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot; success clears the last error |
+| `kernel32.dll!FlsSetValue` | `(index: u32, value: u64) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot |
+| `msvcp140.dll!_Cnd_init_in_situ` | `(cnd: ptr) -> u64` | implemented | with the memory fault unmapped storage answers |
+| `msvcp140.dll!_Cnd_destroy_in_situ` | `(cnd: ptr) -> u64` | implemented | never: in-situ destruction is a no-op, as the object carries no owning resources |
+| `msvcp140.dll!_Cnd_init` | `(out: ptr) -> u64` | implemented | never of its own: THRD_NOMEM is the documented allocation answer, not a failure |
+| `msvcp140.dll!_Cnd_destroy` | `(cnd: ptr) -> u64` | implemented | with the memory fault storage the heap does not carry answers |
+| `msvcp140.dll!_Cnd_wait` | `(cnd: ptr, mtx: ptr) -> u64` | implemented | never of its own: the wait parks the caller through the cooperative machinery, and an unowned mutex meets the documented boundary |
+| `msvcp140.dll!_Cnd_timedwait` | `(cnd: ptr, mtx: ptr, target: ptr) -> u64` | implemented | never of its own: THRD_TIMEDOUT is the documented expiration answer, not a failure |
+| `msvcp140.dll!_Cnd_signal` | `(cnd: ptr) -> u64` | implemented | with the memory fault malformed object storage answers |
+| `msvcp140.dll!_Cnd_broadcast` | `(cnd: ptr) -> u64` | implemented | with the memory fault malformed object storage answers |
+| `msvcp140.dll!_Cnd_register_at_thread_exit` | `(cnd: ptr, mtx: ptr, res: ptr) -> u64` | implemented | never: recording the notification always succeeds |
+| `msvcp140.dll!_Cnd_unregister_at_thread_exit` | `(mtx: ptr) -> u64` | implemented | never: dropping the registrations always succeeds |
+| `msvcp140.dll!_Cnd_do_broadcast_at_thread_exit` | `() -> u64` | implemented | never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires |

@@ -15,7 +15,8 @@ use super::msvc_condition::CND_CV;
 use super::msvc_mutex::{self, MTX_SRW_LOCK, UNOWNED};
 use super::threads::SrwMode;
 use super::{ServicesState, synch};
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::cpu::ExitReason;
+use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use std::sync::Arc;
 
@@ -84,47 +85,60 @@ pub(crate) fn drain_thread_exit(
     }
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_register_at_thread_exit",
-        ServiceStatus::Implemented,
-        move |args, cpu, _| {
-            let mut registrations = s.exit_notifications.lock().expect("exit notification list");
-            registrations.push(ExitNotification {
-                thread_id: s.thread_id_of(cpu.gs_base),
-                cnd: args.rcx,
-                mtx: args.rdx,
-                res: args.r8,
-            });
-            Ok(0)
-        },
-    );
+pub(super) fn register(_registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {
+    // Every service in this module lives in the typed runtime-service
+    // catalog: the thread-exit notification registration pair and the
+    // broadcast drain.
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_unregister_at_thread_exit",
-        ServiceStatus::Implemented,
-        move |args, _, _| {
-            let mut registrations = s.exit_notifications.lock().expect("exit notification list");
-            registrations.retain(|entry| entry.mtx != args.rcx);
-            Ok(0)
-        },
-    );
+// ---- typed implementations, one per catalog handler ----
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_do_broadcast_at_thread_exit",
-        ServiceStatus::Implemented,
-        move |_, cpu, memory| {
-            let thread_id = s.thread_id_of(cpu.gs_base);
-            drain_thread_exit(&s, memory, thread_id, cpu.gs_base);
-            Ok(0)
-        },
-    );
+/// `_Cnd_register_at_thread_exit`: record the condition, mutex and result
+/// triple the exiting thread will broadcast through.
+pub(super) fn cnd_register_at_thread_exit_typed(
+    state: &ServicesState,
+    teb: u64,
+    cnd: u64,
+    mtx: u64,
+    res: u64,
+) -> Result<u64, ExitReason> {
+    let mut registrations = state
+        .exit_notifications
+        .lock()
+        .expect("exit notification list");
+    registrations.push(ExitNotification {
+        thread_id: state.thread_id_of(teb),
+        cnd,
+        mtx,
+        res,
+    });
+    Ok(0)
+}
+
+/// `_Cnd_unregister_at_thread_exit`: drop every registration for the mutex
+/// the caller passes.
+pub(super) fn cnd_unregister_at_thread_exit_typed(
+    state: &ServicesState,
+    mtx: u64,
+) -> Result<u64, ExitReason> {
+    let mut registrations = state
+        .exit_notifications
+        .lock()
+        .expect("exit notification list");
+    registrations.retain(|entry| entry.mtx != mtx);
+    Ok(0)
+}
+
+/// `_Cnd_do_broadcast_at_thread_exit`: drain the calling thread's
+/// registrations, releasing each mutex and broadcasting each condition.
+pub(super) fn cnd_do_broadcast_at_thread_exit_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+) -> Result<u64, ExitReason> {
+    let thread_id = state.thread_id_of(teb);
+    drain_thread_exit(state, memory, thread_id, teb);
+    Ok(0)
 }
 
 #[cfg(test)]

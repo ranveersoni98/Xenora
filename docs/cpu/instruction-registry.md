@@ -18,7 +18,7 @@ The static PE probe, the interpreter and the native ARM64 dynamic binary transla
 4. Add assembly text to `crates/loader/tests/x86/assemble.py`, run it with `generate`, and extend the reference in `tests/x86_integer.rs` or `tests/x86_vector.rs`. A declared form without a fixture fails `every_declared_form_is_executed_by_a_fixture`.
 5. Lower it natively only if the ARM64 result and flags match. The same tests require native forms never to call the helper, and helper forms always to.
 
-A declared form is decodable, not implemented. Count a form as supported only when the tests above cover it.
+A declared form is decodable, not implemented. Count a form as supported only when the tests above cover it. The ARM64 fixture-verification CI job re-runs `assemble.py --check`, so a checked-in fixture cannot drift silently from the public LLVM assembler output.
 
 ## Lane-wise packed integer rules
 
@@ -32,7 +32,7 @@ The references in `tests/x86_integer.rs` and `tests/x86_vector.rs` read only LLV
 
 ## Guest flags
 
-The DBT stores CF, ZF, SF, OF, PF and AF in `CpuState::flags`. It skips the store only when a later instruction in the block overwrites all six before anything can read them, fault or leave the block.
+The DBT stores CF, ZF, SF, OF, PF and AF in `CpuState::flags`. It tracks each flag separately and skips storing one only when a later instruction in the block overwrites that flag before anything reads it and before any point where the block can fault or stop: a terminator, a memory operand, PUSH, POP, LEAVE, an operation that can fault, or a VEX-encoded form. SETcc, CMOVcc and Jcc read only the flags of their condition code. Every flag is live at the end of a block, so the guest state at every fault, budget stop and block boundary is unchanged.
 
 FS and GS overrides together are architecturally undefined; GS applies, in both engines.
 

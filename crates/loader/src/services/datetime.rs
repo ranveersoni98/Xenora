@@ -254,6 +254,7 @@ fn write_result(
 /// default, UTF-16, returning the required length in units whether or not the
 /// buffer holds it. The format is the one locale-independent picture the
 /// supported-locale contract documents.
+#[allow(clippy::too_many_arguments)] // mirrors the nine-argument Win32 picture-format contract
 pub(super) fn get_date_format_ex(
     state: &ServicesState,
     memory: &mut crate::memory::GuestMemory,
@@ -293,6 +294,7 @@ pub(super) fn get_date_format_ex(
 
 /// `GetTimeFormatEx`: the same contract for the time of day, with the seconds,
 /// marker and 24-hour flags shaping the default picture exactly as documented.
+#[allow(clippy::too_many_arguments)] // mirrors the nine-argument Win32 picture-format contract
 pub(super) fn get_time_format_ex(
     state: &ServicesState,
     memory: &mut crate::memory::GuestMemory,

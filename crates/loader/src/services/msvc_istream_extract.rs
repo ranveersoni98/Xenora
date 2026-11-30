@@ -228,6 +228,7 @@ fn extract_int(
         }
     }
 
+    let mut consumed_leading_zero = false;
     let radix = match flags & BASEFIELD {
         DEC => 10,
         OCT => 8,
@@ -240,6 +241,7 @@ fn extract_int(
                     16
                 } else {
                     // '0' already consumed; treat as valid leading zero
+                    consumed_leading_zero = true;
                     8
                 }
             } else {
@@ -274,7 +276,7 @@ fn extract_int(
         }
     }
 
-    let mut digits = 0usize;
+    let mut digits = usize::from(consumed_leading_zero);
     let mut acc: u64 = 0;
     let mut overflow = false;
     while let Some(b) = sgetc(memory, rdbuf)? {
@@ -506,6 +508,21 @@ mod tests {
             Ok(istream)
         );
         assert_eq!(mem.read_u32(out).unwrap(), 0x1a);
+        assert_eq!(
+            mem.read_u32(istream + ISTREAM_IOS + IOS_STATE_OFFSET)
+                .unwrap(),
+            EOFBIT
+        );
+    }
+
+    #[test]
+    fn auto_base_zero_is_a_valid_complete_integer() {
+        let (mut mem, istream, out) = setup_istream(b"0", SKIPWS);
+        assert_eq!(
+            extract_int(&mut mem, istream, out, IntKind::U32),
+            Ok(istream)
+        );
+        assert_eq!(mem.read_u32(out).unwrap(), 0);
         assert_eq!(
             mem.read_u32(istream + ISTREAM_IOS + IOS_STATE_OFFSET)
                 .unwrap(),

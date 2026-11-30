@@ -3053,6 +3053,73 @@ service msvcp140.dll ??1Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
+# The MSVCP istream integer extraction operators: the integer forms in
+# their signed and unsigned widths, sharing the documented extraction
+# arithmetic — whitespace skipping, base detection, saturation and failbit.
+
+service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z(istream: ptr, out: ptr) -> u64
+    handler istream_extract_i16
+    status implemented
+    fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
+    ref iostream istream extraction
+    test msvc_istream_extract::extraction_sets_failbit_on_overflow_and_empty_input
+
+service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z(istream: ptr, out: ptr) -> u64
+    handler istream_extract_u16
+    status implemented
+    fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
+    ref iostream istream extraction
+    test msvc_istream_extract::extraction_sets_failbit_on_overflow_and_empty_input
+
+service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z(istream: ptr, out: ptr) -> u64
+    handler istream_extract_i32
+    status implemented
+    fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
+    ref iostream istream extraction
+    test msvc_istream_extract::extraction_skips_whitespace_and_honors_base_flags
+
+service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z(istream: ptr, out: ptr) -> u64
+    handler istream_extract_u32
+    status implemented
+    fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
+    ref iostream istream extraction
+    test msvc_istream_extract::extraction_reads_auto_base_zero_as_a_complete_integer
+
+service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAJ@Z(istream: ptr, out: ptr) -> u64
+    handler istream_extract_i32
+    status implemented
+    fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
+    ref iostream istream extraction
+    test msvc_istream_extract::extraction_skips_whitespace_and_honors_base_flags
+
+service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAK@Z(istream: ptr, out: ptr) -> u64
+    handler istream_extract_u32
+    status implemented
+    fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
+    ref iostream istream extraction
+    test msvc_istream_extract::extraction_reads_auto_base_zero_as_a_complete_integer
+
+service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z(istream: ptr, out: ptr) -> u64
+    handler istream_extract_i64
+    status implemented
+    fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
+    ref iostream istream extraction
+    test msvc_istream_extract::extraction_sets_failbit_on_overflow_and_empty_input
+
+service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z(istream: ptr, out: ptr) -> u64
+    handler istream_extract_u64
+    status implemented
+    fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
+    ref iostream istream extraction
+    test msvc_istream_extract::extraction_sets_failbit_on_overflow_and_empty_input
+
+service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_N@Z(istream: ptr, out: ptr) -> u64
+    handler istream_extract_bool
+    status implemented
+    fails never of its own: extraction saturation and failbit arithmetic is the existing behavior
+    ref iostream istream extraction
+    test msvc_istream_extract::boolean_extraction_keeps_the_existing_registered_behavior
+
 # The MSVCP mutex surface, following the public STL contract: the object is
 # the 80-byte documented layout, exclusive admission shares the Win32 SRW
 # machinery and the cooperative scheduler.

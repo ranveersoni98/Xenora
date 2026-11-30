@@ -1163,7 +1163,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     let ios_storage = msvc_ios_storage::Storage::new();
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
-    msvc_istream_extract::register(registry);
     msvc_basic_ios::register(registry);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
@@ -2085,6 +2084,69 @@ pub(crate) mod handlers {
             out_b,
             out_c,
         )
+    }
+
+    /// istream extraction operator, I16 output form.
+    pub fn istream_extract_i16(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_extract::extract_i16_typed(context.state, context.memory, istream, out)
+    }
+
+    /// istream extraction operator, I32 output form.
+    pub fn istream_extract_i32(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_extract::extract_i32_typed(context.state, context.memory, istream, out)
+    }
+
+    /// istream extraction operator, I64 output form.
+    pub fn istream_extract_i64(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_extract::extract_i64_typed(context.state, context.memory, istream, out)
+    }
+
+    /// istream extraction operator, U16 output form.
+    pub fn istream_extract_u16(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_extract::extract_u16_typed(context.state, context.memory, istream, out)
+    }
+
+    /// istream extraction operator, U32 output form.
+    pub fn istream_extract_u32(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_extract::extract_u32_typed(context.state, context.memory, istream, out)
+    }
+
+    /// istream extraction operator, U64 output form.
+    pub fn istream_extract_u64(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_extract::extract_u64_typed(context.state, context.memory, istream, out)
+    }
+
+    /// istream extraction operator, bool output form.
+    pub fn istream_extract_bool(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_extract::extract_bool_typed(context.state, context.memory, istream, out)
     }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.

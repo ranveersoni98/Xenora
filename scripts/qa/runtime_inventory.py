@@ -18,9 +18,12 @@ SERVICES_REL = Path("crates/loader/runtime/services.txt")
 STATUS_VALUES = frozenset({"implemented", "partial", "stub"})
 # Keep in step with `validate_before` in crates/import-gen/src/typed.rs: the
 # hook name selects an action and the argument must have the expected type.
-BEFORE_HOOKS = {"run_pending_writer_for_fd": "i32"}
+BEFORE_HOOKS = {
+    "run_pending_writer_for_fd": "i32",
+    "run_pending_writer_for_stream": "ptr",
+}
 _HOOK_SPEC = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\(([A-Za-z_][A-Za-z0-9_]*)\)")
-_REPEATABLE_FIELDS = frozenset({"alias", "test"})
+_REPEATABLE_FIELDS = frozenset({"alias", "test", "note"})
 
 
 @dataclass
@@ -135,6 +138,8 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
             current.ref = value
         elif key == "test":
             current.tests.append(value)
+        elif key == "note":
+            pass
         else:
             raise ValueError(f"unknown field {key!r}")
     for svc in services:

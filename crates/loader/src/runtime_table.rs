@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 389] = [
+pub static SERVICES: [ServiceMetadata; 394] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3920,6 +3920,61 @@ pub static SERVICES: [ServiceMetadata; 389] = [
     },
     ServiceMetadata {
         library: "msvcp140.dll",
+        symbol: "?_Index@ios_base@std@@0HA",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "iostream ios_base xalloc",
+        tests: &["msvc_ios_xalloc::microsoft_x64_ios_base_xalloc_sparse_storage_is_bounded"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?xalloc@ios_base@std@@SAHXZ",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the previous-counter answer is the whole documented contract",
+        reference: "iostream ios_base xalloc",
+        tests: &["msvc_ios_xalloc::microsoft_x64_ios_base_xalloc_sparse_storage_is_bounded"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z",
+        parameters: &[Parameter { name: "ios", kind: "ptr" }, Parameter { name: "index", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a corrupt node chain meets, exactly as the bounded walk documents",
+        reference: "iostream ios_base xalloc",
+        tests: &["msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?iword@ios_base@std@@QEAAAEAJH@Z",
+        parameters: &[Parameter { name: "ios", kind: "ptr" }, Parameter { name: "index", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a corrupt node chain meets, exactly as the bounded walk documents",
+        reference: "iostream ios_base xalloc",
+        tests: &["msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?pword@ios_base@std@@QEAAAEAPEAXH@Z",
+        parameters: &[Parameter { name: "ios", kind: "ptr" }, Parameter { name: "index", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a corrupt node chain meets, exactly as the bounded walk documents",
+        reference: "iostream ios_base xalloc",
+        tests: &["msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
         symbol: "?flags@ios_base@std@@QEAAHH@Z",
         parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "new", kind: "u64" }],
         result: "u64",
@@ -7355,6 +7410,42 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::init_dtor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_data("msvcp140.dll", "?_Index@ios_base@std@@0HA", ServiceStatus::Partial, move |memory| handlers::ios_index_data(&s, memory));
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?xalloc@ios_base@std@@SAHXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_xalloc(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_findarr(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?iword@ios_base@std@@QEAAAEAJH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_iword(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?pword@ios_base@std@@QEAAAEAPEAXH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_pword(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

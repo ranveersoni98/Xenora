@@ -3053,6 +3053,44 @@ service msvcp140.dll ??1Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
+# The MSVCP ios_base sparse-storage surface: xalloc index allocation, the
+# iword/pword slot references and the _Findarr node resolution backing them,
+# plus the _Index counter data cell the compiled guests import at -O1.
+
+data msvcp140.dll ?_Index@ios_base@std@@0HA
+    provider ios_index_data
+    status partial
+    ref iostream ios_base xalloc
+    test msvc_ios_xalloc::microsoft_x64_ios_base_xalloc_sparse_storage_is_bounded
+
+service msvcp140.dll ?xalloc@ios_base@std@@SAHXZ() -> u64
+    handler ios_xalloc
+    status partial
+    fails never of its own: the previous-counter answer is the whole documented contract
+    ref iostream ios_base xalloc
+    test msvc_ios_xalloc::microsoft_x64_ios_base_xalloc_sparse_storage_is_bounded
+
+service msvcp140.dll ?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z(ios: ptr, index: u64) -> u64
+    handler ios_findarr
+    status partial
+    fails with the limit answer a corrupt node chain meets, exactly as the bounded walk documents
+    ref iostream ios_base xalloc
+    test msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ?iword@ios_base@std@@QEAAAEAJH@Z(ios: ptr, index: u64) -> u64
+    handler ios_iword
+    status partial
+    fails with the limit answer a corrupt node chain meets, exactly as the bounded walk documents
+    ref iostream ios_base xalloc
+    test msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ?pword@ios_base@std@@QEAAAEAPEAXH@Z(ios: ptr, index: u64) -> u64
+    handler ios_pword
+    status partial
+    fails with the limit answer a corrupt node chain meets, exactly as the bounded walk documents
+    ref iostream ios_base xalloc
+    test msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants
+
 # The MSVCP ios format-state surface: the ios_base flags and field
 # replacements and the basic_ios fill character, each answering the previous
 # value exactly as the STL documents.

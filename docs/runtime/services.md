@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 389 |
-| Data exports (variables, not functions) | 10 |
-| Generated adapters | 379 |
-| Unique handler implementations | 354 |
+| Services with a declared ABI | 394 |
+| Data exports (variables, not functions) | 11 |
+| Generated adapters | 383 |
+| Unique handler implementations | 358 |
 | Implemented | 135 |
-| Partial | 254 |
+| Partial | 259 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 389 |
+| Conformance-tested through guest dispatch | 394 |
 | API-set aliases (not services) | 392 |
 | Independently accepted | 0 |
 
@@ -374,6 +374,11 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!??0Init@ios_base@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the limit answer a count overflow meets |
 | `msvcp140.dll!?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z` | `(object: ptr) -> u64` | partial | with the limit answer a count underflow meets |
 | `msvcp140.dll!??1Init@ios_base@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the limit answer a count underflow meets |
+| `msvcp140.dll!?_Index@ios_base@std@@0HA` | `variable` | partial | never called |
+| `msvcp140.dll!?xalloc@ios_base@std@@SAHXZ` | `() -> u64` | partial | never of its own: the previous-counter answer is the whole documented contract |
+| `msvcp140.dll!?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z` | `(ios: ptr, index: u64) -> u64` | partial | with the limit answer a corrupt node chain meets, exactly as the bounded walk documents |
+| `msvcp140.dll!?iword@ios_base@std@@QEAAAEAJH@Z` | `(ios: ptr, index: u64) -> u64` | partial | with the limit answer a corrupt node chain meets, exactly as the bounded walk documents |
+| `msvcp140.dll!?pword@ios_base@std@@QEAAAEAPEAXH@Z` | `(ios: ptr, index: u64) -> u64` | partial | with the limit answer a corrupt node chain meets, exactly as the bounded walk documents |
 | `msvcp140.dll!?flags@ios_base@std@@QEAAHH@Z` | `(object: ptr, new: u64) -> u64` | partial | never of its own: the masked replacement is the whole documented contract |
 | `msvcp140.dll!?setf@ios_base@std@@QEAAHH@Z` | `(object: ptr, new: u64) -> u64` | partial | never of its own: the masked bit setting is the whole documented contract |
 | `msvcp140.dll!?setf@ios_base@std@@QEAAHHH@Z` | `(object: ptr, new: u64, mask: u64) -> u64` | partial | never of its own: the mask-clear-then-apply arithmetic is the whole documented contract |

@@ -2,7 +2,7 @@
 
 //! V1 dual-engine CPU acceptance, with negative controls for the gate itself.
 
-use xenora_acceptance::cpu::{self, BLOCKED, Engine, FAULTS, WORKLOADS};
+use xenora_acceptance::cpu::{self, Engine, FAULTS, FORMS, Form, WORKLOADS};
 use xenora_acceptance::cpu_oracle;
 use xenora_acceptance::record::{FailureClass, Status, assert_gate};
 
@@ -10,12 +10,48 @@ use xenora_acceptance::record::{FailureClass, Status, assert_gate};
 fn every_workload_matches_the_oracle_on_every_engine() {
     let records = cpu::run_v1();
     assert_gate(&records);
-    // Nine workloads over four input sets, six faults and six blocked forms,
-    // each on four engines.
-    let cases = WORKLOADS.len() * 4 + FAULTS.len() + BLOCKED.len();
+    // Nine workloads over four input sets, six faults and the tracked forms,
+    // each on four engines. The counts follow the table, so promoting a form
+    // needs no change here.
+    let form_cases: usize = FORMS.iter().map(|form| form.input_sets().len()).sum();
+    let cases = WORKLOADS.len() * 4 + FAULTS.len() + form_cases;
     assert_eq!(records.len(), cases * Engine::ALL.len());
+    let tracked = FORMS.iter().filter(|form| form.blocker.is_some()).count();
     let blocked = records.iter().filter(|r| r.status() == Status::Blocked);
-    assert_eq!(blocked.count(), BLOCKED.len() * Engine::ALL.len());
+    assert_eq!(blocked.count(), tracked * Engine::ALL.len());
+}
+
+/// A form is promoted by changing its marker, never by removing it.
+#[test]
+fn every_tracked_form_is_still_run() {
+    let listed: Vec<(u64, &str)> = FORMS.iter().map(|form| (form.id, form.name)).collect();
+    assert_eq!(
+        listed,
+        [
+            (200, "vex256-logic"),
+            (201, "vpmovzxbw-ymm"),
+            (202, "vpmovsxbw-ymm"),
+            (203, "vpalignr-ymm"),
+            (204, "vpblendw-ymm"),
+            (205, "pushfq"),
+        ]
+    );
+}
+
+/// Marking a form verified does not make it pass. Until it executes, a
+/// promoted entry fails on every engine and on every input set.
+#[test]
+fn promoting_a_form_that_still_stops_fails_the_gate() {
+    for form in FORMS.iter().filter(|form| form.blocker.is_some()) {
+        let promoted = Form::executes(form.id, form.name);
+        let sets = promoted.input_sets();
+        assert_eq!(sets.len(), cpu::input_sets().len(), "{}", form.name);
+        for (set, input) in sets {
+            for record in cpu::check_form(&promoted, set, &input) {
+                assert_eq!(record.status(), Status::Fail, "{}", record.case);
+            }
+        }
+    }
 }
 
 /// A wrong expectation must fail on every engine. Agreement between the

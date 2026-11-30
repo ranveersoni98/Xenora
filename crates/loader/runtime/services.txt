@@ -3589,3 +3589,61 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The unnamed event surface of kernel32. Named events are honestly
+# unsupported: the machine models no cross-process event sharing.
+
+service kernel32.dll CreateEventA(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64
+    handler create_event
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h CreateEventA
+    test runtime_x15::test_guest_event_signaling_through_iat
+
+service kernel32.dll CreateEventW(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64
+    handler create_event
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h CreateEventW
+    test runtime_x15::test_guest_event_signaling_through_iat
+    test runtime_x15::test_guest_waits_for_multiple_events_through_iat
+
+service kernel32.dll CreateEventExA(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64
+    handler create_event_ex
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    alias api-ms-win-core-synch-l1-2-0.dll
+    alias api-ms-win-core-synch-l1-2-1.dll
+    ref synchapi.h CreateEventExA
+    test event_rights::extended_event_api_sets_resolve_to_the_canonical_partial_services
+    test event_rights::rejected_event_creation_leaves_the_live_handle_table_unchanged
+
+service kernel32.dll CreateEventExW(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64
+    handler create_event_ex
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    alias api-ms-win-core-synch-l1-2-0.dll
+    alias api-ms-win-core-synch-l1-2-1.dll
+    ref synchapi.h CreateEventExW
+    test event_rights::extended_event_api_sets_resolve_to_the_canonical_partial_services
+    test event_rights::rejected_event_creation_leaves_the_live_handle_table_unchanged
+
+service kernel32.dll SetEvent(handle: ptr) -> u64
+    handler set_event
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h SetEvent
+    test runtime_x15::test_guest_event_signaling_through_iat
+
+service kernel32.dll ResetEvent(handle: ptr) -> u64
+    handler reset_event
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h ResetEvent
+    test runtime_x15::test_guest_event_signaling_through_iat

@@ -2445,6 +2445,49 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// CreateEventA and CreateEventW create an unnamed event.
+    pub fn create_event(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        manual_reset: u64,
+        signaled: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_event_typed(
+            context.state,
+            teb,
+            attributes,
+            manual_reset,
+            signaled,
+            name,
+        )
+    }
+
+    /// CreateEventExA and CreateEventExW create an unnamed event with the flags form.
+    pub fn create_event_ex(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_event_ex_typed(context.state, teb, attributes, name, flags, access)
+    }
+
+    /// SetEvent signals the event and wakes the waiters.
+    pub fn set_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::set_or_reset_event_typed(context.state, teb, handle, true)
+    }
+
+    /// ResetEvent clears the signaled state.
+    pub fn reset_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::set_or_reset_event_typed(context.state, teb, handle, false)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

@@ -23,6 +23,8 @@ exact revision and known limitations.
   used by the inspected candidate. This adds aliases only; handler semantics
   and evidence scope are unchanged (#2037).
 
+- `msvcp140.dll` now binds the thirteen public Microsoft x64 `basic_ostream<wchar_t>` formatted insertion exports as partial-status services. Narrow and wide insertion share flags, precision, width and put-area handling; the wide path reads the two-byte fill and writes UTF-16 units. Sentry, virtual overflow, tied streams, unit buffering and C++ unwinding remain explicitly unsupported. Unit tests and an original compiled guest check the decorated imports, two-byte fill, digits, width reset, short writes and exact UTF-16 output. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made (#2036).
+
 - Circular-import fixture evidence: `fixtures/pe/cycle` links two modules
   into a true import cycle and locks the designed honest refusal — the
   consumer's `LoadLibrary` returns null (`cycle_runtime_fixture` CLI test);

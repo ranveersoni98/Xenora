@@ -102,7 +102,7 @@ const MODULE_INFO_SIZE: usize = 24;
 const MAX_DYNAMIC_FORWARDER_HOPS: usize = crate::module_graph::MAX_FORWARDER_HOPS;
 
 #[derive(Default)]
-struct Modules {
+pub(crate) struct Modules {
     names: BTreeMap<String, u64>,
     exports: BTreeMap<u64, HashMap<ImportName, usize>>,
     references: Mutex<References>,
@@ -127,7 +127,7 @@ pub(crate) struct ModuleCatalog {
 }
 
 impl ModuleCatalog {
-    fn get(&self) -> Option<&Modules> {
+    pub(crate) fn get(&self) -> Option<&Modules> {
         self.inner.get()
     }
 
@@ -245,6 +245,16 @@ impl References {
             *count = next;
         }
         next.is_some()
+    }
+
+    /// Retract the reference a failed dynamic attach never published. The
+    /// image stays mapped and catalogued — memory is never reclaimed — but
+    /// with neither a count nor a pin it is invisible to `GetModuleHandle`
+    /// and `GetProcAddress`, matching the loaded-ness a failed `DllMain`
+    /// attach would leave on Windows.
+    fn retract(&mut self, handle: u64) {
+        self.counts.remove(&handle);
+        self.pinned.remove(&handle);
     }
 }
 
@@ -435,6 +445,17 @@ impl Modules {
         references.counts.insert(base, 1);
         references.pinned.insert(base);
         Ok(base)
+    }
+
+    /// Undo the reference publication of [`Modules::register_dynamic`] for a
+    /// module batch whose initialization failed. The catalog entries stay —
+    /// the memory is process-resident — so a later load of the same name
+    /// fails its registration collision check rather than double-mapping.
+    pub(crate) fn retract_dynamic_reference(&self, base: u64) {
+        self.references
+            .lock()
+            .expect("module references")
+            .retract(base);
     }
 
     /// Resolve a procedure export. Guest-module direct exports are guest image
@@ -695,6 +716,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             symbol,
             ServiceStatus::Partial,
             move |args, teb, memory, _scratch| {
+                let catalog_handle = modules.clone();
                 let modules = modules.get().expect("built-in module catalog");
                 // Already-loaded built-in or dynamic module: count one more reference.
                 let existing = match args.rcx {
@@ -770,6 +792,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 // initializer runs, matching the visibility a `DllMain` expects
                 // of its own module. Registration pins the module process-resident;
                 // unloading does not exist.
+                let bases: Vec<u64> = preparation
+                    .registrations
+                    .iter()
+                    .map(|(_, base, _, _)| *base)
+                    .collect();
                 for (name, base, size, exports) in preparation.registrations {
                     if modules
                         .register_dynamic(crate::services::modules::DynamicModuleRegistration {
@@ -792,6 +819,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             handle: preparation.root_handle,
                             pending_dll_main: first.dll_main,
                             state: Arc::clone(&load_state),
+                            catalog: catalog_handle,
+                            bases,
                         };
                         Ok(CallbackStart::Call {
                             task: Box::new(task),
@@ -1678,6 +1707,38 @@ mod tests {
         registry.dispatch(ordinal, &mut cpu, &mut memory).unwrap();
         assert_eq!(cpu.get(Register::Rax), 42);
         assert_eq!(cpu.rip, 0x1234);
+    }
+
+    #[test]
+    fn retracted_dynamic_reference_hides_a_failed_attach() {
+        let mut registry = ImportRegistry::new();
+        registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let modules = registry.module_catalog.clone();
+        let base = 0x180_0000_0000;
+        modules
+            .get()
+            .expect("built-in module catalog")
+            .register_dynamic(crate::services::modules::DynamicModuleRegistration {
+                name: "synthetic_failed.dll".to_owned(),
+                base,
+                size: 0x1000,
+                exports: None,
+            })
+            .expect("fresh registration");
+        let memory = GuestMemory::new();
+        {
+            let catalog = modules.get().expect("built-in module catalog");
+            let references = catalog.references.lock().expect("module references");
+            assert!(references.is_loaded(&memory, base));
+        }
+        let catalog = modules.get().expect("built-in module catalog");
+        catalog.retract_dynamic_reference(base);
+        let references = catalog.references.lock().expect("module references");
+        assert!(!references.is_loaded(&memory, base));
     }
 
     #[test]

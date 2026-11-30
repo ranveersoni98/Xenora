@@ -3914,6 +3914,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "lstrcmpW",
+      "kind": "name",
+      "library": "api-ms-win-core-string-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "lstrcmpW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "lstrcmpiA",
       "kind": "name",
       "library": "api-ms-win-core-string-l1-1-0.dll",
@@ -11651,6 +11661,26 @@
       "data_import": false,
       "family": "windows-system",
       "kind": "name",
+      "library": "api-ms-win-core-datetime-l1-1-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetDateFormatEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-datetime-l1-1-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetTimeFormatEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
       "library": "api-ms-win-core-localization-l1-2-0.dll",
       "source": "manual",
       "status": "partial",
@@ -15545,6 +15575,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "lstrcmpW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "lstrcmpiA"
     },
     {
@@ -17656,6 +17696,116 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Query_perf_frequency"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Thrd_abort"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Thrd_current"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Thrd_detach"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Thrd_equal"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Thrd_exit"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Thrd_hardware_concurrency"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Thrd_id"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Thrd_join"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Thrd_sleep"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Thrd_start"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "_Thrd_yield"
     },
     {
       "data_import": false,
@@ -24319,21 +24469,21 @@
     }
   ],
   "summary": {
-    "aliases": 1081,
-    "api_set_aliases": 866,
-    "canonical_services": 1283,
+    "aliases": 1082,
+    "api_set_aliases": 867,
+    "canonical_services": 1305,
     "data_import_services": 17,
     "duplicate_registrations": 0,
-    "implemented": 278,
+    "implemented": 287,
     "implicit_status_services": 83,
-    "libraries": 38,
-    "manual_services": 972,
+    "libraries": 39,
+    "manual_services": 993,
     "ordinal_aliases": 35,
-    "partial": 1005,
+    "partial": 1018,
     "structural_consistency_findings": 0,
     "stub": 0,
-    "typed_registry_entries": 311,
-    "typed_services": 311,
+    "typed_registry_entries": 312,
+    "typed_services": 312,
     "wanted_imports": null,
     "wanted_missing": null
   },

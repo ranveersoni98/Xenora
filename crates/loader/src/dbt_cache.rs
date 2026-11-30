@@ -38,7 +38,7 @@ pub const MAX_NATIVE_WORDS: usize = 16 * 1024;
 /// Translator identity for the portable, link-free ARM64 blocks this cache
 /// may store. The version is part of the identity: any emitter change that
 /// alters machine code must change this string.
-pub const TRANSLATOR_ID: &[u8] = b"xenora-dbt-portable-v1-aarch64";
+pub const TRANSLATOR_ID: &[u8] = b"xenora-dbt-portable-v2-aarch64";
 
 /// Build the identity for one guest image using the portable translator.
 pub fn default_identity(guest_code: &[u8]) -> CacheIdentity {

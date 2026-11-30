@@ -18,6 +18,8 @@ exact revision and known limitations.
 
 
 ### Added
+- The MSVCP istream integer extraction operators moved into the typed runtime-service catalog as nine implemented-status entries — the signed and unsigned forms across the documented widths plus the existing boolean form — with new integration conformance covering whitespace skipping, base detection, the auto-base zero corner, and the saturation-plus-failbit contract on overflow and empty input.
+
 - The MSVCP istream float and pointer extraction operators moved into the typed runtime-service catalog as four implemented-status entries — the float, double and long-double forms plus the void-pointer hexadecimal form — with new integration conformance covering decimal parsing, hexadecimal address reading and the failbit-on-empty contract.
 
 - The MSVCP classic ctype surface moved into the typed runtime-service catalog as three partial-status entries: the _Getctype structure answer with its freshly allocated table and canonical fallback, plus the _Tolower/_Toupper ASCII conversions with the locale-vector rejection quirk — with new integration conformance covering the table classification, conversion semantics and vector rejection.

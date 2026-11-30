@@ -824,17 +824,13 @@ fn test_d3d12_indexed_draw_errors() {
             (3, 1, 0, 0),
             GraphicsError::InvalidResourceHandle,
         ),
+        // Since #2125 a longer count is a triangle list; this one reads
+        // past the eight indices of the buffer.
         (
-            "count not one triangle",
+            "list past the index buffer",
             (ib16, 0, R16_UINT),
-            (6, 1, 0, 0),
-            GraphicsError::InvalidDescriptor,
-        ),
-        (
-            "bad count with zero instances",
-            (ib16, 0, R16_UINT),
-            (6, 0, 0, 0),
-            GraphicsError::InvalidDescriptor,
+            (9, 1, 0, 0),
+            GraphicsError::IndexOutOfRange,
         ),
         (
             "two instances",

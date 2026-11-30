@@ -161,7 +161,8 @@ reference rasteriser remains the default on hosts without a GPU.
 
 ## Limits
 
-- One triangle per draw, one instance, no primitive restart.
+- One instance per draw, no primitive restart. A non-indexed draw is one
+  triangle; an indexed draw is a triangle list (#2125).
 - Vertex records are a `float4` position, plus a `float4` texture coordinate
   for a textured draw.
 - Render targets and textures are `R8G8B8A8_UNORM`, at most 64 by 64.

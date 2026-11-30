@@ -56,7 +56,9 @@ mod msvc_mutex;
 mod msvc_ostream_lifecycle;
 mod msvc_stl;
 mod msvc_streambuf;
+mod msvc_thread;
 mod msvc_xtime;
+mod msvc_yarn;
 mod platform_fixture;
 mod pointer;
 mod process;
@@ -899,7 +901,7 @@ impl ServicesState {
     /// Every guest handle is closed: kernel objects, sockets and task queues.
     /// Files stay on the synthetic drive, guest memory stays mapped for the
     /// host to inspect, and `atexit` functions are not run.
-    fn exit_process(&self, status: u32) -> u32 {
+    pub(crate) fn exit_process(&self, status: u32) -> u32 {
         let mut exited = self.exit_status.lock().expect("guest exit status");
         if let Some(first) = *exited {
             return first;
@@ -1097,8 +1099,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     threads::register(registry, &state);
     static_cxx::register(registry, &state);
     msvc_stl::register(registry, &state);
+    msvc_thread::register(registry, &state);
     msvc_lockit::register(registry, &state);
     msvc_mutex::register(registry, &state);
+    msvc_yarn::register(registry);
     msvc_ctype::register(registry);
     let locale_state = msvc_locale::shared_state();
     let ios_storage = msvc_ios_storage::Storage::new();
@@ -1244,7 +1248,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     graphics::register(registry, &state);
     crt::register(registry);
     msvc_stl::register_vcruntime_memory(registry);
-    crt::register_heap(registry);
+    crt::register_heap(registry, &state);
     crt::register_errno(registry);
     crt::register_conversions(registry);
     crt_float::register(registry);

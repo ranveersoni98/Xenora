@@ -5494,6 +5494,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_expand",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_expand"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_set_new_mode",
       "kind": "name",
       "library": "api-ms-win-crt-heap-l1-1-0.dll",
@@ -8909,6 +8919,16 @@
       "library": "msvcrt.dll",
       "status": "partial",
       "symbol": "_exit"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_expand",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "_expand"
     },
     {
       "api_set": false,
@@ -15835,6 +15855,96 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??0?$_Yarn@D@std@@QEAA@AEBV01@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0?$_Yarn@D@std@@QEAA@PEBD@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0?$_Yarn@D@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0?$_Yarn@G@std@@QEAA@AEBV01@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0?$_Yarn@G@std@@QEAA@PEBG@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0?$_Yarn@G@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0?$_Yarn@_W@std@@QEAA@AEBV01@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0?$_Yarn@_W@std@@QEAA@PEB_W@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0?$_Yarn@_W@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ"
     },
     {
@@ -15975,6 +16085,36 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "??1?$_Yarn@D@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1?$_Yarn@G@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1?$_Yarn@_W@std@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ"
     },
     {
@@ -16098,6 +16238,66 @@
       "symbol": "??1ios_base@std@@UEAA@XZ"
     },
     {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??4?$_Yarn@D@std@@QEAAAEAV01@AEBV01@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??4?$_Yarn@G@std@@QEAAAEAV01@AEBV01@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??4?$_Yarn@G@std@@QEAAAEAV01@PEBG@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??4?$_Yarn@_W@std@@QEAAAEAV01@AEBV01@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??4?$_Yarn@_W@std@@QEAAAEAV01@PEB_W@Z"
+    },
+    {
       "data_import": true,
       "family": "other",
       "kind": "name",
@@ -16145,7 +16345,67 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_C_str@?$_Yarn@D@std@@QEBAPEBDXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_C_str@?$_Yarn@G@std@@QEBAPEBGXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_C_str@?$_Yarn@_W@std@@QEBAPEB_WXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Empty@?$_Yarn@D@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Empty@?$_Yarn@G@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Empty@?$_Yarn@_W@std@@QEBA_NXZ"
     },
     {
       "data_import": false,
@@ -16455,6 +16715,36 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_Tidy@?$_Yarn@D@std@@AEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Tidy@?$_Yarn@G@std@@AEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Tidy@?$_Yarn@_W@std@@AEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"
     },
     {
@@ -16476,6 +16766,36 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?bad@ios_base@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?c_str@?$_Yarn@G@std@@QEBAPEBGXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?c_str@?$_Yarn@_W@std@@QEBAPEB_WXZ"
     },
     {
       "data_import": false,
@@ -16566,6 +16886,36 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?empty@?$_Yarn@D@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?empty@?$_Yarn@G@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?empty@?$_Yarn@_W@std@@QEBA_NXZ"
     },
     {
       "data_import": false,
@@ -18286,6 +18636,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_exit"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_expand"
     },
     {
       "data_import": false,
@@ -23959,17 +24319,17 @@
     }
   ],
   "summary": {
-    "aliases": 1079,
-    "api_set_aliases": 865,
-    "canonical_services": 1257,
+    "aliases": 1081,
+    "api_set_aliases": 866,
+    "canonical_services": 1283,
     "data_import_services": 17,
     "duplicate_registrations": 0,
     "implemented": 278,
     "implicit_status_services": 83,
     "libraries": 38,
-    "manual_services": 946,
+    "manual_services": 972,
     "ordinal_aliases": 35,
-    "partial": 979,
+    "partial": 1005,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 311,

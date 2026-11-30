@@ -225,8 +225,12 @@ pub(crate) fn execute(
                 if element(first, bits, index) >> (bits - 1) & 1 == 0 {
                     continue;
                 }
-                let lane_value =
-                    read_mem(memory, base + u64::from(index) * u64::from(width), width)?;
+                let addr = base
+                    .checked_add(u64::from(index) * u64::from(width))
+                    .ok_or(ExitReason::MemoryFault(
+                        crate::memory::MemoryError::Overflow,
+                    ))?;
+                let lane_value = read_mem(memory, addr, width)?;
                 let half = (index / per_half) as usize;
                 value[half] |= u128::from(lane_value) << (bits * (index % per_half));
             }
@@ -244,12 +248,12 @@ pub(crate) fn execute(
                 if element(first, bits, index) >> (bits - 1) & 1 == 0 {
                     continue;
                 }
-                write_mem(
-                    memory,
-                    base + u64::from(index) * u64::from(width),
-                    width,
-                    element(value, bits, index),
-                )?;
+                let addr = base
+                    .checked_add(u64::from(index) * u64::from(width))
+                    .ok_or(ExitReason::MemoryFault(
+                        crate::memory::MemoryError::Overflow,
+                    ))?;
+                write_mem(memory, addr, width, element(value, bits, index))?;
             }
         }
 
@@ -270,8 +274,12 @@ pub(crate) fn execute(
                 if element(first, bits, index) >> (bits - 1) & 1 == 0 {
                     continue;
                 }
-                let lane_value =
-                    read_mem(memory, base + u64::from(index) * u64::from(width), width)?;
+                let addr = base
+                    .checked_add(u64::from(index) * u64::from(width))
+                    .ok_or(ExitReason::MemoryFault(
+                        crate::memory::MemoryError::Overflow,
+                    ))?;
+                let lane_value = read_mem(memory, addr, width)?;
                 let half = (index / per_half) as usize;
                 value[half] |= u128::from(lane_value) << (bits * (index % per_half));
             }
@@ -289,12 +297,12 @@ pub(crate) fn execute(
                 if element(first, bits, index) >> (bits - 1) & 1 == 0 {
                     continue;
                 }
-                write_mem(
-                    memory,
-                    base + u64::from(index) * u64::from(width),
-                    width,
-                    element(value, bits, index),
-                )?;
+                let addr = base
+                    .checked_add(u64::from(index) * u64::from(width))
+                    .ok_or(ExitReason::MemoryFault(
+                        crate::memory::MemoryError::Overflow,
+                    ))?;
+                write_mem(memory, addr, width, element(value, bits, index))?;
             }
         }
         // The gathers load each lane from its own address: base register,
@@ -703,4 +711,56 @@ pub(crate) fn execute(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cpu::{CpuState, ExitReason, Register};
+    use crate::dbt::DbtEngine;
+    use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
+    use crate::x86_exec::execute;
+
+    #[test]
+    fn vex_masked_moves_reject_element_address_overflow() {
+        const ENTRY: u64 = 0x40_0000;
+        let forms: &[&[u8]] = &[
+            &[0xC4, 0xE2, 0x7D, 0x2C, 0x08, 0xF4], // vmaskmovps ymm1, ymm0, [rax]; hlt
+            &[0xC4, 0xE2, 0x7D, 0x2E, 0x08, 0xF4], // vmaskmovps [rax], ymm0, ymm1; hlt
+            &[0xC4, 0xE2, 0x7D, 0x8C, 0x08, 0xF4], // vpmaskmovd ymm1, ymm0, [rax]; hlt
+            &[0xC4, 0xE2, 0x7D, 0x8E, 0x08, 0xF4], // vpmaskmovd [rax], ymm0, ymm1; hlt
+        ];
+
+        for bytes in forms {
+            let mut interp_mem = GuestMemory::new();
+            interp_mem
+                .map_region_with_data(ENTRY, bytes.len(), MemoryPermissions::READ_EXECUTE, bytes)
+                .expect("map code");
+            let mut interp_cpu = CpuState::new(ENTRY, 0);
+            interp_cpu.set(Register::Rax, u64::MAX);
+            interp_cpu.xmm[0] = 0x8000_0000_0000_0000;
+            let insn = crate::x86_decode::decode(ENTRY, |addr| {
+                bytes.get((addr - ENTRY) as usize).copied().ok_or(())
+            })
+            .expect("decode");
+            let interp_res = execute(&mut interp_cpu, &mut interp_mem, &insn);
+            assert_eq!(
+                interp_res,
+                Err(ExitReason::MemoryFault(MemoryError::Overflow))
+            );
+
+            let mut dbt_mem = GuestMemory::new();
+            dbt_mem
+                .map_region_with_data(ENTRY, bytes.len(), MemoryPermissions::READ_EXECUTE, bytes)
+                .expect("map code");
+            let mut dbt_cpu = CpuState::new(ENTRY, 0);
+            dbt_cpu.set(Register::Rax, u64::MAX);
+            dbt_cpu.xmm[0] = 0x8000_0000_0000_0000;
+            let mut engine = DbtEngine::new(64 * 1024).expect("create dbt");
+            let dbt_res = engine.run(&mut dbt_cpu, &mut dbt_mem, 16);
+            assert_eq!(
+                dbt_res.exit_reason,
+                ExitReason::MemoryFault(MemoryError::Overflow)
+            );
+        }
+    }
 }

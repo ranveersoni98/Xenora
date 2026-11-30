@@ -6,6 +6,11 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Fixed
+- Count-bounded UCRT `strncpy_s` and `wcsncpy` copies now read no farther than their requested source range, so valid guest strings ending at a page boundary do not fault while preserving terminator and UTF-16 padding behavior.
+- Microsoft x64 formatted integer extraction now accepts a single zero when the stream selects its base automatically, rather than incorrectly setting `failbit`.
+- Narrow Microsoft x64 formatted ostream insertion exports now report their actual partial status: direct put-area formatting is available, while sentry, virtual-overflow, tied-stream and unit-buffer synchronization semantics remain unsupported.
+
 ### Added
 - The runtime inventory now detects canonical registrations on API-set modules as structural-consistency findings: API sets are forwarders, so a service registered canonically on one is a migration candidate for the canonical host plus a generated alias. The first report lists the eighteen live candidates.
 - `FreeLibrary` unloads dynamically loaded modules whose count reaches zero: exactly the root handle the guest received is unpinned at load time, and its last release removes the module from the kernel32 dynamic catalog, releases the image memory regions together with the retained reservation span and the image's function table, and leaves the name free for a fresh load that initializes a fresh copy. The runtime-load-library boundary consumer verifies the full cycle — double load, first release still loaded, second release invisible, fresh reload re-running attach — through the real guest. Dependency modules of a multi-module batch keep their process-resident pin because inter-module reference tracking is not yet implemented; detach notifications (`DllMain(DLL_PROCESS_DETACH)` and TLS callbacks) remain a documented follow-up (#1946).

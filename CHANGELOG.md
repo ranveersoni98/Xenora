@@ -43,7 +43,8 @@ exact revision and known limitations.
   The typed Win64 calls accept degrees and orders through 64 with family
   limits on finite real arguments. An original compiled guest covers all ten
   exports, quiet NaN payloads, signed zeros for associated Legendre and
-  explicit refusals outside the supported range (#1406).
+  explicit refusals outside the supported range. The same witness runs from
+  a dynamically loaded DLL across two attach and detach cycles (#1406).
 - `scripts/fuzz.sh pe_startup` starts arbitrary bytes as an executable through the same loader path as `xenora run`: relocation, import binding against the standard services, exception tables, TLS and a short entry run. Any error or guest exit is accepted; a host panic, abort, timeout or runaway allocation is a finding. `scripts/fuzz.sh` now also runs `pe_parse`, and seeds both PE targets from `fixtures/pe/*.exe` with a 16 KiB input limit. `scripts/fuzz.sh pe_package` does the same for an executable followed by its DLLs (module graph, exports and forwarders, `DllMain`), seeded with the in-repo packages. Without seeds, `pe_parse` never got past the `MZ` check. Local 600 s campaigns found no crash (#1863).
 - `ReadFile` serves the standard input handle: a program reading its redirected input with `ReadFile(GetStdHandle(STD_INPUT_HANDLE), ...)` receives the captured standard-input bytes in order — the same device the CRT streams and `ReadConsoleA` already name — with end of file reported as a zero transfer once the finite input is consumed, exactly as on Windows. Synthetic guest calls verify ordered reads with text-mode line endings, the end-of-file transfer and the invalid count-pointer control (#1626).
 - The CPU test guide maps instruction forms and PE loading stages to their original regression fixtures, identifies the interpreter and DBT paths checked, and records the ARM64 results at the audited revision (#158).

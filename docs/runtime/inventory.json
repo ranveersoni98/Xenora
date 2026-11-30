@@ -974,6 +974,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetFileTime",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "GetFileTime"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetFileType",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
@@ -1079,6 +1089,16 @@
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "IsDBCSLeadByteEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocalFileTimeToFileTime",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "LocalFileTimeToFileTime"
     },
     {
       "api_set": true,
@@ -10760,20 +10780,6 @@
     "implicit_status_services": [
       {
         "kind": "name",
-        "library": "api-ms-win-core-file-l1-1-0.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetFileTime"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-file-l1-1-0.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "LocalFileTimeToFileTime"
-      },
-      {
-        "kind": "name",
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
@@ -11600,26 +11606,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "SystemFunction036"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-file-l1-1-0.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
-      "symbol": "GetFileTime"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-file-l1-1-0.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
-      "symbol": "LocalFileTimeToFileTime"
     },
     {
       "data_import": false,
@@ -23703,15 +23689,15 @@
     }
   ],
   "summary": {
-    "aliases": 1075,
-    "api_set_aliases": 861,
-    "canonical_services": 1234,
+    "aliases": 1077,
+    "api_set_aliases": 863,
+    "canonical_services": 1232,
     "data_import_services": 16,
     "duplicate_registrations": 0,
-    "implemented": 270,
-    "implicit_status_services": 85,
-    "libraries": 39,
-    "manual_services": 930,
+    "implemented": 268,
+    "implicit_status_services": 83,
+    "libraries": 38,
+    "manual_services": 928,
     "ordinal_aliases": 35,
     "partial": 964,
     "structural_consistency_findings": 0,

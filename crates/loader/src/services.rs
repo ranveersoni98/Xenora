@@ -57,6 +57,7 @@ mod msvc_ostream_lifecycle;
 mod msvc_stl;
 mod msvc_streambuf;
 mod msvc_xtime;
+mod msvc_yarn;
 mod platform_fixture;
 mod pointer;
 mod process;
@@ -1099,6 +1100,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_stl::register(registry, &state);
     msvc_lockit::register(registry, &state);
     msvc_mutex::register(registry, &state);
+    msvc_yarn::register(registry);
     msvc_ctype::register(registry);
     let locale_state = msvc_locale::shared_state();
     let ios_storage = msvc_ios_storage::Storage::new();

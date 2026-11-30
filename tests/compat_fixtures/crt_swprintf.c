@@ -42,10 +42,13 @@ int main(void) {
 
     // Truncation answers -1 in the CRT's default mode, as Microsoft's
     // swprintf page describes, and the buffer is left terminated where the
-    // text was cut.
+    // text was cut: the exact three-character prefix, an in-bounds null
+    // terminator and nothing written beyond the capacity.
+    buf[4] = 0xbeef;
     int n = swprintf(buf, 4, L"abcdef");
-    check(n == -1 && buf[0] == L'a' && buf[2] == L'c' && buf[3] == L'd',
-          "truncation writes count characters without a terminator");
+    check(n == -1 && buf[0] == L'a' && buf[1] == L'b' && buf[2] == L'c' &&
+          buf[3] == L'\0' && buf[4] == 0xbeef,
+          "truncation writes the prefix with an in-bounds terminator");
     // There is no size query in this mode: a null buffer answers -1.
     check(swprintf(NULL, 0, L"%d%d", 1, 22) == -1, "no size query by default");
 

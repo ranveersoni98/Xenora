@@ -685,6 +685,42 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // The legacy CRT, as the compatibility mapping in crt_callbacks.rs.
     registry.alias("msvcrt.dll", UCRT, "_exit");
     registry.alias("msvcrt.dll", UCRT, "abort");
+
+    // Probe 220445 bounded app notification registration: no package lifecycle broker.
+    for (module, symbol) in [
+        (
+            "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+            "RegisterAppStateChangeNotification",
+        ),
+        (
+            "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+            "UnregisterAppStateChangeNotification",
+        ),
+        (
+            "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+            "RegisterAppConstrainedChangeNotification",
+        ),
+        (
+            "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+            "UnregisterAppConstrainedChangeNotification",
+        ),
+    ] {
+        registry.register_with_status(
+            module,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, _cpu, mem| {
+                if symbol.starts_with("Unregister") {
+                    return Ok(0);
+                }
+                let cookie_out = args.rdx;
+                if cookie_out != 0 {
+                    let _ = mem.write_u64(cookie_out, 0);
+                }
+                Ok(1)
+            },
+        );
+    }
 }
 
 #[cfg(test)]

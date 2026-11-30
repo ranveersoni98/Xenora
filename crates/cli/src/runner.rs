@@ -880,6 +880,7 @@ fn run_program(
             provisioned.total_bytes()
         );
     }
+    state.set_provisioned_modules(provisioned);
 
     if let Some(graphics::Backend::Metal) = options.graphics_backend {
         graphics::install_metal(&state)

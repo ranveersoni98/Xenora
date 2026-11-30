@@ -1074,7 +1074,8 @@ impl StandardStreams {
                     Err(errno) => return Ok(Err(Failed(0, errno))),
                 }
             }
-            Stream::File(file) => match self.opened.read_bytes(drive, file, length as usize) {
+            Stream::File(file) => match self.opened.read_stream_bytes(drive, file, length as usize)
+            {
                 Ok(bytes) => {
                     // A short read means the end of the file, as nothing
                     // else shortens it here; the indicator separates it
@@ -1121,7 +1122,7 @@ impl StandardStreams {
                     None => -1,
                 }))
             }
-            Stream::File(file) => match self.opened.read_bytes(drive, file, 1) {
+            Stream::File(file) => match self.opened.read_stream_bytes(drive, file, 1) {
                 Ok(bytes) if !bytes.is_empty() => Ok(Ok(i32::from(bytes[0]))),
                 Ok(_) => {
                     self.opened.note_end_of_file(file);
@@ -1912,7 +1913,7 @@ impl StandardStreams {
 
     /// `ferror`: the error indicator of the stream. The captured streams
     /// report 0, as their writes have no failure mode; a file stream's
-    /// indicator is the one its failed writes set.
+    /// indicator is set by failed reads and writes through that stream.
     pub(super) fn error_indicator(&mut self, file: u64) -> Outcome<i32> {
         if file == 0 {
             return Ok(Err(Failed(-1, EINVAL)));

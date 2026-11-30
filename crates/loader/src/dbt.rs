@@ -1630,6 +1630,12 @@ pub fn is_native(insn: &Insn) -> bool {
         | Op::Jcc
         | Op::Ret
         | Op::Nop
+        // PREFETCHh is an architecturally invisible hint. The DBT consumes its
+        // decoded address bytes and emits nothing, just like the interpreter.
+        | Op::Prefetchnta
+        | Op::Prefetcht0
+        | Op::Prefetcht1
+        | Op::Prefetcht2
         | Op::Hlt => true,
         Op::Movaps
         | Op::Movups
@@ -2381,7 +2387,7 @@ impl Emitter<'_> {
     fn lower(&mut self, insn: &Insn, completed: usize, live: u8) {
         let flags = live & insn.op.flags_written() != 0;
         match insn.op {
-            Op::Nop => {}
+            Op::Nop | Op::Prefetchnta | Op::Prefetcht0 | Op::Prefetcht1 | Op::Prefetcht2 => {}
             _ if insn.op.is_vector() => self.vector(insn, completed),
             Op::Neg => {
                 self.load_rm(X10, insn, completed);

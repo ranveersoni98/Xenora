@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The kernel32 link creation services `CreateHardLinkW/A` and `CreateSymbolicLinkW/A` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: a hard link names the file the target names — directories refused since hard links are file-only, the same-volume rule vacuous on the one drive — and a symbolic link stores the target text in the drive-relative canonical form the path reader produces, needing it to exist no more than Windows does. Verified locally against the new synthetic fixtures of `runtime_links`, written before the move.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

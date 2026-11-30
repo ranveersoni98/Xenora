@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 424] = [
+pub static SERVICES: [ServiceMetadata; 428] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4679,6 +4679,50 @@ pub static SERVICES: [ServiceMetadata; 424] = [
         reference: "crt stdio streams",
         tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateHardLinkW",
+        parameters: &[Parameter { name: "link", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented",
+        reference: "winbase.h CreateHardLinkW",
+        tests: &["runtime_links::a_hard_link_names_the_same_file_and_refuses_the_documented_cases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateHardLinkA",
+        parameters: &[Parameter { name: "link", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented",
+        reference: "winbase.h CreateHardLinkA",
+        tests: &["runtime_links::a_hard_link_names_the_same_file_and_refuses_the_documented_cases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateSymbolicLinkW",
+        parameters: &[Parameter { name: "link", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for flags beyond the directory bits, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires",
+        reference: "winbase.h CreateSymbolicLinkW",
+        tests: &["runtime_links::a_symbolic_link_stores_the_target_text_as_written"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateSymbolicLinkA",
+        parameters: &[Parameter { name: "link", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for flags beyond the directory bits, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires",
+        reference: "winbase.h CreateSymbolicLinkA",
+        tests: &["runtime_links::a_symbolic_link_stores_the_target_text_as_written"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -8295,6 +8339,46 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_stream_buffer_pointers(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateHardLinkW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_hard_link_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateHardLinkA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_hard_link_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateSymbolicLinkW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_symbolic_link_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateSymbolicLinkA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_symbolic_link_a(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

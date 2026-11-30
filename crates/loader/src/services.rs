@@ -2445,6 +2445,82 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// CreateHardLinkW links the name to the file the target names, wide form.
+    pub fn create_hard_link_w(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_hard_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            security,
+            false,
+        )
+    }
+
+    /// CreateHardLinkA links the name to the file the target names, narrow form.
+    pub fn create_hard_link_a(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_hard_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            security,
+            true,
+        )
+    }
+
+    /// CreateSymbolicLinkW stores the target text as the link's reparse point, wide form.
+    pub fn create_symbolic_link_w(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_symbolic_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            flags,
+            false,
+        )
+    }
+
+    /// CreateSymbolicLinkA stores the target text as the link's reparse point, narrow form.
+    pub fn create_symbolic_link_a(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_symbolic_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            flags,
+            true,
+        )
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

@@ -3589,3 +3589,42 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The link creation services of kernel32. A hard link names the file the
+# target names — directories refused, the same-volume rule vacuous on the
+# one drive — and a symbolic link stores the target text in the
+# drive-relative canonical form, needing it to exist no more than Windows
+# does. The link name comes first in the native order, exactly as
+# busybox-w32's own shims pass them.
+
+service kernel32.dll CreateHardLinkW(link: ptr, target: ptr, security: ptr) -> u64
+    handler create_hard_link_w
+    status partial
+    fails 0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented
+    ref winbase.h CreateHardLinkW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_links::a_hard_link_names_the_same_file_and_refuses_the_documented_cases
+
+service kernel32.dll CreateHardLinkA(link: ptr, target: ptr, security: ptr) -> u64
+    handler create_hard_link_a
+    status partial
+    fails 0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented
+    ref winbase.h CreateHardLinkA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_links::a_hard_link_names_the_same_file_and_refuses_the_documented_cases
+
+service kernel32.dll CreateSymbolicLinkW(link: ptr, target: ptr, flags: u64) -> u64
+    handler create_symbolic_link_w
+    status partial
+    fails 0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for flags beyond the directory bits, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires
+    ref winbase.h CreateSymbolicLinkW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_links::a_symbolic_link_stores_the_target_text_as_written
+
+service kernel32.dll CreateSymbolicLinkA(link: ptr, target: ptr, flags: u64) -> u64
+    handler create_symbolic_link_a
+    status partial
+    fails 0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for flags beyond the directory bits, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires
+    ref winbase.h CreateSymbolicLinkA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_links::a_symbolic_link_stores_the_target_text_as_written

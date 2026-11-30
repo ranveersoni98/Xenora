@@ -12,19 +12,14 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1359 |
-| Typed registry services | 312 |
-| Manual code registrations | 1047 |
-| Canonical libraries | 39 |
-| Implemented | 335 |
-| Canonical services | 1364 |
+| Canonical services | 1370 |
 | Typed registry services | 314 |
-| Manual code registrations | 1050 |
+| Manual code registrations | 1056 |
 | Canonical libraries | 38 |
-| Implemented | 340 |
-| Partial | 1024 |
+| Implemented | 327 |
+| Partial | 1043 |
 | Stub | 0 |
-| Data-import services | 17 |
+| Data-import services | 20 |
 | Aliases of every kind | 1098 |
 | API-set aliases | 883 |
 | Ordinal aliases | 35 |
@@ -52,8 +47,7 @@ independent acceptance or compatibility claims.
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 240 | 0 | 240 | 6 | 59 | 181 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 245 | 0 | 245 | 6 | 64 | 181 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 248 | 0 | 248 | 9 | 51 | 197 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
@@ -67,7 +61,7 @@ independent acceptance or compatibility claims.
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 0 | 22 | 0 | 22 | 0 | 0 | 20 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 34 | 0 | 34 | 0 | 34 | 0 | 0 | 0 |
-| <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 6 | 0 | 6 | 0 | 0 | 6 | 0 | 0 |
+| <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
 | <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 43 | 0 | 43 | 0 | 0 | 43 | 0 | 0 |
 | <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 22 | 0 | 22 | 0 | 6 | 16 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 0 | 8 | 0 | 0 | 8 | 0 | 0 |

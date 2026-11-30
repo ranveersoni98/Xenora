@@ -198,13 +198,11 @@ The check covers each boundary the run exposes:
   handles, and an identical report on replay;
 - eight bad configurations, each rejected with its own status before any work;
 - a missing module, an unsupported import, a misaligned stack, an invalid
-  storage scope and an unexpected exit status, each refused in the stated phase.
+  storage scope and an unexpected exit status, each refused in the stated phase;
+- the compiled input-through-`ReadFile` variant as a required successful case,
+  with the same lifecycle journal, configuration outputs, graphics checks and
+  resource checks as the ordinary input variant.
 
-### Blocked V4 cases
-
-| Case | Issue |
-| --- | --- |
-| `lifecycle/input-through-readfile` | [#1626](https://github.com/ranveersoni98/Xenora/issues/1626): `ReadFile` cannot read standard input |
 
 This is a synthetic Windows-shaped contract, not Xbox startup. Configuration
 arrives on standard input because the host has no call to seed a guest file.

@@ -33,6 +33,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::imports::CallbackStart;
+
+/// `ERROR_DLL_INIT_FAILED`: initialization of a dynamically loaded module failed.
+const ERROR_DLL_INIT_FAILED: u32 = 1114;
+
 const KERNELBASE: &str = "kernelbase.dll";
 const PSAPI: &str = "psapi.dll";
 const UCRT: &str = "ucrtbase.dll";
@@ -102,6 +107,9 @@ struct Modules {
     exports: BTreeMap<u64, HashMap<ImportName, usize>>,
     references: Mutex<References>,
     dynamic: Mutex<DynamicModules>,
+    /// Service resolution keys captured at registration time, for runtime
+    /// module loading after the registry has moved into the engine.
+    runtime_keys: Option<crate::module_runtime::RuntimeServiceKeys>,
 }
 
 #[derive(Default)]
@@ -680,24 +688,120 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     for (symbol, wide) in [("LoadLibraryA", false), ("LoadLibraryW", true)] {
         let state = Arc::clone(state);
+        let load_state = Arc::clone(&state);
         let modules = catalog(&modules);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let modules = modules.get().expect("built-in module catalog");
-            let handle = match args.rcx {
-                0 => None,
-                name => modules
-                    .named(memory, name, wide)
-                    .map_err(ExitReason::MemoryFault)?,
-            };
-            let Some(handle) = handle else {
-                return state.fail(cpu.gs_base, MODULE_NOT_FOUND, 0);
-            };
-            let mut references = modules.references.lock().expect("module references");
-            if !references.add(handle) {
-                return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            Ok(handle)
-        });
+        registry.register_callback_task(
+            KERNEL32,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, teb, memory, _scratch| {
+                let modules = modules.get().expect("built-in module catalog");
+                // Already-loaded built-in or dynamic module: count one more reference.
+                let existing = match args.rcx {
+                    0 => None,
+                    name => modules
+                        .named(memory, name, wide)
+                        .map_err(ExitReason::MemoryFault)?,
+                };
+                if let Some(handle) = existing {
+                    let mut references = modules.references.lock().expect("module references");
+                    if !references.add(handle) {
+                        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
+                    }
+                    return Ok(CallbackStart::Return(handle));
+                }
+                // Not loaded: the closed-world provisioned store is the only source.
+                if args.rcx == 0 {
+                    return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
+                }
+                let Some(name) =
+                    read_name(memory, args.rcx, wide).map_err(ExitReason::MemoryFault)?
+                else {
+                    return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
+                };
+                let canonical = crate::module_graph::normalize_module_reference(&name);
+                let Some(store) = load_state.provisioned_modules() else {
+                    return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
+                };
+                if store.get(&canonical).is_none() {
+                    return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
+                }
+                // A dependency that is already resident cannot be re-loaded or
+                // shared in this iteration; fail honestly before any mutation.
+                let closure =
+                    match crate::module_runtime::runtime_dependency_names(&store, &canonical) {
+                        Ok(closure) => closure,
+                        Err(_) => {
+                            return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
+                        }
+                    };
+                let overlaps_resident = closure
+                    .iter()
+                    .skip(1)
+                    .any(|dependency| modules.handle_for_normalized(dependency).is_some());
+                if overlaps_resident {
+                    return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
+                }
+                let tls_base = memory
+                    .read_u64(teb + crate::startup::TEB_TLS_POINTER)
+                    .map_err(ExitReason::MemoryFault)?;
+                let keys = modules.runtime_keys.as_ref().expect("runtime service keys");
+                let preparation =
+                    match crate::module_runtime::prepare_runtime_module_load(
+                        &store, &canonical, keys, tls_base, memory,
+                    ) {
+                        Ok(preparation) => preparation,
+                        Err(error) => {
+                            let code = match error {
+                        crate::module_runtime::RuntimeLoadError::UnknownModule { .. } => {
+                            MODULE_NOT_FOUND
+                        }
+                        crate::module_runtime::RuntimeLoadError::UnsupportedDataImport { .. }
+                        | crate::module_runtime::RuntimeLoadError::StubService { .. }
+                        | crate::module_runtime::RuntimeLoadError::CircularDependency { .. } => {
+                            ERROR_NOT_SUPPORTED
+                        }
+                        _ => ERROR_DLL_INIT_FAILED,
+                    };
+                            return state.fail(teb, code, CallbackStart::Return(0));
+                        }
+                    };
+                // Registration publishes each image in the catalog before its
+                // initializer runs, matching the visibility a `DllMain` expects
+                // of its own module. Registration pins the module process-resident;
+                // unloading does not exist.
+                for (name, base, size, exports) in preparation.registrations {
+                    if modules
+                        .register_dynamic(crate::services::modules::DynamicModuleRegistration {
+                            name,
+                            base,
+                            size,
+                            exports,
+                        })
+                        .is_err()
+                    {
+                        return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
+                    }
+                }
+                let mut calls: std::collections::VecDeque<_> = preparation.initializers.into();
+                match calls.pop_front() {
+                    None => Ok(CallbackStart::Return(preparation.root_handle)),
+                    Some(first) => {
+                        let task = crate::module_runtime::RuntimeLoadTask {
+                            calls,
+                            handle: preparation.root_handle,
+                            pending_dll_main: first.dll_main,
+                            state: Arc::clone(&load_state),
+                        };
+                        Ok(CallbackStart::Call {
+                            task: Box::new(task),
+                            entry: first.entry,
+                            args: first.args,
+                        })
+                    }
+                }
+            },
+        );
     }
 
     // The Ex forms add flags. hFile must be null as documented, and the
@@ -890,6 +994,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             .map(|(key, index)| (key.clone(), index))
             .collect(),
     );
+    built_in.runtime_keys = Some(crate::module_runtime::RuntimeServiceKeys::capture(registry));
     assert!(modules.inner.set(built_in).is_ok());
 }
 
@@ -1514,37 +1619,60 @@ mod tests {
         memory.write_bytes(0x10100, b"sqrt\0").unwrap();
         memory.write_bytes(0x10200, b"/unknown.dll\0").unwrap();
         memory.write_bytes(0x10300, b"Ordinal#42\0").unwrap();
-        let mut call = |symbol: &str, first, second| {
+        let call = |memory: &mut GuestMemory, symbol: &str, first, second| {
             let mut cpu = CpuState::default();
             cpu.set(Register::Rcx, first);
             cpu.set(Register::Rdx, second);
             let service = registry
                 .resolve(LOADER_API, &ImportName::Name(symbol.to_owned()))
                 .unwrap();
-            (service.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory).unwrap()
+            (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
         };
-        assert_eq!(call("LoadLibraryA", 0x10200, 0), 0);
-        let handle = call("GetModuleHandleA", 0x10000, 0);
+        // `LoadLibrary` is a callback task now: its start closure answers the
+        // already-loaded and unknown-name cases immediately, so the test can
+        // assert the returned value without guest-code execution.
+        let load_library = |memory: &mut GuestMemory, first| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, first);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name("LoadLibraryA".to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10F00,
+                )
+                .unwrap()
+            {
+                crate::imports::CallbackStart::Return(value) => value,
+                crate::imports::CallbackStart::Call { .. } => {
+                    panic!("built-in module loads never start guest initializers")
+                }
+            }
+        };
+        assert_eq!(load_library(&mut memory, 0x10200), 0);
+        let handle = call(&mut memory, "GetModuleHandleA", 0x10000, 0);
         assert_ne!(handle, 0);
-        assert_eq!(call("LoadLibraryA", 0x10000, 0), handle);
-        let export = call("GetProcAddress", handle, 0x10100);
-        let ordinal = call("GetProcAddress", handle, 42);
+        assert_eq!(load_library(&mut memory, 0x10000), handle);
+        let export = call(&mut memory, "GetProcAddress", handle, 0x10100);
+        let ordinal = call(&mut memory, "GetProcAddress", handle, 42);
         assert!(registry.is_service_trampoline(ordinal));
         assert_ne!(ordinal, export);
-        assert_eq!(call("GetProcAddress", handle, 43), 0);
-        assert_eq!(call("GetProcAddress", handle, 0x10300), 0);
+        assert_eq!(call(&mut memory, "GetProcAddress", handle, 43), 0);
+        assert_eq!(call(&mut memory, "GetProcAddress", handle, 0x10300), 0);
         assert!(registry.is_service_trampoline(export));
-        assert_eq!(call("FreeLibrary", handle, 0), 1);
+        assert_eq!(call(&mut memory, "FreeLibrary", handle, 0), 1);
         assert!(registry.is_service_trampoline(export));
-        assert_eq!(call("FreeLibrary", handle, 0), 1);
+        assert_eq!(call(&mut memory, "FreeLibrary", handle, 0), 1);
         assert!(!registry.is_service_trampoline(export));
         assert!(!registry.is_service_trampoline(ordinal));
-        assert_eq!(call("GetModuleHandleA", 0x10000, 0), 0);
-        assert_eq!(call("GetProcAddress", handle, 0x10100), 0);
-        assert_eq!(call("FreeLibrary", handle, 0), 0);
-        assert_eq!(call("LoadLibraryA", 0x10000, 0), handle);
-        assert_ne!(call("GetProcAddress", handle, 0x10100), 0);
-        let ordinal = call("GetProcAddress", handle, 42);
+        assert_eq!(call(&mut memory, "GetModuleHandleA", 0x10000, 0), 0);
+        assert_eq!(call(&mut memory, "GetProcAddress", handle, 0x10100), 0);
+        assert_eq!(call(&mut memory, "FreeLibrary", handle, 0), 0);
+        assert_eq!(load_library(&mut memory, 0x10000), handle);
+        assert_ne!(call(&mut memory, "GetProcAddress", handle, 0x10100), 0);
+        let ordinal = call(&mut memory, "GetProcAddress", handle, 42);
         let mut cpu = CpuState::new(ordinal, 0x10400);
         memory.write_u64(0x10400, 0x1234).unwrap();
         registry.dispatch(ordinal, &mut cpu, &mut memory).unwrap();

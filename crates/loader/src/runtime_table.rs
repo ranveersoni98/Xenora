@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 311] = [
+pub static SERVICES: [ServiceMetadata; 312] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -2023,6 +2023,17 @@ pub static SERVICES: [ServiceMetadata; 311] = [
         aliases: &["api-ms-win-core-string-l1-1-0.dll"],
         failure: "never",
         reference: "winbase.h lstrcmpA",
+        tests: &["the_string_comparison_services_answer_in_byte_order"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "lstrcmpW",
+        parameters: &[Parameter { name: "left", kind: "ptr" }, Parameter { name: "right", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-string-l1-1-0.dll"],
+        failure: "never",
+        reference: "winbase.h lstrcmpW",
         tests: &["the_string_comparison_services_answer_in_byte_order"],
     },
     ServiceMetadata {
@@ -5067,6 +5078,15 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::lstrcmp_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "lstrcmpW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::lstrcmp_w(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

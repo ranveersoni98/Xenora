@@ -183,6 +183,9 @@ fn locimp_release_facets(memory: &mut GuestMemory, object: u64) -> Result<(), Ex
     let count = memory
         .read_u64(field(object, FACETCOUNT)?)
         .map_err(ExitReason::MemoryFault)?;
+    if count != 0 {
+        facet_vector_bytes(count)?;
+    }
     for index in 0..count {
         let facet = memory
             .read_u64(field(vec, index * 8)?)
@@ -492,6 +495,17 @@ pub(super) fn register(registry: &mut ImportRegistry, shared: Shared) {
 /// `_Locimp_ctor` without the classic special case: copy the source vector
 /// retaining each facet through the base accounting. The caller has already
 /// placed the count on the destination; the vector is allocated here exactly
+/// The byte length of a facet vector holding `count` pointers, or a guest
+/// memory fault when the guest-controlled count cannot be represented. The
+/// multiplication is checked once here so the per-index arithmetic below and
+/// the allocation stay inside the representable span.
+fn facet_vector_bytes(count: u64) -> Result<usize, ExitReason> {
+    count
+        .checked_mul(8)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))
+}
+
 /// as the public runtime allocates it.
 fn locimp_copy_facets(memory: &mut GuestMemory, this: u64, source: u64) -> Result<(), ExitReason> {
     let count = memory
@@ -501,7 +515,7 @@ fn locimp_copy_facets(memory: &mut GuestMemory, this: u64, source: u64) -> Resul
         return Ok(());
     }
     let vec = memory
-        .map_heap_allocation(PROCESS_HEAP, (count * 8) as usize)
+        .map_heap_allocation(PROCESS_HEAP, facet_vector_bytes(count)?)
         .map_err(ExitReason::MemoryFault)?;
     let source_vec = memory
         .read_u64(field(source, FACETVEC)?)
@@ -521,4 +535,38 @@ fn locimp_copy_facets(memory: &mut GuestMemory, this: u64, source: u64) -> Resul
         .write_u64(field(this, FACETVEC)?, vec)
         .map_err(ExitReason::MemoryFault)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object_with_count(memory: &mut GuestMemory, count: u64) -> u64 {
+        let object = memory.map_heap_allocation(PROCESS_HEAP, 32).unwrap();
+        memory.write_u64(object + FACETCOUNT, count).unwrap();
+        object
+    }
+
+    #[test]
+    fn overflowing_facet_count_is_a_guest_fault_in_copy_and_release() {
+        let mut memory = GuestMemory::new();
+        let huge = u64::MAX / 4;
+        let object = object_with_count(&mut memory, huge);
+        assert_eq!(
+            locimp_copy_facets(&mut memory, object, object),
+            Err(ExitReason::MemoryFault(MemoryError::Overflow))
+        );
+        assert_eq!(
+            locimp_release_facets(&mut memory, object),
+            Err(ExitReason::MemoryFault(MemoryError::Overflow))
+        );
+    }
+
+    #[test]
+    fn empty_facet_vector_still_succeeds() {
+        let mut memory = GuestMemory::new();
+        let object = object_with_count(&mut memory, 0);
+        assert_eq!(locimp_copy_facets(&mut memory, object, object), Ok(()));
+        assert_eq!(locimp_release_facets(&mut memory, object), Ok(()));
+    }
 }

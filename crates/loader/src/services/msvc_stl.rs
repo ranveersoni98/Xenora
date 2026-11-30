@@ -519,6 +519,9 @@ enum WritePhase {
     Locked,
     Written,
     Unlocked,
+    FlushLocked,
+    FlushSynced,
+    FlushUnlocked,
 }
 struct WriteTask {
     stream: u64,
@@ -530,15 +533,6 @@ struct WriteTask {
 impl WriteTask {
     fn finish(&mut self, memory: &mut GuestMemory, bad: bool) -> Result<CallbackStep, ExitReason> {
         merge_state(memory, self.ios, if bad { 4 } else { 0 })?;
-        let state = memory
-            .read_u32(field(self.ios, 16)?)
-            .map_err(ExitReason::MemoryFault)?;
-        let flags = memory
-            .read_u32(field(self.ios, 24)?)
-            .map_err(ExitReason::MemoryFault)?;
-        if state == 0 && flags & 2 != 0 {
-            return Err(LIMIT);
-        }
         let buffer = memory
             .read_u64(field(self.ios, 72)?)
             .map_err(ExitReason::MemoryFault)?;
@@ -551,6 +545,31 @@ impl WriteTask {
             args: [buffer, 0, 0, 0],
         })
     }
+    fn after_unlock(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        // The sentry teardown has unlocked the buffer. When the stream is
+        // unit-buffered and still good, the documented output-function epilogue
+        // flushes the buffer: lock, sync through the virtual table, unlock.
+        let state = memory
+            .read_u32(field(self.ios, 16)?)
+            .map_err(ExitReason::MemoryFault)?;
+        let flags = memory
+            .read_u32(field(self.ios, 24)?)
+            .map_err(ExitReason::MemoryFault)?;
+        if state != 0 || flags & 2 == 0 {
+            return Ok(CallbackStep::Return(self.stream));
+        }
+        let buffer = memory
+            .read_u64(field(self.ios, 72)?)
+            .map_err(ExitReason::MemoryFault)?;
+        if buffer == 0 {
+            return Ok(CallbackStep::Return(self.stream));
+        }
+        self.phase = WritePhase::FlushLocked;
+        Ok(CallbackStep::Call {
+            entry: stream_virtual(memory, buffer, 1)?,
+            args: [buffer, 0, 0, 0],
+        })
+    }
     fn after_lock(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
         let state = memory
             .read_u32(field(self.ios, 16)?)
@@ -558,10 +577,7 @@ impl WriteTask {
         let tie = memory
             .read_u64(field(self.ios, 80)?)
             .map_err(ExitReason::MemoryFault)?;
-        let flags = memory
-            .read_u32(field(self.ios, 24)?)
-            .map_err(ExitReason::MemoryFault)?;
-        if (state == 0 && tie != 0 && tie != self.stream) || flags & 2 != 0 {
+        if state == 0 && tie != 0 && tie != self.stream {
             return Err(LIMIT);
         }
         if state != 0 {
@@ -590,7 +606,33 @@ impl CallbackTask for WriteTask {
         match self.phase {
             WritePhase::Locked => self.after_lock(memory),
             WritePhase::Written => self.finish(memory, result != self.count),
-            WritePhase::Unlocked => Ok(CallbackStep::Return(self.stream)),
+            WritePhase::Unlocked => self.after_unlock(memory),
+            WritePhase::FlushLocked => {
+                let buffer = memory
+                    .read_u64(field(self.ios, 72)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                self.phase = WritePhase::FlushSynced;
+                Ok(CallbackStep::Call {
+                    entry: stream_virtual(memory, buffer, 13)?,
+                    args: [buffer, 0, 0, 0],
+                })
+            }
+            WritePhase::FlushSynced => {
+                merge_state(
+                    memory,
+                    self.ios,
+                    if result as u32 == u32::MAX { 4 } else { 0 },
+                )?;
+                let buffer = memory
+                    .read_u64(field(self.ios, 72)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                self.phase = WritePhase::FlushUnlocked;
+                Ok(CallbackStep::Call {
+                    entry: stream_virtual(memory, buffer, 2)?,
+                    args: [buffer, 0, 0, 0],
+                })
+            }
+            WritePhase::FlushUnlocked => Ok(CallbackStep::Return(self.stream)),
         }
     }
 }

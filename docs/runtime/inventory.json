@@ -18933,7 +18933,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18943,7 +18943,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18953,7 +18953,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18963,7 +18963,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A"
@@ -25658,13 +25658,13 @@
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 35,
-    "manual_services": 972,
+    "manual_services": 968,
     "ordinal_aliases": 35,
     "partial": 1070,
     "structural_consistency_findings": 12,
     "stub": 0,
-    "typed_registry_entries": 420,
-    "typed_services": 420,
+    "typed_registry_entries": 424,
+    "typed_services": 424,
     "wanted_imports": null,
     "wanted_missing": null
   },

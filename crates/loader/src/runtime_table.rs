@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 420] = [
+pub static SERVICES: [ServiceMetadata; 424] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3686,6 +3686,50 @@ pub static SERVICES: [ServiceMetadata; 420] = [
         failure: "never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires",
         reference: "xnotify.cpp _Cnd_do_broadcast_at_thread_exit",
         tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140_codecvt_ids.dll",
+        symbol: "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "xlocale codecvt id",
+        tests: &["guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects"],
+    },
+    ServiceMetadata {
+        library: "msvcp140_codecvt_ids.dll",
+        symbol: "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "xlocale codecvt id",
+        tests: &["guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects"],
+    },
+    ServiceMetadata {
+        library: "msvcp140_codecvt_ids.dll",
+        symbol: "?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "xlocale codecvt id",
+        tests: &["guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects"],
+    },
+    ServiceMetadata {
+        library: "msvcp140_codecvt_ids.dll",
+        symbol: "?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "xlocale codecvt id",
+        tests: &["guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects"],
     },
     ServiceMetadata {
         library: "msvcp140.dll",
@@ -7538,6 +7582,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::cnd_do_broadcast_at_thread_exit(&mut context)?;
         Ok(result.place(cpu))
     });
+    let s = state.clone();
+    registry.register_data("msvcp140_codecvt_ids.dll", "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A", ServiceStatus::Partial, move |memory| handlers::codecvt_id_schar_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcp140_codecvt_ids.dll", "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A", ServiceStatus::Partial, move |memory| handlers::codecvt_id_schar16_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcp140_codecvt_ids.dll", "?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A", ServiceStatus::Partial, move |memory| handlers::codecvt_id_uchar_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcp140_codecvt_ids.dll", "?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A", ServiceStatus::Partial, move |memory| handlers::codecvt_id_uchar16_data(&s, memory));
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);

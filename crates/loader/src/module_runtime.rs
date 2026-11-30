@@ -597,40 +597,53 @@ impl crate::imports::CallbackTask for RuntimeUnloadTask {
                     args: call.args,
                 });
             }
+            // The active module's detach sequence is finished: tear it down
+            // exactly once, then advance the cascade in an inner loop that
+            // cannot re-enter this teardown. Without the separation, a
+            // surviving member would loop back here and repeat the teardown
+            // of the module just released — masked today only because both
+            // removals are idempotent.
             if let Some(modules) = self.catalog.get() {
                 let _name = modules.remove_dynamic(self.base);
             }
             memory.release_module_image(self.base);
             // Advance the cascade: drop the batch reference of the next
             // member in reverse topological order. A surviving count means
-            // the guest separately loaded the member, so it stays resident.
-            let Some(member) = self.cascade.pop() else {
-                return Ok(CallbackStep::Return(1));
-            };
-            let cascade_zero = self
-                .catalog
-                .get()
-                .and_then(|modules| modules.decrement_count(member))
-                == Some(0);
-            if !cascade_zero {
-                continue;
-            }
-            self.base = member;
-            if let Some(init) = self.catalog.get().and_then(|m| m.detach_init(member)) {
-                for callback in init.tls_callbacks {
-                    self.calls.push_back(InitializerCall {
-                        entry: callback,
-                        args: [member, 0, 0, 0],
-                        dll_main: false,
-                    });
+            // the guest separately loaded the member, so it stays resident
+            // and the cascade moves on without touching it. A member
+            // reaching zero takes over as the active module; one without
+            // detach initializers queues nothing, so the outer loop tears
+            // it down on the next pass.
+            loop {
+                let Some(member) = self.cascade.pop() else {
+                    return Ok(CallbackStep::Return(1));
+                };
+                let cascade_zero = self
+                    .catalog
+                    .get()
+                    .and_then(|modules| modules.decrement_count(member))
+                    == Some(0);
+                if !cascade_zero {
+                    continue;
                 }
-                if init.dll_main != 0 {
-                    self.calls.push_back(InitializerCall {
-                        entry: init.dll_main,
-                        args: [member, 0, 0, 0],
-                        dll_main: true,
-                    });
+                self.base = member;
+                if let Some(init) = self.catalog.get().and_then(|m| m.detach_init(member)) {
+                    for callback in init.tls_callbacks {
+                        self.calls.push_back(InitializerCall {
+                            entry: callback,
+                            args: [member, 0, 0, 0],
+                            dll_main: false,
+                        });
+                    }
+                    if init.dll_main != 0 {
+                        self.calls.push_back(InitializerCall {
+                            entry: init.dll_main,
+                            args: [member, 0, 0, 0],
+                            dll_main: true,
+                        });
+                    }
                 }
+                break;
             }
         }
     }

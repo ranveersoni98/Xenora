@@ -2361,7 +2361,7 @@ run.
 | `create_descriptor_heap` | Shader-visible `CBV_SRV_UAV` (0) or `SAMPLER` (1) heaps of 1–64 descriptors. RTV, DSV and CPU-only heaps are unsupported. |
 | `create_committed_texture2d` | One level of `R8G8B8A8_UNORM` (28) or `BC1_UNORM` (71), 1–64 texels per side. BC1 sizes must be multiples of four. Rows are linear: 4 bytes per texel, or 8 bytes per 4×4 block. Xbox tiling is not handled. |
 | `create_shader_resource_view` | A `Texture2D` view of mip 0 of a single-level, single-slice 2D texture, in the resource's own format. |
-| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), clamp addressing on U, V and W, no LOD bias and a minimum LOD of 0. |
+| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), wrap, mirror or clamp addressing on U, V and W, no LOD bias and a minimum LOD of 0. Every other address mode, including `BORDER` (4) and `MIRROR_ONCE` (5), is refused. |
 | `create_root_signature` | Exactly two pixel-visibility descriptor tables, in either order: one with a single SRV range for `t0`, and one with a single sampler range for `s0` (one descriptor each, space 0). Root constants, root descriptors, CBV and UAV ranges, extra tables or ranges and static samplers are unsupported. |
 | `cmd_set_descriptor_heaps` | At most one heap of each type. |
 | `cmd_set_graphics_root_descriptor_table` | The base must be a GPU handle to a slot of the bound heap of the table's type. The slot must hold a descriptor when a draw reads it. Changing the heaps or binding a different root signature clears every table. Setting the same heaps or the same root signature again keeps them. |
@@ -2382,8 +2382,12 @@ the translated `image_sample_lz` pixel stage. `NativeCompute::render_rgba8_sampl
 binds a BC1 level natively for that purpose. The software reference has no
 clipping or depth test. A pixel is covered when its centre lies inside or on
 an edge of the triangle. The texture coordinate is interpolated affinely, so
-`w = 1` is required, and point sampled with
-`min(floor(clamp(u, 0, 1) × width), width − 1)`. It decodes BC1 with the
+`w = 1` is required, and point sampled with the sampler's address mode applied
+to the texel index `floor(coord × size)`, where `size` is the texture width
+along U and its height along V: wrap repeats the index with the period of the
+texture, mirror reflects it with the period of twice the texture size, and
+clamp limits it to `0 … size − 1`. An unsupported sampler is refused instead
+of being sampled as if it were clamped. It decodes BC1 with the
 spec-exact `xenora_texture::decode_bc1`. Apple's hardware rounds BC1's two
 interpolated palette entries differently (171/84 against 170/85, measured
 on an M5 Pro), so the tests use endpoint colours only. Pipeline

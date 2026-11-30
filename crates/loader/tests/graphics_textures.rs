@@ -502,10 +502,17 @@ fn unsupported_objects_fail_at_creation() {
         ),
         (
             SamplerDesc {
-                address_v: 1,
+                address_v: 4,
                 ..point
             },
-            "wrap addressing",
+            "border addressing",
+        ),
+        (
+            SamplerDesc {
+                address_u: 5,
+                ..point
+            },
+            "mirror-once addressing",
         ),
         (
             SamplerDesc {

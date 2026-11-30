@@ -255,11 +255,24 @@ pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_FORMAT_BC1_UNORM: u32 = 71;
 /// `D3D12_FILTER_MIN_MAG_MIP_POINT`.
 pub const D3D12_FILTER_MIN_MAG_MIP_POINT: u32 = 0;
+/// `D3D12_TEXTURE_ADDRESS_MODE_WRAP`: coordinates repeat with the period of
+/// the texture, so a texel index outside the texture wraps around to the
+/// opposite edge.
+pub const D3D12_TEXTURE_ADDRESS_MODE_WRAP: u32 = 1;
+/// `D3D12_TEXTURE_ADDRESS_MODE_MIRROR`: coordinates mirror around the texture
+/// edges, with the period of twice the texture size.
+pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR: u32 = 2;
 /// `D3D12_TEXTURE_ADDRESS_MODE_CLAMP`.
 pub const D3D12_TEXTURE_ADDRESS_MODE_CLAMP: u32 = 3;
 
 /// Largest image the software reference draws for a textured draw.
 pub const MAX_SOFTWARE_TEXTURED_PIXELS: usize = 4096;
+
+/// Largest magnitude a scaled texture coordinate may reach before the
+/// software reference converts it to an integer texel index. It is the
+/// largest `f64` below `i64::MAX`, so the conversion stays inside `i64`
+/// instead of saturating or overflowing.
+const MAX_SAFE_TEXTURE_COORD: f64 = 9_223_372_036_854_775_000.0;
 /// The read-only `D3D12_RESOURCE_STATES`: vertex and constant buffer, index
 /// buffer, depth read, both shader resources, indirect argument and copy source.
 const READ_STATES: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800;
@@ -386,7 +399,8 @@ pub struct SamplerDesc {
 }
 
 impl SamplerDesc {
-    /// Point filtering with clamp addressing, the one supported state.
+    /// Point filtering with clamp addressing. Wrap and mirror addressing are
+    /// supported as well; see [`SamplerDesc::validate`].
     pub const fn point_clamp() -> Self {
         Self {
             filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -407,10 +421,17 @@ impl SamplerDesc {
         }
         if [self.address_u, self.address_v, self.address_w]
             .iter()
-            .any(|&mode| mode != D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
+            .any(|&mode| {
+                !matches!(
+                    mode,
+                    D3D12_TEXTURE_ADDRESS_MODE_WRAP
+                        | D3D12_TEXTURE_ADDRESS_MODE_MIRROR
+                        | D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+                )
+            })
         {
             return Err(GraphicsError::Unsupported(
-                "sampler address mode other than clamp",
+                "sampler address mode other than wrap, mirror or clamp",
             ));
         }
         if self.mip_lod_bias != 0.0
@@ -2483,13 +2504,18 @@ impl GraphicsContext {
 
     /// Software reference for a textured triangle: the coverage rule of
     /// [`Self::execute_software_reference_draw`], affine interpolation of the
-    /// texture coordinate at each pixel center, and point sampling with
-    /// clamp addressing (`texel = min(floor(clamp(u, 0, 1) * width), width - 1)`).
+    /// texture coordinate at each pixel center, and point sampling with the
+    /// sampler address mode. The texel index is `floor(coord * size)` and the
+    /// D3D12 address mode is applied to it in texel space: wrap is
+    /// `index rem_euclid(size)`, mirror is `index rem_euclid(2 * size)`
+    /// reflected around the far edge, and clamp is
+    /// `index.clamp(0, size - 1)`.
     /// BC1 levels are decoded with `xenora_texture::decode_bc1`. Positions
     /// must have `w == 1`.
     pub fn execute_software_reference_textured_draw(
         draw: &TexturedDraw<'_>,
     ) -> Result<Vec<u8>, GraphicsError> {
+        draw.sampler.validate()?;
         if draw.positions.iter().any(|position| position[3] != 1.0) {
             return Err(GraphicsError::Unsupported(
                 "software textured draw with w other than 1",
@@ -2525,8 +2551,25 @@ impl GraphicsContext {
         if area.abs() < 1e-5 {
             return Ok(pixels);
         }
-        let nearest = |coord: f32, size: usize| {
-            ((f64::from(coord.clamp(0.0, 1.0)) * size as f64).floor() as usize).min(size - 1)
+        let nearest = |coord: f32, size: usize, mode: u32| -> usize {
+            let scaled = (f64::from(coord) * size as f64)
+                .clamp(-MAX_SAFE_TEXTURE_COORD, MAX_SAFE_TEXTURE_COORD);
+            let index = scaled.floor() as i64;
+            let extent = size as i64;
+            let texel = match mode {
+                D3D12_TEXTURE_ADDRESS_MODE_WRAP => index.rem_euclid(extent),
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR => {
+                    let mirrored = index.rem_euclid(2 * extent);
+                    if mirrored < extent {
+                        mirrored
+                    } else {
+                        2 * extent - 1 - mirrored
+                    }
+                }
+                // The sampler was validated, so this is the clamp mode.
+                _ => index.clamp(0, extent - 1),
+            };
+            texel as usize
         };
         for y in 0..h {
             for x in 0..w {
@@ -2545,7 +2588,9 @@ impl GraphicsContext {
                         .map(|k| b[k] / area * draw.texcoords[k][axis])
                         .sum::<f32>()
                 });
-                let texel = (nearest(v, tex_h) * tex_w + nearest(u, tex_w)) * 4;
+                let texel = (nearest(v, tex_h, draw.sampler.address_v) * tex_w
+                    + nearest(u, tex_w, draw.sampler.address_u))
+                    * 4;
                 let idx = (y * w + x) * 4;
                 pixels[idx..idx + 4].copy_from_slice(&texels[texel..texel + 4]);
             }
@@ -2725,3 +2770,69 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
 /// Top-left fill rule of the draw-composition mask (#1777).
 #[cfg(test)]
 mod coverage_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Four red texels, 10 apart, in one row.
+    const RAMP: [u8; 16] = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
+
+    /// One triangle covering a four by one viewport, with the texture
+    /// coordinate `u` running from `left` to `right` across it.
+    fn draw(sampler: SamplerDesc, left: f32, right: f32) -> TexturedDraw<'static> {
+        TexturedDraw {
+            positions: [
+                [-1.0, 1.0, 0.5, 1.0],
+                [3.0, 1.0, 0.5, 1.0],
+                [-1.0, -3.0, 0.5, 1.0],
+            ],
+            texcoords: [
+                [left, 0.5, 0.0, 0.0],
+                [right, 0.5, 0.0, 0.0],
+                [left, 0.5, 0.0, 0.0],
+            ],
+            viewport: (4, 1),
+            clear_color: [0, 0, 255, 255],
+            texture: TextureView {
+                format: TextureFormat::Rgba8Unorm,
+                width: 4,
+                height: 1,
+                bytes: &RAMP,
+            },
+            sampler,
+        }
+    }
+
+    #[test]
+    fn the_software_reference_refuses_an_unsupported_address_mode() {
+        let mut sampler = SamplerDesc::point_clamp();
+        sampler.address_u = 4;
+        let error =
+            GraphicsContext::execute_software_reference_textured_draw(&draw(sampler, -1.0, 5.0))
+                .expect_err("an unsupported address mode is refused");
+        assert!(matches!(error, GraphicsError::Unsupported(_)), "{error:?}");
+    }
+
+    #[test]
+    fn the_software_reference_samples_extreme_coordinates_without_panicking() {
+        for mode in [
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        ] {
+            let mut sampler = SamplerDesc::point_clamp();
+            sampler.address_u = mode;
+            let pixels = GraphicsContext::execute_software_reference_textured_draw(&draw(
+                sampler, -1.0e30, 1.0e30,
+            ))
+            .expect("extreme coordinates are sampled");
+            assert_eq!(pixels.len(), 16);
+            for pixel in pixels.as_chunks::<4>().0 {
+                // Every covered pixel samples the texture, so its red channel
+                // is one of the ramp values and never the clear colour.
+                assert!(matches!(pixel[0], 10 | 20 | 30 | 40), "{pixel:?}");
+            }
+        }
+    }
+}

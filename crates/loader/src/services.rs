@@ -23,6 +23,7 @@ mod crt_ctype;
 mod crt_files;
 mod crt_float;
 mod crt_format;
+mod crt_fpenv;
 mod crt_jump;
 mod crt_legacy;
 mod crt_math;
@@ -1051,7 +1052,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     threads::register(registry, &state);
     static_cxx::register(registry, &state);
     msvc_stl::register(registry, &state);
-    msvc_lockit::register(registry);
+    msvc_lockit::register(registry, &state);
     msvc_ctype::register(registry);
     let locale_state = msvc_locale::shared_state();
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state));
@@ -1241,6 +1242,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_spawn(registry, &state);
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
+    crt_fpenv::register(registry);
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
     environment::register(registry, &state);

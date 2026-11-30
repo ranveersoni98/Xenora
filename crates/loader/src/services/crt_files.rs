@@ -695,15 +695,24 @@ impl FileStreams {
         Ok(())
     }
 
-    /// Raw bytes from a stream's file, for `_read`. Text mode translates
-    /// CR LF into one line feed and ends at CTRL+Z, exactly as a line read
-    /// does.
-    pub(super) fn read_bytes(
+    /// Read through a FILE stream and set its error indicator if the read fails.
+    pub(super) fn read_stream_bytes(
         &mut self,
         drive: &ObjectState,
         file: u64,
         limit: usize,
     ) -> Result<Vec<u8>, u32> {
+        self.read_bytes(drive, file, limit).inspect_err(|_| {
+            if let Some(stream) = self.open.get_mut(&file) {
+                stream.error = true;
+            }
+        })
+    }
+
+    /// Raw bytes from a stream's file, also used by `_read`. Text mode translates
+    /// CR LF into one line feed and ends at CTRL+Z, exactly as a line read
+    /// does.
+    fn read_bytes(&mut self, drive: &ObjectState, file: u64, limit: usize) -> Result<Vec<u8>, u32> {
         let stream = self.open.get_mut(&file).ok_or(EBADF)?;
         if !stream.readable {
             return Err(EBADF);
@@ -1838,7 +1847,7 @@ impl FileStreams {
         }
     }
 
-    /// The error indicator of a stream, set when a write through it fails.
+    /// The error indicator of a stream, set when a read or write through it fails.
     pub(super) fn error_flag(&self, file: u64) -> bool {
         self.open.get(&file).is_some_and(|stream| stream.error)
     }

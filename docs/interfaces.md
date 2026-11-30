@@ -332,13 +332,17 @@ fails the load with `ERROR_DLL_INIT_FAILED`; the mapped images stay resident,
 which is the documented deviation from Windows' failed-attach unwind.
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
 `FreeLibrary` unloads a dynamically loaded module when its count reaches
-zero and it is neither pinned nor resident: the catalog entry is removed and
-the image memory releases together with the retained reservation span and
-the image's function table. Exactly the root handle the guest received is
-unpinned at load time; dependency modules of a batch keep their
-process-resident pin until inter-module reference tracking exists. Detach
-notifications, delay-load imports, `LOAD_LIBRARY_AS_DATAFILE`,
-`DONT_RESOLVE_DLL_REFERENCES` and loader-lock reentrancy remain unsupported. Sharing one already-resident dependency
+zero and it is neither pinned nor resident. The module's detach sequence
+runs first on the calling thread: its TLS callbacks and then its `DllMain`,
+each with the detach reason, their return values ignored as on Windows. Only
+when the sequence completes does the teardown run — the catalog entry is
+removed and the image memory releases together with the retained reservation
+span and the image's function table. Exactly the root handle the guest
+received is unpinned at load time; dependency modules of a batch keep their
+process-resident pin until inter-module reference tracking exists and never
+detach. Detach during process teardown, delay-load imports,
+`LOAD_LIBRARY_AS_DATAFILE`, `DONT_RESOLVE_DLL_REFERENCES` and loader-lock
+reentrancy remain unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects

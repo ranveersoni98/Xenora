@@ -123,6 +123,11 @@ pub(crate) enum RuntimeLoadError {
         written: usize,
         total: usize,
     },
+    StructuralSlot {
+        module: String,
+        symbol: String,
+        detail: String,
+    },
     Memory(crate::memory::MemoryError),
 }
 
@@ -162,6 +167,14 @@ impl fmt::Display for RuntimeLoadError {
             Self::UnwrittenSlots { written, total } => {
                 write!(f, "{written} of {total} import slots were written")
             }
+            Self::StructuralSlot {
+                module,
+                symbol,
+                detail,
+            } => write!(
+                f,
+                "import {module}!{symbol} is structurally unbindable: {detail}"
+            ),
             Self::Memory(error) => write!(f, "memory error: {error}"),
         }
     }
@@ -345,30 +358,58 @@ pub(crate) fn prepare_runtime_module_load(
     let binding_plan =
         ModuleBindingPlan::build(&graph, &bases).map_err(RuntimeLoadError::BindingPlan)?;
 
-    // Resolve every import before mutation: services first, then package
-    // exports. Service data imports are unsupported at runtime because their
-    // providers are unreachable host closures.
+    // Resolve every import before mutation. Service fallback applies exactly
+    // to slots the graph could not resolve inside the package; structural
+    // outcomes the planner rejected — overlapping slots, arithmetic overflow
+    // — refuse the load before mutation rather than being overwritten.
+    // Candidates mirror the startup path: the terminal forwarder target
+    // first, then the graph-normalized module spelling.
     let mut service_slots = Vec::new();
     for resolution in binding_plan.slots() {
+        use crate::module_binding::{BindingOutcome, UnresolvedBindingReason};
+        match &resolution.outcome {
+            BindingOutcome::Resolved(_) => continue,
+            BindingOutcome::Unresolved(UnresolvedBindingReason::Import(_)) => {}
+            BindingOutcome::Unresolved(reason) => {
+                return Err(RuntimeLoadError::StructuralSlot {
+                    module: resolution.requested_module.clone(),
+                    symbol: resolution.requested_symbol.to_string(),
+                    detail: format!("{reason:?}"),
+                });
+            }
+        }
         let slot_address = bases[resolution.consumer.index]
             .checked_add(u64::from(resolution.slot_rva))
             .ok_or(RuntimeLoadError::ArithmeticOverflow)?;
-        if let Some((index, status, data)) =
-            services.lookup(&resolution.requested_module, &resolution.requested_symbol)
-        {
+        let mut candidates: Vec<(String, ImportName)> = Vec::new();
+        if let Some(step) = resolution.forwarder_chain.last() {
+            candidates.push((
+                step.target_module.clone(),
+                crate::package::export_key_to_import_name(&step.target_export),
+            ));
+        }
+        candidates.push((
+            resolution.normalized_module.clone(),
+            resolution.requested_symbol.clone(),
+        ));
+        for (module, name) in candidates {
+            let Some((index, status, data)) = services.lookup(&module, &name) else {
+                continue;
+            };
             if status == ServiceStatus::Stub {
                 return Err(RuntimeLoadError::StubService {
-                    module: resolution.requested_module.clone(),
-                    symbol: resolution.requested_symbol.to_string(),
+                    module: module.clone(),
+                    symbol: name.to_string(),
                 });
             }
             if data {
                 return Err(RuntimeLoadError::UnsupportedDataImport {
-                    module: resolution.requested_module.clone(),
-                    symbol: resolution.requested_symbol.to_string(),
+                    module: module.clone(),
+                    symbol: name.to_string(),
                 });
             }
             service_slots.push((index, slot_address));
+            break;
         }
     }
 
@@ -514,6 +555,45 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
                 })
             }
             None => Ok(CallbackStep::Return(self.handle)),
+        }
+    }
+}
+
+/// Callback task driving the detach sequence of one dynamic module unload.
+/// TLS callbacks run first, then `DllMain`, each with the detach reason; the
+/// return values are ignored, matching Windows. When the sequence completes
+/// the teardown runs — catalog removal, then image memory and reservation
+/// release — and `FreeLibrary` answers success.
+pub(crate) struct RuntimeUnloadTask {
+    pub calls: VecDeque<InitializerCall>,
+    /// Image base of the module being unloaded.
+    pub base: u64,
+    /// Module catalog the teardown removes the entry from.
+    pub catalog: crate::services::modules::ModuleCatalog,
+}
+
+impl crate::imports::CallbackTask for RuntimeUnloadTask {
+    fn resume(
+        &mut self,
+        _result: u64,
+        _teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        // Detach return values are ignored on Windows; only the sequence
+        // matters. The first detach call was entered by the service start;
+        // each resume either enters the next one or runs the teardown.
+        match self.calls.pop_front() {
+            Some(call) => Ok(CallbackStep::Call {
+                entry: call.entry,
+                args: call.args,
+            }),
+            None => {
+                if let Some(modules) = self.catalog.get() {
+                    let _name = modules.remove_dynamic(self.base);
+                }
+                memory.release_module_image(self.base);
+                Ok(CallbackStep::Return(1))
+            }
         }
     }
 }

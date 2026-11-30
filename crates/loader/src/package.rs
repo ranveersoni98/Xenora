@@ -1160,7 +1160,7 @@ fn may_fall_back_to_service(reason: &UnresolvedBindingReason) -> bool {
     }
 }
 
-fn export_key_to_import_name(key: &ExportKey) -> ImportName {
+pub(crate) fn export_key_to_import_name(key: &ExportKey) -> ImportName {
     match key {
         ExportKey::Name(name) => ImportName::Name(name.clone()),
         ExportKey::Ordinal(ordinal) => match u16::try_from(*ordinal) {

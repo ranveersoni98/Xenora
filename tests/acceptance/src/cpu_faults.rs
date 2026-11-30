@@ -135,7 +135,6 @@ pub fn check_fault(fault: &Fault) -> Vec<Record> {
         .collect()
 }
 
-pub const AVX2_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1602";
 pub const PUSHF_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1603";
 
 /// An instruction form that needed work. It stays here for good: `blocker` is
@@ -191,11 +190,11 @@ impl Form {
 
 /// Promote by editing an entry in place. Removing one fails the V1 tests.
 pub const FORMS: [Form; 6] = [
-    Form::blocked(200, "vex256-logic", AVX2_ISSUE, "bytes c5 fd db d1"),
-    Form::blocked(201, "vpmovzxbw-ymm", AVX2_ISSUE, "bytes c4 e2 7d 30 d0"),
-    Form::blocked(202, "vpmovsxbw-ymm", AVX2_ISSUE, "bytes c4 e2 7d 20 d0"),
-    Form::blocked(203, "vpalignr-ymm", AVX2_ISSUE, "bytes c4 e3 7d 0f d1"),
-    Form::blocked(204, "vpblendw-ymm", AVX2_ISSUE, "bytes c4 e3 7d 0e d1"),
+    Form::executes(200, "vex256-logic"),
+    Form::executes(201, "vpmovzxbw-ymm"),
+    Form::executes(202, "vpmovsxbw-ymm"),
+    Form::executes(203, "vpalignr-ymm"),
+    Form::executes(204, "vpblendw-ymm"),
     Form::executes(205, "pushfq"),
 ];
 

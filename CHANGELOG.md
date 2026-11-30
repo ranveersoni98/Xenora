@@ -6,6 +6,11 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Fixed
+- Count-bounded UCRT `strncpy_s` and `wcsncpy` copies now read no farther than their requested source range, so valid guest strings ending at a page boundary do not fault while preserving terminator and UTF-16 padding behavior.
+- Microsoft x64 formatted integer extraction now accepts a single zero when the stream selects its base automatically, rather than incorrectly setting `failbit`.
+- Narrow Microsoft x64 formatted ostream insertion exports now report their actual partial status: direct put-area formatting is available, while sentry, virtual-overflow, tied-stream and unit-buffer synchronization semantics remain unsupported.
+
 ### Added
 - `kernel32.dll!lstrcmpW` and the public core-string API-set spelling compare bounded UTF-16 strings in code-unit order, with the en-US collation simplification documented explicitly. The datetime API set now binds `GetDateFormatEx` and `GetTimeFormatEx` with real bounded formatting: the documented numeric pictures, flags, quoted literals, backslash escapes and doubled quotes are rendered from the caller's `SYSTEMTIME`, while month and weekday names, unsupported locales, alternate calendars, invalid dates and unsupported fields fail with `ERROR_INVALID_PARAMETER`; sizing calls and short buffers follow the documented return and `ERROR_INSUFFICIENT_BUFFER` behavior. Original translated-guest tests cover exact strings, capacities, flags, quote escapes and refusals. Local Apple Silicon verification only; no Windows, Xbox, game-execution or independent-acceptance claim is made (#459, #1800).
 - An original Microsoft x64 package verifies function-local static

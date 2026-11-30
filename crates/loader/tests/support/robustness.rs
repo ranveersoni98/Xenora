@@ -36,6 +36,12 @@ pub const ARG_REUSE_RESULT: u8 = 8;
 /// Argument encoding mode that supplies zero.
 #[allow(dead_code)] // used by the stable-toolchain regression test
 pub const ARG_ZERO: u8 = 0;
+/// Argument encoding mode that supplies all ones.
+#[allow(dead_code)] // used by the stable-toolchain regression test
+pub const ARG_ALL_ONES: u8 = 1;
+/// Argument encoding mode that points into the mapped writable region.
+#[allow(dead_code)] // used by the stable-toolchain regression test
+pub const ARG_WRITABLE: u8 = 2;
 
 /// Services that wait on real time, run guest code or reach native Metal are
 /// left out, so each input runs quickly and deterministically. Context

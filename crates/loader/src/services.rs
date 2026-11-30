@@ -1483,9 +1483,17 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             if ptr == 0 || size < 8 {
                 return Ok(0);
             }
-            // Zero struct as bounded/unknown.
+            // Zero struct as bounded/unknown. The caller supplies the byte
+            // count, so validate the complete span before entering the loop:
+            // an enormous count or a pointer near the top of the address
+            // space must fault instead of wrapping host pointer arithmetic.
+            mem.validate_access(ptr, size, "write")
+                .map_err(ExitReason::MemoryFault)?;
             for i in 0..size {
-                let _ = mem.write_u8(ptr + i as u64, 0);
+                let address = ptr.checked_add(i as u64).ok_or(ExitReason::MemoryFault(
+                    crate::memory::MemoryError::Overflow,
+                ))?;
+                mem.write_u8(address, 0).map_err(ExitReason::MemoryFault)?;
             }
             Ok(1)
         },

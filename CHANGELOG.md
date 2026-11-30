@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Fixed
+- Microsoft x64 mutex services now check every guest field offset, validate the complete 80-byte object before reading or writing it, and reject recursion-count overflow or an unowned zero-count unlock instead of wrapping. `_Mtx_getconcrtcs` validates its object before returning the critical-section address, Microsoft condition-variable calls validate the complete object and check both condition and mutex offsets before use, thread-exit notifications check both guest offsets before use, and `XMemGetWorkingSetStatistics` validates the caller-supplied span before zeroing it. Deterministic robustness cases and unit controls cover all-ones and partially backed pointers; the complete `runtime_robustness` suite, strict Clippy and the audited runtime inventory passed locally. No Windows, Xbox hardware, game execution or independent-acceptance claim is made (#1932).
 - Count-bounded UCRT `strncpy_s` and `wcsncpy` copies now read no farther than their requested source range, so valid guest strings ending at a page boundary do not fault while preserving terminator and UTF-16 padding behavior.
 - Microsoft x64 formatted integer extraction now accepts a single zero when the stream selects its base automatically, rather than incorrectly setting `failbit`.
 - Narrow Microsoft x64 formatted ostream insertion exports now report their actual partial status: direct put-area formatting is available, while sentry, virtual-overflow, tied-stream and unit-buffer synchronization semantics remain unsupported.

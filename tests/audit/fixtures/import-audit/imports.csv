@@ -1,0 +1,3 @@
+module,symbol_or_ordinal,iat_rva,import_table,category,registered_binding,implementation_status,is_alias,canonical_module,startup_priority,startup_cluster,trusted_runner_binding,import_kind
+"kernel32.dll","GetCurrentProcess",0x00001000,ordinary,Windows Core Subsystems,true,implemented,false,"kernel32.dll",1,process and thread identity and handles,false,name
+"kernel32.dll","GetTickCount64",0x00001008,ordinary,Windows Core Subsystems,false,missing,false,"",4,clocks and system information,false,name

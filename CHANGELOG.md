@@ -46,9 +46,32 @@ exact revision and known limitations.
   which the worker acquires after release, expires while the owner still
   holds the mutex and subsequently reuses it through the infinite wait,
   verified under the deterministic guest clock.
+- Microsoft STL legacy thread creation `_Thrd_create`: the worker starts
+  through the shared CRT thread machinery with its function and parameter
+  captured in the initial processor state — the startup hand-off the
+  Microsoft binder protocol guarantees — and the sixteen-byte descriptor is
+  filled with the thread handle and identifier exactly as `_Thrd_join`
+  consumes them. The automatic condition notification drain runs at the
+  worker's exit. The original compiled witness verifies the handoff, the
+  signed negative exit status bit-for-bit, the notification delivery and
+  the failure answers at several scheduler quanta.
 
 
 ### Added
+
+- Microsoft STL condition notifications at guest thread exit:
+  `_Cnd_register_at_thread_exit`, `_Cnd_unregister_at_thread_exit` and
+  `_Cnd_do_broadcast_at_thread_exit` follow the pinned Microsoft
+  `xnotify.cpp` implementation, with the registrations process-local, the
+  unregistration dropping every slot naming the mutex across all threads
+  and the drain writing the result slot, broadcasting the condition and
+  releasing the mutex one level per registration in insertion order. The
+  drain runs automatically when a guest thread exits, which is how the C
+  runtime delivers the notifications on Windows.
+
+
+### Added
+- `msvcp140.dll` binds the eight Microsoft x64 condition-variable exports of the public STL `cond.cpp`: `_Cnd_init` allocates the 72-byte object in the guest heap while `_Cnd_init_in_situ` initializes caller storage, and every wait sleeps on the Win32 cell inside the object while releasing the SRW cell inside the mutex — exactly the primitive layer the compiled library uses, so STL and Win32 waiters share one queue and a Win32 `WakeAllConditionVariable` on the raw cell wakes an STL waiter. `_Cnd_wait` clears and restores the owner and count bookkeeping around the sleep, `_Cnd_timedwait` converts the absolute deadline through the `_Xtime_diff_to_millis2` millisecond rounding and answers `_Timedout` only when the deadline has actually passed, and a wait on a mutex the thread does not own meets the explicit runtime boundary. An original compiled C++ witness verifies heap and in-situ lifetimes, wake-one versus broadcast ordering, Win32 wake interoperability and expired deadlines, with the unowned-wait control guest (#1486).
 - `msvcp140.dll` binds the nine Microsoft x64 mutex exports of the public STL `mutex.cpp`: `_Mtx_init` allocates the 80-byte object in the guest heap while `_Mtx_init_in_situ` initializes caller storage, the SRW cell at offset 16 shares the Win32 slim-lock machinery and the cooperative scheduler so a blocked guest worker never blocks the host, and the plain fast path plus the recursive count follow the documented owner/count fields at offsets 72 and 76. `_Mtx_trylock` refuses a non-recursive relock with the count restored, `_Mtx_current_owns` and `_Mtx_getconcrtcs` answer the documented queries, and null destruction is a no-op. An original compiled C++ witness verifies allocated and in-situ lifetimes, the exact layout, recursive counting and cross-thread contention in which a worker blocks inside `_Mtx_lock` until the main thread releases the mutex (#1468).
 - An original hosted C numeric-report workload exercises the UCRT `strtod` and `ldexp` conversions together at runtime: decimal and hexadecimal records are parsed, scaled by powers of two and written as an exact little-endian binary64 report through guest CRT streams. The loader regression asserts the imported conversions — `ldexp` reaches the UCRT through its import slot because mingw-w64 statically links its own implementation — the exact report bytes at both optimization levels, rejection of malformed and out-of-range input without a report, and byte-identical reproducibility in fresh state (#1819).
 - Microsoft STL thread services `_Thrd_start`, `_Thrd_join`, `_Thrd_detach`,

@@ -605,19 +605,23 @@ fn render_strftime(format: &[u8], tm: &Tm) -> Vec<u8> {
 
 /// Appends one of the supported synthetic C-locale calendar conversions.
 fn append_strftime_conversion(out: &mut String, conversion: u8, alternate: bool, tm: &Tm) -> bool {
-    // The supported Microsoft # forms either drop scalar padding or use
-    // the ordinary representation. Long dates and alternate composites
-    // need separate representations.
+    // The supported Microsoft # forms either drop leading padding or use
+    // the ordinary representation. Long dates need a different layout.
     if alternate
         && !matches!(
             conversion,
-            b'd' | b'e'
+            b'd' | b'D'
+                | b'e'
+                | b'F'
                 | b'H'
                 | b'I'
                 | b'j'
                 | b'm'
                 | b'M'
+                | b'r'
+                | b'R'
                 | b'S'
+                | b'T'
                 | b'U'
                 | b'V'
                 | b'W'
@@ -643,7 +647,12 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, alternate: bool,
     {
         return false;
     }
-    let width = if alternate { 0 } else { 2 };
+    // Microsoft ignores # on the locale's ordinary time representation.
+    let width = if alternate && conversion != b'X' {
+        0
+    } else {
+        2
+    };
     let day_of_year_width = if alternate { 0 } else { 3 };
     let weekday = usize::try_from(tm.wday).unwrap_or(0).min(6);
     let month = usize::try_from(tm.mon).unwrap_or(0).min(11);
@@ -681,22 +690,22 @@ fn append_strftime_conversion(out: &mut String, conversion: u8, alternate: bool,
         b'M' => out.push_str(&format!("{:0width$}", tm.min)),
         b'p' => out.push_str(period),
         b'r' => out.push_str(&format!(
-            "{hour_12:02}:{:02}:{:02} {period}",
+            "{hour_12:0width$}:{:02}:{:02} {period}",
             tm.min, tm.sec
         )),
-        b'R' => out.push_str(&format!("{:02}:{:02}", tm.hour, tm.min)),
+        b'R' => out.push_str(&format!("{:0width$}:{:02}", tm.hour, tm.min)),
         b'S' => out.push_str(&format!("{:0width$}", tm.sec)),
         b'U' => out.push_str(&format!("{:0width$}", week_of_year(tm, 0))),
         b'u' => out.push_str(&format!("{}", iso_weekday(tm))),
         b'w' => out.push_str(&format!("{weekday}")),
         b'W' => out.push_str(&format!("{:0width$}", week_of_year(tm, 1))),
         b'D' | b'x' => out.push_str(&format!(
-            "{:02}/{:02}/{:02}",
+            "{:0width$}/{:02}/{:02}",
             tm.mon + 1,
             tm.mday,
             year % 100
         )),
-        b'T' | b'X' => out.push_str(&format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)),
+        b'T' | b'X' => out.push_str(&format!("{:0width$}:{:02}:{:02}", tm.hour, tm.min, tm.sec)),
         b'y' => out.push_str(&format!("{:0width$}", year % 100)),
         b'Y' => out.push_str(&format!("{year}")),
         b'z' => out.push_str("+0000"),

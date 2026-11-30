@@ -20,6 +20,9 @@ const CRT_FILESYSTEM_API: &str = "api-ms-win-crt-filesystem-l1-1-0.dll";
 const INVALID_HANDLE: u64 = u64::MAX;
 const READ: u32 = 0x8000_0000;
 const WRITE: u32 = 0x4000_0000;
+/// FILE_READ_ATTRIBUTES, the granular right that lets a handle read the
+/// file's tracked times without granting content reads.
+const READ_ATTRIBUTES: u32 = 0x80;
 /// FILE_WRITE_ATTRIBUTES, the one granular right the simplified access
 /// model accepts beside the generic pair: opening with it writes times and
 /// nothing else, as Windows orders the rights.
@@ -2959,6 +2962,61 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         drop(objects);
         Ok(1)
     });
+
+    // GetFileTime reads the same tracked slots SetFileTime writes. Any of the
+    // three destinations may be null; a handle without a read-attributes
+    // right cannot query them, and an unmapped destination is a guest fault
+    // rather than a partially answered call.
+    let get_file_time = Arc::clone(state);
+    registry.register(KERNEL32, "GetFileTime", move |args, cpu, memory| {
+        let objects = get_file_time.objects.lock().expect("guest object state");
+        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
+            return get_file_time.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+        };
+        if file.open_access & (READ | READ_ATTRIBUTES) == 0 {
+            return get_file_time.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
+        }
+        let path = file.path.clone();
+        let times_key = objects
+            .hardlinks
+            .get(&path)
+            .map_or(path.as_str(), String::as_str)
+            .to_owned();
+        let times = objects
+            .file_times
+            .get(&times_key)
+            .copied()
+            .unwrap_or(EPOCH_FILETIME3);
+        drop(objects);
+        for (index, pointer) in [args.rdx, args.r8, args.r9].into_iter().enumerate() {
+            if pointer != 0 && memory.write_u64(pointer, times[index]).is_err() {
+                return get_file_time.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+            }
+        }
+        Ok(1)
+    });
+
+    // LocalFileTimeToFileTime crosses the local-to-UTC boundary. Xenora's
+    // injected timezone is UTC, so the conversion is exact identity; it still
+    // validates both pointers and refuses an unmapped source or destination.
+    let local_to_file_time = Arc::clone(state);
+    registry.register(
+        KERNEL32,
+        "LocalFileTimeToFileTime",
+        move |args, cpu, memory| {
+            if args.rdx == 0 {
+                return local_to_file_time.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+            }
+            match memory.read_u64(args.rcx) {
+                Ok(value) => match memory.write_u64(args.rdx, value) {
+                    Ok(()) => Ok(1),
+                    Err(_) => local_to_file_time.fail(cpu.gs_base, ERROR_NOACCESS, 0),
+                },
+                Err(_) => local_to_file_time.fail(cpu.gs_base, ERROR_NOACCESS, 0),
+            }
+        },
+    );
+
     let set_system_time = Arc::clone(state);
     registry.register(KERNEL32, "SetSystemTime", move |args, cpu, memory| {
         let _ = (args, memory);
@@ -3083,6 +3141,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "UnlockFile",
         "IsDBCSLeadByteEx",
         "SetFileTime",
+        "GetFileTime",
+        "LocalFileTimeToFileTime",
         "SetSystemTime",
         "DeviceIoControl",
     ] {

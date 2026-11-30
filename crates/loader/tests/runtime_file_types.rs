@@ -5,6 +5,8 @@
 //! https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfiletype
 //! https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers
 //! https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-arefileapisansi
+//! https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfiletime
+//! https://learn.microsoft.com/windows/win32/api/timezoneapi/nf-timezoneapi-localfiletimetofiletime
 //!
 //! FILE_TYPE_CHAR for the console handles is a Xenora-hosted-console fact, not a
 //! claim about every Windows console host.
@@ -66,6 +68,8 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "UnlockFile"),
     (KERNEL32, "IsDBCSLeadByteEx"),
     (KERNEL32, "SetFileTime"),
+    (KERNEL32, "GetFileTime"),
+    (KERNEL32, "LocalFileTimeToFileTime"),
     (KERNEL32, "DeviceIoControl"),
     (KERNEL32, "LoadLibraryExA"),
     (KERNEL32, "SetEnvironmentVariableA"),
@@ -83,6 +87,7 @@ const CREATE_ALWAYS: u64 = 2;
 const OPEN_EXISTING: u64 = 3;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 const ERROR_INVALID_HANDLE: u64 = 6;
+const ERROR_INVALID_PARAMETER: u64 = 87;
 const ERROR_ACCESS_DENIED: u64 = 5;
 const ERROR_NOT_LOCKED: u64 = 158;
 const ERROR_NOACCESS: u64 = 998;
@@ -1013,6 +1018,81 @@ fn set_file_time_writes_times_the_attributes_read_back() {
         5,
         "ERROR_ACCESS_DENIED"
     );
+}
+
+/// `GetFileTime` reads the same three slots `SetFileTime` writes, including
+/// the null-destination form, and refuses a bad handle or a handle without a
+/// read right before touching any output.
+#[test]
+fn get_file_time_reads_the_tracked_slots() {
+    const STAMP: u64 = SCRATCH + 0x500;
+    const OUT: u64 = SCRATCH + 0x700;
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let handle = create_file(&mut guest, "times.bin", GENERIC_READ | GENERIC_WRITE);
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+    let stamps = [
+        0x1111_2222_3333_4444u64,
+        0x5555_6666_7777_8888,
+        0x9999_aaaa_bbbb_cccc,
+    ];
+    for (index, stamp) in stamps.into_iter().enumerate() {
+        guest
+            .memory
+            .write_bytes(STAMP + index as u64 * 8, &stamp.to_le_bytes())
+            .unwrap();
+    }
+    assert_eq!(
+        guest.call("SetFileTime", &[handle, STAMP, STAMP + 8, STAMP + 16]),
+        1
+    );
+    assert_eq!(
+        guest.call("GetFileTime", &[handle, OUT, OUT + 8, OUT + 16]),
+        1
+    );
+    for (index, stamp) in stamps.into_iter().enumerate() {
+        assert_eq!(guest.u64_at(OUT + index as u64 * 8), stamp);
+    }
+    // A null destination leaves that slot alone and still succeeds.
+    assert_eq!(guest.call("GetFileTime", &[handle, 0, 0, 0]), 1);
+    assert_eq!(guest.call("GetFileTime", &[1, OUT, OUT + 8, OUT + 16]), 0);
+    assert_eq!(last_error(&mut guest), ERROR_INVALID_HANDLE);
+    assert_eq!(guest.call("CloseHandle", &[handle]), 1);
+    let no_rights = create_file_disposition(&mut guest, "times.bin", 0, OPEN_EXISTING);
+    assert_ne!(no_rights, INVALID_HANDLE_VALUE);
+    assert_eq!(guest.call("GetFileTime", &[no_rights, OUT, 0, 0]), 0);
+    assert_eq!(last_error(&mut guest), ERROR_ACCESS_DENIED);
+}
+
+/// Xenora's injected timezone is UTC, so the documented local-to-UTC FILETIME
+/// conversion is exact. Both pointers are still validated; an API-set import
+/// resolves to the same kernel32 handler as the canonical name.
+#[test]
+fn local_file_time_to_file_time_is_exact_in_utc() {
+    const API: &[(&str, &str)] = &[
+        (FILE_API, "LocalFileTimeToFileTime"),
+        (KERNEL32, "GetLastError"),
+    ];
+    const SOURCE: u64 = SCRATCH + 0x800;
+    const DESTINATION: u64 = SCRATCH + 0x808;
+    let value = 116_444_736_000_000_000 + 1_577_937_600u64 * 10_000_000;
+    let mut guest = Guest::new(API, &[]);
+    guest
+        .memory
+        .write_bytes(SOURCE, &value.to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        guest.call("LocalFileTimeToFileTime", &[SOURCE, DESTINATION]),
+        1
+    );
+    assert_eq!(guest.u64_at(DESTINATION), value);
+    assert_eq!(guest.call("LocalFileTimeToFileTime", &[SOURCE, 0]), 0);
+    assert_eq!(last_error(&mut guest), ERROR_INVALID_PARAMETER);
+    // An unmapped source is a guest access fault, not a zero-time conversion.
+    assert_eq!(
+        guest.call("LocalFileTimeToFileTime", &[0x1000, DESTINATION]),
+        0
+    );
+    assert_eq!(last_error(&mut guest), ERROR_NOACCESS);
 }
 
 /// DeviceIoControl validates the handle and honestly refuses every control

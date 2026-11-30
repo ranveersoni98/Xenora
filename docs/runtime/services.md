@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 443 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
+| Generated adapters | 428 |
+| Unique handler implementations | 399 |
 | Implemented | 141 |
-| Partial | 283 |
+| Partial | 302 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 443 |
+| API-set aliases (not services) | 414 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,22 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!GetSystemInfo` | `(out: ptr) -> u64` | partial | never of its own: the system-information structure of the simulated guest machine is written exactly as documented |
+| `kernel32.dll!GetNativeSystemInfo` | `(out: ptr) -> u64` | partial | never of its own: the native structure equals the emulated one on the simulated machine exactly as documented |
+| `kernel32.dll!GlobalMemoryStatusEx` | `(status: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented |
+| `kernel32.dll!GetSystemTime` | `(out: ptr) -> u64` | partial | never of its own: the injected clock system-time fields are written exactly as documented |
+| `kernel32.dll!GetLocalTime` | `(out: ptr) -> u64` | partial | never of its own: the guest time zone is UTC, so local time equals system time exactly as documented |
+| `kernel32.dll!GetSystemTimePreciseAsFileTime` | `(out: ptr) -> u64` | partial | never of its own: the injected clock file time is written exactly as documented |
+| `kernel32.dll!GetWindowsDirectoryA` | `(buffer: ptr, size: u32) -> u64` | partial | never of its own: a small buffer answers the required size, terminator included, exactly as documented |
+| `kernel32.dll!GetSystemDirectoryA` | `(buffer: ptr, size: u32) -> u64` | partial | never of its own: a small buffer answers the required size, terminator included, exactly as documented |
+| `kernel32.dll!GetVersionExW` | `(info: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented |
+| `kernel32.dll!GetVersionExA` | `(info: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented |
+| `kernel32.dll!GetComputerNameW` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented |
+| `kernel32.dll!GetComputerNameA` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented |
+| `kernel32.dll!GetCurrentProcessorNumber` | `() -> u64` | partial | never of its own: the answer is zero, the one virtual processor of the simulated machine |
+| `kernel32.dll!GetActiveProcessorCount` | `(group: u32) -> u64` | partial | never of its own: the answer is one for the one group and the all-groups selector, zero otherwise, exactly as documented |
+| `kernel32.dll!GetProcessAffinityMask` | `(process: ptr, process_mask: ptr, system_mask: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for any process but the current one exactly as documented |
+| `kernel32.dll!SetThreadAffinityMask` | `(thread: ptr, mask: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a zero mask or bits outside the one processor exactly as documented |
+| `kernel32.dll!IsProcessorFeaturePresent` | `(feature: u32) -> u64` | partial | never of its own: the answer reflects the guest CPUID table, never the Apple host, exactly as documented |
+| `kernel32.dll!GetLogicalProcessorInformation` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented |
+| `kernel32.dll!GetLogicalProcessorInformationEx` | `(relation: u32, buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented |

@@ -2445,6 +2445,177 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// GetSystemInfo and GetNativeSystemInfo fill the system-information structure.
+    pub fn get_system_info(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        super::sysinfo::get_system_info_typed(context.state, context.memory, out)
+    }
+
+    /// GlobalMemoryStatusEx reports the guest memory budgets.
+    pub fn global_memory_status_ex(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::global_memory_status_ex_typed(context.state, context.memory, teb, address)
+    }
+
+    /// GetSystemTime and GetLocalTime answer the injected clock's system-time fields.
+    pub fn get_system_time(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        super::sysinfo::get_system_time_typed(context.state, context.memory, out)
+    }
+
+    /// GetSystemTimePreciseAsFileTime answers the injected clock's file time.
+    pub fn get_system_time_precise_as_file_time(
+        context: &mut ServiceContext<'_>,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::sysinfo::get_system_time_precise_as_file_time_typed(
+            context.state,
+            context.memory,
+            out,
+        )
+    }
+
+    /// GetWindowsDirectoryA answers the Windows directory of the simulated installation.
+    pub fn get_windows_directory_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u32,
+    ) -> Outcome<u64> {
+        super::sysinfo::get_windows_directory_typed(
+            context.memory,
+            buffer,
+            u64::from(capacity),
+            "c:\\windows",
+        )
+    }
+
+    /// GetSystemDirectoryA answers the system directory of the simulated installation.
+    pub fn get_system_directory_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u32,
+    ) -> Outcome<u64> {
+        super::sysinfo::get_windows_directory_typed(
+            context.memory,
+            buffer,
+            u64::from(capacity),
+            "c:\\windows\\system32",
+        )
+    }
+
+    /// GetVersionExW describes the simulated Windows 10 era NT machine.
+    pub fn get_version_ex_w(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_version_ex_w_typed(context.state, context.memory, teb, address)
+    }
+
+    /// GetVersionExA is the narrow form of the simulated version answer.
+    pub fn get_version_ex_a(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_version_ex_a_typed(context.state, context.memory, teb, address)
+    }
+
+    /// GetComputerNameW answers the computer name of the simulated machine.
+    pub fn get_computer_name_w(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_computer_name_w_typed(context.state, context.memory, teb, buffer, size)
+    }
+
+    /// GetComputerNameA is the narrow form of the computer-name answer.
+    pub fn get_computer_name_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_computer_name_a_typed(context.state, context.memory, teb, buffer, size)
+    }
+
+    /// GetCurrentProcessorNumber answers zero on the one-processor simulated machine.
+    pub fn get_current_processor_number(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::sysinfo::get_current_processor_number_typed()
+    }
+
+    /// GetActiveProcessorCount answers the one processor of the simulated machine.
+    pub fn get_active_processor_count(
+        _context: &mut ServiceContext<'_>,
+        group: u32,
+    ) -> Outcome<u64> {
+        super::sysinfo::get_active_processor_count_typed(u64::from(group))
+    }
+
+    /// GetProcessAffinityMask answers the one-processor affinity of the one process.
+    pub fn get_process_affinity_mask(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        process_mask: u64,
+        system_mask: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_process_affinity_mask_typed(
+            context.state,
+            context.memory,
+            teb,
+            process,
+            process_mask,
+            system_mask,
+        )
+    }
+
+    /// SetThreadAffinityMask validates the mask against the one processor.
+    pub fn set_thread_affinity_mask(
+        context: &mut ServiceContext<'_>,
+        _thread: u64,
+        mask: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::set_thread_affinity_mask_typed(context.state, teb, mask)
+    }
+
+    /// IsProcessorFeaturePresent reports only what the guest CPUID table advertises.
+    pub fn is_processor_feature_present(
+        _context: &mut ServiceContext<'_>,
+        feature: u32,
+    ) -> Outcome<u64> {
+        super::sysinfo::is_processor_feature_present_typed(u64::from(feature))
+    }
+
+    /// GetLogicalProcessorInformation answers the legacy topology records.
+    pub fn get_logical_processor_information(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_logical_processor_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            size,
+        )
+    }
+
+    /// GetLogicalProcessorInformationEx answers the processor topology records.
+    pub fn get_logical_processor_information_ex(
+        context: &mut ServiceContext<'_>,
+        relation: u32,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_logical_processor_information_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            u64::from(relation),
+            buffer,
+            size,
+        )
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

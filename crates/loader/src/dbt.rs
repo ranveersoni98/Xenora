@@ -1400,10 +1400,10 @@ fn emit_translation_words(
         portable: true,
     };
     debug_assert!(emitter.fault_guards.is_empty());
+    let live = flags_live_after(insns);
     for (index, insn) in insns.iter().enumerate() {
-        let flags = flags_live_after(insns, index);
         if is_native(insn) {
-            emitter.lower(insn, index, flags);
+            emitter.lower(insn, index, live[index]);
         } else {
             emitter.call_semantics(insn, index);
         }
@@ -1561,6 +1561,13 @@ const SF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, sf) as u32;
 const OF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, of) as u32;
 const PF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, pf) as u32;
 const AF: u32 = FLAGS_OFFSET + std::mem::offset_of!(RFlags, af) as u32;
+// Flag mask bits, as in `Op::flags_read` and `Op::flags_written`.
+const CF_BIT: u8 = 1;
+const ZF_BIT: u8 = 2;
+const SF_BIT: u8 = 4;
+const OF_BIT: u8 = 8;
+const PF_BIT: u8 = 16;
+const AF_BIT: u8 = 32;
 const ALL_FLAGS: u8 = 0x3F;
 
 const NEON_EOR: u32 = 0x6e20_1c00; // EOR Vd.16B, Vn.16B, Vm.16B
@@ -1698,23 +1705,59 @@ fn neon_widening(op: Op) -> Option<(bool, &'static [u32])> {
     })
 }
 
-/// Whether the flags produced by `insns[index]` can be observed. They cannot if
-/// a later instruction in the block overwrites all of them before anything reads
-/// them or could leave the block.
-fn flags_live_after(insns: &[Insn], index: usize) -> bool {
-    for insn in &insns[index + 1..] {
-        let can_exit = insn.op.is_terminator()
-            || insn.memory().is_some()
-            || matches!(insn.op, Op::Push | Op::Pop | Op::Leave)
-            || insn.op.can_fault();
-        if can_exit || insn.op.flags_read() != 0 {
-            return true;
-        }
-        if insn.op.flags_written() == ALL_FLAGS {
-            return false;
-        }
+/// The flags a condition code tests (Intel SDM Vol. 1, Appendix B, "EFLAGS
+/// Condition Codes"). The low bit only negates the test. This matches the
+/// loads in [`Emitter::load_condition`].
+fn condition_flags(code: u8) -> u8 {
+    match (code >> 1) & 7 {
+        0 => OF_BIT,
+        1 => CF_BIT,
+        2 => ZF_BIT,
+        3 => CF_BIT | ZF_BIT,
+        4 => SF_BIT,
+        5 => PF_BIT,
+        6 => SF_BIT | OF_BIT,
+        _ => ZF_BIT | SF_BIT | OF_BIT,
     }
-    true
+}
+
+/// The flags an instruction reads. A conditional instruction reads only the
+/// flags of its condition; the table value is the union over all conditions.
+fn flags_read(insn: &Insn) -> u8 {
+    match insn.op {
+        Op::Setcc | Op::Cmov | Op::Jcc => condition_flags(insn.condition),
+        op => op.flags_read(),
+    }
+}
+
+/// Whether the block can stop at or inside this instruction, so that every
+/// flag must hold its architectural value before it runs. VEX forms run on the
+/// shared semantics, which can report an illegal instruction for them.
+fn may_leave_block(insn: &Insn) -> bool {
+    insn.op.is_terminator()
+        || insn.memory().is_some()
+        || matches!(insn.op, Op::Push | Op::Pop | Op::Leave)
+        || insn.op.can_fault()
+        || insn.vex.is_some()
+}
+
+/// For each instruction, the flags it produces that can be observed: a later
+/// instruction reads them, or the block may stop before a later instruction
+/// writes them. The others need not be stored. Every flag is live at the end
+/// of the block, so the guest state at every block boundary, fault and budget
+/// stop is unchanged.
+fn flags_live_after(insns: &[Insn]) -> Vec<u8> {
+    let mut live = ALL_FLAGS;
+    let mut after = vec![ALL_FLAGS; insns.len()];
+    for (index, insn) in insns.iter().enumerate().rev() {
+        after[index] = live;
+        live = if may_leave_block(insn) {
+            ALL_FLAGS
+        } else {
+            (live & !insn.op.flags_written()) | flags_read(insn)
+        };
+    }
+    after
 }
 
 /// Emits one block. X19 holds the CPU state and X20 the block context; X21 is
@@ -1902,53 +1945,71 @@ impl Emitter<'_> {
     }
 
     /// Store the guest flags of `X11 = X9 op X10` after [`Self::compute`].
-    fn store_flags(&mut self, op: Op, wide: bool) {
+    /// Store the flags in `live` that `op` writes. A flag outside `live` is
+    /// overwritten later in the block before anything can observe it.
+    fn store_flags(&mut self, op: Op, wide: bool, live: u8) {
         let asm = &mut *self.asm;
         let logical = matches!(op, Op::And | Op::Or | Op::Xor | Op::Test);
         if logical {
-            if wide {
-                asm.tst_reg_64(X11, X11);
-            } else {
-                asm.tst_reg_32(X11, X11);
+            if live & (ZF_BIT | SF_BIT) != 0 {
+                if wide {
+                    asm.tst_reg_64(X11, X11);
+                } else {
+                    asm.tst_reg_32(X11, X11);
+                }
             }
-            asm.strb_uoff(XZR, X19, CF);
-            asm.strb_uoff(XZR, X19, OF);
+            if live & CF_BIT != 0 {
+                asm.strb_uoff(XZR, X19, CF);
+            }
+            if live & OF_BIT != 0 {
+                asm.strb_uoff(XZR, X19, OF);
+            }
         } else {
-            match op {
-                // INC and DEC leave CF unchanged.
-                Op::Inc | Op::Dec => {}
-                Op::Add | Op::Adc => {
-                    asm.cset_32(X12, Condition::Cs);
-                    asm.strb_uoff(X12, X19, CF);
-                }
-                // ARM C is set when a subtraction does not borrow; x86 CF is
-                // the borrow itself.
-                _ => {
-                    asm.cset_32(X12, Condition::Cc);
-                    asm.strb_uoff(X12, X19, CF);
+            if live & CF_BIT != 0 {
+                match op {
+                    // INC and DEC leave CF unchanged.
+                    Op::Inc | Op::Dec => {}
+                    Op::Add | Op::Adc => {
+                        asm.cset_32(X12, Condition::Cs);
+                        asm.strb_uoff(X12, X19, CF);
+                    }
+                    // ARM C is set when a subtraction does not borrow; x86 CF
+                    // is the borrow itself.
+                    _ => {
+                        asm.cset_32(X12, Condition::Cc);
+                        asm.strb_uoff(X12, X19, CF);
+                    }
                 }
             }
-            asm.cset_32(X12, Condition::Vs);
-            asm.strb_uoff(X12, X19, OF);
+            if live & OF_BIT != 0 {
+                asm.cset_32(X12, Condition::Vs);
+                asm.strb_uoff(X12, X19, OF);
+            }
         }
-        asm.cset_32(X12, Condition::Eq);
-        asm.strb_uoff(X12, X19, ZF);
-        asm.cset_32(X12, Condition::Mi);
-        asm.strb_uoff(X12, X19, SF);
-        if !logical {
+        if live & ZF_BIT != 0 {
+            asm.cset_32(X12, Condition::Eq);
+            asm.strb_uoff(X12, X19, ZF);
+        }
+        if live & SF_BIT != 0 {
+            asm.cset_32(X12, Condition::Mi);
+            asm.strb_uoff(X12, X19, SF);
+        }
+        if !logical && live & AF_BIT != 0 {
             // AF is the carry into bit 4: bit 4 of a ^ b ^ result.
             asm.eor_lsr_32(X12, X9, X10, 0);
             asm.eor_lsr_32(X12, X12, X11, 0);
             asm.ubfx_bit_32(X12, X12, 4);
             asm.strb_uoff(X12, X19, AF);
         }
-        // PF is set when the low result byte has an even number of ones.
-        asm.eor_lsr_32(X12, X11, X11, 4);
-        asm.eor_lsr_32(X12, X12, X12, 2);
-        asm.eor_lsr_32(X12, X12, X12, 1);
-        asm.load_imm_64(X13, 1);
-        asm.bic_reg_32(X12, X13, X12);
-        asm.strb_uoff(X12, X19, PF);
+        if live & PF_BIT != 0 {
+            // PF is set when the low result byte has an even number of ones.
+            asm.eor_lsr_32(X12, X11, X11, 4);
+            asm.eor_lsr_32(X12, X12, X12, 2);
+            asm.eor_lsr_32(X12, X12, X12, 1);
+            asm.load_imm_64(X13, 1);
+            asm.bic_reg_32(X12, X13, X12);
+            asm.strb_uoff(X12, X19, PF);
+        }
     }
 
     /// W12 = 1 if the guest condition holds, else 0. Clobbers X13 and X14.
@@ -2031,7 +2092,8 @@ impl Emitter<'_> {
         }
     }
 
-    fn alu(&mut self, insn: &Insn, completed: usize, flags: bool) {
+    fn alu(&mut self, insn: &Insn, completed: usize, live: u8) {
+        let flags = live & insn.op.flags_written() != 0;
         let wide = insn.size == 8;
         let writes = !matches!(insn.op, Op::Cmp | Op::Test);
         match insn.encoding {
@@ -2040,7 +2102,7 @@ impl Emitter<'_> {
                 self.load_reg(X9, insn.reg);
                 self.compute(insn.op, wide);
                 if flags {
-                    self.store_flags(insn.op, wide);
+                    self.store_flags(insn.op, wide, live);
                 }
                 if writes {
                     self.store_reg(insn.reg, insn.size, X11);
@@ -2051,7 +2113,7 @@ impl Emitter<'_> {
                 self.load_source(insn);
                 self.compute(insn.op, wide);
                 if flags {
-                    self.store_flags(insn.op, wide);
+                    self.store_flags(insn.op, wide, live);
                 }
                 if writes {
                     self.store_reg(insn.reg, insn.size, X11);
@@ -2070,13 +2132,13 @@ impl Emitter<'_> {
                         self.asm.mov_reg_64(X9, X21);
                         self.load_source(insn);
                         self.compute(insn.op, wide);
-                        self.store_flags(insn.op, wide);
+                        self.store_flags(insn.op, wide, live);
                     }
                     return;
                 }
                 self.compute(insn.op, wide);
                 if flags {
-                    self.store_flags(insn.op, wide);
+                    self.store_flags(insn.op, wide, live);
                 }
                 if writes {
                     self.store_rm(insn, X11, completed);
@@ -2316,7 +2378,8 @@ impl Emitter<'_> {
     }
 
     /// Lower an instruction accepted by [`is_native`].
-    fn lower(&mut self, insn: &Insn, completed: usize, flags: bool) {
+    fn lower(&mut self, insn: &Insn, completed: usize, live: u8) {
+        let flags = live & insn.op.flags_written() != 0;
         match insn.op {
             Op::Nop => {}
             _ if insn.op.is_vector() => self.vector(insn, completed),
@@ -2330,7 +2393,7 @@ impl Emitter<'_> {
                     self.asm.mov_reg_64(X10, X21);
                     self.asm.mov_reg_64(X9, XZR);
                     self.compute(Op::Sub, insn.size == 8);
-                    self.store_flags(Op::Sub, insn.size == 8);
+                    self.store_flags(Op::Sub, insn.size == 8, live);
                 }
             }
             Op::Not => {
@@ -2500,7 +2563,7 @@ impl Emitter<'_> {
                 self.asm.load_imm_64(X1, 1); // 1 = Halt
                 self.call_helper(set_exit_reason_helper as *const () as u64);
             }
-            _ => self.alu(insn, completed, flags),
+            _ => self.alu(insn, completed, live),
         }
     }
 }
@@ -2878,6 +2941,12 @@ mod tests {
         CacheLimits, PersistentTranslationCache, default_identity, tamper_native_with_valid_digests,
     };
     use crate::memory::{MemoryError, MemoryPermissions};
+
+    /// Per-flag liveness (#1903), kept in its own file.
+    mod flag_liveness {
+        use super::*;
+        include!("dbt_flag_liveness_tests.rs");
+    }
 
     const ENTRY: u64 = 0x1000;
 

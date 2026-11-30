@@ -115,7 +115,7 @@ struct AuthoredPESessionTranscript {
     static let maxDimension = 256
     private static let maxLine = maxDimension * maxDimension * 8 + 128
     private var line: [UInt8] = []
-    private var ready = false
+    private(set) var hasReceivedReady = false
     private var done = false
     private var frames = 0
 
@@ -144,11 +144,11 @@ struct AuthoredPESessionTranscript {
     private mutating func parseLine() throws -> AuthoredPESessionRecord {
         let malformed = AuthoredPESessionError("The session returned an invalid frame or completion record.")
         guard !done, let text = String(bytes: line, encoding: .ascii) else { throw malformed }
-        if !ready {
+        if !hasReceivedReady {
             guard text == "ready" else {
                 throw AuthoredPESessionError("The session did not start with a ready record.")
             }
-            ready = true
+            hasReceivedReady = true
             return .ready
         }
         if text == "done frames=\(frames)" {
@@ -258,13 +258,13 @@ private final class SessionProcessState: @unchecked Sendable {
         }
     }
 
-    func disconnectOutput(_ output: FileHandle, afterFailure: Bool) {
+    func disconnectOutput(_ output: FileHandle, abandonInput: Bool) {
         lock.withLock {
             // EOF on stdin requests Finish. Disconnect output first so the
             // supervisor abandons the session instead of publishing an export.
             try? output.close()
             outputClosed = true
-            if cancelled || afterFailure { try? closeInputLocked() }
+            if cancelled || abandonInput { try? closeInputLocked() }
         }
     }
     func writeInput(_ bytes: Data) throws -> Bool {
@@ -378,10 +378,10 @@ private final class AuthoredPESessionProcess {
             drain.leave()
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            let problem = Self.readRecords(
+            let (problem, abandonInput) = Self.readRecords(
                 output, state: state, replayShutdownGrace: replayShutdownGrace, continuation: continuation
             )
-            state.disconnectOutput(output, afterFailure: problem != nil)
+            state.disconnectOutput(output, abandonInput: abandonInput)
             let deadline = state.deadline ?? .now() + shutdownGrace
             // A pending semaphore signal can succeed even after its wait
             // deadline. Check the recorded exit before reporting a success.
@@ -444,7 +444,7 @@ private final class AuthoredPESessionProcess {
         state: SessionProcessState,
         replayShutdownGrace: TimeInterval?,
         continuation: AsyncStream<AuthoredPESessionEvent>.Continuation
-    ) -> String? {
+    ) -> (problem: String?, abandonInput: Bool) {
         let descriptor = output.fileDescriptor
         var watched = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
         var transcript = AuthoredPESessionTranscript()
@@ -460,14 +460,14 @@ private final class AuthoredPESessionProcess {
                 )
                 if drained {
                     try transcript.end()
-                    return nil
+                    return (nil, !transcript.hasReceivedReady)
                 }
                 if available == 0 || (available < 0 && errno == EINTR) { continue }
                 guard available > 0 else { throw AuthoredPESessionError("Could not monitor session output.") }
                 let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
                 if count == 0 {
                     try transcript.end()
-                    return nil
+                    return (nil, !transcript.hasReceivedReady)
                 }
                 if count < 0 && errno == EINTR { continue }
                 guard count > 0 else { throw AuthoredPESessionError("Could not read session output.") }
@@ -481,9 +481,9 @@ private final class AuthoredPESessionProcess {
                     }
                 }
             }
-            return nil
+            return (nil, false)
         } catch {
-            return error.localizedDescription
+            return (error.localizedDescription, true)
         }
     }
 

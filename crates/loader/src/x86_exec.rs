@@ -974,6 +974,12 @@ pub fn execute(
         // instruction starts, on one host thread, so guest accesses are already
         // totally ordered and a fence has nothing further to enforce.
         Op::Lfence | Op::Mfence | Op::Sfence => {}
+        // PREFETCHh only moves data closer to the processor when the
+        // implementation chooses to do so. It fetches no architectural state
+        // and an unmapped address is silently ignored (Intel SDM Vol. 2,
+        // PREFETCHh), so executing one here changes no guest state and raises
+        // no guest fault. The address bytes are consumed by the decoder.
+        Op::Prefetchnta | Op::Prefetcht0 | Op::Prefetcht1 | Op::Prefetcht2 => {}
         // The control, status and tag words take their initial values. The
         // no-wait form checks no pending exception, and the data registers,
         // which Xenora does not model, are left alone and only tagged empty

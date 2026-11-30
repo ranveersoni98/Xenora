@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 314] = [
+pub static SERVICES: [ServiceMetadata; 322] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3466,6 +3466,94 @@ pub static SERVICES: [ServiceMetadata; 314] = [
         reference: "winnls.h GetTimeFormatEx",
         tests: &["runtime_datetime::time_honours_seconds_marker_and_24_hour_flags"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsAlloc",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "TLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated",
+        reference: "processthreadsapi.h TlsAlloc",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsFree",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot",
+        reference: "processthreadsapi.h TlsFree",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsGetValue",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot; success clears the last error so a zero value is distinguishable",
+        reference: "processthreadsapi.h TlsGetValue",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsGetValue2",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-8.dll"],
+        failure: "never: an invalid index is the documented zero answer and the last error is untouched in both cases",
+        reference: "processthreadsapi.h TlsGetValue2",
+        tests: &["runtime_synch::tls_get_value2_preserves_each_threads_last_error"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsSetValue",
+        parameters: &[Parameter { name: "index", kind: "u32" }, Parameter { name: "value", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot",
+        reference: "processthreadsapi.h TlsSetValue",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlsAlloc",
+        parameters: &[Parameter { name: "callback", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-fibers-l1-1-0.dll"],
+        failure: "FLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated",
+        reference: "fibersapi.h FlsAlloc",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlsGetValue",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-fibers-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot; success clears the last error",
+        reference: "fibersapi.h FlsGetValue",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlsSetValue",
+        parameters: &[Parameter { name: "index", kind: "u32" }, Parameter { name: "value", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-fibers-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot",
+        reference: "fibersapi.h FlsSetValue",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -6202,6 +6290,71 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a5 = call.u32(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_time_format_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::tls_alloc(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsFree", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::tls_free(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsGetValue", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::tls_get_value(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsGetValue2", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::tls_get_value2(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsSetValue", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::tls_set_value(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlsAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fls_alloc(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlsGetValue", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fls_get_value(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlsSetValue", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::fls_set_value(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

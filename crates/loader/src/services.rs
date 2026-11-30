@@ -1802,6 +1802,104 @@ pub(crate) mod handlers {
         )
     }
 
+    /// operator<< for a boolean value.
+    pub fn ostream_insert_bool(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_bool_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a signed 16-bit value.
+    pub fn ostream_insert_i16(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_i16_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a unsigned 16-bit value.
+    pub fn ostream_insert_u16(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_u16_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a signed 32-bit value.
+    pub fn ostream_insert_i32(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_i32_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a unsigned 32-bit value.
+    pub fn ostream_insert_u32(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_u32_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a signed 64-bit value.
+    pub fn ostream_insert_i64(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_i64_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a unsigned 64-bit value.
+    pub fn ostream_insert_u64(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_u64_typed(context.memory, ostream, value)
+    }
+
+    /// operator<< for a single-precision floating-point value.
+    pub fn ostream_insert_float(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: Float32,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_float_typed(
+            context.memory,
+            ostream,
+            f32::from_bits(value.0),
+        )
+    }
+
+    /// operator<< for a double-precision floating-point value.
+    pub fn ostream_insert_double(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: Float64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_double_typed(
+            context.memory,
+            ostream,
+            f64::from_bits(value.0),
+        )
+    }
+
+    /// operator<< for a pointer value.
+    pub fn ostream_insert_ptr(
+        context: &mut ServiceContext<'_>,
+        ostream: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ostream_insert::insert_ptr_typed(context.memory, ostream, value)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

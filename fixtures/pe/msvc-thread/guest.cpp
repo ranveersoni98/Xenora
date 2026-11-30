@@ -153,6 +153,17 @@ extern "C" void entry() {
     target = target_in(40);
     _Thrd_sleep(&target);
     if (ticks_now() - before < 350000) ExitProcess(30);
+    // The deterministic clock advances through the signed 32-bit boundary.
+    constexpr long long long_wait_ms = 2147483648LL;
+    before = ticks_now();
+    target = target_in(long_wait_ms);
+    _Thrd_sleep(&target);
+    if (ticks_now() - before < long_wait_ms * 10000LL) ExitProcess(31);
+
+    before = ticks_now();
+    target = target_in(40);
+    _Thrd_sleep(&target);
+    if (ticks_now() - before < 350000) ExitProcess(32);
     // An already-expired target gives up its turn without a timed wait.
     before = ticks_now();
     timespec64 past = {1, 0};

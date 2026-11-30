@@ -162,6 +162,7 @@ def cases():
             "movabs r15, 0x8877665544332211", "mov rcx, -2", "bswap ebx", "bswap r9",
             "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo", "clc", "stc", "cmc", "lahf", "sahf",
             "nop", "cpuid", "rdtsc", "nop dword ptr [rax + 8]", "pause", "lfence", "mfence", "sfence", "fninit",
+            *[f"{name} {mem(8)}" for name in ("prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2")],
             f"movnti {mem(32)}, ebx", f"movnti {mem(64)}, rbx",
             f"movnti {mem(32)}, r9d", f"movnti {mem(64)}, r14", "push r9", "push rbx", "push -5", "push 0x12345678",
             f"push {mem(64)}", "pop rbx", "pop r12", f"pop {mem(64)}", "leave"]

@@ -38,6 +38,7 @@ cat > xenora_loadlib.def <<'DEF'
 LIBRARY xenora_loadlib.dll
 EXPORTS
     XenoraTriple
+    XenoraLibArm
     XenoraLibInit DATA
     XenoraLibTls DATA
     XenoraLibDetach DATA
@@ -56,6 +57,8 @@ EXPORTS
     GetProcAddress
     FreeLibrary
     ExitProcess
+    GetStdHandle
+    WriteConsoleA
 DEF
 link /lib /machine:x64 "/def:kernel32.def" "/out:kernel32.lib"
 
@@ -66,18 +69,18 @@ flags="--target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror -ffreestanding 
 "$clang" $flags -c "$here/consumer.c" -o consumer.obj
 
 link /dll /entry:DllMain /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
-    "/def:xenora_loadlib.def" "/implib:primary.lib" "/out:$outdir/xenora_loadlib.dll" library.obj
+    "/def:xenora_loadlib.def" "/implib:primary.lib" "/out:$outdir/xenora_loadlib.dll" library.obj kernel32.lib
 # Link controls under the same output leaf name as the provider, then copy them
 # to their fixture names: the embedded export-module name remains the logical
 # xenora_loadlib.dll rather than a host file name.
 mkdir missing fail
 # Same embedded logical module name, but the function export is absent.
 link /dll /entry:DllMain /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
-    "/def:xenora_loadlib_missing.def" "/implib:missing.lib" "/out:missing/xenora_loadlib.dll" library-missing.obj
+    "/def:xenora_loadlib_missing.def" "/implib:missing.lib" "/out:missing/xenora_loadlib.dll" library-missing.obj kernel32.lib
 cp missing/xenora_loadlib.dll "$outdir/xenora_loadlib_missing.dll"
 # Same embedded logical module name and export shape, but DllMain refuses attach.
 link /dll /entry:DllMain /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
-    "/def:xenora_loadlib.def" "/implib:fail.lib" "/out:fail/xenora_loadlib.dll" library-fail.obj
+    "/def:xenora_loadlib.def" "/implib:fail.lib" "/out:fail/xenora_loadlib.dll" library-fail.obj kernel32.lib
 cp fail/xenora_loadlib.dll "$outdir/xenora_loadlib_fail.dll"
 link /entry:entry /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
     "/out:$outdir/loadlib-consumer.exe" consumer.obj kernel32.lib

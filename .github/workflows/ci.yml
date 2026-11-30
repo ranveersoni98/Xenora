@@ -120,8 +120,10 @@ jobs:
           done
           "$llvm_bin/llvm-mc" --version
           printf 'LLVM_BIN=%s\n' "$llvm_bin" >> "$GITHUB_ENV"
-      - name: Check checked-in RDNA fixture bytes
-        run: scripts/assemble-fixture.sh --check
+      - name: Check checked-in fixture bytes
+        run: |
+          scripts/assemble-fixture.sh --check
+          python3 crates/loader/tests/x86/assemble.py --check
 
   native-app:
     name: Native app build and smoke

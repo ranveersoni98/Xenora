@@ -267,6 +267,30 @@ fn loader_records() -> Record {
     record
 }
 
+/// The circular pair initializes and runs the root. Left and right attach by
+/// calling their cross-imports, whose nonzero results prove the circular
+/// bindings resolved correct values before either initializer ran; the root
+/// then exits `LeftValue() + 40` — 41 — proving its own circular import.
+fn check_import_cycle() -> Record {
+    let mut cycle = ApplicationConfig::single("cycle-app.exe", CYCLE_APP.to_vec(), 41);
+    cycle.layout.image_base = IMAGE_BASE;
+    cycle = cycle.with_module("left.dll", LEFT.to_vec());
+    cycle = cycle.with_module("right.dll", RIGHT.to_vec());
+    let mut record = record("import-cycle", "XTRE", "exit 41");
+    let launch = app::launch(cycle, |_| {});
+    record.actual = launch.summary();
+    record.cleanup = format!("open handles {}", launch.open_handles());
+    record.failure = match &launch.result {
+        Err(failure) => wrong(format!("startup failed: {failure}")),
+        Ok(report) if report.exit_status != Some(41) => {
+            wrong(format!("guest check {:?} failed", report.exit_status))
+        }
+        Ok(_) => (launch.open_handles() != 0)
+            .then(|| Failure::new(FailureClass::Leak, record.cleanup.clone())),
+    };
+    record
+}
+
 /// A package that must be refused: `phase`, every needle in the message, the
 /// journal as given, and no open handle.
 struct Refusal {
@@ -379,17 +403,6 @@ fn refusals() -> Vec<Refusal> {
             journal: &REFUSED_ATTACH,
         },
         Refusal {
-            case: "import-cycle",
-            config: config(
-                CYCLE_APP,
-                "cycle-app.exe",
-                &[("left.dll", LEFT), ("right.dll", RIGHT)],
-            ),
-            phase: FailurePhase::Package,
-            needles: &["circular dependency", "left.dll", "right.dll"],
-            journal: &[],
-        },
-        Refusal {
             case: "dll-as-root",
             config: config(CORE, "core.dll", &[]),
             phase: FailurePhase::Config,
@@ -406,6 +419,7 @@ pub fn run_v2() -> Vec<Record> {
         check_lifecycle("lifecycle", &app::launch(package(), |_| {})),
         loader_records(),
         missing_export_names(),
+        check_import_cycle(),
     ];
     for refusal in refusals() {
         let after = format!("lifecycle-after/{}", refusal.case);

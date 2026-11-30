@@ -10,8 +10,9 @@ use xenora_acceptance::{app, modules};
 fn the_package_and_every_refusal_behave_as_expected() {
     let records = modules::run_v2();
     assert_gate(&records);
-    // The lifecycle, two loader checks, six refusals and a run after each.
-    assert_eq!(records.len(), 15);
+    // The lifecycle, two loader checks, the import-cycle success, five
+    // refusals and a run after each.
+    assert_eq!(records.len(), 14);
 }
 
 /// The lifecycle check must notice a package whose initialization differs.

@@ -12,18 +12,18 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1234 |
+| Canonical services | 1232 |
 | Typed registry services | 304 |
-| Manual code registrations | 930 |
-| Canonical libraries | 39 |
-| Implemented | 270 |
+| Manual code registrations | 928 |
+| Canonical libraries | 38 |
+| Implemented | 268 |
 | Partial | 964 |
 | Stub | 0 |
 | Data-import services | 16 |
-| Aliases of every kind | 1075 |
-| API-set aliases | 861 |
+| Aliases of every kind | 1077 |
+| API-set aliases | 863 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 85 |
+| Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 0 |
 
@@ -32,7 +32,6 @@ independent acceptance or compatibility claims.
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
-| <code>api-ms-win-core-file-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 2 |
 | <code>api-ms-win-core-localization-l1-2-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-core-localization-l1-2-3.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
@@ -78,7 +77,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 861 |
+| API-set | 863 |
 | Ordinal | 35 |
 | Other module | 179 |
 
@@ -94,8 +93,6 @@ before analysis; structurally valid discrepancies remain visible here.
 
 | Service | Status | Source |
 | --- | --- | --- |
-| <code>api-ms-win-core-file-l1-1-0.dll!GetFileTime (name)</code> | implemented | manual |
-| <code>api-ms-win-core-file-l1-1-0.dll!LocalFileTimeToFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!CreateFileA (name)</code> | implemented | manual |
 | <code>kernel32.dll!CreateHardLinkA (name)</code> | implemented | manual |
 | <code>kernel32.dll!CreateHardLinkW (name)</code> | implemented | manual |

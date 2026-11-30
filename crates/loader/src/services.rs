@@ -23,6 +23,7 @@ mod crt_ctype;
 mod crt_files;
 mod crt_float;
 mod crt_format;
+mod crt_fpenv;
 mod crt_jump;
 mod crt_legacy;
 mod crt_math;
@@ -1241,6 +1242,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_spawn(registry, &state);
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
+    crt_fpenv::register(registry);
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
     environment::register(registry, &state);

@@ -12,26 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1305 |
+| Canonical services | 1363 |
 | Typed registry services | 312 |
-| Manual code registrations | 993 |
+| Manual code registrations | 1051 |
 | Canonical libraries | 39 |
-| Implemented | 287 |
-| Partial | 1018 |
+| Implemented | 339 |
+| Partial | 1024 |
 | Stub | 0 |
 | Data-import services | 17 |
-| Aliases of every kind | 1082 |
-| API-set aliases | 867 |
-| Canonical services | 1335 |
-| Typed registry services | 311 |
-| Manual code registrations | 1045 |
-| Canonical libraries | 38 |
-| Implemented | 335 |
-| Partial | 1021 |
-| Stub | 0 |
-| Data-import services | 17 |
-| Aliases of every kind | 1095 |
-| API-set aliases | 880 |
+| Aliases of every kind | 1096 |
+| API-set aliases | 881 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
@@ -58,8 +48,7 @@ independent acceptance or compatibility claims.
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 200 | 0 | 200 | 6 | 25 | 175 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 228 | 0 | 228 | 6 | 47 | 181 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 244 | 0 | 244 | 6 | 63 | 181 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
@@ -89,8 +78,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 867 |
-| API-set | 871 |
+| API-set | 881 |
 | Ordinal | 35 |
 | Other module | 180 |
 

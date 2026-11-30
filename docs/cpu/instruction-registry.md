@@ -26,7 +26,7 @@ The references in `tests/x86_integer.rs` and `tests/x86_vector.rs` read only LLV
 
 ## Guest flags
 
-The DBT stores CF, ZF, SF, OF, PF and AF in `CpuState::flags`. It skips the store only when a later instruction in the block overwrites all six before anything can read them, fault or leave the block.
+The DBT stores CF, ZF, SF, OF, PF and AF in `CpuState::flags`. It tracks each flag separately and skips storing one only when a later instruction in the block overwrites that flag before anything reads it and before any point where the block can fault or stop: a terminator, a memory operand, PUSH, POP, LEAVE, an operation that can fault, or a VEX-encoded form. SETcc, CMOVcc and Jcc read only the flags of their condition code. Every flag is live at the end of a block, so the guest state at every fault, budget stop and block boundary is unchanged.
 
 FS and GS overrides together are architecturally undefined; GS applies, in both engines.
 

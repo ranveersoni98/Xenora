@@ -2994,3 +2994,61 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+# The MSVCP ios_base::Init machinery, following the public STL contract: the
+# initialization count tracks nested constructions, the standard streams are
+# distinct zero-filled guest objects and the final destruction flushes clog
+# before cout exactly as the library does.
+
+data msvcp140.dll ?_Init_cnt@Init@ios_base@std@@0HA
+    provider init_cnt_data
+    status partial
+    ref iostream ios_base Init
+    test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
+service msvcp140.dll ?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ() -> u64
+    handler init_cnt_func
+    status partial
+    fails never of its own: the lazy allocation answers the cell, exactly as the documented contract requires
+    ref iostream ios_base Init
+    test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
+data msvcp140.dll ?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A
+    provider cout_data
+    status partial
+    ref iostream cout
+    test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
+data msvcp140.dll ?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A
+    provider clog_data
+    status partial
+    ref iostream clog
+    test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
+service msvcp140.dll ?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z(object: ptr) -> u64
+    handler init_static_ctor
+    status partial
+    fails with the limit answer a count overflow meets
+    ref iostream ios_base Init
+    test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
+service msvcp140.dll ??0Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
+    handler init_public_ctor
+    status partial
+    fails with the limit answer a count overflow meets
+    ref iostream ios_base Init
+    test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
+service msvcp140.dll ?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z(object: ptr) -> u64
+    handler init_dtor
+    status partial
+    fails with the limit answer a count underflow meets
+    ref iostream ios_base Init
+    test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
+service msvcp140.dll ??1Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
+    handler init_dtor
+    status partial
+    fails with the limit answer a count underflow meets
+    ref iostream ios_base Init
+    test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns

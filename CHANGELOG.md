@@ -7,6 +7,14 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+
+- Circular-import fixture evidence: `fixtures/pe/cycle` links two modules
+  into a true import cycle and locks the designed honest refusal — the
+  consumer's `LoadLibrary` returns null (`cycle_runtime_fixture` CLI test);
+  supporting cycles remains a tracked feature question.
+
+
+### Added
 - The MSVCP ostream insertion surface (the thirteen `operator<<` overloads for integral, floating-point and pointer values on narrow streams) moved into the typed runtime-service catalog as partial-status entries, the flags-and-precision formatting machinery moving verbatim.
 - The loadlib fixture now also proves guest services stay callable from inside the detach sequence: the provider's TLS detach callback and `DllMain` detach each issue a live `WriteConsoleA`/`GetStdHandle` call and fold the outcome into the armed ordering proof, so the exact exit-70 control covers service availability during unload (#2011).
 - Nested-load fixture: a runtime-loaded outer DLL whose `DllMain` itself calls `LoadLibrary` for the inner one, with guest-verified proof that the inner initialization completes before the outer attach resumes — the positive control exits exactly 66 and unprovisioned shapes fail at distinct honest steps (#2014).

@@ -1085,6 +1085,36 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             write(m, places[0], value);
             Outcome::Done(none)
         }
+        // SDM Vol. 2B PUSHF/PUSHFD/PUSHFQ and POPF/POPFD/POPFQ: RFLAGS bits
+        // CF 0, PF 2, AF 4, ZF 6, SF 7 and OF 11. Bit 1 is reserved and reads
+        // as one. DF (bit 10) is not compared by this harness and starts clear,
+        // so PUSHFQ stores it as zero; `pushfq_and_popfq_run_on_the_dbt_shared_semantics`
+        // in `src/dbt.rs` covers it. The other bits of a popped word are ignored.
+        "pushfq" => {
+            let f = m.flags;
+            m.pushed = 1 << 1
+                | u64::from(f.cf)
+                | u64::from(f.pf) << 2
+                | u64::from(f.af) << 4
+                | u64::from(f.zf) << 6
+                | u64::from(f.sf) << 7
+                | u64::from(f.of) << 11;
+            m.gpr[4] -= 8;
+            Outcome::Done(none)
+        }
+        "popfq" => {
+            m.gpr[4] += 8;
+            let word = m.top;
+            m.flags = Flags {
+                cf: word & 1 != 0,
+                pf: word & 1 << 2 != 0,
+                af: word & 1 << 4 != 0,
+                zf: word & 1 << 6 != 0,
+                sf: word & 1 << 7 != 0,
+                of: word & 1 << 11 != 0,
+            };
+            Outcome::Done(none)
+        }
         "leave" => {
             m.gpr[4] = STACK_TOP + 8;
             m.gpr[5] = m.top;

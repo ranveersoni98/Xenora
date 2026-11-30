@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "wanted_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "distinct_imports": 6,
+  "status_counts": {
+    "implemented": 0,
+    "partial": 2,
+    "stub": 0,
+    "missing": 4
+  },
+  "clusters": [
+    {
+      "cluster": "clocks and system information",
+      "implemented": 0,
+      "partial": 1,
+      "stub": 0,
+      "missing": 2,
+      "total": 3,
+      "missing_imports": [
+        "kernel32.dll!Alpha (name)",
+        "api-ms-win-core-file-l1-1-0.dll!GetFileTime (name)"
+      ],
+      "partial_imports": [
+        "kernel32.dll!Beta (name)"
+      ]
+    },
+    {
+      "cluster": "file and package I/O",
+      "implemented": 0,
+      "partial": 1,
+      "stub": 0,
+      "missing": 2,
+      "total": 3,
+      "missing_imports": [
+        "KERNEL32.DLL!Gamma (name)",
+        "MFPlat.DLL!MFStartup (name)"
+      ],
+      "partial_imports": [
+        "mfplat.dll!MFShutdown (name)"
+      ]
+    }
+  ]
+}

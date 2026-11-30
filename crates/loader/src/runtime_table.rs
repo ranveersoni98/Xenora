@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 304] = [
+pub static SERVICES: [ServiceMetadata; 311] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3356,6 +3356,83 @@ pub static SERVICES: [ServiceMetadata; 304] = [
         reference: "the export list of xaudio2_9.dll in the Wine xaudio2_9 module specification, dlls/xaudio2_9/xaudio2_9.spec",
         tests: &["xaudio2_create_with_version_info_records_the_version_argument"],
     },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "__argc",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "stdlib.h __argc",
+        tests: &["legacy_data_imports_bind_the_crt_variable_cells"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "__argv",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "stdlib.h __argv",
+        tests: &["legacy_data_imports_bind_the_crt_variable_cells"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_environ",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "stdlib.h _environ",
+        tests: &["legacy_data_imports_bind_the_crt_variable_cells"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "__initenv",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "stdlib.h __initenv",
+        tests: &["legacy_data_imports_bind_the_crt_variable_cells"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_fmode",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "stdlib.h _fmode",
+        tests: &["legacy_data_imports_bind_the_crt_variable_cells"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_commode",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "stdlib.h _commode",
+        tests: &["legacy_data_imports_bind_the_crt_variable_cells"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_timezone",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "stdlib.h _timezone",
+        tests: &["legacy_data_imports_bind_the_crt_variable_cells"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -6045,6 +6122,20 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: i32 = handlers::xaudio2_create_with_version_info(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
+    let s = state.clone();
+    registry.register_data("msvcrt.dll", "__argc", ServiceStatus::Partial, move |memory| handlers::argc_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcrt.dll", "__argv", ServiceStatus::Partial, move |memory| handlers::argv_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcrt.dll", "_environ", ServiceStatus::Partial, move |memory| handlers::environ_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcrt.dll", "__initenv", ServiceStatus::Partial, move |memory| handlers::environ_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcrt.dll", "_fmode", ServiceStatus::Partial, move |memory| handlers::fmode_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcrt.dll", "_commode", ServiceStatus::Partial, move |memory| handlers::commode_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcrt.dll", "_timezone", ServiceStatus::Partial, move |memory| handlers::timezone_data(&s, memory));
     for service in &SERVICES {
         for alias in service.aliases {
             if let Err(error) = registry.try_alias(alias, service.library, service.symbol) {

@@ -40,19 +40,52 @@ fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
 }
 
+/// Add a fixed field offset to a guest mutex address. A fuzzed or corrupt
+/// object pointer near the top of the address space must fault instead of
+/// wrapping into mapped low memory.
+fn field_address(mtx: u64, offset: u64) -> Result<u64, ExitReason> {
+    mtx.checked_add(offset)
+        .ok_or_else(|| fault(MemoryError::Overflow))
+}
+
+/// Validate the whole documented object before any field is read or written.
+/// Field-by-field access alone could accept an object whose last bytes spill
+/// into unmapped or protected memory, which would let a partial operation
+/// mutate an invalid object.
+fn validate_object(
+    memory: &GuestMemory,
+    mtx: u64,
+    required: &'static str,
+) -> Result<(), ExitReason> {
+    if mtx == 0 {
+        return Err(fault(MemoryError::UnmappedAddress(0)));
+    }
+    field_address(mtx, MTX_SIZE as u64)?;
+    memory
+        .validate_access(mtx, MTX_SIZE, required)
+        .map_err(fault)
+}
+
 fn read_type(memory: &GuestMemory, mtx: u64) -> Result<u32, ExitReason> {
-    memory.read_u32(mtx + MTX_TYPE).map_err(fault)
+    validate_object(memory, mtx, "read")?;
+    memory
+        .read_u32(field_address(mtx, MTX_TYPE)?)
+        .map_err(fault)
 }
 
 fn read_thread_id(memory: &GuestMemory, mtx: u64) -> Result<i32, ExitReason> {
+    validate_object(memory, mtx, "read")?;
     memory
-        .read_u32(mtx + MTX_THREAD_ID)
+        .read_u32(field_address(mtx, MTX_THREAD_ID)?)
         .map(|v| v as i32)
         .map_err(fault)
 }
 
 pub(crate) fn read_count(memory: &GuestMemory, mtx: u64) -> Result<u32, ExitReason> {
-    memory.read_u32(mtx + MTX_COUNT).map_err(fault)
+    validate_object(memory, mtx, "read")?;
+    memory
+        .read_u32(field_address(mtx, MTX_COUNT)?)
+        .map_err(fault)
 }
 
 pub(crate) fn write_thread_id(
@@ -60,8 +93,9 @@ pub(crate) fn write_thread_id(
     mtx: u64,
     id: i32,
 ) -> Result<(), ExitReason> {
+    validate_object(memory, mtx, "write")?;
     memory
-        .write_u32(mtx + MTX_THREAD_ID, id as u32)
+        .write_u32(field_address(mtx, MTX_THREAD_ID)?, id as u32)
         .map_err(fault)
 }
 
@@ -70,19 +104,45 @@ pub(crate) fn write_count(
     mtx: u64,
     count: u32,
 ) -> Result<(), ExitReason> {
-    memory.write_u32(mtx + MTX_COUNT, count).map_err(fault)
+    validate_object(memory, mtx, "write")?;
+    memory
+        .write_u32(field_address(mtx, MTX_COUNT)?, count)
+        .map_err(fault)
+}
+
+fn increment_count(memory: &mut GuestMemory, mtx: u64) -> Result<u32, ExitReason> {
+    let count = read_count(memory, mtx)?;
+    let next = count
+        .checked_add(1)
+        .ok_or_else(|| fault(MemoryError::Overflow))?;
+    write_count(memory, mtx, next)?;
+    Ok(next)
+}
+
+fn decrement_count(memory: &mut GuestMemory, mtx: u64) -> Result<u32, ExitReason> {
+    let count = read_count(memory, mtx)?;
+    let next = count
+        .checked_sub(1)
+        .ok_or_else(|| fault(MemoryError::Overflow))?;
+    write_count(memory, mtx, next)?;
+    Ok(next)
 }
 
 fn init_in_situ(memory: &mut GuestMemory, mtx: u64, kind: u32) -> Result<(), ExitReason> {
+    validate_object(memory, mtx, "write")?;
     // Placement-new of the sixteen-byte `_Stl_critical_section` clears the
     // unused word and the SRW cell; the rest of the 64-byte storage is
     // caller memory the constructor does not touch.
     memory
-        .write_u64(mtx + MTX_CRITICAL_SECTION, 0)
+        .write_u64(field_address(mtx, MTX_CRITICAL_SECTION)?, 0)
         .map_err(fault)?;
-    memory.write_u64(mtx + MTX_SRW_LOCK, 0).map_err(fault)?;
+    memory
+        .write_u64(field_address(mtx, MTX_SRW_LOCK)?, 0)
+        .map_err(fault)?;
     write_thread_id(memory, mtx, UNOWNED)?;
-    memory.write_u32(mtx + MTX_TYPE, kind).map_err(fault)?;
+    memory
+        .write_u32(field_address(mtx, MTX_TYPE)?, kind)
+        .map_err(fault)?;
     write_count(memory, mtx, 0)
 }
 
@@ -97,7 +157,13 @@ fn admit(
     current: i32,
 ) -> Result<(), ExitReason> {
     if read_thread_id(memory, mtx)? != current {
-        synch::acquire_srw(state, memory, mtx + MTX_SRW_LOCK, teb, SrwMode::Exclusive)?;
+        synch::acquire_srw(
+            state,
+            memory,
+            field_address(mtx, MTX_SRW_LOCK)?,
+            teb,
+            SrwMode::Exclusive,
+        )?;
     }
     Ok(())
 }
@@ -115,13 +181,11 @@ fn lock(
         if read_thread_id(memory, mtx)? != current {
             write_thread_id(memory, mtx, current)?;
         }
-        let count = read_count(memory, mtx)?;
-        write_count(memory, mtx, count + 1)?;
+        increment_count(memory, mtx)?;
         return Ok(THRD_SUCCESS);
     }
     admit(state, memory, mtx, teb, current)?;
-    let count = read_count(memory, mtx)? + 1;
-    write_count(memory, mtx, count)?;
+    let count = increment_count(memory, mtx)?;
     if count > 1 {
         if (kind & MTX_RECURSIVE) != MTX_RECURSIVE {
             write_count(memory, mtx, count - 1)?;
@@ -142,15 +206,20 @@ fn trylock(
     let kind = read_type(memory, mtx)?;
     let current = state.thread_id_of(teb) as i32;
     let acquired = if read_thread_id(memory, mtx)? != current {
-        synch::try_acquire_srw(state, memory, mtx + MTX_SRW_LOCK, teb, SrwMode::Exclusive)?
+        synch::try_acquire_srw(
+            state,
+            memory,
+            field_address(mtx, MTX_SRW_LOCK)?,
+            teb,
+            SrwMode::Exclusive,
+        )?
     } else {
         true
     };
     if !acquired {
         return Ok(THRD_BUSY);
     }
-    let count = read_count(memory, mtx)? + 1;
-    write_count(memory, mtx, count)?;
+    let count = increment_count(memory, mtx)?;
     if count > 1 {
         if (kind & MTX_RECURSIVE) != MTX_RECURSIVE {
             write_count(memory, mtx, count - 1)?;
@@ -206,7 +275,7 @@ fn timedlock(
         match synch::acquire_srw_timed(
             state,
             memory,
-            mtx + MTX_SRW_LOCK,
+            field_address(mtx, MTX_SRW_LOCK)?,
             teb,
             SrwMode::Exclusive,
             deadline,
@@ -215,8 +284,7 @@ fn timedlock(
             synch::LockOutcome::TimedOut => return Ok(THRD_TIMEDOUT),
         }
     }
-    let count = read_count(memory, mtx)? + 1;
-    write_count(memory, mtx, count)?;
+    let count = increment_count(memory, mtx)?;
     if count > 1 {
         if (kind & MTX_RECURSIVE) != MTX_RECURSIVE {
             write_count(memory, mtx, count - 1)?;
@@ -312,14 +380,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         ServiceStatus::Implemented,
         move |args, cpu, memory| {
             let mtx = args.rcx;
-            let count = read_count(memory, mtx)?.wrapping_sub(1);
-            write_count(memory, mtx, count)?;
+            let count = decrement_count(memory, mtx)?;
             if count == 0 {
                 write_thread_id(memory, mtx, UNOWNED)?;
                 synch::release_srw(
                     &s,
                     memory,
-                    mtx + MTX_SRW_LOCK,
+                    field_address(mtx, MTX_SRW_LOCK)?,
                     cpu.gs_base,
                     SrwMode::Exclusive,
                 )?;
@@ -345,6 +412,65 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         MODULE,
         "_Mtx_getconcrtcs",
         ServiceStatus::Implemented,
-        move |args, _, _| Ok(args.rcx + MTX_CRITICAL_SECTION),
+        move |args, _, memory| {
+            validate_object(memory, args.rcx, "read")?;
+            field_address(args.rcx, MTX_CRITICAL_SECTION)
+        },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    const BASE: u64 = 0x5_0000;
+
+    fn mapped(len: usize) -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, len, MemoryPermissions::READ_WRITE)
+            .expect("map mutex object storage");
+        memory
+    }
+
+    #[test]
+    fn field_address_refuses_to_wrap_around_the_address_space() {
+        assert_eq!(
+            field_address(u64::MAX, MTX_CRITICAL_SECTION),
+            Err(fault(MemoryError::Overflow))
+        );
+        assert_eq!(
+            field_address(u64::MAX - 7, MTX_THREAD_ID),
+            Err(fault(MemoryError::Overflow))
+        );
+    }
+
+    #[test]
+    fn the_whole_object_must_be_backed_by_guest_memory() {
+        let memory = mapped(MTX_SIZE - 1);
+        assert!(matches!(
+            validate_object(&memory, BASE, "read"),
+            Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(_)))
+        ));
+        assert!(validate_object(&memory, BASE, "read").is_err());
+        assert!(validate_object(&memory, u64::MAX, "read").is_err());
+    }
+
+    #[test]
+    fn recursion_count_overflow_and_unowned_release_fault_explicitly() {
+        let mut memory = mapped(MTX_SIZE);
+        init_in_situ(&mut memory, BASE, MTX_PLAIN).expect("initialize object");
+        assert_eq!(
+            decrement_count(&mut memory, BASE),
+            Err(fault(MemoryError::Overflow))
+        );
+
+        write_count(&mut memory, BASE, u32::MAX).expect("set maximum count");
+        assert_eq!(
+            increment_count(&mut memory, BASE),
+            Err(fault(MemoryError::Overflow))
+        );
+        assert_eq!(read_count(&memory, BASE).expect("count"), u32::MAX);
+    }
 }

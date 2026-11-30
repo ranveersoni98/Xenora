@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 346] = [
+pub static SERVICES: [ServiceMetadata; 354] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3818,6 +3818,94 @@ pub static SERVICES: [ServiceMetadata; 346] = [
         reference: "ostream operator<<",
         tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
     },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Init_cnt@Init@ios_base@std@@0HA",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the lazy allocation answers the cell, exactly as the documented contract requires",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "iostream cout",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "iostream clog",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a count overflow meets",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0Init@ios_base@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a count overflow meets",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a count underflow meets",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??1Init@ios_base@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a count underflow meets",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -6828,6 +6916,51 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_ptr(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_data("msvcp140.dll", "?_Init_cnt@Init@ios_base@std@@0HA", ServiceStatus::Partial, move |memory| handlers::init_cnt_data(&s, memory));
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_cnt_func(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_data("msvcp140.dll", "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ServiceStatus::Partial, move |memory| handlers::cout_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcp140.dll", "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ServiceStatus::Partial, move |memory| handlers::clog_data(&s, memory));
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_static_ctor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0Init@ios_base@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_public_ctor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_dtor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??1Init@ios_base@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_dtor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

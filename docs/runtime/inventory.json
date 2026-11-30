@@ -16346,7 +16346,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0Init@ios_base@std@@QEAA@XZ"
@@ -16516,7 +16516,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1Init@ios_base@std@@QEAA@XZ"
@@ -17116,7 +17116,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Init_cnt@Init@ios_base@std@@0HA"
@@ -17126,7 +17126,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ"
@@ -17136,7 +17136,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z"
@@ -17146,7 +17146,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z"
@@ -17436,7 +17436,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
@@ -17446,7 +17446,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
@@ -18617,6 +18617,66 @@
       "kind": "name",
       "library": "msvcp140_2.dll",
       "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_assoc_laguerre"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_assoc_laguerref"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_assoc_legendre"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_assoc_legendref"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_hermite"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_hermitef"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "__std_smf_hypot3"
@@ -18630,6 +18690,46 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "__std_smf_hypot3f"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_laguerre"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_laguerref"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_legendre"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140_2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_smf_legendref"
     },
     {
       "data_import": false,
@@ -25335,19 +25435,19 @@
   "summary": {
     "aliases": 1098,
     "api_set_aliases": 883,
-    "canonical_services": 1364,
+    "canonical_services": 1374,
     "data_import_services": 17,
     "duplicate_registrations": 0,
     "implemented": 327,
     "implicit_status_services": 83,
     "libraries": 38,
-    "manual_services": 1018,
+    "manual_services": 1020,
     "ordinal_aliases": 35,
-    "partial": 1037,
+    "partial": 1047,
     "structural_consistency_findings": 16,
     "stub": 0,
-    "typed_registry_entries": 346,
-    "typed_services": 346,
+    "typed_registry_entries": 354,
+    "typed_services": 354,
     "wanted_imports": null,
     "wanted_missing": null
   },

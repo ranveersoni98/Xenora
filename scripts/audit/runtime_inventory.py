@@ -432,6 +432,22 @@ def analyze_snapshot(snapshot):
         for row in services
     ]
 
+    # A canonical registration on an API-set module fragments the service
+    # surface: API sets are forwarders, so the service belongs on its canonical
+    # host module with the API set as a generated or declared alias. These
+    # rows are migration candidates, not necessarily wrong behaviour.
+    api_set_canonical = [
+        {
+            "library": row["library"],
+            "symbol": row["symbol"],
+            "kind": row["kind"],
+            "status": row["status"],
+            "source": row["source"],
+        }
+        for row in services
+        if row["library"].startswith(("api-ms-", "ext-ms-"))
+    ]
+
     counts = status_counts(services)
     findings = {
         "duplicate_registrations": duplicate_services,
@@ -444,6 +460,7 @@ def analyze_snapshot(snapshot):
         "typed_status_mismatches": typed_status_mismatches,
         "typed_aliases_missing": typed_alias_missing,
         "source_mismatches": source_mismatches,
+        "api_set_canonical_services": api_set_canonical,
     }
     summary = {
         "canonical_services": len(services),
@@ -472,6 +489,7 @@ def analyze_snapshot(snapshot):
                 "typed_status_mismatches",
                 "typed_aliases_missing",
                 "source_mismatches",
+                "api_set_canonical_services",
             )
         ),
         "wanted_imports": None,
@@ -834,6 +852,7 @@ def render_markdown(report):
         ("typed_status_mismatches", "Typed/live status mismatches"),
         ("typed_aliases_missing", "Typed aliases absent from the live registry"),
         ("source_mismatches", "Typed/manual source mismatches"),
+        ("api_set_canonical_services", "Canonical registrations on API-set modules"),
     )
     for field, title in finding_sections:
         lines.extend(["", f"### {title}", ""])

@@ -10963,6 +10963,134 @@
   ],
   "findings": {
     "aliases_missing_target": [],
+    "api_set_canonical_services": [
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-datetime-l1-1-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetDateFormatEx"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-datetime-l1-1-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetTimeFormatEx"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-localization-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "LocaleNameToLCID"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-localization-l1-2-3.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetUserDefaultGeoName"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "RegisterAppStateChangeNotification"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "UnregisterAppStateChangeNotification"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "RegisterAppConstrainedChangeNotification"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "UnregisterAppConstrainedChangeNotification"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-synch-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "WaitOnAddress"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-synch-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "WakeByAddressAll"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-synch-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "WakeByAddressSingle"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "WerRegisterFile"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-locale-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_lock_locales"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-locale-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_unlock_locales"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-math-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "nexttowardf"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-process-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_cwait"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-process-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_spawnve"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-process-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_wspawnve"
+      }
+    ],
     "conflicting_resolution_keys": [],
     "duplicate_registrations": [],
     "duplicate_resolution_keys": [],
@@ -25210,7 +25338,7 @@
     "manual_services": 1052,
     "ordinal_aliases": 35,
     "partial": 1024,
-    "structural_consistency_findings": 0,
+    "structural_consistency_findings": 18,
     "stub": 0,
     "typed_registry_entries": 312,
     "typed_services": 312,

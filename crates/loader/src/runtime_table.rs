@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 365] = [
+pub static SERVICES: [ServiceMetadata; 366] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4028,6 +4028,17 @@ pub static SERVICES: [ServiceMetadata; 365] = [
         reference: "mutex.cpp _Mtx_getconcrtcs",
         tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
     },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_get_stream_buffer_pointers",
+        parameters: &[Parameter { name: "file", kind: "ptr" }, Parameter { name: "out_a", kind: "ptr" }, Parameter { name: "out_b", kind: "ptr" }, Parameter { name: "out_c", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-stdio-l1-1-0.dll"],
+        failure: "never of its own: the EINVAL answer on a null file is the documented contract",
+        reference: "crt stdio streams",
+        tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -7174,6 +7185,17 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_getconcrtcs(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_get_stream_buffer_pointers", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_stream_buffer_pointers(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

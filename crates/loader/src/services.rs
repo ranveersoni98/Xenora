@@ -1170,7 +1170,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ios_storage::register(registry, &ios_storage);
     msvc_streambuf::register(registry, locale_state);
     msvc_xtime::register(registry, &state);
-    msvc_stl::register_stream_buffer_pointers(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
@@ -2008,6 +2007,25 @@ pub(crate) mod handlers {
     /// _Mtx_getconcrtcs: the critical-section storage address inside the object.
     pub fn mtx_getconcrtcs(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
         super::msvc_mutex::mtx_getconcrtcs_typed(context.memory, mtx)
+    }
+
+    /// _get_stream_buffer_pointers: the standard-stream field triple.
+    pub fn get_stream_buffer_pointers(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        out_a: u64,
+        out_b: u64,
+        out_c: u64,
+    ) -> Outcome<u64> {
+        super::msvc_stl::get_stream_buffer_pointers_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            file,
+            out_a,
+            out_b,
+            out_c,
+        )
     }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.

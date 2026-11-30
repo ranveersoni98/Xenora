@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 330] = [
+pub static SERVICES: [ServiceMetadata; 333] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3642,6 +3642,39 @@ pub static SERVICES: [ServiceMetadata; 330] = [
         reference: "cond.cpp _Cnd_broadcast",
         tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
     },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_register_at_thread_exit",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }, Parameter { name: "mtx", kind: "ptr" }, Parameter { name: "res", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: recording the notification always succeeds",
+        reference: "xnotify.cpp _Cnd_register_at_thread_exit",
+        tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_unregister_at_thread_exit",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: dropping the registrations always succeeds",
+        reference: "xnotify.cpp _Cnd_unregister_at_thread_exit",
+        tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_do_broadcast_at_thread_exit",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires",
+        reference: "xnotify.cpp _Cnd_do_broadcast_at_thread_exit",
+        tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -6510,6 +6543,31 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_broadcast(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_register_at_thread_exit", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_register_at_thread_exit(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_unregister_at_thread_exit", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_unregister_at_thread_exit(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_do_broadcast_at_thread_exit", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_do_broadcast_at_thread_exit(&mut context)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

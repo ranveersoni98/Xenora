@@ -814,6 +814,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FindFirstFileExA",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "FindFirstFileExA"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FindFirstFileExW",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "FindFirstFileExW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FindFirstFileW",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
@@ -11221,20 +11241,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "FindFirstFileExA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "FindFirstFileExW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetCompressedFileSizeA"
       },
       {
@@ -12883,7 +12889,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindFirstFileA"
@@ -12893,9 +12899,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "FindFirstFileExA"
     },
     {
@@ -12903,9 +12909,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "FindFirstFileExW"
     },
     {
@@ -12913,7 +12919,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindFirstFileW"
@@ -12943,7 +12949,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindNextFileA"
@@ -12953,7 +12959,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindNextFileW"
@@ -25650,21 +25656,21 @@
     }
   ],
   "summary": {
-    "aliases": 1108,
-    "api_set_aliases": 893,
+    "aliases": 1110,
+    "api_set_aliases": 895,
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 322,
-    "implicit_status_services": 78,
+    "implemented": 320,
+    "implicit_status_services": 76,
     "libraries": 35,
-    "manual_services": 968,
+    "manual_services": 962,
     "ordinal_aliases": 35,
-    "partial": 1070,
+    "partial": 1072,
     "structural_consistency_findings": 12,
     "stub": 0,
-    "typed_registry_entries": 424,
-    "typed_services": 424,
+    "typed_registry_entries": 430,
+    "typed_services": 430,
     "wanted_imports": null,
     "wanted_missing": null
   },

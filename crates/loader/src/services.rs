@@ -2445,6 +2445,108 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// FindFirstFileW opens a search snapshot of the directory, wide form.
+    pub fn find_first_file_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            output,
+            false,
+        )
+    }
+
+    /// FindFirstFileA opens a search snapshot of the directory, narrow form.
+    pub fn find_first_file_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_file_typed(context.state, teb, context.memory, input, output, true)
+    }
+
+    /// FindFirstFileExW opens a filtered search snapshot, wide form.
+    pub fn find_first_file_ex_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        level: u64,
+        output: u64,
+        search_op: u64,
+        filter: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (filter, flags);
+        super::files::find_first_file_ex_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            level,
+            output,
+            search_op,
+            false,
+        )
+    }
+
+    /// FindFirstFileExA opens a filtered search snapshot, narrow form.
+    pub fn find_first_file_ex_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        level: u64,
+        output: u64,
+        search_op: u64,
+        filter: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (filter, flags);
+        super::files::find_first_file_ex_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            level,
+            output,
+            search_op,
+            true,
+        )
+    }
+
+    /// FindNextFileW answers the next entry of the snapshot, wide form.
+    pub fn find_next_file_w(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            handle,
+            output,
+            false,
+        )
+    }
+
+    /// FindNextFileA answers the next entry of the snapshot, narrow form.
+    pub fn find_next_file_a(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_file_typed(context.state, teb, context.memory, handle, output, true)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

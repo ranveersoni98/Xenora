@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The kernel32 find-files services `FindFirstFileW/A`, `FindFirstFileExW/A` and `FindNextFileW/A` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: the search root resolves exactly as opening a file does with only the trailing component the wildcard pattern, the snapshot a search carries enumerates the directories, files, links and dot entries of the one drive in sorted order — a real enumeration always beginning with the dot entries — and the Ex forms filter by kind with unknown levels honestly refused. Verified locally against the synthetic fixtures of `runtime_file_types` and `crt_files`.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

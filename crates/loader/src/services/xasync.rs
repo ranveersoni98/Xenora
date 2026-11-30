@@ -293,17 +293,18 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     complete.gdk_queue_changed.notify_all();
                 }
             }
-            complete.xasync_changed.notify_all();
             complete.hooks.signal();
             Ok(0)
         },
     );
 
     // XAsyncGetStatus: the pending answer is E_PENDING; once complete, the
-    // operation's own result. wait=true blocks the calling thread until the
-    // completion lands - with the documented caveat that a manual-queue
-    // operation the same thread must pump cannot complete meanwhile, which
-    // is the caller's protocol error exactly as on Windows.
+    // operation's own result. wait=true blocks only the calling guest thread:
+    // the service returns GuestBlocked and the scheduler runs the call again
+    // after XAsyncComplete signals, so another guest thread can complete the
+    // operation meanwhile. A manual-queue operation that only the waiting
+    // thread could pump never completes, which is the caller's protocol error
+    // exactly as on Windows; it ends as a scheduler deadlock, not a host hang.
     let status = Arc::clone(state);
     registry.register_with_status(
         MODULE,
@@ -312,23 +313,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, _cpu, _memory| {
             let block = args.rcx;
             let wait = args.rdx != 0;
-            let mut ops = status.xasync_ops.lock().expect("XAsync operation table");
-            loop {
-                match ops.ops.get(&block) {
-                    None => return Ok(E_INVALIDARG),
-                    Some(op) => {
-                        if let Some(result) = op.result {
-                            return Ok(result);
-                        }
-                    }
-                }
-                if !wait {
-                    return Ok(E_PENDING);
-                }
-                ops = status
-                    .xasync_changed
-                    .wait(ops)
-                    .expect("XAsync operation table");
+            let ops = status.xasync_ops.lock().expect("XAsync operation table");
+            match ops.ops.get(&block) {
+                None => Ok(E_INVALIDARG),
+                Some(op) => match op.result {
+                    Some(result) => Ok(result),
+                    None if wait => Err(ExitReason::GuestBlocked),
+                    None => Ok(E_PENDING),
+                },
             }
         },
     );

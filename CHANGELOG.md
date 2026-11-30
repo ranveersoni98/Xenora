@@ -96,6 +96,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- `XAsyncGetStatus` with `wait=TRUE` now blocks only the calling guest thread: it returns `GuestBlocked` and the scheduler re-runs the query after `XAsyncComplete`, instead of waiting on a host condition variable that no guest thread could signal. A waiting query froze the whole run, including a valid program whose second guest thread completes the operation; the `pe_startup` fuzz target found the hang. The original `xasync-protocol-wait.exe` variant covers the two-thread case at three scheduler quanta (#2156).
 - Strict Clippy passes the stream-buffer pointer service documentation after its catalog migration.
 - The shared hosted Metal adapter used by the CLI and XTRE now installs the translated textured renderer alongside the flat renderer, sampling RGBA8 and BC1 guest textures with their bound point-sampler address modes. Acceptance's `frame/textured` and `frame/textured-indexed32` cases on the hosted adapter are no longer expected to fail with `NativeMetalRequired` (#1613).
 - The static loadlib fixture test now expects the `XenoraLibArm` export that the committed provider and negative-control DLLs already carry. The earlier expectation predated the detach-sequence fixture change and made `cargo test --locked --workspace` fail on current `main`; no runtime behavior, tolerance or gate changed.

@@ -904,6 +904,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetCompressedFileSizeA",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetCompressedFileSizeA"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetDiskFreeSpaceA",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
@@ -11235,13 +11245,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetCompressedFileSizeA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetDiskFreeSpaceExA"
       },
       {
@@ -13173,9 +13176,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetCompressedFileSizeA"
     },
     {
@@ -13513,7 +13516,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileInformationByHandle"
@@ -25650,21 +25653,21 @@
     }
   ],
   "summary": {
-    "aliases": 1108,
-    "api_set_aliases": 893,
+    "aliases": 1109,
+    "api_set_aliases": 894,
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 322,
-    "implicit_status_services": 78,
+    "implemented": 321,
+    "implicit_status_services": 77,
     "libraries": 35,
-    "manual_services": 968,
+    "manual_services": 966,
     "ordinal_aliases": 35,
-    "partial": 1070,
+    "partial": 1071,
     "structural_consistency_findings": 12,
     "stub": 0,
-    "typed_registry_entries": 424,
-    "typed_services": 424,
+    "typed_registry_entries": 426,
+    "typed_services": 426,
     "wanted_imports": null,
     "wanted_missing": null
   },

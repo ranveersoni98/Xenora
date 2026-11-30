@@ -2445,6 +2445,38 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// GetFileInformationByHandle fills the fixed information layout of an open file.
+    pub fn get_file_information_by_handle(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_information_by_handle_typed(
+            context.state,
+            teb,
+            context.memory,
+            handle,
+            out,
+        )
+    }
+
+    /// GetCompressedFileSizeA answers the size since nothing is compressed.
+    pub fn get_compressed_file_size_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        high_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_compressed_file_size_a_typed(
+            context.state,
+            teb,
+            context.memory,
+            name,
+            high_out,
+        )
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

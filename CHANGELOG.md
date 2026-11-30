@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The kernel32 file information queries `GetFileInformationByHandle` and `GetCompressedFileSizeA` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: the attributes, size, link count and times of an open file answer in the fixed layout the pages document — creation, access and write at offsets 4, 12 and 20 — and nothing on the drive is compressed, so the compressed size is the size and the high word is always zero. Verified locally against the synthetic fixtures of `runtime_file_types` and `crt_files`.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

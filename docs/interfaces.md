@@ -2225,10 +2225,11 @@ no-CRT C++ fixture exercises the compiler-emitted guard calls and all three
 services directly, and the hosted C++ fixture now uses the default thread-safe
 initialization.
 
-C++ exceptions and stack unwinding are **not** implemented. They need a
-guest-side SEH unwinder that walks the guest stack through its
-`RUNTIME_FUNCTION` tables, not a service, so a C++ guest is built with
-`-fno-exceptions` until that milestone lands.
+Microsoft x64 C++ EH3 is implemented for synchronous scalar throws: typed
+by-value and reference catches plus `catch(...)` can cross images, with
+non-scalar, nested, rethrow and consolidation cases explicitly refused. GNU
+C++ exception propagation is not implemented, so GNU C++ guests are still
+built with `-fno-exceptions`.
 
 ## Guest graphics command path
 

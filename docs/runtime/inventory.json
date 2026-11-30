@@ -5494,6 +5494,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_expand",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_expand"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_set_new_mode",
       "kind": "name",
       "library": "api-ms-win-crt-heap-l1-1-0.dll",
@@ -8909,6 +8919,16 @@
       "library": "msvcrt.dll",
       "status": "partial",
       "symbol": "_exit"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_expand",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "_expand"
     },
     {
       "api_set": false,
@@ -16155,6 +16175,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?_Getgloballocale@locale@std@@SAPEAV_Locimp@12@XZ"
     },
     {
@@ -16206,6 +16236,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Incref@facet@locale@std@@UEAAXXZ"
+    },
+    {
+      "data_import": true,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Index@ios_base@std@@0HA"
     },
     {
       "data_import": false,
@@ -16655,6 +16695,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?iword@ios_base@std@@QEAAAEAJH@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z"
     },
     {
@@ -16706,6 +16756,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?precision@ios_base@std@@QEAA_J_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?pword@ios_base@std@@QEAAAEAPEAXH@Z"
     },
     {
       "data_import": false,
@@ -16966,6 +17026,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?xalloc@ios_base@std@@SAHXZ"
     },
     {
       "data_import": false,
@@ -18156,6 +18226,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_exit"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_expand"
     },
     {
       "data_import": false,
@@ -23829,17 +23909,17 @@
     }
   ],
   "summary": {
-    "aliases": 1079,
-    "api_set_aliases": 865,
-    "canonical_services": 1234,
+    "aliases": 1081,
+    "api_set_aliases": 866,
+    "canonical_services": 1245,
     "data_import_services": 16,
     "duplicate_registrations": 0,
     "implemented": 278,
     "implicit_status_services": 83,
     "libraries": 38,
-    "manual_services": 923,
+    "manual_services": 934,
     "ordinal_aliases": 35,
-    "partial": 966,
+    "partial": 967,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 311,

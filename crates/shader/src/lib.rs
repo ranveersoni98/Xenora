@@ -266,6 +266,38 @@ enum Op {
     /// The value is the earlier pure result `source`. The definition index stays
     /// so later operands do not need renumbering.
     Reuse(Value),
+    /// DS indexed dword write at `address + offset` in the wave's bounded LDS.
+    DsWrite {
+        address: Value,
+        value: Value,
+        offset: u16,
+    },
+    /// DS indexed pair of dword writes. When the scaled offsets are equal the
+    /// second write is suppressed, as guide 10.4.3 requires.
+    DsWrite2 {
+        address: Value,
+        first: Value,
+        second: Value,
+        offset0: u8,
+        offset1: u8,
+    },
+    /// DS indexed dword read. `second` is only an IR annotation for the second
+    /// word of a DS_READ2 pair.
+    DsRead {
+        address: Value,
+        offset: u16,
+        second: bool,
+    },
+    /// DS indexed wrapping unsigned add. With `returns` the result is the old
+    /// memory value; otherwise the operation has no useful vector value.
+    DsAtomicAdd {
+        address: Value,
+        value: Value,
+        offset: u16,
+        returns: bool,
+    },
+    /// `s_barrier`: synchronize the synthetic workgroup's threadgroup memory.
+    DsBarrier,
     /// MIMG 2D texture sample: the selected channel of
     /// `tex0.sample(samp0, float2(u, v), level(lod))` as float bits. The texture
     /// and sampler are the synthetic ABI bindings, not register operands.
@@ -308,6 +340,16 @@ impl Op {
                 active, inactive, ..
             } => vec![active, inactive],
             Self::Store { value, .. } => vec![value],
+            Self::DsWrite { address, value, .. } => vec![address, value],
+            Self::DsWrite2 {
+                address,
+                first,
+                second,
+                ..
+            } => vec![address, first, second],
+            Self::DsRead { address, .. } => vec![address],
+            Self::DsAtomicAdd { address, value, .. } => vec![address, value],
+            Self::DsBarrier => Vec::new(),
             Self::LaneMask {
                 src0, src1, high, ..
             } => {
@@ -607,6 +649,11 @@ impl Op {
                 format!("({test}) ? 1u : 0u")
             }
             Self::Store { .. }
+            | Self::DsWrite { .. }
+            | Self::DsWrite2 { .. }
+            | Self::DsRead { .. }
+            | Self::DsAtomicAdd { .. }
+            | Self::DsBarrier
             | Self::ScalarBranch { .. }
             | Self::CarryMask { .. }
             | Self::LaneMask { .. }
@@ -1263,6 +1310,19 @@ pub fn compile_with(
     let samples = operations
         .iter()
         .any(|(_, operation)| matches!(operation, Op::Sample { .. }));
+    let uses_ds = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::DsWrite { .. }
+                | Op::DsWrite2 { .. }
+                | Op::DsRead { .. }
+                | Op::DsAtomicAdd { .. }
+                | Op::DsBarrier
+        )
+    });
+    let uses_ds_atomic = operations
+        .iter()
+        .any(|(_, operation)| matches!(operation, Op::DsAtomicAdd { .. }));
     // A texture and sampler pair must precede the grid attribute, so the
     // parameter list is built in one piece instead of rewriting the signature.
     let sampled = if samples {
@@ -1430,9 +1490,39 @@ pub fn compile_with(
     if saturating {
         helpers.push_str(PACKED_SAT_HELPERS);
     }
+    let thread_index = if uses_ds {
+        ",\n    uint thread_index [[thread_index_in_threadgroup]]"
+    } else {
+        ""
+    };
     let mut msl = format!(
-        "#include <metal_stdlib>\nusing namespace metal;\n{helpers}kernel void {ENTRY_POINT}(\n    device const uint* input [[buffer(0)]],\n    device uint* output [[buffer(1)]],\n{sampled}    uint index [[thread_position_in_grid]]{grid}) {{\n"
+        "#include <metal_stdlib>\nusing namespace metal;\n{helpers}kernel void {ENTRY_POINT}(\n    device const uint* input [[buffer(0)]],\n    device uint* output [[buffer(1)]],\n{sampled}    uint index [[thread_position_in_grid]]{grid}{thread_index}) {{\n"
     );
+    if uses_ds {
+        // One synthetic workgroup is one RDNA wave. A Metal threadgroup may
+        // contain several such waves (the default width is two), so each wave
+        // owns a 256-dword partition. The implementation deliberately bounds
+        // every kernel to sixteen partitions (4096 dwords); larger static arrays
+        // exceed the threadgroup-memory limit validated by this Apple GPU. Atomic
+        // kernels use Metal atomic objects so ordinary and atomic accesses to the
+        // same word do not mix non-atomic and atomic operations.
+        let (kind, entries, initialize) = if uses_ds_atomic {
+            (
+                "atomic_uint",
+                4096,
+                "atomic_store_explicit(&xenora_lds[xenora_ds_wave_base + ds_slot], 0u, memory_order_relaxed);",
+            )
+        } else {
+            (
+                "uint",
+                4096,
+                "xenora_lds[xenora_ds_wave_base + ds_slot] = 0u;",
+            )
+        };
+        msl.push_str(&format!(
+            "    threadgroup {kind} xenora_lds[{entries}];\n    const uint xenora_ds_wave_base = (thread_index >> 5u) * 256u;\n    if ((thread_index & 31u) == 0u) {{\n        for (uint ds_slot = 0u; ds_slot < 256u; ds_slot += 1u) {{\n            {initialize}\n        }}\n    }}\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        ));
+    }
     if operations.iter().any(|(_, operation)| {
         matches!(
             operation,
@@ -1450,13 +1540,33 @@ pub fn compile_with(
     }) {
         msl.push_str("    #pragma clang fp contract(off)\n    #pragma clang fp reassociate(off)\n");
     }
+    let ds_store = |index: String, value: String| {
+        if uses_ds_atomic {
+            format!("atomic_store_explicit(&xenora_lds[{index}], {value}, memory_order_relaxed);")
+        } else {
+            format!("xenora_lds[{index}] = {value};")
+        }
+    };
+    let ds_load = |dest: String, index: String| {
+        if uses_ds_atomic {
+            format!(
+                "uint {dest} = atomic_load_explicit(&xenora_lds[{index}], memory_order_relaxed);"
+            )
+        } else {
+            format!("uint {dest} = xenora_lds[{index}];")
+        }
+    };
     // Wave-uniform values: identical in every lane of an RDNA wave.
     let mut uniform = Vec::with_capacity(operations.len());
     for (index, &(offset, operation)) in operations.iter().enumerate() {
         let dest = Value(index);
         uniform.push(match operation {
             Op::Constant(_) | Op::LaneMask { .. } | Op::CarryMask { .. } => true,
-            Op::Load(_) | Op::MergeLanes { .. } | Op::VccArithmetic { .. } => false,
+            Op::Load(_)
+            | Op::MergeLanes { .. }
+            | Op::VccArithmetic { .. }
+            | Op::DsRead { .. }
+            | Op::DsAtomicAdd { returns: true, .. } => false,
             _ => operation.operands().iter().all(|value| uniform[value.0]),
         });
         let thread = |value: Value| value.to_string();
@@ -1831,6 +1941,69 @@ pub fn compile_with(
                 };
                 (format!("{mnemonic} output[index], {value}"), statement)
             }
+            Op::DsWrite {
+                address,
+                value,
+                offset,
+            } => (
+                format!("ds.write.b32 {address}, {value} offset={offset}"),
+                ds_store(ds_index(address, u32::from(offset)), value.to_string()),
+            ),
+            Op::DsWrite2 {
+                address,
+                first,
+                second,
+                offset0,
+                offset1,
+            } => (
+                format!(
+                    "ds.write2.b32 {address}, {first}, {second} offset0={offset0} offset1={offset1}"
+                ),
+                format!(
+                    "{{ uint ds_a0 = {address} + {}u; uint ds_a1 = {address} + {}u; {}\n    if (ds_a0 != ds_a1) {{ {} }} }}",
+                    u32::from(offset0) * 4,
+                    u32::from(offset1) * 4,
+                    ds_store(ds_index_expression("ds_a0"), first.to_string()),
+                    ds_store(ds_index_expression("ds_a1"), second.to_string())
+                ),
+            ),
+            Op::DsRead {
+                address,
+                offset,
+                second,
+            } => (
+                format!(
+                    "{dest} = ds.read{}.b32 {address} offset={offset}",
+                    if second { "2.second" } else { "" }
+                ),
+                ds_load(dest.to_string(), ds_index(address, u32::from(offset))),
+            ),
+            Op::DsAtomicAdd {
+                address,
+                value,
+                offset,
+                returns,
+            } => {
+                let index = ds_index(address, u32::from(offset));
+                let ir = format!(
+                    "ds.atomic_add{}.u32 {address}, {value} offset={offset}",
+                    if returns { ".rtn" } else { "" }
+                );
+                let statement = if returns {
+                    format!(
+                        "uint {dest} = atomic_fetch_add_explicit(&xenora_lds[{index}], {value}, memory_order_relaxed);"
+                    )
+                } else {
+                    format!(
+                        "atomic_fetch_add_explicit(&xenora_lds[{index}], {value}, memory_order_relaxed);"
+                    )
+                };
+                (ir, statement)
+            }
+            Op::DsBarrier => (
+                "barrier.threadgroup".to_string(),
+                "threadgroup_barrier(mem_flags::mem_threadgroup);".to_string(),
+            ),
             Op::Reuse(source) => (
                 format!("{dest} = reuse.u32 {source}"),
                 format!("uint {dest} = {source};"),
@@ -1879,6 +2052,20 @@ pub fn compile_with(
         ir,
         msl,
     })
+}
+
+/// Threadgroup-memory dword index of an effective byte address in the wave's
+/// bounded LDS partition. Verification has already proved alignment and bounds.
+fn ds_index(address: Value, offset: u32) -> String {
+    if offset == 0 {
+        ds_index_expression(&format!("{address}"))
+    } else {
+        ds_index_expression(&format!("({address} + {offset}u)"))
+    }
+}
+
+fn ds_index_expression(address: &str) -> String {
+    format!("xenora_ds_wave_base + (({address}) >> 2u)")
 }
 
 /// Emit a Wave32 predicate mask without any cross-thread operation: the thread
@@ -2793,11 +2980,15 @@ fn verify_descriptor_provenance(
     Ok(())
 }
 
+type PendingDsReturn = Option<(usize, Value, Option<(usize, Value)>)>;
+
 fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, Op)>, CompileError> {
     let mut operations = Vec::new();
     let mut registers = [None::<Value>; 256];
     let mut facts = Vec::<KnownBits>::new();
     let mut pending_load = None;
+    let mut pending_ds_return: PendingDsReturn = None;
+    let mut ds_seen = false;
     let mut stored = false;
     let mut store_pending = false;
     let mut scalars = [ScalarValue::Uninitialized; 128];
@@ -3059,10 +3250,20 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         if exec != u32::MAX
             && matches!(
                 instruction.instruction,
-                Instruction::BufferLoad { .. } | Instruction::BufferStore { .. }
+                Instruction::BufferLoad { .. }
+                    | Instruction::BufferStore { .. }
+                    | Instruction::DataShareWrite { .. }
+                    | Instruction::DataShareWrite2 { .. }
+                    | Instruction::DataShareRead { .. }
+                    | Instruction::DataShareRead2 { .. }
+                    | Instruction::DataShareAtomicAdd { .. }
+                    | Instruction::DataShareAtomicAddReturn { .. }
+                    | Instruction::Barrier
             )
         {
-            return Err(error("vector memory requires full Wave32 EXEC"));
+            return Err(error(
+                "vector or data-share memory requires full Wave32 EXEC",
+            ));
         }
         if let Instruction::BufferLoad { resource, .. }
         | Instruction::BufferStore { resource, .. } = instruction.instruction
@@ -3181,6 +3382,15 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         *slot = ScalarValue::Runtime(value);
                     }
                 }
+                // The same LGKM counter returns data-share read and atomic
+                // values (guide 7.3). The bounded model allows one outstanding
+                // returning DS instruction and completes it here.
+                if let Some((first, value, second)) = pending_ds_return.take() {
+                    registers[first] = Some(value);
+                    if let Some((slot, value)) = second {
+                        registers[slot] = Some(value);
+                    }
+                }
                 continue;
             }
             Instruction::MoveB32 {
@@ -3189,7 +3399,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             } => {
                 let value = read(src)?;
                 let slot = usize::from(dst);
-                if dst == 0 || pending_load.is_some_and(|(register, _)| register == slot) {
+                if dst == 0
+                    || (pending_load.is_some_and(|(register, _)| register == slot)
+                        || pending_ds_contains(pending_ds_return, slot))
+                {
                     return Err(error(
                         "move writes the index register or replaces a pending load",
                     ));
@@ -3215,7 +3428,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 && let Some(mask) = lane_vcc =>
             {
                 let slot = usize::from(dst);
-                if dst == 0 || pending_load.is_some_and(|(register, _)| register == slot) {
+                if dst == 0
+                    || (pending_load.is_some_and(|(register, _)| register == slot)
+                        || pending_ds_contains(pending_ds_return, slot))
+                {
                     return Err(error(
                         "move writes the index register or replaces a pending load",
                     ));
@@ -3235,7 +3451,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 src: VectorSource::Scalar(register),
             } if let ScalarValue::RuntimeMask(value) = scalars[usize::from(register)] => {
                 let slot = usize::from(dst);
-                if dst == 0 || pending_load.is_some_and(|(register, _)| register == slot) {
+                if dst == 0
+                    || (pending_load.is_some_and(|(register, _)| register == slot)
+                        || pending_ds_contains(pending_ds_return, slot))
+                {
                     return Err(error(
                         "move writes the index register or replaces a pending load",
                     ));
@@ -3255,7 +3474,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 src: VectorSource::Scalar(register),
             } if let ScalarValue::Runtime(value) = scalars[usize::from(register)] => {
                 let slot = usize::from(dst);
-                if dst == 0 || pending_load.is_some_and(|(register, _)| register == slot) {
+                if dst == 0
+                    || (pending_load.is_some_and(|(register, _)| register == slot)
+                        || pending_ds_contains(pending_ds_return, slot))
+                {
                     return Err(error(
                         "move writes the index register or replaces a pending load",
                     ));
@@ -3819,6 +4041,16 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             compare @ (Instruction::VectorCompare { .. }
             | Instruction::VectorCompareVop3 { .. }
             | Instruction::VectorCompareVop3Pair { .. }) => {
+                // Lane masks are emitted by recomputing per-lane pure inputs.
+                // Re-evaluating a data-share read would sample the wrong point
+                // in the memory timeline, and re-evaluating an atomic would
+                // mutate memory again, so this bounded subset keeps compares
+                // before all DS instructions.
+                if ds_seen {
+                    return Err(error(
+                        "vector compare after data-share memory is outside the bounded subset",
+                    ));
+                }
                 let (op, name, explicit, sdst, src0, src1, abs, neg) = match compare {
                     Instruction::VectorCompare { op, src0, src1 } => {
                         (op, op.assembly_name(), false, VCC_LO, src0, src1, 0, 0)
@@ -3961,6 +4193,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         if !stored
                             || store_pending
                             || pending_load.is_some()
+                            || pending_ds_return.is_some()
                             || scalar_load_pending(&scalars)
                         {
                             return Err(error(
@@ -3979,9 +4212,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             _ => None,
                         };
                         if let Some((test, mask)) = runtime {
-                            if pending_load.is_some() {
+                            if pending_load.is_some() || pending_ds_return.is_some() {
                                 return Err(error(
-                                    "a runtime branch requires no outstanding vector load",
+                                    "a runtime branch requires no outstanding memory-load return",
                                 ));
                             }
                             if scalar_load_pending(&scalars) {
@@ -4014,6 +4247,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                                 SoppControlOp::BranchExecZero => exec == 0,
                                 SoppControlOp::WaitLoad | SoppControlOp::EndProgram => {
                                     unreachable!()
+                                }
+                                SoppControlOp::Barrier => {
+                                    return Err(error("misclassified threadgroup barrier"));
                                 }
                             };
                             if taken {
@@ -4224,7 +4460,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 // written to consecutive destination VGPRs in that order.
                 let components = (0..4u8).filter(|&component| dmask & (1 << component) != 0);
                 for (slot, component) in (first_slot..end_slot).zip(components) {
-                    if slot == 0 || pending_load.is_some_and(|(register, _)| register == slot) {
+                    if slot == 0
+                        || (pending_load.is_some_and(|(register, _)| register == slot)
+                            || pending_ds_contains(pending_ds_return, slot))
+                    {
                         return Err(error(
                             "instruction writes the index register or replaces a pending load",
                         ));
@@ -4253,6 +4492,195 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 }
                 continue;
             }
+            Instruction::DataShareWrite {
+                addr,
+                data0,
+                offset: immediate,
+            } => {
+                let address = read(addr)?;
+                let value = read(data0)?;
+                verify_ds_address(&facts, address, &[u32::from(immediate)]).map_err(error)?;
+                ds_seen = true;
+                (
+                    None,
+                    Op::DsWrite {
+                        address,
+                        value,
+                        offset: immediate,
+                    },
+                )
+            }
+            Instruction::DataShareWrite2 {
+                addr,
+                data0,
+                data1,
+                offset0,
+                offset1,
+            } => {
+                let address = read(addr)?;
+                let first = read(data0)?;
+                let second = read(data1)?;
+                verify_ds_address(
+                    &facts,
+                    address,
+                    &[u32::from(offset0) * 4, u32::from(offset1) * 4],
+                )
+                .map_err(error)?;
+                ds_seen = true;
+                (
+                    None,
+                    Op::DsWrite2 {
+                        address,
+                        first,
+                        second,
+                        offset0,
+                        offset1,
+                    },
+                )
+            }
+            Instruction::DataShareAtomicAdd {
+                addr,
+                data0,
+                offset: immediate,
+            } => {
+                let address = read(addr)?;
+                let value = read(data0)?;
+                verify_ds_address(&facts, address, &[u32::from(immediate)]).map_err(error)?;
+                ds_seen = true;
+                (
+                    None,
+                    Op::DsAtomicAdd {
+                        address,
+                        value,
+                        offset: immediate,
+                        returns: false,
+                    },
+                )
+            }
+            Instruction::Barrier => {
+                ds_seen = true;
+                (None, Op::DsBarrier)
+            }
+            Instruction::DataShareRead {
+                dst,
+                addr,
+                offset: immediate,
+            } => {
+                let slot = usize::from(dst);
+                if dst == 0
+                    || (pending_load.is_some_and(|(register, _)| register == slot)
+                        || pending_ds_contains(pending_ds_return, slot))
+                    || pending_ds_contains(pending_ds_return, slot)
+                    || pending_ds_return.is_some()
+                {
+                    return Err(error(
+                        "data-share read writes the index register or overlaps an outstanding return",
+                    ));
+                }
+                let address = read(addr)?;
+                verify_ds_address(&facts, address, &[u32::from(immediate)]).map_err(error)?;
+                let value = Value(operations.len());
+                operations.push((
+                    offset,
+                    Op::DsRead {
+                        address,
+                        offset: immediate,
+                        second: false,
+                    },
+                ));
+                facts.push(KnownBits::UNKNOWN);
+                registers[slot] = None;
+                pending_ds_return = Some((slot, value, None));
+                ds_seen = true;
+                continue;
+            }
+            Instruction::DataShareRead2 {
+                dst,
+                addr,
+                offset0,
+                offset1,
+            } => {
+                let slot = usize::from(dst);
+                if dst == 0
+                    || pending_load
+                        .is_some_and(|(register, _)| register == slot || register == slot + 1)
+                    || pending_ds_contains(pending_ds_return, slot)
+                    || pending_ds_contains(pending_ds_return, slot + 1)
+                    || pending_ds_return.is_some()
+                {
+                    return Err(error(
+                        "data-share read writes the index register or overlaps an outstanding return",
+                    ));
+                }
+                let address = read(addr)?;
+                verify_ds_address(
+                    &facts,
+                    address,
+                    &[u32::from(offset0) * 4, u32::from(offset1) * 4],
+                )
+                .map_err(error)?;
+                let first = Value(operations.len());
+                operations.push((
+                    offset,
+                    Op::DsRead {
+                        address,
+                        offset: u16::from(offset0) * 4,
+                        second: false,
+                    },
+                ));
+                facts.push(KnownBits::UNKNOWN);
+                let second = Value(operations.len());
+                operations.push((
+                    offset,
+                    Op::DsRead {
+                        address,
+                        offset: u16::from(offset1) * 4,
+                        second: true,
+                    },
+                ));
+                facts.push(KnownBits::UNKNOWN);
+                registers[slot] = None;
+                registers[slot + 1] = None;
+                pending_ds_return = Some((slot, first, Some((slot + 1, second))));
+                ds_seen = true;
+                continue;
+            }
+            Instruction::DataShareAtomicAddReturn {
+                dst,
+                addr,
+                data0,
+                offset: immediate,
+            } => {
+                let slot = usize::from(dst);
+                if dst == 0
+                    || (pending_load.is_some_and(|(register, _)| register == slot)
+                        || pending_ds_contains(pending_ds_return, slot))
+                    || pending_ds_contains(pending_ds_return, slot)
+                    || pending_ds_return.is_some()
+                {
+                    return Err(error(
+                        "data-share atomic writes the index register or overlaps an outstanding return",
+                    ));
+                }
+                let address = read(addr)?;
+                let value = read(data0)?;
+                verify_ds_address(&facts, address, &[u32::from(immediate)]).map_err(error)?;
+                let old = Value(operations.len());
+                operations.push((
+                    offset,
+                    Op::DsAtomicAdd {
+                        address,
+                        value,
+                        offset: immediate,
+                        returns: true,
+                    },
+                ));
+                facts.push(KnownBits::UNKNOWN);
+                registers[slot] = None;
+                pending_ds_return = Some((slot, old, None));
+                ds_seen = true;
+                continue;
+            }
             Instruction::Export { .. } | Instruction::Interpolate { .. } => {
                 return Err(error(
                     "graphics instruction is unsupported in a compute fixture",
@@ -4279,7 +4707,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         operations.push((offset, operation));
         if let Some(dest) = dest {
             let slot = usize::from(dest);
-            if dest == 0 || pending_load.is_some_and(|(register, _)| register == slot) {
+            if dest == 0
+                || (pending_load.is_some_and(|(register, _)| register == slot)
+                    || pending_ds_contains(pending_ds_return, slot))
+            {
                 return Err(error(
                     "instruction writes the index register or replaces a pending load",
                 ));
@@ -4542,6 +4973,49 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             taken: map(taken),
         },
         Op::Reuse(source) => Op::Reuse(map(source)),
+        Op::DsWrite {
+            address,
+            value,
+            offset,
+        } => Op::DsWrite {
+            address: map(address),
+            value: map(value),
+            offset,
+        },
+        Op::DsWrite2 {
+            address,
+            first,
+            second,
+            offset0,
+            offset1,
+        } => Op::DsWrite2 {
+            address: map(address),
+            first: map(first),
+            second: map(second),
+            offset0,
+            offset1,
+        },
+        Op::DsRead {
+            address,
+            offset,
+            second,
+        } => Op::DsRead {
+            address: map(address),
+            offset,
+            second,
+        },
+        Op::DsAtomicAdd {
+            address,
+            value,
+            offset,
+            returns,
+        } => Op::DsAtomicAdd {
+            address: map(address),
+            value: map(value),
+            offset,
+            returns,
+        },
+        Op::DsBarrier => operation,
         Op::Sample {
             u,
             v,
@@ -4817,6 +5291,38 @@ fn eval_vector_binary(operation: VectorBinary, left: u32, right: u32) -> u32 {
         | VectorBinary::MinF32
         | VectorBinary::MaxF32 => unreachable!("binary32 operations are not folded"),
     }
+}
+
+/// Whether `slot` is a destination of the one outstanding returning DS instruction.
+fn pending_ds_contains(pending: PendingDsReturn, slot: usize) -> bool {
+    match pending {
+        Some((first, _, second)) => {
+            first == slot || second.is_some_and(|(register, _)| register == slot)
+        }
+        None => false,
+    }
+}
+
+/// Conservative static proof of the bounded LDS contract. `facts.zero` bits
+/// are certainly zero; setting every other bit gives a safe maximum. Every
+/// effective byte offset must keep the dword aligned and inside 1024 bytes.
+fn verify_ds_address(
+    facts: &[KnownBits],
+    address: Value,
+    offsets: &[u32],
+) -> Result<(), &'static str> {
+    let bits = facts[address.0];
+    let maximum = u64::from(!bits.zero);
+    if bits.zero & 3 != 3 {
+        return Err("data-share address is not provably dword-aligned");
+    }
+    if offsets
+        .iter()
+        .any(|offset| offset & 3 != 0 || maximum + u64::from(*offset) + 3 >= 1024)
+    {
+        return Err("data-share address is not provably inside the 1024-byte LDS allocation");
+    }
+    Ok(())
 }
 
 /// A wave-uniform constant operand at `offset`.

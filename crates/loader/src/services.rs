@@ -1674,6 +1674,49 @@ pub(crate) mod handlers {
         string_from_guid2,
     };
 
+    /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
+    pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::synch::tls_alloc(context.state, context.teb)
+    }
+
+    /// TlsFree: release a slot and every thread's value in it.
+    pub fn tls_free(context: &mut ServiceContext<'_>, index: u32) -> Outcome<u32> {
+        super::synch::tls_free(context.state, context.teb, index)
+    }
+
+    /// TlsGetValue: the caller thread's value, clearing the last error on
+    /// success so zero is distinguishable.
+    pub fn tls_get_value(context: &mut ServiceContext<'_>, index: u32) -> Outcome<u64> {
+        super::synch::tls_get_value(context.state, context.teb, index)
+    }
+
+    /// TlsGetValue2: the same read, leaving the last error untouched.
+    pub fn tls_get_value2(context: &mut ServiceContext<'_>, index: u32) -> Outcome<u64> {
+        super::synch::tls_get_value2(context.state, context.teb, index)
+    }
+
+    /// TlsSetValue: write the caller thread's value, zero clearing the slot.
+    pub fn tls_set_value(context: &mut ServiceContext<'_>, index: u32, value: u64) -> Outcome<u32> {
+        super::synch::tls_set_value(context.state, context.teb, index, value)
+    }
+
+    /// FlsAlloc: allocate a fiber slot carrying its cleanup callback.
+    pub fn fls_alloc(context: &mut ServiceContext<'_>, callback: u64) -> Outcome<u64> {
+        super::synch::fls_alloc(context.state, context.teb, callback)
+    }
+
+    /// FlsGetValue: the caller thread's fiber value, clearing the last error
+    /// on success.
+    pub fn fls_get_value(context: &mut ServiceContext<'_>, index: u32) -> Outcome<u64> {
+        super::synch::fls_get_value(context.state, context.teb, index)
+    }
+
+    /// FlsSetValue: write the caller thread's fiber value, zero clearing the
+    /// slot.
+    pub fn fls_set_value(context: &mut ServiceContext<'_>, index: u32, value: u64) -> Outcome<u32> {
+        super::synch::fls_set_value(context.state, context.teb, index, value)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

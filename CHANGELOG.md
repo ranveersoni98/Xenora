@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An optional native ARM64 QEMU cross-check runs five original AMD64 add-with-carry cases in QEMU TCG, the interpreter and the dynamic binary translator. It checks registers, defined flags and guarded memory against AMD manual expectations and reports software-engine disagreements separately (#983).
 - `scripts/fuzz.sh cpu_engines` runs arbitrary x86-64 bytes on the interpreter and the ARM64 DBT from the same guest state: whole, split at a fuzzed budget, cold and warm. It stops at the first difference in exit, retired count, registers or guest memory. The input picks each general register from data-page pointers and boundary values, and can map the code page writable to exercise self-modifying code. Raw `SYSCALL`, which the DBT refuses by design, is checked against that contract. Local runs found two bugs: same-block self-modifying code (#1827) and a host panic in the VEX masked moves near the top of memory (#1845). Agreement between the engines is not agreement with x86 hardware (#1828).
 - An original hosted C report verifies UCRT decimal and hexadecimal conversion, binary scaling, and exact output through guest file streams. It checks malformed input, conversion and scaling overflow, and a successful fresh replay at two optimization levels (#1819).
 - `scripts/controller-probe` records what macOS GameController reports for one physical controller, for checking Campaign F controller profiles (#942). Its virtual-pad self-test passes; no physical controller has been tested.

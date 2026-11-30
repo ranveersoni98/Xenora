@@ -242,8 +242,12 @@ application evidence.
 
 `frame/two-draws` was blocked until draws began to accumulate ([#1612](https://github.com/ranveersoni98/Xenora/issues/1612), fixed by #1686). It
 has no pixel centre on an edge, so it does not exercise edges shared between
-triangles; native Metal can leave a seam there
-([#1777](https://github.com/ranveersoni98/Xenora/issues/1777)).
+triangles. Native Metal used to leave a seam there
+([#1777](https://github.com/ranveersoni98/Xenora/issues/1777)) because the
+mask that composes each draw covered both sides of a shared edge. The mask now
+follows the top-left rule; `crates/cli/tests/shared_edge_coverage.rs` draws
+seven tilings with centres on their shared edges in every order on both
+backends.
 
 ### Blocked V5 cases
 

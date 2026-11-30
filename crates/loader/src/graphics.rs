@@ -2578,9 +2578,10 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// Pixel centres covered by one triangle under the software reference
-    /// rasterizer's edge rule. Draw composition uses this mask so a backend
-    /// image contributes only its triangle pixels to a persistent framebuffer.
+    /// Pixel centres covered by one triangle under the Direct3D 11.3
+    /// rasterisation rules, including the top-left fill rule. Draw
+    /// composition uses this mask so a backend image contributes only its
+    /// triangle pixels to a persistent framebuffer.
     fn triangle_coverage(
         vertices: &[[f32; 4]; 3],
         viewport: (usize, usize),
@@ -2600,15 +2601,38 @@ impl GraphicsContext {
         if area.abs() < 1e-5 {
             return Ok(coverage);
         }
+        // Direct3D 11.3 top-left fill rule (#1777): a pixel centre that lies
+        // exactly on an edge is covered only when that edge is a top edge
+        // (exactly horizontal, with the rest of the triangle below it) or a
+        // left edge (with the triangle interior to its right). The rule does
+        // not depend on the winding, so the winding is normalised first and
+        // every edge is then classified from its direction.
+        let mut triangle = [p0, p1, p2];
+        if area < 0.0 {
+            triangle.swap(1, 2);
+        }
+        let [t0, t1, t2] = triangle;
+        // Each directed edge runs the same way round the normalised
+        // triangle, so the interior lies to its right and the edge functions
+        // below are positive inside the triangle for every pixel centre.
+        let top_or_left = [(t1, t2, t0), (t2, t0, t1), (t0, t1, t2)].map(|(a, b, c)| {
+            if a[1] == b[1] {
+                // Horizontal: a top edge when the triangle lies below it.
+                c[1] > a[1]
+            } else {
+                // The interior is to the right of the edge, so an edge that
+                // runs downwards is a left edge.
+                b[1] > a[1]
+            }
+        });
         for y in 0..h {
             for x in 0..w {
                 let pt = [x as f32 + 0.5, y as f32 + 0.5];
-                let b = [edge(p1, p2, pt), edge(p2, p0, pt), edge(p0, p1, pt)];
-                coverage[y * w + x] = if area > 0.0 {
-                    b.iter().all(|&e| e >= 0.0)
-                } else {
-                    b.iter().all(|&e| e <= 0.0)
-                };
+                let b = [edge(t1, t2, pt), edge(t2, t0, pt), edge(t0, t1, pt)];
+                coverage[y * w + x] = b
+                    .iter()
+                    .zip(top_or_left)
+                    .all(|(&value, keep)| value > 0.0 || (value == 0.0 && keep));
             }
         }
         Ok(coverage)
@@ -2697,3 +2721,7 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
         }
     }
 }
+
+/// Top-left fill rule of the draw-composition mask (#1777).
+#[cfg(test)]
+mod coverage_tests;

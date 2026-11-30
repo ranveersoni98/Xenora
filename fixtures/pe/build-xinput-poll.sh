@@ -10,10 +10,7 @@ case "$out" in
     *) out="$PWD/$out" ;;
 esac
 clang=${CLANG:-/opt/homebrew/opt/llvm/bin/clang}
-linker=${LLD_LINK:-/opt/homebrew/opt/lld/bin/lld-link}
-if [ ! -x "$linker" ]; then
-    linker="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
-fi
+linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../../scripts/find-win64-linker.sh")
 for tool in "$clang" "$linker"; do
     case "$(file -bL "$tool")" in
         *arm64*) ;;

@@ -7630,3 +7630,276 @@ enc = "rm_xmm_imm"
 length = "256"
 w = "0"
 src = "x"
+
+# Lane-wise packed integer execution rules. These rows are execution
+# metadata, not extra decode forms: one row names the operation, lane width,
+# reviewed primitive kind and, when exact, the ARM64 NEON base word. The x86
+# interpreter and the DBT eligibility lookup consume the generated table, so
+# new lane-wise operations are registered once here. Packing, unpacking,
+# shifts, shuffles, AES, string compares and floating point remain complex
+# handwritten semantics until their own closed rules are modeled.
+
+[[lane_binary]]
+op = "pand"
+bits = 128
+kind = "bit_and"
+neon = 0x4e201c00
+
+[[lane_binary]]
+op = "por"
+bits = 128
+kind = "bit_or"
+neon = 0x4ea01c00
+
+[[lane_binary]]
+op = "pxor"
+bits = 128
+kind = "bit_xor"
+neon = 0x6e201c00
+
+[[lane_binary]]
+op = "pandn"
+bits = 128
+kind = "bit_andnot"
+neon = 0x4e601c00
+swap = true
+
+[[lane_binary]]
+op = "paddb"
+bits = 8
+kind = "add_wrap"
+neon = 0x4e208400
+
+[[lane_binary]]
+op = "paddw"
+bits = 16
+kind = "add_wrap"
+neon = 0x4e608400
+
+[[lane_binary]]
+op = "paddd"
+bits = 32
+kind = "add_wrap"
+neon = 0x4ea08400
+
+[[lane_binary]]
+op = "paddq"
+bits = 64
+kind = "add_wrap"
+neon = 0x4ee08400
+
+[[lane_binary]]
+op = "psubb"
+bits = 8
+kind = "sub_wrap"
+neon = 0x6e208400
+
+[[lane_binary]]
+op = "psubw"
+bits = 16
+kind = "sub_wrap"
+neon = 0x6e608400
+
+[[lane_binary]]
+op = "psubd"
+bits = 32
+kind = "sub_wrap"
+neon = 0x6ea08400
+
+[[lane_binary]]
+op = "psubq"
+bits = 64
+kind = "sub_wrap"
+neon = 0x6ee08400
+
+[[lane_binary]]
+op = "paddsb"
+bits = 8
+kind = "add_saturate_signed"
+neon = 0x4e200c00
+
+[[lane_binary]]
+op = "paddsw"
+bits = 16
+kind = "add_saturate_signed"
+neon = 0x4e600c00
+
+[[lane_binary]]
+op = "psubsb"
+bits = 8
+kind = "sub_saturate_signed"
+neon = 0x4e202c00
+
+[[lane_binary]]
+op = "psubsw"
+bits = 16
+kind = "sub_saturate_signed"
+neon = 0x4e602c00
+
+[[lane_binary]]
+op = "paddusb"
+bits = 8
+kind = "add_saturate_unsigned"
+neon = 0x6e200c00
+
+[[lane_binary]]
+op = "paddusw"
+bits = 16
+kind = "add_saturate_unsigned"
+neon = 0x6e600c00
+
+[[lane_binary]]
+op = "psubusb"
+bits = 8
+kind = "sub_saturate_unsigned"
+neon = 0x6e202c00
+
+[[lane_binary]]
+op = "psubusw"
+bits = 16
+kind = "sub_saturate_unsigned"
+neon = 0x6e602c00
+
+[[lane_binary]]
+op = "pcmpeqb"
+bits = 8
+kind = "equal"
+neon = 0x6e208c00
+
+[[lane_binary]]
+op = "pcmpeqw"
+bits = 16
+kind = "equal"
+neon = 0x6e608c00
+
+[[lane_binary]]
+op = "pcmpeqd"
+bits = 32
+kind = "equal"
+neon = 0x6ea08c00
+
+[[lane_binary]]
+op = "pcmpeqq"
+bits = 64
+kind = "equal"
+neon = 0x6ee08c00
+
+[[lane_binary]]
+op = "pcmpgtb"
+bits = 8
+kind = "greater_signed"
+neon = 0x4e203400
+
+[[lane_binary]]
+op = "pcmpgtw"
+bits = 16
+kind = "greater_signed"
+neon = 0x4e603400
+
+[[lane_binary]]
+op = "pcmpgtd"
+bits = 32
+kind = "greater_signed"
+neon = 0x4ea03400
+
+[[lane_binary]]
+op = "pcmpgtq"
+bits = 64
+kind = "greater_signed"
+neon = 0x4ee03400
+
+[[lane_binary]]
+op = "pminub"
+bits = 8
+kind = "min_unsigned"
+neon = 0x6e206c00
+
+[[lane_binary]]
+op = "pmaxub"
+bits = 8
+kind = "max_unsigned"
+neon = 0x6e206400
+
+[[lane_binary]]
+op = "pminsw"
+bits = 16
+kind = "min_signed"
+neon = 0x4e606c00
+
+[[lane_binary]]
+op = "pmaxsw"
+bits = 16
+kind = "max_signed"
+neon = 0x4e606400
+
+[[lane_binary]]
+op = "pavgb"
+bits = 8
+kind = "average_unsigned"
+neon = 0x6e201400
+
+[[lane_binary]]
+op = "pavgw"
+bits = 16
+kind = "average_unsigned"
+neon = 0x6e601400
+
+[[lane_binary]]
+op = "pmullw"
+bits = 16
+kind = "multiply_low"
+neon = 0x4e609c00
+
+[[lane_binary]]
+op = "pminsb"
+bits = 8
+kind = "min_signed"
+neon = 0x4e206c00
+
+[[lane_binary]]
+op = "pminsd"
+bits = 32
+kind = "min_signed"
+neon = 0x4ea06c00
+
+[[lane_binary]]
+op = "pmaxsb"
+bits = 8
+kind = "max_signed"
+neon = 0x4e206400
+
+[[lane_binary]]
+op = "pmaxsd"
+bits = 32
+kind = "max_signed"
+neon = 0x4ea06400
+
+[[lane_binary]]
+op = "pminuw"
+bits = 16
+kind = "min_unsigned"
+neon = 0x6e606c00
+
+[[lane_binary]]
+op = "pminud"
+bits = 32
+kind = "min_unsigned"
+neon = 0x6ea06c00
+
+[[lane_binary]]
+op = "pmaxuw"
+bits = 16
+kind = "max_unsigned"
+neon = 0x6e606400
+
+[[lane_binary]]
+op = "pmaxud"
+bits = 32
+kind = "max_unsigned"
+neon = 0x6ea06400
+
+[[lane_binary]]
+op = "pmulld"
+bits = 32
+kind = "multiply_low"
+neon = 0x4ea09c00

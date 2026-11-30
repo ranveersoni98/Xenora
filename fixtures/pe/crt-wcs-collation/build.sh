@@ -22,10 +22,7 @@ clang=${CLANG:-/opt/homebrew/opt/llvm/bin/clang}
 if [ -z "${CLANG:-}" ] && [ ! -x "$clang" ]; then
     clang=$(command -v clang)
 fi
-linker=${LLD_LINK:-/opt/homebrew/opt/lld/bin/lld-link}
-if [ -z "${LLD_LINK:-}" ] && [ ! -x "$linker" ]; then
-    linker="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
-fi
+linker=$(sh "$here/../../../scripts/find-win64-linker.sh")
 test "$(uname -m)" = arm64
 for tool in "$clang" "$linker"; do
     sh "$native_check" "$tool" >/dev/null

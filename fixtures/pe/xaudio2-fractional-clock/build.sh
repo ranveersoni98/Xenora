@@ -3,10 +3,7 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 clang=${CLANG:-/opt/homebrew/opt/llvm/bin/clang}
-linker=${LLD_LINK:-/opt/homebrew/opt/lld/bin/lld-link}
-if [ -z "${LLD_LINK:-}" ] && [ ! -x "$linker" ]; then
-    linker="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
-fi
+linker=$(sh "$here/../scripts/find-win64-linker.sh")
 for tool in "$clang" "$linker"; do
     [ -x "$tool" ] && lipo "$tool" -verify_arch arm64 || {
         echo "Native ARM64 tool required: $tool" >&2

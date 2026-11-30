@@ -566,10 +566,16 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
 /// release — and `FreeLibrary` answers success.
 pub(crate) struct RuntimeUnloadTask {
     pub calls: VecDeque<InitializerCall>,
-    /// Image base of the module being unloaded.
+    /// Image base of the module currently running its detach sequence.
     pub base: u64,
     /// Module catalog the teardown removes the entry from.
     pub catalog: crate::services::modules::ModuleCatalog,
+    /// Remaining batch members to cascade through, in registration order;
+    /// the cascade pops from the end, a valid reverse topological order
+    /// because registration is dependency-first. Each member's batch
+    /// reference drops once; a member reaching zero detaches and unloads in
+    /// turn, while one the guest separately counted stays resident.
+    pub cascade: Vec<u64>,
 }
 
 impl crate::imports::CallbackTask for RuntimeUnloadTask {
@@ -581,18 +587,50 @@ impl crate::imports::CallbackTask for RuntimeUnloadTask {
     ) -> Result<CallbackStep, ExitReason> {
         // Detach return values are ignored on Windows; only the sequence
         // matters. The first detach call was entered by the service start;
-        // each resume either enters the next one or runs the teardown.
-        match self.calls.pop_front() {
-            Some(call) => Ok(CallbackStep::Call {
-                entry: call.entry,
-                args: call.args,
-            }),
-            None => {
-                if let Some(modules) = self.catalog.get() {
-                    let _name = modules.remove_dynamic(self.base);
+        // each resume either enters the next one, runs the active module's
+        // teardown, or cascades to the next batch member whose batch
+        // reference was its last.
+        loop {
+            if let Some(call) = self.calls.pop_front() {
+                return Ok(CallbackStep::Call {
+                    entry: call.entry,
+                    args: call.args,
+                });
+            }
+            if let Some(modules) = self.catalog.get() {
+                let _name = modules.remove_dynamic(self.base);
+            }
+            memory.release_module_image(self.base);
+            // Advance the cascade: drop the batch reference of the next
+            // member in reverse topological order. A surviving count means
+            // the guest separately loaded the member, so it stays resident.
+            let Some(member) = self.cascade.pop() else {
+                return Ok(CallbackStep::Return(1));
+            };
+            let cascade_zero = self
+                .catalog
+                .get()
+                .and_then(|modules| modules.decrement_count(member))
+                == Some(0);
+            if !cascade_zero {
+                continue;
+            }
+            self.base = member;
+            if let Some(init) = self.catalog.get().and_then(|m| m.detach_init(member)) {
+                for callback in init.tls_callbacks {
+                    self.calls.push_back(InitializerCall {
+                        entry: callback,
+                        args: [member, 0, 0, 0],
+                        dll_main: false,
+                    });
                 }
-                memory.release_module_image(self.base);
-                Ok(CallbackStep::Return(1))
+                if init.dll_main != 0 {
+                    self.calls.push_back(InitializerCall {
+                        entry: init.dll_main,
+                        args: [member, 0, 0, 0],
+                        dll_main: true,
+                    });
+                }
             }
         }
     }
@@ -606,12 +644,117 @@ mod tests {
     use crate::services::{ServicesState, register_standard_services};
     use std::sync::Arc;
 
+    use crate::imports::CallbackTask;
+
     fn fixture_bytes(name: &str) -> Arc<[u8]> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join("fixtures/pe/loadlib")
             .join(name);
         std::fs::read(path).expect("loadlib fixture bytes").into()
+    }
+
+    /// Drive one unload task to completion, answering zero for every guest
+    /// callback the way a detached module is allowed to be ignored.
+    fn drive_unload(task: &mut RuntimeUnloadTask, memory: &mut GuestMemory) -> u64 {
+        let mut result = 0;
+        loop {
+            match task.resume(result, 0, memory).expect("unload task steps") {
+                crate::imports::CallbackStep::Call { entry, .. } => {
+                    assert_ne!(entry, 0, "detach entries are guest addresses");
+                    result = 0;
+                }
+                crate::imports::CallbackStep::Return(value) => return value,
+            }
+        }
+    }
+
+    fn unload_fixture() -> (
+        crate::services::modules::ModuleCatalog,
+        GuestMemory,
+        u64,
+        u64,
+    ) {
+        let mut registry = ImportRegistry::new();
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let catalog = registry.module_catalog.clone();
+        let mut memory = GuestMemory::new();
+        let root = 0x180_0000_0000u64;
+        let dep = 0x180_0001_0000u64;
+        for (name, base) in [("dep.dll", dep), ("root.dll", root)] {
+            memory
+                .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory
+                .reserve_module_image_span(base, base + 0x1000)
+                .unwrap();
+            catalog
+                .register_dynamic_module(crate::services::modules::DynamicModuleRegistration {
+                    name: name.to_owned(),
+                    base,
+                    size: 0x1000,
+                    exports: None,
+                    detach: Some(crate::services::modules::DetachInit {
+                        tls_callbacks: Vec::new(),
+                        dll_main: base + 0x100,
+                    }),
+                    batch_members: if base == root { vec![dep] } else { Vec::new() },
+                })
+                .expect("fresh registration");
+        }
+        (catalog, memory, root, dep)
+    }
+
+    #[test]
+    fn unload_cascades_through_the_batch_in_reverse_order() {
+        let (catalog, mut memory, root, dep) = unload_fixture();
+        // The cascade the service start computes: registration order, popped
+        // from the end. Root teardown already happened in this direct drive,
+        // so the task starts at the dependency with empty initial calls.
+        let modules = catalog.get().expect("built-in module catalog");
+        assert_eq!(modules.batch_members(root), vec![dep]);
+        let mut task = RuntimeUnloadTask {
+            calls: VecDeque::new(),
+            base: root,
+            catalog: catalog.clone(),
+            cascade: vec![dep],
+        };
+        // The root teardown runs first inside the task; the dependency's
+        // DllMain detach is then entered before its teardown.
+        assert_eq!(drive_unload(&mut task, &mut memory), 1);
+        let modules = catalog.get().expect("built-in module catalog");
+        assert!(!modules.is_dynamic_module(root));
+        assert!(!modules.is_dynamic_module(dep));
+        assert!(memory.read_u64(root).is_err());
+        assert!(memory.read_u64(dep).is_err());
+    }
+
+    #[test]
+    fn separately_counted_member_survives_the_cascade() {
+        let (catalog, mut memory, root, dep) = unload_fixture();
+        // The guest loaded the dependency by name as well: one extra count.
+        {
+            let modules = catalog.get().expect("built-in module catalog");
+            assert!(modules.increment_count(dep));
+        }
+        let mut task = RuntimeUnloadTask {
+            calls: VecDeque::new(),
+            base: root,
+            catalog: catalog.clone(),
+            cascade: vec![dep],
+        };
+        assert_eq!(drive_unload(&mut task, &mut memory), 1);
+        let modules = catalog.get().expect("built-in module catalog");
+        assert!(!modules.is_dynamic_module(root));
+        assert!(
+            modules.is_dynamic_module(dep),
+            "the separately counted dependency stays resident"
+        );
+        assert!(memory.read_u64(root).is_err());
+        assert!(memory.read_u64(dep).is_ok());
     }
 
     /// Two modules prepared into one address space while both stay loaded:

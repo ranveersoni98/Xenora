@@ -337,19 +337,24 @@ runs first on the calling thread: its TLS callbacks and then its `DllMain`,
 each with the detach reason, their return values ignored as on Windows. Only
 when the sequence completes does the teardown run — the catalog entry is
 removed and the image memory releases together with the retained reservation
-span and the image's function table. Exactly the root handle the guest
-received is unpinned at load time; dependency modules of a batch keep their
-process-resident pin until inter-module reference tracking exists and never
-detach. Nested service calls from inside TLS callbacks and `DllMain` execute
-with correct Windows nesting order: a nested `LoadLibrary` completes the
-inner module's full initialization before the calling attach resumes,
-and a nested `FreeLibrary` completes the inner detach before the calling
-detach resumes — both locked by guest-observable fixture evidence.
-True loader-lock serialization is not meaningful in the cooperative
-single-threaded executor, and circular import graphs are refused before
-mutation as documented above. Detach during process teardown, delay-load
-imports, `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES`
-remain unsupported. Sharing one already-resident dependency
+span and the image's function table. Batch modules carry no
+process-resident pin: one count is the batch's own reference, matching
+Windows per-load counting. A root unload cascades in reverse topological
+order — each member's batch reference drops once, members reaching zero run
+their own detach sequence and unload in turn, and a member the guest
+separately loaded keeps its extra count and stays resident. The closure is
+batch-private because resident-dependency sharing is refused before
+mutation, so the cascade is exactly the batch list. Nested service calls
+from inside TLS callbacks and `DllMain` execute with correct Windows
+nesting order: a nested `LoadLibrary` completes the inner module's full
+initialization before the calling attach resumes, and a nested
+`FreeLibrary` completes the inner detach before the calling detach resumes
+— both locked by guest-observable fixture evidence. True loader-lock
+serialization is not meaningful in the cooperative single-threaded
+executor, and circular import graphs are refused before mutation as
+documented above. Detach during process teardown, delay-load imports,
+`LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES` remain
+unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects

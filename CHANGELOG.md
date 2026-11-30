@@ -96,6 +96,7 @@ exact revision and known limitations.
 - `CreateHardLinkA`/`CreateHardLinkW` create hard links in the virtual drive: several names share the one file's content, times, attributes and locks exactly as the directory entries of Windows do, writes through any name are visible through all of them, deleting one name keeps the file alive through the others with a surviving alias taking over the canonical entry, and `GetFileInformationByHandle` reports the true link count. busybox `ln` now creates working hard links, measured with the public mingw64 binary on Apple Silicon.
 
 ### Fixed
+- `fgets` and `fgetws` on a valid regular stream opened only for writing now latch the FILE error indicator: the calls still return null, but `ferror` distinguishes the refused read from end of file while `feof` stays clear. Ordinary line reads, genuine end of file, `clearerr` and closure are unchanged (#1784).
 - The `std::locale` implementation facet-vector copy and teardown no longer panic the host on a guest-controlled facet count whose byte length is unrepresentable: the count is checked once up front and an overflow is a controlled guest memory fault. The seeded loader robustness campaign now passes the multiply site, and ordinary C-locale and empty-vector behavior is unchanged (#1772).
 - `_Tolower` and `_Toupper` no longer panic the host on a guest locale vector within 24 bytes of the top of the address space: the name-field address uses checked addition and an unrepresentable address is a controlled guest memory fault, as elsewhere in the loader (#1797).
 

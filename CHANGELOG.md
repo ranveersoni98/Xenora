@@ -18,6 +18,9 @@ exact revision and known limitations.
 
 
 ### Added
+
+- `kernel32.dll` now generates the file-mutation services from the typed runtime-service catalog: `CreateDirectoryA`, `CreateDirectoryW`, `RemoveDirectoryA`, `RemoveDirectoryW`, `MoveFileA`, `MoveFileW`, `MoveFileExA`, `MoveFileExW` and `DeleteFileW`. The contracts are unchanged: creation refuses the security descriptor the machine does not model, renames keep their documented error ordering and the replace-existing flag semantics, and deletion tells directories, missing parents, sharing violations and absent files apart exactly as documented. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

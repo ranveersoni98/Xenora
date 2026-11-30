@@ -2445,6 +2445,108 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// CreateDirectoryW creates the directory.
+    pub fn create_directory_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_directory_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            security,
+            false,
+        )
+    }
+
+    /// RemoveDirectoryW removes the empty directory.
+    pub fn remove_directory_w(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::remove_directory_typed(context.state, context.memory, teb, path, false)
+    }
+
+    /// MoveFileW renames.
+    pub fn move_file_w(context: &mut ServiceContext<'_>, source: u64, target: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_typed(context.state, context.memory, teb, source, target, false)
+    }
+
+    /// MoveFileExW renames with the documented flags.
+    pub fn move_file_ex_w(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            flags,
+            false,
+        )
+    }
+
+    /// CreateDirectoryA creates the directory.
+    pub fn create_directory_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_directory_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            security,
+            true,
+        )
+    }
+
+    /// RemoveDirectoryA removes the empty directory.
+    pub fn remove_directory_a(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::remove_directory_typed(context.state, context.memory, teb, path, true)
+    }
+
+    /// MoveFileA renames.
+    pub fn move_file_a(context: &mut ServiceContext<'_>, source: u64, target: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_typed(context.state, context.memory, teb, source, target, true)
+    }
+
+    /// MoveFileExA renames with the documented flags.
+    pub fn move_file_ex_a(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            flags,
+            true,
+        )
+    }
+
+    /// DeleteFileW removes the file.
+    pub fn delete_file_w(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::delete_file_typed(context.state, context.memory, teb, path)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

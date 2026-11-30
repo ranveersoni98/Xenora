@@ -820,6 +820,164 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed file-mutation services, one per catalog handler ----
+
+/// CreateDirectory creates the directory exactly as documented, refusing a
+/// security-descriptor argument the machine does not model.
+pub(super) fn create_directory_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    security: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if security != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match create_directory(&mut objects, &path) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+/// RemoveDirectory removes the empty directory exactly as documented.
+pub(super) fn remove_directory_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match remove_directory(&mut objects, &path) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+/// MoveFile renames exactly as documented.
+pub(super) fn move_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(source) = reader(state, memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = reader(state, memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match move_file(&mut objects, &source, &target) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+/// MoveFileEx renames with the documented flags: the delay-until-reboot
+/// flag is meaningless without a boot to wait for, and the
+/// copy-across-volumes flag is inert with the one drive.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn move_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    flags: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    const REPLACE_EXISTING: u64 = 1;
+    const DELAY_UNTIL_REBOOT: u64 = 4;
+    if flags & DELAY_UNTIL_REBOOT != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw_source) = reader(memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(source) = resolve_bare_path(state, &raw_source) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = resolve_bare_path(state, &raw_target) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if flags & REPLACE_EXISTING != 0 {
+        objects.drive_remove(&target);
+    }
+    match move_file(&mut objects, &source, &target) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+/// DeleteFile removes the file exactly as documented: a directory is access
+/// denied, a missing parent is path-not-found, an open handle is a sharing
+/// violation, and everything else missing is file-not-found.
+pub(super) fn delete_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = guest_path(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&path) {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let parent = parent(&path);
+    if !parent.is_empty() && !objects.directories.contains(parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    if objects
+        .handles
+        .values()
+        .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
+    {
+        return state.fail(teb, SHARING_VIOLATION, 0);
+    }
+    if !objects.drive_remove(&path) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -1173,94 +1331,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(handle)
     });
 
-    let create = Arc::clone(state);
-    registry.register(KERNEL32, "CreateDirectoryW", move |args, cpu, memory| {
-        if args.rdx != 0 {
-            return create.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let Some(path) =
-            kernel32_path_w(&create, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return create.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = create.objects.lock().expect("guest object state");
-        match create_directory(&mut objects, &path) {
-            Ok(()) => Ok(1),
-            Err(error) => create.fail(cpu.gs_base, error, 0),
-        }
-    });
-
-    let create_a = Arc::clone(state);
-    registry.register(KERNEL32, "CreateDirectoryA", move |args, cpu, memory| {
-        if args.rdx != 0 {
-            return create_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let Some(path) =
-            kernel32_path_a(&create_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return create_a.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = create_a.objects.lock().expect("guest object state");
-        match create_directory(&mut objects, &path) {
-            Ok(()) => Ok(1),
-            Err(error) => create_a.fail(cpu.gs_base, error, 0),
-        }
-    });
-
-    let remove = Arc::clone(state);
-    registry.register(KERNEL32, "RemoveDirectoryW", move |args, cpu, memory| {
-        let Some(path) =
-            kernel32_path_w(&remove, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return remove.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = remove.objects.lock().expect("guest object state");
-        match remove_directory(&mut objects, &path) {
-            Ok(()) => Ok(1),
-            Err(error) => remove.fail(cpu.gs_base, error, 0),
-        }
-    });
-
-    let remove_a = Arc::clone(state);
-    registry.register(KERNEL32, "RemoveDirectoryA", move |args, cpu, memory| {
-        let Some(path) =
-            kernel32_path_a(&remove_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return remove_a.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = remove_a.objects.lock().expect("guest object state");
-        match remove_directory(&mut objects, &path) {
-            Ok(()) => Ok(1),
-            Err(error) => remove_a.fail(cpu.gs_base, error, 0),
-        }
-    });
-
-    let delete = Arc::clone(state);
-    registry.register(KERNEL32, "DeleteFileW", move |args, cpu, memory| {
-        let Some(path) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-            return delete.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = delete.objects.lock().expect("guest object state");
-        if objects.directories.contains(&path) {
-            return delete.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let parent = parent(&path);
-        if !parent.is_empty() && !objects.directories.contains(parent) {
-            return delete.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-        }
-        if objects
-            .handles
-            .values()
-            .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
-        {
-            return delete.fail(cpu.gs_base, SHARING_VIOLATION, 0);
-        }
-        if !objects.drive_remove(&path) {
-            return delete.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-        }
-        Ok(1)
-    });
-
     let attributes = Arc::clone(state);
     registry.register(KERNEL32, "GetFileAttributesW", move |args, cpu, memory| {
         const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
@@ -1319,118 +1389,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             PATH_NOT_FOUND
         };
         attributes_a.fail(cpu.gs_base, error, INVALID_ATTRIBUTES)
-    });
-
-    let rename = Arc::clone(state);
-    registry.register(KERNEL32, "MoveFileW", move |args, cpu, memory| {
-        let Some(source) =
-            kernel32_path_w(&rename, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(target) =
-            kernel32_path_w(&rename, memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = rename.objects.lock().expect("guest object state");
-        match move_file(&mut objects, &source, &target) {
-            Ok(()) => Ok(1),
-            Err(error) => rename.fail(cpu.gs_base, error, 0),
-        }
-    });
-
-    let rename_a = Arc::clone(state);
-    registry.register(KERNEL32, "MoveFileA", move |args, cpu, memory| {
-        let Some(source) =
-            kernel32_path_a(&rename_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_a.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(target) =
-            kernel32_path_a(&rename_a, memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_a.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = rename_a.objects.lock().expect("guest object state");
-        match move_file(&mut objects, &source, &target) {
-            Ok(()) => Ok(1),
-            Err(error) => rename_a.fail(cpu.gs_base, error, 0),
-        }
-    });
-
-    let rename_ex = Arc::clone(state);
-    registry.register(KERNEL32, "MoveFileExA", move |args, cpu, memory| {
-        // MOVEFILE_DELAY_UNTIL_REBOOT is meaningless without a boot to wait
-        // for; the copy-across-volumes flag is inert with the one drive.
-        const REPLACE_EXISTING: u64 = 1;
-        const DELAY_UNTIL_REBOOT: u64 = 4;
-        if args.r8 & DELAY_UNTIL_REBOOT != 0 {
-            return rename_ex.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        // Both names resolve against the working directory, exactly as the
-        // kernel32 file services resolve them on Windows: busybox-w32's own
-        // mingw_rename falls back to MoveFileEx with what the user typed,
-        // without the CRT's own absolutizing, and sed -i depends on it.
-        let Some(raw_source) =
-            read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(raw_target) =
-            read_guest_path_a(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(source) = resolve_bare_path(&rename_ex, &raw_source) else {
-            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(target) = resolve_bare_path(&rename_ex, &raw_target) else {
-            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = rename_ex.objects.lock().expect("guest object state");
-        if args.r8 & REPLACE_EXISTING != 0 {
-            objects.drive_remove(&target);
-        }
-        match move_file(&mut objects, &source, &target) {
-            Ok(()) => Ok(1),
-            Err(error) => rename_ex.fail(cpu.gs_base, error, 0),
-        }
-    });
-
-    let rename_ex_w = Arc::clone(state);
-    registry.register(KERNEL32, "MoveFileExW", move |args, cpu, memory| {
-        // MOVEFILE_DELAY_UNTIL_REBOOT is meaningless without a boot to wait
-        // for; the copy-across-volumes flag is inert with the one drive.
-        const REPLACE_EXISTING: u64 = 1;
-        const DELAY_UNTIL_REBOOT: u64 = 4;
-        if args.r8 & DELAY_UNTIL_REBOOT != 0 {
-            return rename_ex_w.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let Some(raw_source) =
-            read_guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(raw_target) =
-            read_guest_path(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(source) = resolve_bare_path(&rename_ex_w, &raw_source) else {
-            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(target) = resolve_bare_path(&rename_ex_w, &raw_target) else {
-            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = rename_ex_w.objects.lock().expect("guest object state");
-        if args.r8 & REPLACE_EXISTING != 0 {
-            objects.drive_remove(&target);
-        }
-        match move_file(&mut objects, &source, &target) {
-            Ok(()) => Ok(1),
-            Err(error) => rename_ex_w.fail(cpu.gs_base, error, 0),
-        }
     });
 
     // The volume enumeration walks the machine's one volume, then ends.

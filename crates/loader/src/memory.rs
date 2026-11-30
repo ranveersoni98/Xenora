@@ -376,6 +376,30 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Release one retained explicit-module image span: every committed
+    /// region inside `[base, end)` goes away together with the reservation
+    /// itself, so the holes become allocatable again. The image's function
+    /// table goes with it — unwind metadata must never outlive the memory it
+    /// describes. Exception frames are keyed by thread and stack, not by
+    /// image, so nothing here rekeys them. Reservations refuse overlaps at creation
+    /// and allocations avoid retained holes, so no unrelated region can lie
+    /// inside the span. True when the reservation existed.
+    pub(crate) fn release_module_image(&mut self, base: u64) -> bool {
+        let Some(index) = self
+            .module_reservations
+            .iter()
+            .position(|&(reservation_base, _)| reservation_base == base)
+        else {
+            return false;
+        };
+        let (base, end) = self.module_reservations.remove(index);
+        self.regions
+            .retain(|region| !(base <= region.base && region.base < end));
+        self.function_tables
+            .retain(|table| table.image_base() != base);
+        true
+    }
+
     pub(crate) fn map_virtual_allocation(
         &mut self,
         requested_base: u64,
@@ -1168,6 +1192,44 @@ impl GuestMemory {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_module_image_reclaims_the_span_and_keeps_unrelated_regions() {
+        use crate::memory::MemoryPermissions;
+        let mut memory = crate::memory::GuestMemory::new();
+        // An unrelated virtual allocation before and after the module span.
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x180_0001_0000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // Committed headers and one section inside the retained module span.
+        memory
+            .map_region(0x180_0000_0000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x180_0000_1000, 4096, MemoryPermissions::READ_EXECUTE)
+            .unwrap();
+        memory
+            .reserve_module_image_span(0x180_0000_0000, 0x180_0000_8000)
+            .unwrap();
+        assert!(memory.release_module_image(0x180_0000_0000));
+        // The reservation and its committed regions are gone.
+        assert!(memory.read_u64(0x180_0000_0000).is_err());
+        assert!(memory.read_u64(0x180_0000_1000).is_err());
+        // Unrelated allocations survive.
+        assert!(memory.read_u64(0x10000).is_ok());
+        assert!(memory.read_u64(0x180_0001_0000).is_ok());
+        // The holes are allocatable again, including inside the old span.
+        assert!(
+            memory
+                .map_region(0x180_0000_4000, 4096, MemoryPermissions::READ_WRITE)
+                .is_ok()
+        );
+        // A second release of the same base reports absence.
+        assert!(!memory.release_module_image(0x180_0000_0000));
+    }
+
     use super::*;
 
     #[test]

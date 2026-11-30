@@ -59,6 +59,10 @@ exact revision and known limitations.
   the failure answers at several scheduler quanta.
 
 
+
+### Fixed
+- `LoadLibrary` could not load a second module concurrently and could not load at all after explicit-package startup: the layout planner received overlapping occupied intervals because committed image headers and sections lie inside their retained reservation span by design. Occupied intervals are now coalesced into their union, overlapping and adjacent spans merging, so the planner receives the non-overlapping view it requires. Regression evidence prepares two different provisioned modules into one address space while both stay loaded (#1953).
+
 ### Added
 
 - Microsoft STL condition notifications at guest thread exit:

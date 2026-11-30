@@ -2445,6 +2445,48 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// GetFullPathNameW resolves the name against the synthetic drive in the wide width.
+    pub fn get_full_path_name_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        size: u64,
+        buffer: u64,
+        file_part: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = file_part;
+        super::files::get_full_path_name_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            size,
+            buffer,
+            false,
+        )
+    }
+
+    /// GetFullPathNameA resolves the name against the synthetic drive in the narrow width.
+    pub fn get_full_path_name_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        size: u64,
+        buffer: u64,
+        file_part: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = file_part;
+        super::files::get_full_path_name_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            size,
+            buffer,
+            true,
+        )
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

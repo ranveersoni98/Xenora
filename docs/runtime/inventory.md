@@ -20,8 +20,8 @@ independent acceptance or compatibility claims.
 | Partial | 1020 |
 | Stub | 0 |
 | Data-import services | 17 |
-| Aliases of every kind | 1081 |
-| API-set aliases | 866 |
+| Aliases of every kind | 1086 |
+| API-set aliases | 871 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
@@ -53,7 +53,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 20 | 21 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 335 | 213 | 122 | 0 | 111 | 224 | 0 | 11 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 340 | 213 | 127 | 0 | 116 | 224 | 0 | 11 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -77,7 +77,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 866 |
+| API-set | 871 |
 | Ordinal | 35 |
 | Other module | 180 |
 

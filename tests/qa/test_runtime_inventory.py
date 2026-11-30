@@ -75,7 +75,7 @@ class RuntimeInventory(unittest.TestCase):
         self.assertTrue(all("before" in service for service in data["services"]))
         self.assertEqual(
             [s["before"] for s in data["services"] if s["before"]],
-            ["run_pending_writer_for_fd(fd)"],
+            ["run_pending_writer_for_stream(stream)", "run_pending_writer_for_fd(fd)"],
         )
 
     def test_live_registry(self):
@@ -93,7 +93,9 @@ class RuntimeInventory(unittest.TestCase):
         self.assertTrue(all("canonical" in a and "alias" in a for a in inv.aliases))
         self.assertTrue(all("!" in a["canonical"] for a in inv.aliases))
         hooks = [s["before"] for s in inv.services if s["before"]]
-        self.assertEqual(hooks, ["run_pending_writer_for_fd(fd)"])
+        self.assertEqual(
+            hooks, ["run_pending_writer_for_stream(stream)", "run_pending_writer_for_fd(fd)"]
+        )
         text = compact_runtime(inv)
         self.assertIn(f"services={inv.service_count}", text)
         self.assertIn("verified=0", text)

@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Added
 
+- Circular-import fixture evidence: `fixtures/pe/cycle` links two modules
+  into a true import cycle and locks the designed honest refusal — the
+  consumer's `LoadLibrary` returns null (`cycle_runtime_fixture` CLI test);
+  supporting cycles remains a tracked feature question.
 - Reference-counting fixture evidence: `fixtures/pe/refcount` loads one
   runtime module twice and proves exact counting guest-side — same handle,
   survival past the first free, full unload at zero

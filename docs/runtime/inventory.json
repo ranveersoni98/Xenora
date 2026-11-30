@@ -3984,6 +3984,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "lstrcmpW",
+      "kind": "name",
+      "library": "api-ms-win-core-string-obsolete-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "lstrcmpW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "CreateSemaphoreExA",
       "kind": "name",
       "library": "api-ms-win-core-synch-ansi-l1-1-0.dll",
@@ -7554,11 +7564,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_stricmp",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_stricmp"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_strlwr",
       "kind": "name",
       "library": "api-ms-win-crt-string-l1-1-0.dll",
       "status": "partial",
       "symbol": "_strlwr"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_strnicmp",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_strnicmp"
     },
     {
       "api_set": true,
@@ -7944,6 +7974,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strcspn",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "strcspn"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "strlen",
       "kind": "name",
       "library": "api-ms-win-crt-string-l1-1-0.dll",
@@ -8004,11 +8044,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strpbrk",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "strpbrk"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "strrchr",
       "kind": "name",
       "library": "api-ms-win-crt-string-l1-1-0.dll",
       "status": "partial",
       "symbol": "strrchr"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "strtok",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "strtok"
     },
     {
       "api_set": true,
@@ -9387,7 +9447,7 @@
       "canonical_symbol": "_stricmp",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "_stricmp"
     },
     {
@@ -9407,7 +9467,7 @@
       "canonical_symbol": "_strnicmp",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "_strnicmp"
     },
     {
@@ -10107,7 +10167,7 @@
       "canonical_symbol": "strcspn",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "strcspn"
     },
     {
@@ -10187,7 +10247,7 @@
       "canonical_symbol": "strpbrk",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "strpbrk"
     },
     {
@@ -10227,7 +10287,7 @@
       "canonical_symbol": "strtok",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "strtok"
     },
     {
@@ -11457,34 +11517,6 @@
         "library": "ucrtbase.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "_stricmp"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_strnicmp"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "strcspn"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "strpbrk"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "strspn"
       },
       {
@@ -11493,13 +11525,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "strstr"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "strtok"
       },
       {
         "kind": "name",
@@ -20277,8 +20302,8 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_stricmp"
     },
     {
@@ -20297,8 +20322,8 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_strnicmp"
     },
     {
@@ -22197,8 +22222,8 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "strcspn"
     },
     {
@@ -22287,8 +22312,8 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "strpbrk"
     },
     {
@@ -22347,8 +22372,8 @@
       "kind": "name",
       "library": "ucrtbase.dll",
       "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "strtok"
     },
     {
@@ -25493,22 +25518,17 @@
     }
   ],
   "summary": {
-    "aliases": 1098,
-    "api_set_aliases": 883,
-    "canonical_services": 1370,
+    "aliases": 1104,
+    "api_set_aliases": 889,
+    "canonical_services": 1380,
     "data_import_services": 20,
-    "canonical_services": 1374,
-    "data_import_services": 17,
     "duplicate_registrations": 0,
-    "implemented": 327,
-    "implicit_status_services": 83,
+    "implemented": 322,
+    "implicit_status_services": 78,
     "libraries": 38,
-    "manual_services": 1056,
+    "manual_services": 1026,
     "ordinal_aliases": 35,
-    "partial": 1043,
-    "manual_services": 1020,
-    "ordinal_aliases": 35,
-    "partial": 1047,
+    "partial": 1058,
     "structural_consistency_findings": 16,
     "stub": 0,
     "typed_registry_entries": 354,

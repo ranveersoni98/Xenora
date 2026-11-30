@@ -1405,6 +1405,90 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.register("xmem.dll", "XMemFree", handler);
     registry.set_status("xmem.dll", "XMemFree", ServiceStatus::Partial);
 
+    // Probe 220445 bounded XMem surface: partial/synthetic, no physical page backing,
+    // no tools memory, no scatter-map semantics beyond explicit failure.
+    let xmem_s = state.clone();
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemAllocDefault",
+        ServiceStatus::Partial,
+        move |args, _cpu, mem| {
+            let size = args.get(0, mem).map_err(ExitReason::MemoryFault)? as usize;
+            let attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
+            if size == 0 {
+                return Ok(0);
+            }
+            let page_size = 4096usize;
+            let Some(aligned_size) = size
+                .checked_add(page_size - 1)
+                .map(|r| r & !(page_size - 1))
+                .filter(|&a| a != 0)
+            else {
+                return Ok(0);
+            };
+            let alloc_addr = xmem_s
+                .next_alloc_addr
+                .fetch_add(aligned_size as u64, Ordering::SeqCst);
+            let _ = attr;
+            Ok(mem
+                .map_xmem_allocation(alloc_addr, aligned_size, MemoryPermissions::READ_WRITE)
+                .unwrap_or(0))
+        },
+    );
+    let xmem_s = state.clone();
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemFreeDefault",
+        ServiceStatus::Partial,
+        move |args, _cpu, mem| {
+            let addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
+            let _attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
+            if !mem.release_xmem_allocation(addr) {
+                return Err(ExitReason::IllegalInstruction(0xFE));
+            }
+            let _ = &xmem_s;
+            Ok(0)
+        },
+    );
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemIsToolsMemAvailable",
+        ServiceStatus::Partial,
+        |_args, _cpu, _mem| Ok(0),
+    );
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemGetWorkingSetStatistics",
+        ServiceStatus::Partial,
+        move |args, _cpu, mem| {
+            let ptr = args.rcx;
+            let size = args.rdx as usize;
+            if ptr == 0 || size < 8 {
+                return Ok(0);
+            }
+            // Zero struct as bounded/unknown.
+            for i in 0..size {
+                let _ = mem.write_u8(ptr + i as u64, 0);
+            }
+            Ok(1)
+        },
+    );
+    for sym in [
+        "XMemAllocatePhysicalPages",
+        "XMemFreePhysicalPages",
+        "XMemMapPhysicalPages",
+        "XMemMapPhysicalPagesScatter",
+        "XMemTransferMemory",
+        "XMemVirtualAlloc",
+    ] {
+        registry.register_with_status(
+            "xmem.dll",
+            sym,
+            ServiceStatus::Partial,
+            |_args, _cpu, _mem| Err(ExitReason::IllegalInstruction(0xFE)),
+        );
+    }
+
     // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)
     // Prototype graphics device creation for original integration fixtures.
     // In guest ABI: ppDevice is Arg 3 (R9). Writes generation-checked device handle.

@@ -274,6 +274,11 @@ pub const D3D12_TEXTURE_ADDRESS_MODE_WRAP: u32 = 1;
 pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR: u32 = 2;
 /// `D3D12_TEXTURE_ADDRESS_MODE_CLAMP`.
 pub const D3D12_TEXTURE_ADDRESS_MODE_CLAMP: u32 = 3;
+/// `D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE`: coordinates are mirrored once
+/// about zero and then clamped, so a coordinate below zero reads the texel
+/// its absolute value selects and coordinates past the far edge clamp to the
+/// last texel.
+pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE: u32 = 5;
 
 /// Largest image the software reference draws for a textured draw.
 pub const MAX_SOFTWARE_TEXTURED_PIXELS: usize = 4096;
@@ -409,8 +414,8 @@ pub struct SamplerDesc {
 }
 
 impl SamplerDesc {
-    /// Point filtering with clamp addressing. Wrap and mirror addressing are
-    /// supported as well; see [`SamplerDesc::validate`].
+    /// Point filtering with clamp addressing. Wrap, mirror and mirror-once
+    /// addressing are supported as well; see [`SamplerDesc::validate`].
     pub const fn point_clamp() -> Self {
         Self {
             filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -437,11 +442,12 @@ impl SamplerDesc {
                     D3D12_TEXTURE_ADDRESS_MODE_WRAP
                         | D3D12_TEXTURE_ADDRESS_MODE_MIRROR
                         | D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+                        | D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE
                 )
             })
         {
             return Err(GraphicsError::Unsupported(
-                "sampler address mode other than wrap, mirror or clamp",
+                "sampler address mode other than wrap, mirror, mirror-once or clamp",
             ));
         }
         if self.mip_lod_bias != 0.0
@@ -2690,7 +2696,9 @@ impl GraphicsContext {
     /// D3D12 address mode is applied to it in texel space: wrap is
     /// `index rem_euclid(size)`, mirror is `index rem_euclid(2 * size)`
     /// reflected around the far edge, and clamp is
-    /// `index.clamp(0, size - 1)`.
+    /// `index.clamp(0, size - 1)`. Mirror-once is the absolute value of the
+    /// coordinate, so the texel index is `floor(|coord| * size)`, clamped to
+    /// the texture.
     /// BC1 levels are decoded with `xenora_texture::decode_bc1`. Positions
     /// must have `w == 1`.
     pub fn execute_software_reference_textured_draw(
@@ -2746,6 +2754,12 @@ impl GraphicsContext {
                     } else {
                         2 * extent - 1 - mirrored
                     }
+                }
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => {
+                    // The coordinate is mirrored once about zero, so the
+                    // absolute value of the scaled coordinate picks the
+                    // texel before the clamp.
+                    scaled.abs().floor().clamp(0.0, (extent - 1) as f64) as i64
                 }
                 // The sampler was validated, so this is the clamp mode.
                 _ => index.clamp(0, extent - 1),
@@ -3001,6 +3015,7 @@ mod tests {
             D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
             D3D12_TEXTURE_ADDRESS_MODE_WRAP,
             D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+            D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
         ] {
             let mut sampler = SamplerDesc::point_clamp();
             sampler.address_u = mode;

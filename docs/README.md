@@ -44,6 +44,7 @@ retired prototype's fixture and coverage record is in
 - [X1 prototype retirement](testing/x1-retirement.md) — Historical coverage map and byte-built fixtures from the retired standalone experiment workspace.
 - [x86-64 instruction registry](cpu/instruction-registry.md) — Shared decoder, generated tables, semantics, native lowering and how to add a verified instruction form.
 - [Runtime service registry](runtime/registry.md), [typed service coverage](runtime/services.md) and the [live inventory](runtime/inventory.md) — Import resolution, typed Win64 adapters, manual registrations, aliases and status metadata.
+- [Static import audit](diagnostics/import-audit/README.md) and [gap triage](diagnostics/import-audit/gap-triage.md) — Interpretation of the ignored PE-byte census, its evidence boundary, artifact validation and non-runtime follow-up triage.
 - [XTRE startup slice](runtime/xtre.md) — Validated application configuration, isolated sessions, scoped synthetic storage, opt-in reference or native Metal graphics startup, bounded persistent authored sessions, ordered milestones, first-failure diagnostics and the original executable acceptance fixtures.
 - [Package entry observation](runtime/package-entry-observer.md) — Root executable entry boundaries and the initial guest thread environment block.
 - [COM base services](runtime/com.md) — Partial apartment, GUID, task allocation and class lookup behavior, with explicit object-model limits.

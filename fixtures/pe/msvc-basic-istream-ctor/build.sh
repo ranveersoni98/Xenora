@@ -40,7 +40,7 @@ cat > msvcp.def <<'DEF'
 LIBRARY msvcp140.dll
 EXPORTS
     ??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z
-    ??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ
+    ??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ
 DEF
 cat > kernel32.def <<'DEF'
 LIBRARY kernel32.dll

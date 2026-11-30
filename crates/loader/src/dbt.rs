@@ -18,7 +18,7 @@ use crate::jit::{JitError, JitMemory};
 use crate::memory::{GuestMemory, MemoryPermissions};
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment, decode};
 use crate::x86_exec;
-use crate::x86_table::{FORMS, Op};
+use crate::x86_table::{FORMS, Op, lane_binary_rule};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -1657,53 +1657,15 @@ pub fn is_native(insn: &Insn) -> bool {
 
 /// NEON base word for a packed operation with identical lane semantics, and
 /// whether its sources are swapped (BIC is `Vn & !Vm`, PANDN is `!dst & src`).
+/// Lane-wise operations use the table generated from the x86 registry; the
+/// unpack forms below remain handwritten until the registry models lane
+/// permutation as its own rule family.
 #[rustfmt::skip]
 fn neon_operation(op: Op) -> Option<(u32, bool)> {
+    if let Some(rule) = lane_binary_rule(op) {
+        return rule.neon;
+    }
     Some(match op {
-        Op::Pand => (0x4e20_1c00, false), // and.16b
-        Op::Por => (0x4ea0_1c00, false), // orr.16b
-        Op::Pxor => (0x6e20_1c00, false), // eor.16b
-        Op::Pandn => (0x4e60_1c00, true), // bic.16b
-        Op::Paddb => (0x4e20_8400, false), // add.16b
-        Op::Paddw => (0x4e60_8400, false), // add.8h
-        Op::Paddd => (0x4ea0_8400, false), // add.4s
-        Op::Paddq => (0x4ee0_8400, false), // add.2d
-        Op::Psubb => (0x6e20_8400, false), // sub.16b
-        Op::Psubw => (0x6e60_8400, false), // sub.8h
-        Op::Psubd => (0x6ea0_8400, false), // sub.4s
-        Op::Psubq => (0x6ee0_8400, false), // sub.2d
-        Op::Paddsb => (0x4e20_0c00, false), // sqadd.16b
-        Op::Paddsw => (0x4e60_0c00, false), // sqadd.8h
-        Op::Psubsb => (0x4e20_2c00, false), // sqsub.16b
-        Op::Psubsw => (0x4e60_2c00, false), // sqsub.8h
-        Op::Paddusb => (0x6e20_0c00, false), // uqadd.16b
-        Op::Paddusw => (0x6e60_0c00, false), // uqadd.8h
-        Op::Psubusb => (0x6e20_2c00, false), // uqsub.16b
-        Op::Psubusw => (0x6e60_2c00, false), // uqsub.8h
-        Op::Pcmpeqb => (0x6e20_8c00, false), // cmeq.16b
-        Op::Pcmpeqw => (0x6e60_8c00, false), // cmeq.8h
-        Op::Pcmpeqd => (0x6ea0_8c00, false), // cmeq.4s
-        Op::Pcmpgtb => (0x4e20_3400, false), // cmgt.16b
-        Op::Pcmpgtw => (0x4e60_3400, false), // cmgt.8h
-        Op::Pcmpgtd => (0x4ea0_3400, false), // cmgt.4s
-        Op::Pminub => (0x6e20_6c00, false), // umin.16b
-        Op::Pmaxub => (0x6e20_6400, false), // umax.16b
-        Op::Pminsw => (0x4e60_6c00, false), // smin.8h
-        Op::Pmaxsw => (0x4e60_6400, false), // smax.8h
-        Op::Pavgb => (0x6e20_1400, false), // urhadd.16b
-        Op::Pavgw => (0x6e60_1400, false), // urhadd.8h
-        Op::Pmullw => (0x4e60_9c00, false), // mul.8h
-        Op::Pminsb => (0x4e20_6c00, false), // smin.16b
-        Op::Pminsd => (0x4ea0_6c00, false), // smin.4s
-        Op::Pminuw => (0x6e60_6c00, false), // umin.8h
-        Op::Pminud => (0x6ea0_6c00, false), // umin.4s
-        Op::Pmaxsb => (0x4e20_6400, false), // smax.16b
-        Op::Pmaxsd => (0x4ea0_6400, false), // smax.4s
-        Op::Pmaxuw => (0x6e60_6400, false), // umax.8h
-        Op::Pmaxud => (0x6ea0_6400, false), // umax.4s
-        Op::Pmulld => (0x4ea0_9c00, false), // mul.4s
-        Op::Pcmpeqq => (0x6ee0_8c00, false), // cmeq.2d
-        Op::Pcmpgtq => (0x4ee0_3400, false), // cmgt.2d
         Op::Punpcklbw => (0x4e00_3800, false), // zip1.16b
         Op::Punpcklwd => (0x4e40_3800, false), // zip1.8h
         Op::Punpckldq => (0x4e80_3800, false), // zip1.4s

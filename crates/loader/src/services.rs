@@ -50,6 +50,7 @@ mod msvc_ctype;
 mod msvc_ios_lifecycle;
 mod msvc_locale;
 mod msvc_lockit;
+mod msvc_math;
 mod msvc_ostream_lifecycle;
 mod msvc_stl;
 mod msvc_streambuf;

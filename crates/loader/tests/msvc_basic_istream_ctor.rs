@@ -8,6 +8,10 @@
 //! locale ownership and explicit refusals. The service-level checks assert
 //! Win64 nonvolatile-register preservation through the shared harness.
 //!
+//! Constructor calls pass the hidden trailing most-derived integer argument
+//! the Microsoft x64 compiler emits, and inherited construction (a zero
+//! hidden argument) is an explicit refusal.
+//!
 //! Field offsets follow the pinned public Microsoft STL sources at commit
 //! 0cabaf3c7e0a73fe3040aabce40cd8833e80392b:
 //! <https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/istream>.
@@ -101,6 +105,7 @@ fn microsoft_x64_basic_istream_lifecycle_is_bounded() {
         ("basic-istream-ctor-FAULT_CONSTRUCT.exe", None),
         ("basic-istream-ctor-FAULT_DESTROY.exe", None),
         ("basic-istream-ctor-UNSUPPORTED_STANDARD.exe", Some(LIMIT)),
+        ("basic-istream-ctor-UNSUPPORTED_INHERITED.exe", Some(LIMIT)),
         ("basic-istream-ctor-UNSUPPORTED_TIDY.exe", Some(LIMIT)),
     ] {
         let bytes = fs::read(directory.join(name)).expect("read the compiled guest image");
@@ -138,11 +143,12 @@ fn basic_istream_services_keep_windows_x64_register_and_memory_invariants() {
     let buffer = SCRATCH + 0x400;
 
     // The constructor zeroes only gcount and the single virtual basic_ios
-    // base's data. The vbtable and the virtual base's vtable remain guest
-    // owned; the second vbtable and vtordisp of basic_iostream do not exist.
+    // base's data. The vbtable, the caller padding/vtordisp word at 16 and
+    // the virtual base's vtable remain guest owned; the second vbtable of
+    // basic_iostream does not exist.
     fill_object(&mut guest);
-    assert_eq!(guest.call(CTOR, &[object, buffer, 0]), object);
-    for offset in [0, 16] {
+    assert_eq!(guest.call(CTOR, &[object, buffer, 0, 1]), object);
+    for offset in [0, 16, 24] {
         assert_eq!(
             guest.u64_at(object + offset),
             0xA5A500000000 + offset / 8,
@@ -150,20 +156,20 @@ fn basic_istream_services_keep_windows_x64_register_and_memory_invariants() {
         );
     }
     assert_eq!(guest.u64_at(object + 8), 0);
-    assert_eq!(guest.u64_at(object + 24), 0);
-    assert_eq!(guest.u32_at(object + 32), 0);
-    assert_eq!(guest.u32_at(object + 36), 0);
-    assert_eq!(guest.u32_at(object + 40), 0x0201);
+    assert_eq!(guest.u64_at(object + 32), 0);
+    assert_eq!(guest.u32_at(object + 40), 0);
     assert_eq!(guest.u32_at(object + 44), 0);
-    assert_eq!(guest.u64_at(object + 48), 6);
-    assert_eq!(guest.u64_at(object + 56), 0);
+    assert_eq!(guest.u32_at(object + 48), 0x0201);
+    assert_eq!(guest.u32_at(object + 52), 0);
+    assert_eq!(guest.u64_at(object + 56), 6);
     assert_eq!(guest.u64_at(object + 64), 0);
     assert_eq!(guest.u64_at(object + 72), 0);
-    let locale = guest.u64_at(object + 80);
+    assert_eq!(guest.u64_at(object + 80), 0);
+    let locale = guest.u64_at(object + 88);
     assert_ne!(locale, 0);
-    assert_eq!(guest.u64_at(object + 88), buffer);
-    assert_eq!(guest.u64_at(object + 96), 0);
-    assert_eq!(guest.u64_at(object + 104), 0x20);
+    assert_eq!(guest.u64_at(object + 96), buffer);
+    assert_eq!(guest.u64_at(object + 104), 0);
+    assert_eq!(guest.u64_at(object + 112), 0x20);
     let heap = guest.call("GetProcessHeap", &[]);
     assert_ne!(guest.call("HeapSize", &[heap, 0, locale]), u64::MAX);
     assert_eq!(guest.call(DTOR, &[object]), 0);
@@ -171,14 +177,14 @@ fn basic_istream_services_keep_windows_x64_register_and_memory_invariants() {
 
     // A null stream buffer sets badbit without touching gcount's neighbours.
     fill_object(&mut guest);
-    assert_eq!(guest.call(CTOR, &[object, 0, 0]), object);
-    assert_eq!(guest.u32_at(object + 32), 4);
-    assert_eq!(guest.u64_at(object + 88), 0);
+    assert_eq!(guest.call(CTOR, &[object, 0, 0, 1]), object);
+    assert_eq!(guest.u32_at(object + 40), 4);
+    assert_eq!(guest.u64_at(object + 96), 0);
     assert_eq!(guest.call(DTOR, &[object]), 0);
 
     // Invalid objects fault rather than mutating an unmapped address.
     assert!(matches!(
-        guest.fails(CTOR, &[u64::MAX, 0, 0]),
+        guest.fails(CTOR, &[u64::MAX, 0, 0, 1]),
         ExitReason::MemoryFault(_)
     ));
     assert!(matches!(
@@ -186,12 +192,15 @@ fn basic_istream_services_keep_windows_x64_register_and_memory_invariants() {
         ExitReason::MemoryFault(_)
     ));
 
-    // Standard-stream registration and owned cleanup state stay explicit
-    // refusals instead of silently skipping an object Xenora does not own.
+    // Standard-stream registration, inherited construction and owned cleanup
+    // state stay explicit refusals instead of silently skipping an object
+    // Xenora does not own.
     fill_object(&mut guest);
-    assert_eq!(guest.fails(CTOR, &[object, 0, 1]), LIMIT);
+    assert_eq!(guest.fails(CTOR, &[object, 0, 1, 1]), LIMIT);
     fill_object(&mut guest);
-    assert_eq!(guest.call(CTOR, &[object, 0, 0]), object);
-    guest.memory.write_u64(object + 24, 1).unwrap();
+    assert_eq!(guest.fails(CTOR, &[object, buffer, 0, 0]), LIMIT);
+    fill_object(&mut guest);
+    assert_eq!(guest.call(CTOR, &[object, 0, 0, 1]), object);
+    guest.memory.write_u64(object + 32, 1).unwrap();
     assert_eq!(guest.fails(DTOR, &[object]), LIMIT);
 }

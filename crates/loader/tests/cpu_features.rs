@@ -376,8 +376,10 @@ fn prefetch_hints_are_dual_engine_no_ops() {
     }
 }
 
-/// The prefetch group is memory-only and has no mandatory, LOCK or REP prefix.
-/// Those encodings remain explicit illegal instructions in both engines.
+/// The prefetch group is memory-only. A register operand and LOCK are #UD; the
+/// decoder also refuses operand-size and repeat prefixes on forms that do not
+/// declare them, even though hardware ignores those prefixes here. Every
+/// refused encoding stops explicitly in both engines.
 #[test]
 fn prefetch_hint_encoding_restrictions_are_refused() {
     let cases: &[(&str, &[u8])] = &[

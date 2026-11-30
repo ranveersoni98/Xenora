@@ -505,6 +505,11 @@ pub struct ServicesState {
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
     /// The XAudio2 objects of the guest process.
     xaudio2: Mutex<xaudio2::XAudio2>,
+    /// Static TLS templates of the initial package images, captured once the
+    /// package preparation assigns the process-global indexes. Every created
+    /// worker replicates them into independent per-thread storage; empty in
+    /// synthetic startup and module-free runs.
+    static_tls_templates: Mutex<Vec<crate::module_tls::StaticTlsTemplate>>,
 }
 
 /// The console state: the mode bits round-tripping per handle and the
@@ -526,6 +531,27 @@ struct ConsoleState {
 impl ServicesState {
     pub(crate) fn threadpool(&self) -> &Mutex<threadpool::ThreadpoolState> {
         &self.threadpool
+    }
+
+    /// Record the static TLS templates of the initial package images.
+    /// Replacing an earlier batch is correct because a state object belongs
+    /// to one package run at a time.
+    pub(crate) fn set_static_tls_templates(
+        &self,
+        templates: Vec<crate::module_tls::StaticTlsTemplate>,
+    ) {
+        *self
+            .static_tls_templates
+            .lock()
+            .expect("static TLS template state") = templates;
+    }
+
+    /// The templates every created worker replicates, in package order.
+    pub(crate) fn static_tls_templates(&self) -> Vec<crate::module_tls::StaticTlsTemplate> {
+        self.static_tls_templates
+            .lock()
+            .expect("static TLS template state")
+            .clone()
     }
 }
 
@@ -610,6 +636,7 @@ impl ServicesState {
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             xaudio2: Mutex::default(),
+            static_tls_templates: Mutex::default(),
         }
     }
 

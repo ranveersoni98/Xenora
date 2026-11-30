@@ -14,9 +14,7 @@ use xenora_loader::{ServicesState, compat_report_json};
 use xenora_xtre::{ApplicationConfig, FailurePhase, GraphicsBackend, Milestone};
 
 use crate::app::{self, Launch};
-use crate::record::{Blocker, Failure, FailureClass, Record};
-
-/// `ReadFile` on the standard input handle fails with ERROR_INVALID_HANDLE.
+use crate::record::{Failure, FailureClass, Record};
 
 pub const APP: &[u8] = include_bytes!("../../../fixtures/pe/acceptance-lifecycle/app.exe");
 const ENGINE: &[u8] = include_bytes!("../../../fixtures/pe/acceptance-lifecycle/engine.dll");

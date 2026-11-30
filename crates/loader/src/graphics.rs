@@ -136,6 +136,9 @@ pub enum GraphicsError {
     /// after applying the base vertex, outside its vertex buffer, or a flat
     /// draw reads its vertices outside the vertex buffer.
     IndexOutOfRange,
+    /// A buffer copy range outside the source or destination buffer, or one
+    /// whose end overflows.
+    CopyOutOfRange,
     /// A descriptor heap, view, sampler, root signature, binding or draw
     /// outside the supported subset. Nothing is drawn.
     Unsupported(&'static str),
@@ -178,6 +181,10 @@ impl std::fmt::Display for GraphicsError {
                 write!(f, "unsupported index buffer format {format}")
             }
             Self::IndexOutOfRange => write!(f, "draw outside its index or vertex buffer"),
+            Self::CopyOutOfRange => write!(
+                f,
+                "buffer copy range outside the source or destination buffer"
+            ),
             Self::Unsupported(what) => write!(f, "unsupported graphics operation: {what}"),
         }
     }
@@ -667,6 +674,14 @@ pub enum GraphicsCommand {
         resource: GraphicsHandle,
         offset: usize,
         stride: usize,
+    },
+    /// `CopyBufferRegion`: copy bytes from one buffer into another.
+    CopyBufferRegion {
+        dst: GraphicsHandle,
+        dst_offset: u64,
+        src: GraphicsHandle,
+        src_offset: u64,
+        num_bytes: u64,
     },
     DrawInstanced {
         vertex_count_per_instance: u32,
@@ -1377,6 +1392,67 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Record a copy of bytes between two buffers. The copy runs in command
+    /// order, so the draws around it observe the copied bytes. Both buffers
+    /// must be buffers, they must differ, the destination must not be backed
+    /// by guest memory, and the range must lie inside both buffers.
+    pub fn cmd_copy_buffer_region(
+        &mut self,
+        list: GraphicsHandle,
+        dst: GraphicsHandle,
+        dst_offset: u64,
+        src: GraphicsHandle,
+        src_offset: u64,
+        num_bytes: u64,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let dst_res = self
+            .resources
+            .get(&dst)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let src_res = self
+            .resources
+            .get(&src)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if dst_res.desc.dimension != ResourceDimension::Buffer
+            || src_res.desc.dimension != ResourceDimension::Buffer
+        {
+            return Err(GraphicsError::Unsupported(
+                "copy between non-buffer resources",
+            ));
+        }
+        if dst == src {
+            return Err(GraphicsError::Unsupported("copy within one buffer"));
+        }
+        if dst_res.guest_backing_addr.is_some() {
+            return Err(GraphicsError::Unsupported(
+                "copy into a guest-backed buffer",
+            ));
+        }
+        let in_range = |offset: u64, len: usize| {
+            offset
+                .checked_add(num_bytes)
+                .is_some_and(|end| end <= len as u64)
+        };
+        if !in_range(dst_offset, dst_res.data.len()) || !in_range(src_offset, src_res.data.len()) {
+            return Err(GraphicsError::CopyOutOfRange);
+        }
+        cmd_list.commands.push(GraphicsCommand::CopyBufferRegion {
+            dst,
+            dst_offset,
+            src,
+            src_offset,
+            num_bytes,
+        });
+        Ok(())
+    }
+
     /// Record draw instanced.
     pub fn cmd_draw_instanced(
         &mut self,
@@ -1955,6 +2031,9 @@ impl GraphicsContext {
             GraphicsCommand::SetIndexBuffer {
                 resource: named, ..
             } => *named == resource,
+            GraphicsCommand::CopyBufferRegion { dst, src, .. } => {
+                *dst == resource || *src == resource
+            }
             _ => false,
         }
     }
@@ -2166,6 +2245,39 @@ impl GraphicsContext {
                     vertex_resource = Some(*resource);
                     vertex_offset = *offset;
                     vertex_stride = *stride;
+                }
+                GraphicsCommand::CopyBufferRegion {
+                    dst,
+                    dst_offset,
+                    src,
+                    src_offset,
+                    num_bytes,
+                } => {
+                    // The handles are re-checked here: a resource may have
+                    // been destroyed after the list was recorded.
+                    let bytes =
+                        usize::try_from(*num_bytes).map_err(|_| GraphicsError::CopyOutOfRange)?;
+                    let src_offset =
+                        usize::try_from(*src_offset).map_err(|_| GraphicsError::CopyOutOfRange)?;
+                    let mut buf = vec![0u8; bytes];
+                    {
+                        let src_resource = self
+                            .resources
+                            .get(src)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        Self::read_resource(src_resource, memory, src_offset, &mut buf)?;
+                    }
+                    let dst_resource = self
+                        .resources
+                        .get_mut(dst)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let dst_offset =
+                        usize::try_from(*dst_offset).map_err(|_| GraphicsError::CopyOutOfRange)?;
+                    let end = dst_offset
+                        .checked_add(bytes)
+                        .filter(|&end| end <= dst_resource.data.len())
+                        .ok_or(GraphicsError::CopyOutOfRange)?;
+                    dst_resource.data[dst_offset..end].copy_from_slice(&buf);
                 }
                 GraphicsCommand::SetIndexBuffer {
                     resource,

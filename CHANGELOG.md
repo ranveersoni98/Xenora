@@ -19,6 +19,15 @@ exact revision and known limitations.
 
 ### Added
 
+- Command lists can copy bytes between two buffers with `cmd_copy_buffer_region`.
+  The copy runs in command order when the list executes, so the draws recorded
+  around it observe the copied bytes. A copy between non-buffer resources, a
+  copy within one buffer, a copy into a guest-backed buffer and a copy whose
+  range leaves a buffer are refused, and a buffer a recording list copies to or
+  from cannot be destroyed until the list is closed. The command is not exposed
+  to guests yet. On an Apple M4, draws from copied buffers give the same pixels
+  on native Metal as on the reference (#2056).
+
 - A command list can now set one scissor rectangle with
   `cmd_set_scissor_rect`, which limits every later draw in that list to the
   pixels it covers. `left` and `top` are inclusive and `right` and `bottom`

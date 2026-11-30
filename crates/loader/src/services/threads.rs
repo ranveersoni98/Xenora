@@ -547,6 +547,7 @@ impl ServicesState {
         {
             *exit_code = Some(code);
         }
+        super::msvc_xnotify::drain_thread_exit(self, memory, id, thread.teb);
         self.abandon_mutexes(thread.teb);
         self.retire_thread_last_error(thread.teb);
         self.com().retire_thread(thread.teb);

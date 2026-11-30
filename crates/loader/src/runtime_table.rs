@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 382] = [
+pub static SERVICES: [ServiceMetadata; 389] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3920,6 +3920,83 @@ pub static SERVICES: [ServiceMetadata; 382] = [
     },
     ServiceMetadata {
         library: "msvcp140.dll",
+        symbol: "?flags@ios_base@std@@QEAAHH@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "new", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the masked replacement is the whole documented contract",
+        reference: "iostream ios format state",
+        tests: &["msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?setf@ios_base@std@@QEAAHH@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "new", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the masked bit setting is the whole documented contract",
+        reference: "iostream ios format state",
+        tests: &["msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?setf@ios_base@std@@QEAAHHH@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "new", kind: "u64" }, Parameter { name: "mask", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the mask-clear-then-apply arithmetic is the whole documented contract",
+        reference: "iostream ios format state",
+        tests: &["msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?unsetf@ios_base@std@@QEAAXH@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "mask", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the mask clearing is the whole documented contract",
+        reference: "iostream ios format state",
+        tests: &["msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?precision@ios_base@std@@QEAA_J_J@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "new", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the previous-value replacement is the whole documented contract",
+        reference: "iostream ios format state",
+        tests: &["msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?width@ios_base@std@@QEAA_J_J@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "new", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the previous-value replacement is the whole documented contract",
+        reference: "iostream ios format state",
+        tests: &["msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "new", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the previous-character replacement is the whole documented contract",
+        reference: "iostream ios format state",
+        tests: &["msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
         symbol: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z",
         parameters: &[Parameter { name: "istream", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }],
         result: "u64",
@@ -7278,6 +7355,70 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::init_dtor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?flags@ios_base@std@@QEAAHH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_flags(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?setf@ios_base@std@@QEAAHH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_setf(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?setf@ios_base@std@@QEAAHHH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_setf_masked(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?unsetf@ios_base@std@@QEAAXH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_unsetf(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?precision@ios_base@std@@QEAA_J_J@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_precision(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?width@ios_base@std@@QEAA_J_J@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_width(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_fill(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

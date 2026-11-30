@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 382 |
+| Services with a declared ABI | 389 |
 | Data exports (variables, not functions) | 10 |
-| Generated adapters | 372 |
-| Unique handler implementations | 347 |
+| Generated adapters | 379 |
+| Unique handler implementations | 354 |
 | Implemented | 135 |
-| Partial | 247 |
+| Partial | 254 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 382 |
+| Conformance-tested through guest dispatch | 389 |
 | API-set aliases (not services) | 392 |
 | Independently accepted | 0 |
 
@@ -374,6 +374,13 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!??0Init@ios_base@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the limit answer a count overflow meets |
 | `msvcp140.dll!?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z` | `(object: ptr) -> u64` | partial | with the limit answer a count underflow meets |
 | `msvcp140.dll!??1Init@ios_base@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the limit answer a count underflow meets |
+| `msvcp140.dll!?flags@ios_base@std@@QEAAHH@Z` | `(object: ptr, new: u64) -> u64` | partial | never of its own: the masked replacement is the whole documented contract |
+| `msvcp140.dll!?setf@ios_base@std@@QEAAHH@Z` | `(object: ptr, new: u64) -> u64` | partial | never of its own: the masked bit setting is the whole documented contract |
+| `msvcp140.dll!?setf@ios_base@std@@QEAAHHH@Z` | `(object: ptr, new: u64, mask: u64) -> u64` | partial | never of its own: the mask-clear-then-apply arithmetic is the whole documented contract |
+| `msvcp140.dll!?unsetf@ios_base@std@@QEAAXH@Z` | `(object: ptr, mask: u64) -> u64` | partial | never of its own: the mask clearing is the whole documented contract |
+| `msvcp140.dll!?precision@ios_base@std@@QEAA_J_J@Z` | `(object: ptr, new: u64) -> u64` | partial | never of its own: the previous-value replacement is the whole documented contract |
+| `msvcp140.dll!?width@ios_base@std@@QEAA_J_J@Z` | `(object: ptr, new: u64) -> u64` | partial | never of its own: the previous-value replacement is the whole documented contract |
+| `msvcp140.dll!?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z` | `(object: ptr, new: u64) -> u64` | partial | never of its own: the previous-character replacement is the whole documented contract |
 | `msvcp140.dll!??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z` | `(istream: ptr, out: ptr) -> u64` | implemented | never of its own: extraction saturation and failbit arithmetic is the whole documented contract |
 | `msvcp140.dll!??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z` | `(istream: ptr, out: ptr) -> u64` | implemented | never of its own: extraction saturation and failbit arithmetic is the whole documented contract |
 | `msvcp140.dll!??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z` | `(istream: ptr, out: ptr) -> u64` | implemented | never of its own: extraction saturation and failbit arithmetic is the whole documented contract |

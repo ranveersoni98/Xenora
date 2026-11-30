@@ -17751,7 +17751,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z"
@@ -17761,7 +17761,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?flags@ios_base@std@@QEAAHH@Z"
@@ -17941,7 +17941,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?precision@ios_base@std@@QEAA_J_J@Z"
@@ -18061,7 +18061,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setf@ios_base@std@@QEAAHH@Z"
@@ -18071,7 +18071,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setf@ios_base@std@@QEAAHHH@Z"
@@ -18241,7 +18241,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?unsetf@ios_base@std@@QEAAXH@Z"
@@ -18251,7 +18251,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?width@ios_base@std@@QEAA_J_J@Z"
@@ -25666,13 +25666,13 @@
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 38,
-    "manual_services": 1012,
+    "manual_services": 1005,
     "ordinal_aliases": 35,
     "partial": 1072,
     "structural_consistency_findings": 16,
     "stub": 0,
-    "typed_registry_entries": 382,
-    "typed_services": 382,
+    "typed_registry_entries": 389,
+    "typed_services": 389,
     "wanted_imports": null,
     "wanted_missing": null
   },

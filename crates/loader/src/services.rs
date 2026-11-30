@@ -1163,7 +1163,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     let ios_storage = msvc_ios_storage::Storage::new();
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
-    msvc_basic_ios::register(registry);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_ostream_insert::register(registry);
@@ -2147,6 +2146,52 @@ pub(crate) mod handlers {
         out: u64,
     ) -> Outcome<u64> {
         super::msvc_istream_extract::extract_bool_typed(context.state, context.memory, istream, out)
+    }
+
+    /// ios_base::flags replacement.
+    pub fn ios_flags(context: &mut ServiceContext<'_>, object: u64, new: u64) -> Outcome<u64> {
+        super::msvc_basic_ios::ios_flags_typed(context.state, context.memory, object, new)
+    }
+
+    /// ios_base::setf, two-argument form.
+    pub fn ios_setf(context: &mut ServiceContext<'_>, object: u64, new: u64) -> Outcome<u64> {
+        super::msvc_basic_ios::ios_setf_typed(context.state, context.memory, object, new)
+    }
+
+    /// ios_base::setf, three-argument masked form.
+    pub fn ios_setf_masked(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        new: u64,
+        mask: u64,
+    ) -> Outcome<u64> {
+        super::msvc_basic_ios::ios_setf_masked_typed(
+            context.state,
+            context.memory,
+            object,
+            new,
+            mask,
+        )
+    }
+
+    /// ios_base::unsetf mask clearing.
+    pub fn ios_unsetf(context: &mut ServiceContext<'_>, object: u64, mask: u64) -> Outcome<u64> {
+        super::msvc_basic_ios::ios_unsetf_typed(context.state, context.memory, object, mask)
+    }
+
+    /// ios_base::precision replacement.
+    pub fn ios_precision(context: &mut ServiceContext<'_>, object: u64, new: u64) -> Outcome<u64> {
+        super::msvc_basic_ios::ios_precision_typed(context.state, context.memory, object, new)
+    }
+
+    /// ios_base::width replacement.
+    pub fn ios_width(context: &mut ServiceContext<'_>, object: u64, new: u64) -> Outcome<u64> {
+        super::msvc_basic_ios::ios_width_typed(context.state, context.memory, object, new)
+    }
+
+    /// basic_ios::fill replacement.
+    pub fn ios_fill(context: &mut ServiceContext<'_>, object: u64, new: u64) -> Outcome<u64> {
+        super::msvc_basic_ios::ios_fill_typed(context.state, context.memory, object, new)
     }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.

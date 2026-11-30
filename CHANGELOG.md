@@ -62,6 +62,8 @@ exact revision and known limitations.
 - The import registry records structured diagnostics for unresolved imports and for invoked explicit stubs. A diagnostic carries the exact requested module, symbol and name/ordinal kind, the owning image when known and the IAT RVA when observed through a PE table; a shareable log handle lets a caller inspect them after the registry is moved into startup. Normal unresolved-import rejection, memory validation, Win64 ABI checks and transactional binding are unchanged, and no return value is synthesized for an unsupported contract. `ModuleBindingPlan::missing_imports` exposes the same structured view for package images with the consuming module as owning image, separately from implemented-service coverage. Original compiled PE and DLL guests verify exact identities, ordinal/name distinction, owning image, explicit stub refusal and unchanged binding; local Apple Silicon verification only, with no Windows, Xbox, game-execution or independent-acceptance claim.
 - The MSVCP thread-exit notification surface (`_Cnd_register_at_thread_exit`, `_Cnd_unregister_at_thread_exit` and `_Cnd_do_broadcast_at_thread_exit`) moved into the typed runtime-service catalog as implemented-status entries, the registration bookkeeping and the exit drain moving verbatim.
 - The MSVCP condition-variable surface (`_Cnd_init` and its in-situ forms, `_Cnd_destroy`, the wait pair and the wake operations) moved into the typed runtime-service catalog as implemented-status entries, the cooperative parking and the deadline conversion moving verbatim.
+- The MSVCP mutex surface (`_Mtx_init` and its in-situ forms, `_Mtx_destroy`, the admission trio and the inspection accessors) moved into the typed runtime-service catalog as implemented-status entries, the SRW-backed admission and recursion accounting moving verbatim.
+
 - The eight thread-local and fiber-local storage services (the TLS core five including `TlsGetValue2`, plus `FlsAlloc`, `FlsGetValue` and `FlsSetValue`) moved from hand-written registration into the typed runtime-service catalog as canonical kernel32 entries with generated processthreads and fibers api-set aliases; `FlsFree` stays hand-written because invoking its guest cleanup callback is beyond the catalog’s current typed dispatch.
 - `FreeLibrary` now runs a dynamically loaded module's detach notifications before teardown: TLS callbacks then `DllMain`, each with the detach reason and ignored return values as on Windows, with catalog removal and memory release only after the sequence completes; the original loadlib fixtures prove the ordering from the guest side through an armed probe that survives the image release, and the positive control still exits exactly 70 (#1978).
 - The kernel32 date and time picture services `GetDateFormatEx` and `GetTimeFormatEx` moved from hand-written registration on the datetime api-set into the typed runtime-service catalog as canonical kernel32 entries with generated aliases, clearing the first two structural-consistency findings the inventory detector reports.
@@ -124,7 +126,6 @@ exact revision and known limitations.
   worker's exit. The original compiled witness verifies the handoff, the
   signed negative exit status bit-for-bit, the notification delivery and
   the failure answers at several scheduler quanta.
-
 
 
 ### Fixed
@@ -442,10 +443,7 @@ exact revision and known limitations.
 - The 256-bit form of VPBLENDVB executes in both engines: each byte lane is selected from the first or second source by the sign bit of the matching lane of the control register the immediate's high nibble names, independently in each 128-bit half. Fixtures cover register and memory sources with several control registers against the independent byte-array reference. The AVX2 CPUID witness moves to the gather instructions, which stay refused. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
 
 
-
 - VTESTPS and VTESTPD execute in both engines at both vector widths: the sign bit of each 32- or 64-bit lane decides ZF (no lane with both signs set) and CF (every set sign of the second source meets a set sign of the first), with the remaining flags cleared as the SDM orders. Fixtures compare the flags against an independent byte-array reference in both engines, including the all-zero and all-set edge patterns that decide the reductions. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
-
-
 
 
 - VMASKMOVPS and VMASKMOVPD execute in both engines at 128 and 256 bits: lanes are loaded or stored only when the sign bit of their mask lane is set, masked lanes are never accessed, so fault suppression matches the manual. Validated against an independent byte-array reference in `tests/x86_avx2.rs`, including the memory write-back of masked stores.

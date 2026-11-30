@@ -963,7 +963,7 @@
       "counts_toward_personal_workload": true,
       "issue": null,
       "pr": 2002,
-      "test_status": "Draft PR #2002 adds the four PREFETCHh forms. Local Apple Silicon checks passed: generated decoder and LLVM fixtures, 9 cpu_features tests and 22 x86_integer tests, including dual-engine no-fault and illegal-encoding controls. Wider workspace, Clippy and ARM64 release checks are recorded on the PR.",
+      "test_status": "Draft PR #2002 adds the four PREFETCHh forms. Passed locally: format, generated decoder and LLVM fixtures, 9 cpu_features tests, 22 x86_integer tests including dual-engine no-fault and refusal controls, all offline audits, and the ARM64 release build. Workspace tests: 507 loader unit tests passed with one pre-existing Xbox launch fixture failure from the missing Homebrew rust-lld. Workspace Clippy is blocked by five lints in untouched synch.rs and datetime.rs; a scoped loader Clippy pass with only those unrelated lints allowed is clean.",
       "limitations": "Hint cache effects are not simulated. Local interpreter and ARM64 DBT agreement is synthetic evidence only; no hardware, Windows, Xbox, game-execution or independent-acceptance claim. SSE CPUID stays clear because MMX-state conversions remain unsupported; unsupported forms must still fail explicitly.",
       "assignment_side": "personal"
     },

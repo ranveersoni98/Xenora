@@ -2900,6 +2900,34 @@ service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
     ref xnotify.cpp _Cnd_do_broadcast_at_thread_exit
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
 
+# The MSVCP codecvt locale::id data exports, following the public STL contract:
+# one distinct zero-initialized pointer-sized guest object per specialization,
+# allocated lazily on first binding.
+
+data msvcp140_codecvt_ids.dll ?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A
+    provider codecvt_id_schar_data
+    status partial
+    ref xlocale codecvt id
+    test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
+
+data msvcp140_codecvt_ids.dll ?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A
+    provider codecvt_id_schar16_data
+    status partial
+    ref xlocale codecvt id
+    test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
+
+data msvcp140_codecvt_ids.dll ?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A
+    provider codecvt_id_uchar_data
+    status partial
+    ref xlocale codecvt id
+    test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
+
+data msvcp140_codecvt_ids.dll ?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A
+    provider codecvt_id_uchar16_data
+    status partial
+    ref xlocale codecvt id
+    test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
+
 # The MSVCP ostream insertion surface, following the public STL contract:
 # formatted output honoring the stream's flags, width and precision through
 # the guest streambuf.

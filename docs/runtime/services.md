@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 420 |
-| Data exports (variables, not functions) | 11 |
+| Services with a declared ABI | 424 |
+| Data exports (variables, not functions) | 15 |
 | Generated adapters | 409 |
 | Unique handler implementations | 382 |
 | Implemented | 141 |
-| Partial | 279 |
+| Partial | 283 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 420 |
+| Conformance-tested through guest dispatch | 424 |
 | API-set aliases (not services) | 396 |
 | Independently accepted | 0 |
 
@@ -353,6 +353,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Cnd_register_at_thread_exit` | `(cnd: ptr, mtx: ptr, res: ptr) -> u64` | implemented | never: recording the notification always succeeds |
 | `msvcp140.dll!_Cnd_unregister_at_thread_exit` | `(mtx: ptr) -> u64` | implemented | never: dropping the registrations always succeeds |
 | `msvcp140.dll!_Cnd_do_broadcast_at_thread_exit` | `() -> u64` | implemented | never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires |
+| `msvcp140_codecvt_ids.dll!?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
+| `msvcp140_codecvt_ids.dll!?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
+| `msvcp140_codecvt_ids.dll!?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
+| `msvcp140_codecvt_ids.dll!?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z` | `(ostream: ptr, value: u64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z` | `(ostream: ptr, value: u64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z` | `(ostream: ptr, value: u64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |

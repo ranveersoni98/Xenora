@@ -18,6 +18,8 @@ exact revision and known limitations.
 
 
 ### Added
+- The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
+
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.
 
 - The MSVCP istream integer extraction operators moved into the typed runtime-service catalog as nine implemented-status entries — the signed and unsigned forms across the documented widths plus the existing boolean form — with new integration conformance covering whitespace skipping, base detection, the auto-base zero corner, and the saturation-plus-failbit contract on overflow and empty input.

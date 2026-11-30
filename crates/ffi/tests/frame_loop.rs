@@ -267,6 +267,34 @@ fn repeated_sessions_do_not_grow_the_memory_footprint() {
 #[test]
 fn fifty_sessions_keep_a_flat_footprint_after_each_destroy() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    const CHILD: &str = "XENORA_FRAME_LOOP_FOOTPRINT_TEST_CHILD";
+    const TEST: &str = "fifty_sessions_keep_a_flat_footprint_after_each_destroy";
+    const COMPLETED: &str = "completed isolated frame-loop footprint measurements";
+    const READINGS: &str = "footprint after each destroy (MiB): ";
+    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        // A lock serializes tests but cannot discard Metal and allocator state
+        // left in this process by an earlier test. Measure a fresh process.
+        let harness = std::env::current_exe().expect("find the frame-loop test harness");
+        let output = std::process::Command::new(harness)
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the isolated footprint test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == COMPLETED),
+            "isolated footprint test did not complete ({})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        let readings = stdout
+            .lines()
+            .find_map(|line| line.find(READINGS).map(|start| &line[start..]))
+            .expect("read the isolated footprint measurements");
+        println!("{readings}");
+        eprint!("{stderr}");
+        return;
+    }
     let one = |kind: usize| {
         let session = session();
         match kind {
@@ -297,7 +325,7 @@ fn fifty_sessions_keep_a_flat_footprint_after_each_destroy() {
     one(0); // the first session allocates the shared queue's working set
     let readings: Vec<u64> = (0..50).map(|i| one(i % 3)).collect();
     let mib: Vec<u64> = readings.iter().map(|r| r >> 20).collect();
-    println!("footprint after each destroy (MiB): {mib:?}");
+    println!("{READINGS}{mib:?}");
     let median = |values: &[u64]| {
         let mut sorted = values.to_vec();
         sorted.sort_unstable();
@@ -328,6 +356,7 @@ fn fifty_sessions_keep_a_flat_footprint_after_each_destroy() {
         outliers.len(),
         centre >> 20
     );
+    println!("{COMPLETED}");
 }
 
 /// Two sessions render at the same time through the shared Metal queue (#290). Each

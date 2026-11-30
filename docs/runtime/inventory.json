@@ -6634,6 +6634,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "fegetround",
+      "kind": "name",
+      "library": "api-ms-win-crt-runtime-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "fegetround"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "fesetround",
+      "kind": "name",
+      "library": "api-ms-win-crt-runtime-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "fesetround"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "perror",
       "kind": "name",
       "library": "api-ms-win-crt-runtime-l1-1-0.dll",
@@ -18768,6 +18788,16 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "fegetround"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -18782,6 +18812,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "ferror"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "fesetround"
     },
     {
       "data_import": false,
@@ -22975,17 +23015,17 @@
     }
   ],
   "summary": {
-    "aliases": 1070,
-    "api_set_aliases": 856,
-    "canonical_services": 1169,
+    "aliases": 1072,
+    "api_set_aliases": 858,
+    "canonical_services": 1171,
     "data_import_services": 15,
     "duplicate_registrations": 0,
     "implemented": 264,
     "implicit_status_services": 81,
     "libraries": 32,
-    "manual_services": 865,
+    "manual_services": 867,
     "ordinal_aliases": 35,
-    "partial": 905,
+    "partial": 907,
     "structural_consistency_findings": 0,
     "stub": 0,
     "typed_registry_entries": 304,

@@ -2725,7 +2725,6 @@ data msvcrt.dll _timezone
     status partial
     ref stdlib.h _timezone
     test legacy_data_imports_bind_the_crt_variable_cells
-
 # Date and time pictures documented in winnls.h: the locale is a wide-string
 # name, the capacity a signed int whose upper register bits the ABI ignores.
 
@@ -3055,6 +3054,7 @@ service msvcp140.dll ??1Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
 
 
 
+
 # The MSVCP ios_base sparse-storage surface: xalloc index allocation, the
 # iword/pword slot references and the _Findarr node resolution backing them,
 # plus the _Index counter data cell the compiled guests import at -O1.
@@ -3286,6 +3286,28 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     fails with the object-validation answer malformed storage meets
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
+
+service kernel32.dll LocaleNameToLCID(name: ptr, flags: u32) -> u32
+    handler locale_name_to_lcid
+    status partial
+    alias api-ms-win-core-localization-l1-2-0.dll
+    fails returns zero for an unmodeled locale; last error is not set
+    note returns 0x0409 for en-US or a null name, and zero for an unknown or unsupported locale name
+    ref winnls.h LocaleNameToLCID
+    test runtime_probe220445::locale_name_and_geo_answers_are_bounded
+
+service kernel32.dll GetUserDefaultGeoName(buffer: ptr, count: i32) -> i32
+    handler get_user_default_geo_name
+    status partial
+    alias api-ms-win-core-localization-l1-2-3.dll
+    fails returns zero when count is less than three; last error is not set
+    note writes US and a terminator and returns three when count is sufficient; count zero returns zero rather than the Windows size query
+    ref winnls.h GetUserDefaultGeoName
+    test runtime_probe220445::locale_name_and_geo_answers_are_bounded
+
 
 # The MSVCP locking surface, following the public STL contracts: the `_Mtx`
 # critical sections live in guest-owned storage, the `_Lockit` guards select

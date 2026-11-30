@@ -2444,6 +2444,25 @@ pub(crate) mod handlers {
         )
     }
 
+    /// LocaleNameToLCID: the locale identifier of the wide-string name, or the
+    /// one modeled user-default locale when the name is null.
+    pub fn locale_name_to_lcid(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        _flags: u32,
+    ) -> Outcome<u32> {
+        super::sysinfo::locale_name_to_lcid_service(context.memory, name)
+    }
+
+    /// GetUserDefaultGeoName: the two-letter geo name of the modeled region.
+    pub fn get_user_default_geo_name(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        count: i32,
+    ) -> Outcome<i32> {
+        super::sysinfo::get_user_default_geo_name(context.memory, buffer, count)
+    }
+
     // Data-export providers for the legacy CRT variables a msvcrt.dll-linked
     // image imports as data (#643). Each cell is the one the modern accessors
     // maintain, so the legacy data view and the function view cannot

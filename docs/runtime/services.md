@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 428 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
-| Implemented | 141 |
-| Partial | 283 |
+| Generated adapters | 413 |
+| Unique handler implementations | 386 |
+| Implemented | 142 |
+| Partial | 286 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 428 |
+| API-set aliases (not services) | 399 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!SetFileTime` | `(handle: ptr, creation: ptr, access: ptr, write: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write or write-attributes access, and ERROR_NOACCESS for an unreadable time pointer, exactly as documented |
+| `kernel32.dll!SetSystemTime` | `(time: ptr) -> u64` | implemented | 0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have |
+| `kernel32.dll!FindClose` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented |
+| `kernel32.dll!FindVolumeClose` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented |

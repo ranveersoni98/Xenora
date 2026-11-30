@@ -3589,3 +3589,39 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The file-time writing and search cleanup of kernel32. The drive tracks
+# real times now, so setting them replaces the tracked slots exactly as
+# Windows does; the system clock is a different matter the machine honestly
+# refuses.
+
+service kernel32.dll SetFileTime(handle: ptr, creation: ptr, access: ptr, write: ptr) -> u64
+    handler set_file_time
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write or write-attributes access, and ERROR_NOACCESS for an unreadable time pointer, exactly as documented
+    ref fileapi.h SetFileTime
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::set_file_time_writes_times_the_attributes_read_back
+
+service kernel32.dll SetSystemTime(time: ptr) -> u64
+    handler set_system_time
+    status implemented
+    fails 0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have
+    ref sysinfoapi.h SetSystemTime
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::set_file_time_writes_times_the_attributes_read_back
+
+service kernel32.dll FindClose(handle: ptr) -> u64
+    handler find_close
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented
+    ref fileapi.h FindClose
+    test runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries
+
+service kernel32.dll FindVolumeClose(handle: ptr) -> u64
+    handler find_volume_close
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented
+    ref fileapi.h FindVolumeClose
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends

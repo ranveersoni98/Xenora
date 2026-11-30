@@ -2445,6 +2445,45 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// SetFileTime writes the times the drive tracks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_file_time(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        creation: u64,
+        access: u64,
+        write: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_time_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            creation,
+            access,
+            write,
+        )
+    }
+
+    /// SetSystemTime is honestly unsupported on this machine.
+    pub fn set_system_time(context: &mut ServiceContext<'_>, _time: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_system_time_typed(context.state, teb)
+    }
+
+    /// FindClose releases the search handle.
+    pub fn find_close(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_close_typed(context.state, teb, handle)
+    }
+
+    /// FindVolumeClose releases the volume search handle.
+    pub fn find_volume_close(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_close_typed(context.state, teb, handle)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

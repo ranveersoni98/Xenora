@@ -820,6 +820,76 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed file-time and search-close services, one per catalog handler ----
+
+/// SetFileTime writes the times the drive tracks: each non-null FILETIME
+/// pointer replaces its slot of the file's creation, access and write
+/// times exactly as Windows does.
+pub(super) fn set_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation: u64,
+    access: u64,
+    write: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let path = file.path.clone();
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str)
+        .to_owned();
+    let mut times = objects
+        .file_times
+        .get(&times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    let mut read_error = false;
+    for (index, pointer) in [creation, access, write].into_iter().enumerate() {
+        if pointer == 0 {
+            continue;
+        }
+        match memory.read_u64(pointer) {
+            Ok(value) => times[index] = value,
+            Err(_) => read_error = true,
+        }
+    }
+    if read_error {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    objects.file_times.insert(times_key, times);
+    drop(objects);
+    Ok(1)
+}
+
+/// SetSystemTime would move the injected clock for the one process -
+/// machinery the machine does not have, honestly refused.
+pub(super) fn set_system_time_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+/// FindClose releases the search handle exactly as documented.
+pub(super) fn find_close_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    objects.handles.remove(&handle);
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -1472,17 +1542,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    let volume_close = Arc::clone(state);
-    registry.register(KERNEL32, "FindVolumeClose", move |args, cpu, memory| {
-        let _ = memory;
-        let mut objects = volume_close.objects.lock().expect("guest object state");
-        if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
-            return volume_close.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        objects.handles.remove(&args.rcx);
-        Ok(1)
-    });
-
     // The volume information is fixed: one label, one serial, the hosted
     // filesystem's limits.
     for (symbol, wide) in [
@@ -1813,16 +1872,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             Ok(1)
         });
     }
-
-    let find_close = Arc::clone(state);
-    registry.register(KERNEL32, "FindClose", move |args, cpu, _| {
-        let mut objects = find_close.objects.lock().expect("guest object state");
-        if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
-            return find_close.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        objects.handles.remove(&args.rcx);
-        Ok(1)
-    });
 
     let size = Arc::clone(state);
     registry.register(KERNEL32, "GetFileSizeEx", move |args, cpu, memory| {
@@ -2924,49 +2973,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(0)
     });
 
-    // SetFileTime writes the times the drive now tracks: each non-null
-    // FILETIME pointer replaces its slot of the file's creation, access and
-    // write times, exactly as Windows does. SetSystemTime would move the
-    // injected clock for the one process, machinery the machine does not
-    // have.
-    let set_file_time = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileTime", move |args, cpu, memory| {
-        let mut objects = set_file_time.objects.lock().expect("guest object state");
-        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-            return set_file_time.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
-            return set_file_time.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let path = file.path.clone();
-        let times_key = objects
-            .hardlinks
-            .get(&path)
-            .map_or(path.as_str(), String::as_str)
-            .to_owned();
-        let mut times = objects
-            .file_times
-            .get(&times_key)
-            .copied()
-            .unwrap_or(EPOCH_FILETIME3);
-        let mut read_error = false;
-        for (index, pointer) in [args.rdx, args.r8, args.r9].into_iter().enumerate() {
-            if pointer == 0 {
-                continue;
-            }
-            match memory.read_u64(pointer) {
-                Ok(value) => times[index] = value,
-                Err(_) => read_error = true,
-            }
-        }
-        if read_error {
-            return set_file_time.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        objects.file_times.insert(times_key, times);
-        drop(objects);
-        Ok(1)
-    });
-
     let get_file_time = Arc::clone(state);
     registry.register(KERNEL32, "GetFileTime", move |args, cpu, memory| {
         let objects = get_file_time.objects.lock().expect("guest object state");
@@ -2994,11 +3000,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     });
 
     registry.alias(FILE_API, KERNEL32, "GetFileTime");
-    let set_system_time = Arc::clone(state);
-    registry.register(KERNEL32, "SetSystemTime", move |args, cpu, memory| {
-        let _ = (args, memory);
-        set_system_time.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
-    });
 
     // LocalFileTimeToFileTime: bounded UTC identity (no timezone DB modeled).
     let local_ft = Arc::clone(state);

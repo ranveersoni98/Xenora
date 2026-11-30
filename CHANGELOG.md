@@ -18,6 +18,9 @@ exact revision and known limitations.
 
 
 ### Added
+
+- `kernel32.dll` now generates the file-time writing and search cleanup services from the typed runtime-service catalog: `SetFileTime`, `SetSystemTime`, `FindClose` and `FindVolumeClose`. The contracts are unchanged: the time setter replaces the tracked slots for each non-null FILETIME pointer exactly as Windows does, the system clock keeps its honest refusal, and the search closes release only true search handles. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

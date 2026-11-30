@@ -11724,7 +11724,15 @@
     "source_mismatches": [],
     "typed_aliases_missing": [],
     "typed_entries_missing_live": [],
-    "typed_status_mismatches": []
+    "typed_status_mismatches": [
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "live_status": "partial",
+        "symbol": "SetSystemTime",
+        "typed_status": "implemented"
+      }
+    ]
   },
   "schema": 1,
   "services": [
@@ -12873,7 +12881,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindClose"
@@ -12983,7 +12991,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindVolumeClose"
@@ -15293,7 +15301,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileTime"
@@ -15343,7 +15351,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetSystemTime"
@@ -25658,13 +25666,13 @@
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 35,
-    "manual_services": 968,
+    "manual_services": 964,
     "ordinal_aliases": 35,
     "partial": 1070,
-    "structural_consistency_findings": 12,
+    "structural_consistency_findings": 13,
     "stub": 0,
-    "typed_registry_entries": 424,
-    "typed_services": 424,
+    "typed_registry_entries": 428,
+    "typed_services": 428,
     "wanted_imports": null,
     "wanted_missing": null
   },

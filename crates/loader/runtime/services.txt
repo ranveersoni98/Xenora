@@ -2874,3 +2874,28 @@ service msvcp140.dll _Cnd_broadcast(cnd: ptr) -> u64
     fails with the memory fault malformed object storage answers
     ref cond.cpp _Cnd_broadcast
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
+# The MSVCP thread-exit notification surface, following the public STL
+# contract: detached thread state broadcasts through the registered
+# condition and releases the mutex when the thread exits.
+
+service msvcp140.dll _Cnd_register_at_thread_exit(cnd: ptr, mtx: ptr, res: ptr) -> u64
+    handler cnd_register_at_thread_exit
+    status implemented
+    fails never: recording the notification always succeeds
+    ref xnotify.cpp _Cnd_register_at_thread_exit
+    test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
+
+service msvcp140.dll _Cnd_unregister_at_thread_exit(mtx: ptr) -> u64
+    handler cnd_unregister_at_thread_exit
+    status implemented
+    fails never: dropping the registrations always succeeds
+    ref xnotify.cpp _Cnd_unregister_at_thread_exit
+    test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
+
+service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
+    handler cnd_do_broadcast_at_thread_exit
+    status implemented
+    fails never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires
+    ref xnotify.cpp _Cnd_do_broadcast_at_thread_exit
+    test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract

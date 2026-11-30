@@ -1459,7 +1459,14 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// Record draw instanced.
+    /// Record a flat draw: a triangle list of `vertex_count_per_instance`
+    /// vertices drawn in one instance, starting at `start_vertex_location`.
+    /// Each vertex is a `float4` position read from the bound vertex buffer
+    /// view at the view's stride, and every complete triangle of the list is
+    /// drawn in order; a trailing partial triangle is discarded. A draw with
+    /// fewer than three vertices or with no instance draws nothing. At
+    /// execution the instance count must be one and the start instance zero;
+    /// anything else is refused with `GraphicsError::Unsupported`.
     pub fn cmd_draw_instanced(
         &mut self,
         list: GraphicsHandle,
@@ -2435,51 +2442,66 @@ impl GraphicsContext {
                         continue;
                     }
                     // Zero instances, or fewer vertices than one triangle,
-                    // draw nothing. The flat path draws only the first
-                    // triangle of the view, once; anything else is rejected
-                    // rather than drawn as a different triangle.
+                    // draw nothing. The flat path draws a triangle list: it
+                    // starts at the start vertex, reads every vertex with the
+                    // bound view's stride and draws each complete triangle
+                    // once, in order. A trailing partial triangle is
+                    // discarded.
                     if *vertex_count_per_instance < 3 || *instance_count == 0 {
                         continue;
                     }
-                    if *vertex_count_per_instance != 3
-                        || *instance_count != 1
-                        || *start_vertex_location != 0
-                        || *start_instance_location != 0
-                    {
+                    if *instance_count != 1 || *start_instance_location != 0 {
                         return Err(GraphicsError::Unsupported(
-                            "flat draw other than one instance of the view's first three vertices",
+                            "flat draw other than one instance",
                         ));
                     }
                     draw_count += 1;
                     let v_res_handle =
                         vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
-                    let v_res = self
-                        .resources
-                        .get(&v_res_handle)
-                        .ok_or(GraphicsError::InvalidResourceHandle)?;
-
-                    // Three float4 positions, inside the resource whether it
-                    // is backed by guest memory or by its own bytes.
-                    let mut raw_vtx = [0u8; 48];
-                    Self::read_resource(v_res, memory, vertex_offset, &mut raw_vtx)?;
-
-                    let mut vertices = [[0.0f32; 4]; 3];
-                    for (i, row) in vertices.iter_mut().enumerate() {
-                        for (j, val) in row.iter_mut().enumerate() {
-                            let off = (i * 4 + j) * 4;
-                            *val = f32::from_le_bytes(raw_vtx[off..off + 4].try_into().unwrap());
-                        }
+                    if !self.resources.contains_key(&v_res_handle) {
+                        return Err(GraphicsError::InvalidResourceHandle);
                     }
 
-                    let coverage = Self::triangle_coverage(&vertices, viewport)?;
-                    let pixels = if let Some(renderer) = backend_renderer {
-                        renderer(&vertices, viewport, clear_color)?
-                    } else if backend_id == GraphicsBackendId::MetalNative {
+                    // The native backend needs its renderer. Without one the
+                    // draw cannot run at all, so that error is reported
+                    // before the vertices are read.
+                    if backend_renderer.is_none() && backend_id == GraphicsBackendId::MetalNative {
                         return Err(GraphicsError::NativeMetalRequired);
-                    } else {
-                        Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
-                    };
-                    commit_draw!(pixels, coverage);
+                    }
+
+                    for triangle in 0..*vertex_count_per_instance / 3 {
+                        let v_res = self
+                            .resources
+                            .get(&v_res_handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        // Three float4 positions, one vertex per stride step
+                        // from the start vertex, inside the resource whether
+                        // it is backed by guest memory or by its own bytes.
+                        let mut vertices = [[0.0f32; 4]; 3];
+                        for (corner, row) in vertices.iter_mut().enumerate() {
+                            let index = u64::from(*start_vertex_location)
+                                .checked_add(u64::from(triangle) * 3 + corner as u64)
+                                .ok_or(GraphicsError::IndexOutOfRange)?;
+                            let at = usize::try_from(index)
+                                .ok()
+                                .and_then(|index| index.checked_mul(vertex_stride))
+                                .and_then(|bytes| bytes.checked_add(vertex_offset))
+                                .ok_or(GraphicsError::IndexOutOfRange)?;
+                            let mut raw = [0u8; 16];
+                            Self::read_resource(v_res, memory, at, &mut raw)?;
+                            for (value, bytes) in row.iter_mut().zip(raw.as_chunks::<4>().0) {
+                                *value = f32::from_le_bytes(*bytes);
+                            }
+                        }
+
+                        let coverage = Self::triangle_coverage(&vertices, viewport)?;
+                        let pixels = if let Some(renderer) = backend_renderer {
+                            renderer(&vertices, viewport, clear_color)?
+                        } else {
+                            Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
+                        };
+                        commit_draw!(pixels, coverage);
+                    }
                 }
             }
         }

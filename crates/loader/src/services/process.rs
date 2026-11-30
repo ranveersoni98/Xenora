@@ -32,7 +32,7 @@ const FLUSH_WRITE_BUFFERS_APIS: [&str; 9] = [
 const UCRT: &str = "ucrtbase.dll";
 const CRT_RUNTIME_API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
 /// The exit code `abort` ends the process with (Microsoft Learn, "abort").
-const ABORT_STATUS: u32 = 3;
+pub(crate) const ABORT_STATUS: u32 = 3;
 /// GetExitCodeProcess result while the process runs (Microsoft Learn,
 /// "GetExitCodeProcess").
 const STILL_ACTIVE: u32 = 259;

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 312] = [
+pub static SERVICES: [ServiceMetadata; 314] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3444,6 +3444,28 @@ pub static SERVICES: [ServiceMetadata; 312] = [
         reference: "stdlib.h _timezone",
         tests: &["legacy_data_imports_bind_the_crt_variable_cells"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDateFormatEx",
+        parameters: &[Parameter { name: "locale", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "time", kind: "ptr" }, Parameter { name: "picture", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "capacity", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-datetime-l1-1-1.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for unsupported flags, a longdate or alt-calendar request, an unsupported locale or an invalid date; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small",
+        reference: "winnls.h GetDateFormatEx",
+        tests: &["runtime_datetime::date_uses_the_numeric_short_picture_and_reports_its_size", "runtime_datetime::explicit_pictures_are_formatted_with_quotes_and_escapes", "runtime_datetime::unsupported_pictures_locales_and_dates_fail_explicitly"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetTimeFormatEx",
+        parameters: &[Parameter { name: "locale", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "time", kind: "ptr" }, Parameter { name: "picture", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "capacity", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-datetime-l1-1-1.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for unsupported flags, an unsupported locale or an invalid time; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small",
+        reference: "winnls.h GetTimeFormatEx",
+        tests: &["runtime_datetime::time_honours_seconds_marker_and_24_hour_flags"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -6156,6 +6178,32 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_data("msvcrt.dll", "_commode", ServiceStatus::Partial, move |memory| handlers::commode_data(&s, memory));
     let s = state.clone();
     registry.register_data("msvcrt.dll", "_timezone", ServiceStatus::Partial, move |memory| handlers::timezone_data(&s, memory));
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDateFormatEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u32(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_date_format_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetTimeFormatEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u32(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_time_format_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
     for service in &SERVICES {
         for alias in service.aliases {
             if let Err(error) = registry.try_alias(alias, service.library, service.symbol) {

@@ -717,15 +717,22 @@ struct AuthoredPESessionTests {
         let worker = try sample("""
             exec 0<&-
             printf 'ready\\n'
-            sleep 1
+            while [ ! -f "$0.release" ]; do /bin/sleep 0.01; done
             """)
         defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
         let model = AuthoredPESessionModel(executable: worker)
+        defer { model.cancel() }
         model.start(configuration())
         try await wait(for: .ready, in: model)
         model.send(10)
+        #expect(model.phase == .stopping)
+        #expect(!model.canCancel)
+        model.cancel()
+        #expect(model.statusText == "Could not write the session input.")
+        try Data().write(to: worker.appendingPathExtension("release"))
         try await wait(for: .failed, in: model)
         #expect(model.statusText == "Could not write the session input.")
+        #expect(model.completedReplayPlan == nil)
     }
 
     private func configuration(path: String = "/tmp/original.exe") -> AuthoredPESessionConfiguration {

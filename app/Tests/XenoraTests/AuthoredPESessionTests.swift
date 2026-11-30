@@ -692,6 +692,27 @@ struct AuthoredPESessionTests {
         #expect(model.frame == nil)
     }
 
+    @Test func outputClosingBeforeReadyStillReportsTheLauncherDiagnostic() async throws {
+        let worker = try sample("""
+            trap 'printf forced > "$0.outcome"; exit 7' TERM
+            exec 1>&-
+            if IFS= read -r unexpected; then exit 8; fi
+            printf eof > "$0.outcome"
+            printf 'startup rejected the package\\n' >&2
+            exit 23
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 0.5)
+        defer { model.cancel() }
+        model.start(configuration())
+        try await wait(for: .failed, in: model)
+
+        #expect(model.statusText == "startup rejected the package")
+        #expect(model.completedReplayPlan == nil)
+        let outcome = try String(contentsOf: worker.appendingPathExtension("outcome"), encoding: .utf8)
+        #expect(outcome == "eof")
+    }
+
     @Test func aClosedWorkerInputReportsAWriteFailure() async throws {
         let worker = try sample("""
             exec 0<&-

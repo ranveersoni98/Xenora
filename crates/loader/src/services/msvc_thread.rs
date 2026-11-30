@@ -8,7 +8,7 @@
 //! way the Microsoft x64 ABI does — by value through hidden pointers, and
 //! back through the hidden return slot. `_Thrd_id`, `_Thrd_yield` and
 //! `_Thrd_sleep` complete the contract; `_Thrd_sleep` shares the documented
-//! timespec conversion the xtime services implement.
+//! wall clock with the xtime services and keeps long waits in finite chunks.
 //!
 //! `_Thrd_abort` and `_Thrd_hardware_concurrency` are the compatibility
 //! exports: the abort follows the guest C runtime abort path with its
@@ -16,12 +16,12 @@
 //! configured guest processor count of the bounded single-group model.
 
 use super::events::{INFINITE, WAIT_FAILED, Waitable, wait_for_objects};
-use super::msvc_xtime::{Timespec64, diff_to_millis2, timespec64_get_sys};
+use super::msvc_xtime::{Timespec64, timespec64_get_sys};
 use super::threads::{RunState, ThreadRequest};
 use super::{ServicesState, THREAD_QUERY_RIGHTS, process::ABORT_STATUS};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, MemoryError};
 use std::sync::Arc;
 
 const MODULE: &str = "msvcp140.dll";
@@ -34,7 +34,7 @@ const THRD_ERROR: u64 = 4;
 const THRD_HANDLE: u64 = 0;
 const THRD_ID: u64 = 8;
 
-fn fault(error: crate::memory::MemoryError) -> ExitReason {
+fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
 }
 
@@ -57,6 +57,15 @@ fn thrd_start(
 ) -> Result<u64, ExitReason> {
     if thr == 0 || start == 0 || !state.hooks.is_attached() {
         return Ok(THRD_ERROR);
+    }
+    // Thread creation writes the ID and publishes a live handle. Check the
+    // other output first so that a fault cannot leave a partially started
+    // thread, and the addition of the ID offset is already in range.
+    if let Err(error) = memory.check_write(thr, size_of::<u64>()) {
+        if let MemoryError::UnmappedAddress(address) = error {
+            memory.write_fault = Some(address);
+        }
+        return Err(fault(error));
     }
     let request = ThreadRequest {
         stack: 0,
@@ -107,6 +116,15 @@ fn thrd_join(
     } else {
         Ok(THRD_ERROR)
     }
+}
+
+/// Round up to a finite scheduler delay without narrowing the full deadline.
+fn sleep_chunk_ms(target: Timespec64, now: Timespec64) -> u32 {
+    let seconds = i128::from(target.sec) - i128::from(now.sec);
+    let nanos = seconds * 1_000_000_000 + i128::from(target.nsec) - i128::from(now.nsec);
+    (nanos.max(0) as u128)
+        .div_ceil(1_000_000)
+        .min(i32::MAX as u128) as u32
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
@@ -217,11 +235,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         ServiceStatus::Implemented,
         move |args, cpu, memory| {
             let target = Timespec64::read(memory, args.rcx)?;
-            let now = timespec64_get_sys(s.clock.as_ref());
-            let millis = diff_to_millis2(target, now).max(0) as u32;
-            // Complete the sleep even when a retried call has reached its
-            // target, so the pending wait cannot consume the next call.
-            s.sleep_thread(cpu.gs_base, millis).map(|_| 0)
+            let remaining = || sleep_chunk_ms(target, timespec64_get_sys(s.clock.as_ref()));
+            // Retry the current wait even if its target is now due. If a
+            // finite chunk ended before the target, install the next one.
+            s.sleep_thread(cpu.gs_base, remaining())?;
+            let millis = remaining();
+            if millis != 0 {
+                s.sleep_thread(cpu.gs_base, millis)?;
+            }
+            Ok(0)
         },
     );
 
@@ -240,4 +262,60 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         ServiceStatus::Partial,
         move |_, _, _| Ok(u64::from(s.guest_profile.processors.clamp(1, 64))),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thrd_start;
+    use crate::cpu::{CpuState, ExitReason};
+    use crate::dbt::DbtEngine;
+    use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
+    use crate::scheduler::{Outcome, Scheduler};
+    use crate::services::{MockClock, ServicesState};
+    use std::sync::Arc;
+
+    #[test]
+    fn unwritable_start_handle_does_not_publish_a_thread_id() {
+        const DESCRIPTOR: u64 = 0x8000;
+        const ID_SENTINEL: u32 = 0x1234;
+        const SERVICE: u64 = 0x1000;
+        const WORKER: u64 = 0x2000;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(DESCRIPTOR, 8, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        memory
+            .map_region_with_data(
+                DESCRIPTOR + 8,
+                4,
+                MemoryPermissions::READ_WRITE,
+                &ID_SENTINEL.to_le_bytes(),
+            )
+            .unwrap();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let services = Arc::clone(&state);
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        engine.register_service(SERVICE, move |cpu, memory| {
+            thrd_start(&services, memory, cpu.gs_base, DESCRIPTOR, WORKER, 0).map(|_| ())
+        });
+        let report = Scheduler::new(Arc::clone(&state), 64)
+            .run(&mut engine, &mut memory, &CpuState::new(SERVICE, 0), 256)
+            .unwrap();
+        assert!(
+            matches!(
+                report.outcome,
+                Outcome::Fault {
+                    reason: ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                        address: DESCRIPTOR,
+                        required: "write",
+                    }),
+                    ..
+                }
+            ),
+            "{:?}",
+            report.outcome
+        );
+        assert_eq!(memory.read_u32(DESCRIPTOR + 8).unwrap(), ID_SENTINEL);
+        assert_eq!(state.open_handle_count(), 0);
+    }
 }

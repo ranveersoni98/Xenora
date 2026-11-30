@@ -132,6 +132,33 @@ fn transfer_buffer(count: u64, fill: u8) -> Result<Vec<u8>, ExitReason> {
     Ok(buffer)
 }
 
+/// The C-locale collation transformation is the identity copy. The answer
+/// is always the untruncated length; when the destination cannot hold the
+/// terminator, no more than `count` characters may be written.
+fn transform_collated_string(
+    memory: &mut GuestMemory,
+    dest: u64,
+    source: u64,
+    count: u64,
+    unit: StringUnit,
+) -> Result<u64, ExitReason> {
+    let length = string_length(memory, source, u64::MAX, unit)?;
+    let copy_units = if count > length { length + 1 } else { count };
+    if copy_units != 0 {
+        let byte_count = copy_units
+            .checked_mul(unit.width())
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        let mut bytes = transfer_buffer(byte_count, 0)?;
+        memory
+            .read_bytes(source, &mut bytes)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_bytes(dest, &bytes)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(length)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry) {
     for (length, bounded_length, compare, bounded_compare, unit) in [
         ("strlen", "strnlen", "strcmp", "strncmp", StringUnit::Byte),
@@ -1364,35 +1391,21 @@ pub(super) fn register_utilities(registry: &mut ImportRegistry) {
         Ok(args.rcx)
     });
 
-    // The C locale collates byte-wise: strcoll is strcmp and strxfrm the
-    // identity copy with the documented length semantics.
+    // The C locale collates by code unit: strcoll is strcmp, wcscoll is
+    // wcscmp, and both transformation forms are the identity copy with the
+    // documented length semantics. Named locales are outside this service.
     registry.register(UCRT, "strcoll", |args, _, memory| {
         compare_strings(memory, args.rcx, args.rdx, u64::MAX, StringUnit::Byte)
     });
+    registry.register(UCRT, "wcscoll", |args, _, memory| {
+        compare_strings(memory, args.rcx, args.rdx, u64::MAX, StringUnit::Wide)
+    });
 
     registry.register(UCRT, "strxfrm", |args, _, memory| {
-        let length = string_length(memory, args.rdx, u64::MAX, StringUnit::Byte)?;
-        if args.r8 > length {
-            // Only when the whole string fits is the output defined.
-            let mut bytes = transfer_buffer(length + 1, 0)?;
-            memory
-                .read_bytes(args.rdx, &mut bytes)
-                .map_err(ExitReason::MemoryFault)?;
-            memory
-                .write_bytes(args.rcx, &bytes)
-                .map_err(ExitReason::MemoryFault)?;
-        } else if args.r8 != 0 {
-            // A small buffer copies what fits and the output is undefined
-            // content-wise, but the copy itself is what programs observe.
-            let mut bytes = transfer_buffer(args.r8, 0)?;
-            memory
-                .read_bytes(args.rdx, &mut bytes)
-                .map_err(ExitReason::MemoryFault)?;
-            memory
-                .write_bytes(args.rcx, &bytes)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        Ok(length)
+        transform_collated_string(memory, args.rcx, args.rdx, args.r8, StringUnit::Byte)
+    });
+    registry.register(UCRT, "wcsxfrm", |args, _, memory| {
+        transform_collated_string(memory, args.rcx, args.rdx, args.r8, StringUnit::Wide)
     });
 
     // The Annex K copy forms: null pointers are invalid, a count over the
@@ -1754,7 +1767,9 @@ pub(super) fn register_utilities(registry: &mut ImportRegistry) {
         ("_strupr", CRT_STRING_API),
         ("_strrev", CRT_STRING_API),
         ("strcoll", CRT_STRING_API),
+        ("wcscoll", CRT_STRING_API),
         ("strxfrm", CRT_STRING_API),
+        ("wcsxfrm", CRT_STRING_API),
         ("memcpy_s", CRT_STRING_API),
         ("memmove_s", CRT_STRING_API),
         ("_itoa", "api-ms-win-crt-convert-l1-1-0.dll"),

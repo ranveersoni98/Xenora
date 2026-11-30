@@ -189,7 +189,7 @@ def mnemonic_covers_op(mnemonic: str, op: str) -> bool:
 def build_inventory(root: Path) -> CpuInventory:
     gen = _load_generator(root)
     text = (root / REGISTRY_REL).read_text(encoding="utf-8")
-    operations, forms = gen["load"](text)
+    operations, forms, _lane_rules = gen["load"](text)
     records = expand_forms(forms)
     by_map: dict[str, int] = defaultdict(int)
     by_prefix: dict[str, int] = defaultdict(int)

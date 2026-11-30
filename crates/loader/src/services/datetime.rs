@@ -254,6 +254,9 @@ fn write_result(
 /// default, UTF-16, returning the required length in units whether or not the
 /// buffer holds it. The format is the one locale-independent picture the
 /// supported-locale contract documents.
+// The typed catalog dispatch passes eight Win64 arguments, so this entry point
+// keeps the documented signature rather than introducing an unrelated wrapper.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn get_date_format_ex(
     state: &ServicesState,
     memory: &mut crate::memory::GuestMemory,
@@ -293,6 +296,9 @@ pub(super) fn get_date_format_ex(
 
 /// `GetTimeFormatEx`: the same contract for the time of day, with the seconds,
 /// marker and 24-hour flags shaping the default picture exactly as documented.
+// The typed catalog dispatch passes eight Win64 arguments, so this entry point
+// keeps the documented signature rather than introducing an unrelated wrapper.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn get_time_format_ex(
     state: &ServicesState,
     memory: &mut crate::memory::GuestMemory,

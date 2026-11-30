@@ -34,7 +34,7 @@ class GenerateX86(unittest.TestCase):
                 "overlapping encoding")
 
     def test_every_mov_immediate_opcode_is_a_mov(self):
-        _, forms = generate_x86.load(REGISTRY)
+        _operations, forms, _lane_rules = generate_x86.load(REGISTRY)
         for opcode in range(0xB0, 0xC0):
             owners = [f["op"] for f in forms if f["map"] == "1"
                       and f["opcode"] <= opcode < f["opcode"] + f["count"]]
@@ -77,9 +77,9 @@ class GenerateX86(unittest.TestCase):
         generate_x86.load(self.form('op = "crc32"\nmap = "0f38"\nprefix = "f2"\nopcode = 0xF5\nenc = "reg_rm"\nsize = "v"'))
         self.rejects(self.form(form.format("0f39", "")), "unknown map")
         # A form lands in its own map's table and no other.
-        operations, forms = generate_x86.load(self.form(form.format("0f3a", 'prefix = "66"\n')))
+        operations, forms, _lane_rules = generate_x86.load(self.form(form.format("0f3a", 'prefix = "66"\n')))
         index = next(i for i, f in enumerate(forms) if f["map"] == "0f3a" and f["opcode"] == 0xF0)
-        tables = generate_x86.generate(operations, forms).split("pub static ")
+        tables = generate_x86.generate(operations, forms, _lane_rules).split("pub static ")
         holding = [t.split(":")[0] for t in tables if f"Entry::Form({index})" in t]
         self.assertEqual(holding, ["THREE_BYTE_3A_66"])
 
@@ -93,7 +93,7 @@ class GenerateX86(unittest.TestCase):
                 generate_x86.load(self.form(form.format(encoding, shape)))
 
     def test_only_ptest_and_the_string_compares_write_flags_in_the_three_byte_maps(self):
-        operations, forms = generate_x86.load(REGISTRY)
+        operations, forms, _lane_rules = generate_x86.load(REGISTRY)
         writers = {form["op"] for form in forms
                    if form["map"] in ("0f38", "0f3a") and operations[form["op"]]["writes"]}
         # PTEST and the string compares write the complete flag set. The BMI
@@ -123,7 +123,7 @@ class GenerateX86(unittest.TestCase):
         return REGISTRY + "\n[[vex]]\n" + "".join(f"{k} = {v}\n" for k, v in entry.items() if v is not None)
 
     def test_vex_forms_are_validated(self):
-        operations, forms = generate_x86.load(self.vex())
+        operations, forms, _lane_rules = generate_x86.load(self.vex())
         self.assertEqual(forms[-1]["vex"], {"key": 3 << 10 | 1 << 8 | 0xF0, "digit": None, "length": True, "w": False,
                                             "memory": 0, "nds": True, "vsib": False})
         rejected = [({"map": '"1"'}, "unknown map"), ({"prefix": '"67"'}, "unknown prefix"),
@@ -168,8 +168,8 @@ class GenerateX86(unittest.TestCase):
         generate_x86.load(digits)
 
     def test_vex_forms_never_enter_the_legacy_tables(self):
-        operations, forms = generate_x86.load(REGISTRY)
-        rust = generate_x86.generate(operations, forms)
+        operations, forms, _lane_rules = generate_x86.load(REGISTRY)
+        rust = generate_x86.generate(operations, forms, _lane_rules)
         indices = {i for i, form in enumerate(forms) if "vex" in form}
         tables = rust[rust.index("pub static ONE_BYTE"):]
         for index in indices:
@@ -198,12 +198,12 @@ class GenerateX86(unittest.TestCase):
         self.rejects(self.form('op = "nop"\nopcode = 0xDB\ndigit = 4\nenc = "rm_unread"\nsize = "n"\n'
                                "register_only = true\nrm = 2"), "overlapping")
         # The valid shape loads, and the key reaches the generated table.
-        operations, forms = generate_x86.load(self.form(base + "digit = 0\nregister_only = true\nrm = 7"))
+        operations, forms, _lane_rules = generate_x86.load(self.form(base + "digit = 0\nregister_only = true\nrm = 7"))
         self.assertEqual([f["rm"] for f in forms if f["map"] == "1" and f["opcode"] == 0xD9], [7])
-        self.assertIn("register_only: true, fixed_rm: Some(7),", generate_x86.generate(operations, forms))
+        self.assertIn("register_only: true, fixed_rm: Some(7),", generate_x86.generate(operations, forms, _lane_rules))
 
     def test_fninit_is_the_only_form_with_a_fixed_rm_field_and_the_only_x87_form(self):
-        _, forms = generate_x86.load(REGISTRY)
+        _operations, forms, _lane_rules = generate_x86.load(REGISTRY)
         fixed = [(f["op"], f["map"], f["opcode"], f["digit"], f["rm"]) for f in forms if f["rm"] is not None]
         self.assertEqual(fixed, [("fninit", "1", 0xDB, 4, 3)])
         x87 = [f["op"] for f in forms if f["map"] == "1" and 0xD8 <= f["opcode"] <= 0xDF]
@@ -214,7 +214,7 @@ class GenerateX86(unittest.TestCase):
         # and only when the destination is memory. CMP is not among them.
         sdm = {"add", "adc", "and", "btc", "btr", "bts", "cmpxchg", "cmpxchg8b", "cmpxchg16b",
                "dec", "inc", "neg", "not", "or", "sbb", "sub", "xor", "xadd", "xchg"}
-        _, forms = generate_x86.load(REGISTRY)
+        _operations, forms, _lane_rules = generate_x86.load(REGISTRY)
         lockable = [form for form in forms if form.get("lock")]
         operations = {form["op"] for form in lockable}
         self.assertLessEqual(operations, sdm)
@@ -240,7 +240,7 @@ class GenerateX86(unittest.TestCase):
         self.rejects(REGISTRY.replace('lock = ["bts", "btr", "btc"]', 'lock = ["bts", "shl"]'), "not in the group")
 
     def test_string_forms_are_the_five_string_operations_without_operands(self):
-        _, forms = generate_x86.load(REGISTRY)
+        _operations, forms, _lane_rules = generate_x86.load(REGISTRY)
         self.assertEqual({form["op"] for form in forms if form["enc"] == "string"},
                          {"movs", "stos", "lods", "scas", "cmps"})
         self.rejects(self.form('op = "movs"\nopcode = 0xD7\nenc = "string"\nsize = "b"\nimm = "ib"'), "not valid for string")
@@ -250,6 +250,40 @@ class GenerateX86(unittest.TestCase):
         self.rejects(self.form('op = "frob"\nopcode = 0xD7\nenc = "none"\nsize = "n"'), "unknown op")
         self.rejects(self.form('op = "nop"\nopcode = 0xD7\nenc = "none"\nsize = "z"'), "unknown size")
         self.rejects(self.form('op = "nop"\nopcode = 0xD7\nenc = "none"\nsize = "n"\nextra = 1'), "unknown keys")
+
+    def test_lane_binary_execution_rules_are_closed_and_generated(self):
+        _operations, forms, lane_rules = generate_x86.load(REGISTRY)
+        self.assertEqual(len(lane_rules), 44)
+        covered = {rule["op"] for rule in lane_rules}
+        self.assertIn("paddb", covered)
+        self.assertIn("pmulld", covered)
+        for rule in lane_rules:
+            self.assertTrue(any(form["op"] == rule["op"] for form in forms), rule["op"])
+            self.assertIsInstance(rule["neon"], int, rule["op"])
+        rust = generate_x86.generate(_operations, forms, lane_rules)
+        self.assertIn("pub enum LaneBinaryKind", rust)
+        self.assertIn("pub const fn lane_binary_rule(op: Op)", rust)
+        self.assertIn("Op::Pandn => Some(LaneBinaryRule", rust)
+        self.assertIn("neon: Some((0x4e601c00, true))", rust)
+
+    def test_lane_binary_execution_rules_are_validated(self):
+        pand = 'op = "pand"\nbits = 128\nkind = "bit_and"\nneon = 0x4e201c00\n'
+        duplicate = '[[lane_binary]]\n' + pand
+        self.rejects(REGISTRY + "\n" + duplicate, "duplicate lane-binary")
+        self.rejects(REGISTRY.replace(pand, pand.replace('kind = "bit_and"', 'kind = "mystery"'), 1),
+                     "unknown kind")
+        self.rejects(REGISTRY.replace(pand, pand.replace('bits = 128', 'bits = 8'), 1),
+                     "bitwise rules use 128")
+        self.rejects(REGISTRY.replace(pand, pand.replace('neon = 0x4e201c00', 'neon = 0x1_0000_0000'), 1),
+                     "32-bit base word")
+        paddb = 'op = "paddb"\nbits = 8\nkind = "add_wrap"\nneon = 0x4e208400\n'
+        self.rejects(REGISTRY.replace(paddb, paddb.replace('neon = 0x4e208400', 'neon = 0x4e608400'), 1),
+                     "NEON arrangement is 16-bit lanes")
+        self.rejects(REGISTRY.replace(paddb, paddb + 'swap = "false"\n'), "swap must be true or false")
+        no_neon = pand.replace('neon = 0x4e201c00', 'swap = true')
+        self.rejects(REGISTRY.replace(pand, no_neon, 1), "swap needs a NEON")
+        self.rejects(REGISTRY.replace(pand, pand.replace('op = "pand"', 'op = "nothing"'), 1),
+                     "unknown op")
 
     def test_contradictory_effects_are_rejected(self):
         self.rejects(REGISTRY.replace('bt = { writes = "cf",', 'bt = { writes = "cf sf",', 1), "both written and undefined")

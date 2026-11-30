@@ -13,7 +13,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | Partial | 203 |
 | Stub | 0 |
 | Conformance-tested through guest dispatch | 304 |
-| API-set aliases (not services) | 378 |
+| API-set aliases (not services) | 379 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |

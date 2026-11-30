@@ -729,12 +729,6 @@ service ucrtbase.dll _pipe(fds: ptr, size: u32, mode: i32) -> i32
     test legacy_pipes_carry_bytes_between_ends
 
 
-
-
-
-
-
-
 # The C time services of package 5 of #459. The clock is UTC throughout:
 # Xenora has no answer for what zone the machine stands in, and the docs
 # say so.
@@ -2811,7 +2805,6 @@ service kernel32.dll FlsSetValue(index: u32, value: u64) -> u32
     fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot
     ref fibersapi.h FlsSetValue
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
-
 # The MSVCP condition-variable surface, following the public STL contract:
 # the object layout is the guest-visible one, the waits park through the
 # cooperative machinery and the deadline conversion is the compiled
@@ -2874,7 +2867,6 @@ service msvcp140.dll _Cnd_broadcast(cnd: ptr) -> u64
     fails with the memory fault malformed object storage answers
     ref cond.cpp _Cnd_broadcast
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
-
 # The MSVCP thread-exit notification surface, following the public STL
 # contract: detached thread state broadcasts through the registered
 # condition and releases the mutex when the thread exits.
@@ -2994,7 +2986,6 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
-
 # The MSVCP ios_base::Init machinery, following the public STL contract: the
 # initialization count tracks nested constructions, the standard streams are
 # distinct zero-filled guest objects and the final destruction flushes clog
@@ -3052,3 +3043,77 @@ service msvcp140.dll ??1Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
     fails with the limit answer a count underflow meets
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
+# The MSVCP mutex surface, following the public STL contract: the object is
+# the 80-byte documented layout, exclusive admission shares the Win32 SRW
+# machinery and the cooperative scheduler.
+
+service msvcp140.dll _Mtx_init_in_situ(mtx: ptr, kind: u32) -> u64
+    handler mtx_init_in_situ
+    status implemented
+    fails with the memory fault unmapped storage answers
+    ref mutex.cpp _Mtx_init_in_situ
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtx_destroy_in_situ(mtx: ptr) -> u64
+    handler mtx_destroy_in_situ
+    status implemented
+    fails never: release-semantics destruction is a no-op, as the object carries no owning resources
+    ref mutex.cpp _Mtx_destroy_in_situ
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtx_init(out: ptr, kind: u32) -> u64
+    handler mtx_init
+    status implemented
+    fails never of its own: THRD_NOMEM is the documented allocation answer, not a failure
+    ref mutex.cpp _Mtx_init
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtx_destroy(mtx: ptr) -> u64
+    handler mtx_destroy
+    status implemented
+    fails with the memory fault storage the heap does not carry answers
+    ref mutex.cpp _Mtx_destroy
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtx_lock(mtx: ptr) -> u64
+    handler mtx_lock
+    status implemented
+    fails never of its own: contention parks the caller through the cooperative machinery, exactly as the documented blocking behavior requires
+    ref mutex.cpp _Mtx_lock
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtx_trylock(mtx: ptr) -> u64
+    handler mtx_trylock
+    status implemented
+    fails never of its own: THRD_BUSY is the documented contention answer, not a failure
+    ref mutex.cpp _Mtx_trylock
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtx_timedlock(mtx: ptr, target: ptr) -> u64
+    handler mtx_timedlock
+    status implemented
+    fails never of its own: THRD_TIMEDOUT is the documented expiration answer, not a failure
+    ref mutex.cpp _Mtx_timedlock
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtx_unlock(mtx: ptr) -> u64
+    handler mtx_unlock
+    status implemented
+    fails with the object-validation answer malformed storage meets
+    ref mutex.cpp _Mtx_unlock
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtx_current_owns(mtx: ptr) -> u64
+    handler mtx_current_owns
+    status implemented
+    fails with the object-validation answer malformed storage meets
+    ref mutex.cpp _Mtx_current_owns
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
+    handler mtx_getconcrtcs
+    status implemented
+    fails with the object-validation answer malformed storage meets
+    ref mutex.cpp _Mtx_getconcrtcs
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract

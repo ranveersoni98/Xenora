@@ -5,11 +5,13 @@
 //!
 //! What is implemented, and the honest scope:
 //!
-//! - `lstrlenA`/`lstrlenW`, `lstrcpyA`, `lstrcmpA` and `lstrcmpiA` are the
-//!   simple byte and wide-unit operations their pages describe. The narrow
-//!   forms read bytes; a program running with Xenora's UTF-8 process code
-//!   page that passes non-ASCII text gets the byte-wise answer, which is
-//!   documented here rather than hidden.
+//! - `lstrlenA`/`lstrlenW`, `lstrcpyA`, `lstrcmpA`, `lstrcmpW` and
+//!   `lstrcmpiA` are the simple byte and wide-unit operations their pages
+//!   describe. The narrow forms read bytes; a program running with Xenora's
+//!   UTF-8 process code page that passes non-ASCII text gets the byte-wise
+//!   answer, which is documented here rather than hidden. `lstrcmpW` compares
+//!   UTF-16 code units in numeric order; Windows uses en-US collation, so
+//!   non-ASCII ordering can differ.
 //! - `lstrcmpiA` folds case with the ASCII letters only. Windows uses the
 //!   locale's case tables; for en-US every ASCII letter folds the same way,
 //!   so the difference exists only for non-ASCII input, which no fixture

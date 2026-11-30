@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- `kernel32.dll!lstrcmpW` and the public core-string API-set spelling compare bounded UTF-16 strings in code-unit order, with the en-US collation simplification documented explicitly. The datetime API set now binds `GetDateFormatEx` and `GetTimeFormatEx` with real bounded formatting: the documented numeric pictures, flags, quoted literals, backslash escapes and doubled quotes are rendered from the caller's `SYSTEMTIME`, while month and weekday names, unsupported locales, alternate calendars, invalid dates and unsupported fields fail with `ERROR_INVALID_PARAMETER`; sizing calls and short buffers follow the documented return and `ERROR_INSUFFICIENT_BUFFER` behavior. Original translated-guest tests cover exact strings, capacities, flags, quote escapes and refusals. Local Apple Silicon verification only; no Windows, Xbox, game-execution or independent-acceptance claim is made (#459, #1800).
 - An original Microsoft x64 package verifies function-local static
   initialization under the guest scheduler. One worker waits while the
   initializer throws, then retries with isolated EXE and DLL thread-local

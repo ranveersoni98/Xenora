@@ -12,11 +12,9 @@ use super::msvc_xtime::{Timespec64, diff_to_millis2, timespec64_get_sys};
 use super::threads::{SleepLock, SrwMode};
 use super::{ServicesState, synch};
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::ImportRegistry;
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::Arc;
-
-const MODULE: &str = "msvcp140.dll";
 
 pub(crate) const CND_CV: u64 = 8;
 const CND_SIZE: usize = 72;
@@ -123,126 +121,127 @@ fn wait(
     }
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_init_in_situ",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            init_in_situ(memory, args.rcx)?;
-            Ok(0)
-        },
-    );
+pub(super) fn register(_registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {
+    // Every service in this module lives in the typed runtime-service
+    // catalog: the in-situ and allocating lifetime pairs, the waits and the
+    // wake operations.
+}
 
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_destroy_in_situ",
-        ServiceStatus::Implemented,
-        move |_, _, _| Ok(0),
-    );
+// ---- typed implementations, one per catalog handler ----
 
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_init",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            let out = args.rcx;
-            memory.write_u64(out, 0).map_err(fault)?;
-            let cnd = match memory.map_heap_allocation(PROCESS_HEAP, CND_SIZE) {
-                Ok(cnd) => cnd,
-                Err(_) => return Ok(THRD_NOMEM),
-            };
-            init_in_situ(memory, cnd)?;
-            memory.write_u64(out, cnd).map_err(fault)?;
-            Ok(THRD_SUCCESS)
-        },
-    );
+/// `_Cnd_init_in_situ`: initialize the caller-owned storage.
+pub(super) fn cnd_init_in_situ_typed(
+    memory: &mut GuestMemory,
+    cnd: u64,
+) -> Result<u64, ExitReason> {
+    init_in_situ(memory, cnd)?;
+    Ok(0)
+}
 
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_destroy",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            let cnd = args.rcx;
-            if cnd != 0 && !memory.release_heap_allocation(PROCESS_HEAP, cnd) {
-                return Err(fault(MemoryError::UnmappedAddress(cnd)));
-            }
-            Ok(0)
-        },
-    );
+/// `_Cnd_destroy_in_situ`: in-situ destruction is a no-op, exactly as the
+/// object carries no owning resources.
+pub(super) fn cnd_destroy_in_situ_typed() -> Result<u64, ExitReason> {
+    Ok(0)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_wait",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| match wait(&s, memory, cpu.gs_base, args.rcx, args.rdx, None)? {
+/// `_Cnd_init`: allocate and initialize the object, answering the documented
+/// thread-error codes.
+pub(super) fn cnd_init_typed(memory: &mut GuestMemory, out: u64) -> Result<u64, ExitReason> {
+    memory.write_u64(out, 0).map_err(fault)?;
+    let cnd = match memory.map_heap_allocation(PROCESS_HEAP, CND_SIZE) {
+        Ok(cnd) => cnd,
+        Err(_) => return Ok(THRD_NOMEM),
+    };
+    init_in_situ(memory, cnd)?;
+    memory.write_u64(out, cnd).map_err(fault)?;
+    Ok(THRD_SUCCESS)
+}
+
+/// `_Cnd_destroy`: release the object, faulting on storage the heap does not
+/// carry exactly as the handwritten service faulted.
+pub(super) fn cnd_destroy_typed(memory: &mut GuestMemory, cnd: u64) -> Result<u64, ExitReason> {
+    if cnd != 0 && !memory.release_heap_allocation(PROCESS_HEAP, cnd) {
+        return Err(fault(MemoryError::UnmappedAddress(cnd)));
+    }
+    Ok(0)
+}
+
+/// `_Cnd_wait`: sleep on the variable until a wake, blocking the guest
+/// through the cooperative machinery when nothing is pending.
+pub(super) fn cnd_wait_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    cnd: u64,
+    mtx: u64,
+) -> Result<u64, ExitReason> {
+    match wait(state, memory, teb, cnd, mtx, None)? {
+        None => Err(ExitReason::GuestBlocked),
+        Some(_) => Ok(THRD_SUCCESS),
+    }
+}
+
+/// `_Cnd_timedwait`: the deadline form, converting through `_Xtime` exactly
+/// as the compiled library computes it and answering THRD_TIMEDOUT only when
+/// the deadline really expired.
+pub(super) fn cnd_timedwait_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    cnd: u64,
+    mtx: u64,
+    target: u64,
+) -> Result<u64, ExitReason> {
+    if target == 0 {
+        return match wait(state, memory, teb, cnd, mtx, None)? {
             None => Err(ExitReason::GuestBlocked),
             Some(_) => Ok(THRD_SUCCESS),
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_timedwait",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| {
-            let (cnd, mtx, target) = (args.rcx, args.rdx, args.r8);
-            if target == 0 {
-                return match wait(&s, memory, cpu.gs_base, cnd, mtx, None)? {
-                    None => Err(ExitReason::GuestBlocked),
-                    Some(_) => Ok(THRD_SUCCESS),
-                };
-            }
-            // The deadline converts to whole milliseconds exactly as the
-            // compiled library computes it through `_Xtime_diff_to_millis2`;
-            // the rounding-up conversion means a zero is already expired. On
-            // a retry the pending sleep resumes inside `wait` before the
-            // freshly-computed milliseconds matter.
+        };
+    }
+    // The deadline converts to whole milliseconds exactly as the compiled
+    // library computes it through `_Xtime_diff_to_millis2`; the rounding-up
+    // conversion means a zero is already expired. On a retry the pending
+    // sleep resumes inside `wait` before the freshly-computed milliseconds
+    // matter.
+    let target_ts = Timespec64::read(memory, target)?;
+    let now = timespec64_get_sys(state.clock.as_ref());
+    let millis = diff_to_millis2(target_ts, now).max(0) as u32;
+    let outcome = wait(state, memory, teb, cnd, mtx, Some(millis))?;
+    match outcome {
+        None => Err(ExitReason::GuestBlocked),
+        Some(true) => Ok(THRD_SUCCESS),
+        Some(false) => {
             let target_ts = Timespec64::read(memory, target)?;
-            let now = timespec64_get_sys(s.clock.as_ref());
-            let millis = diff_to_millis2(target_ts, now).max(0) as u32;
-            let outcome = wait(&s, memory, cpu.gs_base, cnd, mtx, Some(millis))?;
-            match outcome {
-                None => Err(ExitReason::GuestBlocked),
-                Some(true) => Ok(THRD_SUCCESS),
-                Some(false) => {
-                    let target_ts = Timespec64::read(memory, target)?;
-                    let now = timespec64_get_sys(s.clock.as_ref());
-                    if diff_to_millis2(target_ts, now) == 0 {
-                        Ok(THRD_TIMEDOUT)
-                    } else {
-                        Ok(THRD_SUCCESS)
-                    }
-                }
+            let now = timespec64_get_sys(state.clock.as_ref());
+            if diff_to_millis2(target_ts, now) == 0 {
+                Ok(THRD_TIMEDOUT)
+            } else {
+                Ok(THRD_SUCCESS)
             }
-        },
-    );
+        }
+    }
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_signal",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            let cv = condition_variable(memory, args.rcx)?;
-            s.wake_condition(cv, false);
-            Ok(THRD_SUCCESS)
-        },
-    );
+/// `_Cnd_signal`: wake one sleeper.
+pub(super) fn cnd_signal_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    cnd: u64,
+) -> Result<u64, ExitReason> {
+    let cv = condition_variable(memory, cnd)?;
+    state.wake_condition(cv, false);
+    Ok(THRD_SUCCESS)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Cnd_broadcast",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            let cv = condition_variable(memory, args.rcx)?;
-            s.wake_condition(cv, true);
-            Ok(THRD_SUCCESS)
-        },
-    );
+/// `_Cnd_broadcast`: wake every sleeper.
+pub(super) fn cnd_broadcast_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    cnd: u64,
+) -> Result<u64, ExitReason> {
+    let cv = condition_variable(memory, cnd)?;
+    state.wake_condition(cv, true);
+    Ok(THRD_SUCCESS)
 }
 
 #[cfg(test)]

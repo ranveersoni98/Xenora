@@ -15,6 +15,7 @@ __declspec(dllimport) int FreeLibrary(void *module);
 __declspec(dllimport) void ExitProcess(u32 status);
 
 typedef u32 (*XenoraTripleFn)(u32);
+typedef void (*XenoraArmFn)(u32 *);
 
 static XenoraTripleFn as_function(void *address) {
     union {
@@ -47,14 +48,26 @@ void entry(void) {
     if (detach == (u32 *)0) {
         ExitProcess(25);
     }
+    XenoraArmFn arm = (XenoraArmFn)GetProcAddress(module, "XenoraLibArm");
+    if (arm == (XenoraArmFn)0) {
+        ExitProcess(28);
+    }
 
     /* 60 + 3 + 7 + 0 = 70. Detach must still be zero before FreeLibrary. */
     u32 checksum = triple(20) + *init + *tls + *detach;
     if (checksum != 70) {
         ExitProcess(26);
     }
+    /* Arm the detach probe in this image's own memory: the provider writes
+       its TLS-detach/DllMain-detach ordering proof there during FreeLibrary,
+       after which the module memory is gone. */
+    u32 probe = 0;
+    arm(&probe);
     if (!FreeLibrary(module)) {
         ExitProcess(27);
+    }
+    if (probe != 1111) {
+        ExitProcess(29);
     }
     ExitProcess(checksum);
 }

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 314] = [
+pub static SERVICES: [ServiceMetadata; 354] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3466,6 +3466,446 @@ pub static SERVICES: [ServiceMetadata; 314] = [
         reference: "winnls.h GetTimeFormatEx",
         tests: &["runtime_datetime::time_honours_seconds_marker_and_24_hour_flags"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsAlloc",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "TLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated",
+        reference: "processthreadsapi.h TlsAlloc",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsFree",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot",
+        reference: "processthreadsapi.h TlsFree",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsGetValue",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot; success clears the last error so a zero value is distinguishable",
+        reference: "processthreadsapi.h TlsGetValue",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsGetValue2",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-8.dll"],
+        failure: "never: an invalid index is the documented zero answer and the last error is untouched in both cases",
+        reference: "processthreadsapi.h TlsGetValue2",
+        tests: &["runtime_synch::tls_get_value2_preserves_each_threads_last_error"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TlsSetValue",
+        parameters: &[Parameter { name: "index", kind: "u32" }, Parameter { name: "value", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot",
+        reference: "processthreadsapi.h TlsSetValue",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlsAlloc",
+        parameters: &[Parameter { name: "callback", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-fibers-l1-1-0.dll"],
+        failure: "FLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated",
+        reference: "fibersapi.h FlsAlloc",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlsGetValue",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-fibers-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot; success clears the last error",
+        reference: "fibersapi.h FlsGetValue",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlsSetValue",
+        parameters: &[Parameter { name: "index", kind: "u32" }, Parameter { name: "value", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-fibers-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot",
+        reference: "fibersapi.h FlsSetValue",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_init_in_situ",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault unmapped storage answers",
+        reference: "cond.cpp _Cnd_init_in_situ",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_destroy_in_situ",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: in-situ destruction is a no-op, as the object carries no owning resources",
+        reference: "cond.cpp _Cnd_destroy_in_situ",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_init",
+        parameters: &[Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: THRD_NOMEM is the documented allocation answer, not a failure",
+        reference: "cond.cpp _Cnd_init",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_destroy",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault storage the heap does not carry answers",
+        reference: "cond.cpp _Cnd_destroy",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_wait",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }, Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: the wait parks the caller through the cooperative machinery, and an unowned mutex meets the documented boundary",
+        reference: "cond.cpp _Cnd_wait",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract", "guest_msvc_condition::condition_wait_on_an_unowned_mutex_meets_the_boundary"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_timedwait",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }, Parameter { name: "mtx", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: THRD_TIMEDOUT is the documented expiration answer, not a failure",
+        reference: "cond.cpp _Cnd_timedwait",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract", "guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_signal",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault malformed object storage answers",
+        reference: "cond.cpp _Cnd_signal",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_broadcast",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault malformed object storage answers",
+        reference: "cond.cpp _Cnd_broadcast",
+        tests: &["guest_msvc_condition::condition_waits_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_register_at_thread_exit",
+        parameters: &[Parameter { name: "cnd", kind: "ptr" }, Parameter { name: "mtx", kind: "ptr" }, Parameter { name: "res", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: recording the notification always succeeds",
+        reference: "xnotify.cpp _Cnd_register_at_thread_exit",
+        tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_unregister_at_thread_exit",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: dropping the registrations always succeeds",
+        reference: "xnotify.cpp _Cnd_unregister_at_thread_exit",
+        tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Cnd_do_broadcast_at_thread_exit",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires",
+        reference: "xnotify.cpp _Cnd_do_broadcast_at_thread_exit",
+        tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "f32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "f64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "f64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Init_cnt@Init@ios_base@std@@0HA",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the lazy allocation answers the cell, exactly as the documented contract requires",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "iostream cout",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+        parameters: &[],
+        result: "data",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "",
+        reference: "iostream clog",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a count overflow meets",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0Init@ios_base@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a count overflow meets",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a count underflow meets",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??1Init@ios_base@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a count underflow meets",
+        reference: "iostream ios_base Init",
+        tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -6202,6 +6642,325 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a5 = call.u32(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_time_format_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::tls_alloc(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsFree", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::tls_free(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsGetValue", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::tls_get_value(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsGetValue2", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::tls_get_value2(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TlsSetValue", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::tls_set_value(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlsAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fls_alloc(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlsGetValue", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fls_get_value(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlsSetValue", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::fls_set_value(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_init_in_situ", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_init_in_situ(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_destroy_in_situ", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_destroy_in_situ(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_init", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_init(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_destroy", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_destroy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_wait", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_wait(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_timedwait", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_timedwait(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_signal", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_signal(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_broadcast", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_broadcast(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_register_at_thread_exit", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_register_at_thread_exit(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_unregister_at_thread_exit", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_unregister_at_thread_exit(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Cnd_do_broadcast_at_thread_exit", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cnd_do_broadcast_at_thread_exit(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_bool(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_i16(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_u16(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_i32(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_u32(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_i32(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_u32(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_i64(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_u64(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.f32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_float(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.f64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_double(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.f64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_double(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_ptr(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_data("msvcp140.dll", "?_Init_cnt@Init@ios_base@std@@0HA", ServiceStatus::Partial, move |memory| handlers::init_cnt_data(&s, memory));
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_cnt_func(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_data("msvcp140.dll", "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ServiceStatus::Partial, move |memory| handlers::cout_data(&s, memory));
+    let s = state.clone();
+    registry.register_data("msvcp140.dll", "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ServiceStatus::Partial, move |memory| handlers::clog_data(&s, memory));
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_static_ctor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0Init@ios_base@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_public_ctor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_dtor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??1Init@ios_base@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::init_dtor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 430 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
+| Generated adapters | 415 |
+| Unique handler implementations | 388 |
 | Implemented | 141 |
-| Partial | 283 |
+| Partial | 289 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 430 |
+| API-set aliases (not services) | 402 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,9 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!FindFirstFileW` | `(input: ptr, output: ptr) -> u64` | partial | with the invalid handle value and the invalid-name error for an unreadable or invalid pattern, the path-gone error for a missing directory, the file-gone error for no match, and the memory errors of the snapshot budget, exactly as documented |
+| `kernel32.dll!FindFirstFileA` | `(input: ptr, output: ptr) -> u64` | partial | with the invalid handle value and the invalid-name error for an unreadable or invalid pattern, the path-gone error for a missing directory, the file-gone error for no match, and the memory errors of the snapshot budget, exactly as documented |
+| `kernel32.dll!FindFirstFileExW` | `(input: ptr, level: u64, output: ptr, search_op: u64, filter: ptr, flags: u64) -> u64` | partial | with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileW, as documented; the flags are performance hints the answers do not depend on |
+| `kernel32.dll!FindFirstFileExA` | `(input: ptr, level: u64, output: ptr, search_op: u64, filter: ptr, flags: u64) -> u64` | partial | with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileA, as documented; the flags are performance hints the answers do not depend on |
+| `kernel32.dll!FindNextFileW` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search, and ERROR_NO_MORE_FILES when the snapshot is exhausted, exactly as documented |
+| `kernel32.dll!FindNextFileA` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search, and ERROR_NO_MORE_FILES when the snapshot is exhausted, exactly as documented |

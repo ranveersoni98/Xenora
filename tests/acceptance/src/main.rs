@@ -14,15 +14,21 @@ use std::process::ExitCode;
 
 use xenora_acceptance::record::{Environment, Record, Status};
 use xenora_acceptance::scene::{self, Config};
-use xenora_acceptance::{backend, concurrency, cpu, interactive, lifecycle, modules, reliability};
+use xenora_acceptance::{
+    backend, bench, concurrency, cpu, interactive, lifecycle, modules, reliability,
+};
 use xenora_xtre::GraphicsBackend;
 
 const USAGE: &str = "usage: xenora-acceptance <v1|v2|v3|v4|v5|v6|v7> [--report FILE]
-       [--pe-session BINARY] [--iterations N]";
+       [--pe-session BINARY] [--iterations N]
+   or: xenora-acceptance v8 [--report FILE] [--quick]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
     let milestone = arguments.next().unwrap_or_default();
+    if milestone == "v8" || milestone == "v8-group" {
+        return performance(&milestone, arguments.collect());
+    }
     let (mut report, mut pe_session) = (None, None);
     let mut iterations = 50;
     while let Some(flag) = arguments.next() {
@@ -103,5 +109,65 @@ fn main() -> ExitCode {
         count(Status::Pass),
         count(Status::Blocked)
     );
+    ExitCode::from(u8::from(failed != 0))
+}
+
+/// V8 measures rather than judges, so it has its own records. `v8` runs every
+/// group in a child process; `v8-group` is that child.
+fn performance(command: &str, arguments: Vec<String>) -> ExitCode {
+    let quick = arguments.iter().any(|argument| argument == "--quick");
+    let rest: Vec<&str> = arguments
+        .iter()
+        .map(String::as_str)
+        .filter(|&argument| argument != "--quick")
+        .collect();
+    let report = match (command, rest.as_slice()) {
+        ("v8", ["--report", path]) => Some(*path),
+        _ => None,
+    };
+    let lines = match (command, rest.as_slice()) {
+        ("v8-group", [group]) => bench::group_lines(group, quick).ok_or_else(|| USAGE.into()),
+        ("v8", [] | ["--report", _]) => {
+            // Debug timings are not performance evidence.
+            if cfg!(debug_assertions) && !quick {
+                Err("v8 needs a release build: cargo run --release".to_string())
+            } else {
+                std::env::current_exe()
+                    .map_err(|error| error.to_string())
+                    .and_then(|binary| {
+                        bench::run_isolated(&binary, quick, std::time::Duration::from_secs(600))
+                    })
+            }
+        }
+        _ => Err(USAGE.into()),
+    };
+    let lines = match lines {
+        Ok(lines) => lines,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
+    let written = match report {
+        Some(path) => {
+            let path = std::path::Path::new(path);
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(path, &lines))
+        }
+        None => std::io::stdout().write_all(lines.as_bytes()),
+    };
+    if let Err(error) = written {
+        eprintln!("could not write the report: {error}");
+        return ExitCode::from(2);
+    }
+    let failed = lines
+        .lines()
+        .filter(|line| line.contains("\"status\":\"failed\""))
+        .count();
+    if command == "v8" {
+        eprintln!("v8: {} metrics, {failed} failed", lines.lines().count());
+    }
     ExitCode::from(u8::from(failed != 0))
 }

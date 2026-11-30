@@ -56,7 +56,7 @@ for module in msvcp kernel32; do
     link /lib "/def:$module.def" /machine:x64 "/out:$module.lib"
 done
 
-for mode in NORMAL FAULT_CONSTRUCT FAULT_DESTROY UNSUPPORTED_STANDARD UNSUPPORTED_TIDY; do
+for mode in NORMAL FAULT_CONSTRUCT FAULT_DESTROY UNSUPPORTED_STANDARD UNSUPPORTED_INHERITED UNSUPPORTED_TIDY; do
     compile -DXENORA_$mode -c "$here/guest.cpp" -o "$mode.obj"
     link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
         "/out:$outdir/basic-istream-ctor-$mode.exe" "$mode.obj" msvcp.lib kernel32.lib

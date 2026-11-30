@@ -7,7 +7,9 @@ use std::sync::Arc;
 use xenora_loader::cpu::ExitReason;
 use xenora_loader::imports::ImportRegistry;
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
-use xenora_loader::startup::{StartupLayout, run_synthetic_startup};
+use xenora_loader::startup::{
+    StartupLayout, run_synthetic_startup, run_synthetic_startup_scheduled,
+};
 
 #[test]
 fn xasync_protocol_round_trips_through_a_guest_provider() {
@@ -71,4 +73,37 @@ fn xasync_schedules_through_the_process_queue_fallback() {
         )),
         ExitReason::ProcessExit(0)
     );
+}
+
+/// The wait variant: `XAsyncGetStatus(wait=TRUE)` blocks only the calling
+/// guest thread. A second guest thread, which checks that the main thread is
+/// already waiting, completes the operation, and the waiting query returns
+/// its result. A host-side wait here froze the whole scheduler instead (#2156,
+/// found by the `pe_startup` fuzz target).
+#[test]
+fn xasync_waiting_status_lets_another_guest_thread_complete_the_operation() {
+    for quantum in [64, 1024, 65_536] {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let result = run_synthetic_startup_scheduled(
+            include_bytes!("../../../fixtures/pe/xasync-protocol-wait.exe"),
+            StartupLayout {
+                image_base: 0x1_4000_0000,
+                stack_top: 0x2_0001_0000,
+                tls_base: 0x3_0000_0000,
+            },
+            registry,
+            state,
+            2_000_000,
+            quantum,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            result.execution.exit_reason,
+            ExitReason::ProcessExit(0),
+            "quantum {quantum}"
+        );
+    }
 }

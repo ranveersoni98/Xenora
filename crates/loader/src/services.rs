@@ -45,10 +45,12 @@ mod graphics;
 mod heap;
 mod locale;
 pub(crate) mod modules;
+mod msvc_basic_ios;
 mod msvc_ctype;
 mod msvc_ios_lifecycle;
 mod msvc_locale;
 mod msvc_lockit;
+mod msvc_math;
 mod msvc_ostream_lifecycle;
 mod msvc_stl;
 mod msvc_streambuf;
@@ -504,6 +506,11 @@ pub struct ServicesState {
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
     /// The XAudio2 objects of the guest process.
     xaudio2: Mutex<xaudio2::XAudio2>,
+    /// Static TLS templates of the initial package images, captured once the
+    /// package preparation assigns the process-global indexes. Every created
+    /// worker replicates them into independent per-thread storage; empty in
+    /// synthetic startup and module-free runs.
+    static_tls_templates: Mutex<Vec<crate::module_tls::StaticTlsTemplate>>,
 }
 
 /// The console state: the mode bits round-tripping per handle and the
@@ -525,6 +532,27 @@ struct ConsoleState {
 impl ServicesState {
     pub(crate) fn threadpool(&self) -> &Mutex<threadpool::ThreadpoolState> {
         &self.threadpool
+    }
+
+    /// Record the static TLS templates of the initial package images.
+    /// Replacing an earlier batch is correct because a state object belongs
+    /// to one package run at a time.
+    pub(crate) fn set_static_tls_templates(
+        &self,
+        templates: Vec<crate::module_tls::StaticTlsTemplate>,
+    ) {
+        *self
+            .static_tls_templates
+            .lock()
+            .expect("static TLS template state") = templates;
+    }
+
+    /// The templates every created worker replicates, in package order.
+    pub(crate) fn static_tls_templates(&self) -> Vec<crate::module_tls::StaticTlsTemplate> {
+        self.static_tls_templates
+            .lock()
+            .expect("static TLS template state")
+            .clone()
     }
 }
 
@@ -609,6 +637,7 @@ impl ServicesState {
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             xaudio2: Mutex::default(),
+            static_tls_templates: Mutex::default(),
         }
     }
 
@@ -927,6 +956,20 @@ impl ServicesState {
         self.console.lock().expect("console state")
     }
 
+    /// The current standard input handle exactly as `GetStdHandle` answers
+    /// it, after any `SetStdHandle` replacement.
+    pub(crate) fn standard_input_handle(&self) -> u64 {
+        let mut console = self.console();
+        console.initialize();
+        console.input_handle.expect("initialized input handle")
+    }
+
+    /// Bytes read from the captured standard input for the Win32 handle
+    /// layer; empty once the finite captured input is consumed.
+    pub(crate) fn read_standard_input(&self, count: usize) -> Vec<u8> {
+        self.crt_streams().stdin_bytes(count)
+    }
+
     fn com(&self) -> std::sync::MutexGuard<'_, com::Com> {
         self.com.lock().expect("COM state")
     }
@@ -1056,9 +1099,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ctype::register(registry);
     let locale_state = msvc_locale::shared_state();
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state));
+    msvc_basic_ios::register(registry);
     msvc_locale::register(registry, Arc::clone(&locale_state));
-    msvc_ostream_lifecycle::register(registry, locale_state);
-    msvc_streambuf::register(registry);
+    msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state));
+    msvc_streambuf::register(registry, locale_state);
     msvc_xtime::register(registry, &state);
     msvc_stl::register_stream_buffer_pointers(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
@@ -1360,6 +1404,90 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     };
     registry.register("xmem.dll", "XMemFree", handler);
     registry.set_status("xmem.dll", "XMemFree", ServiceStatus::Partial);
+
+    // Probe 220445 bounded XMem surface: partial/synthetic, no physical page backing,
+    // no tools memory, no scatter-map semantics beyond explicit failure.
+    let xmem_s = state.clone();
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemAllocDefault",
+        ServiceStatus::Partial,
+        move |args, _cpu, mem| {
+            let size = args.get(0, mem).map_err(ExitReason::MemoryFault)? as usize;
+            let attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
+            if size == 0 {
+                return Ok(0);
+            }
+            let page_size = 4096usize;
+            let Some(aligned_size) = size
+                .checked_add(page_size - 1)
+                .map(|r| r & !(page_size - 1))
+                .filter(|&a| a != 0)
+            else {
+                return Ok(0);
+            };
+            let alloc_addr = xmem_s
+                .next_alloc_addr
+                .fetch_add(aligned_size as u64, Ordering::SeqCst);
+            let _ = attr;
+            Ok(mem
+                .map_xmem_allocation(alloc_addr, aligned_size, MemoryPermissions::READ_WRITE)
+                .unwrap_or(0))
+        },
+    );
+    let xmem_s = state.clone();
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemFreeDefault",
+        ServiceStatus::Partial,
+        move |args, _cpu, mem| {
+            let addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
+            let _attr = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
+            if !mem.release_xmem_allocation(addr) {
+                return Err(ExitReason::IllegalInstruction(0xFE));
+            }
+            let _ = &xmem_s;
+            Ok(0)
+        },
+    );
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemIsToolsMemAvailable",
+        ServiceStatus::Partial,
+        |_args, _cpu, _mem| Ok(0),
+    );
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemGetWorkingSetStatistics",
+        ServiceStatus::Partial,
+        move |args, _cpu, mem| {
+            let ptr = args.rcx;
+            let size = args.rdx as usize;
+            if ptr == 0 || size < 8 {
+                return Ok(0);
+            }
+            // Zero struct as bounded/unknown.
+            for i in 0..size {
+                let _ = mem.write_u8(ptr + i as u64, 0);
+            }
+            Ok(1)
+        },
+    );
+    for sym in [
+        "XMemAllocatePhysicalPages",
+        "XMemFreePhysicalPages",
+        "XMemMapPhysicalPages",
+        "XMemMapPhysicalPagesScatter",
+        "XMemTransferMemory",
+        "XMemVirtualAlloc",
+    ] {
+        registry.register_with_status(
+            "xmem.dll",
+            sym,
+            ServiceStatus::Partial,
+            |_args, _cpu, _mem| Err(ExitReason::IllegalInstruction(0xFE)),
+        );
+    }
 
     // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)
     // Prototype graphics device creation for original integration fixtures.

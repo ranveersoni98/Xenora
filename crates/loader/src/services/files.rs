@@ -813,6 +813,13 @@ fn write_string(
     true
 }
 
+fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
+    if ptr == 0 {
+        return None;
+    }
+    memory.read_u64(ptr).ok()
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -2302,6 +2309,25 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     .map_err(ExitReason::MemoryFault)?;
                 return Ok(1);
             }
+            if !writing && args.rcx == state.standard_input_handle() {
+                // The standard input handle reads the captured input bytes,
+                // exactly as on Windows when input is redirected: the CRT
+                // streams and the handle layer name the same device.
+                if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
+                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+                }
+                let bytes = state.read_standard_input(count);
+                let transferred = bytes.len();
+                if transferred != 0
+                    && (args.rdx == 0 || memory.write_bytes(args.rdx, &bytes).is_err())
+                {
+                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+                }
+                memory
+                    .write_u32(args.r9, transferred as u32)
+                    .map_err(ExitReason::MemoryFault)?;
+                return Ok(1);
+            }
             let now = {
                 let objects = state.objects.lock().expect("guest object state");
                 objects.stamp_now()
@@ -2940,11 +2966,56 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         drop(objects);
         Ok(1)
     });
+
+    let get_file_time = Arc::clone(state);
+    registry.register(KERNEL32, "GetFileTime", move |args, cpu, memory| {
+        let objects = get_file_time.objects.lock().expect("guest object state");
+        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
+            return get_file_time.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+        };
+        let path = file.path.clone();
+        let times_key = objects
+            .hardlinks
+            .get(&path)
+            .map_or(path.as_str(), String::as_str)
+            .to_owned();
+        let times = objects
+            .file_times
+            .get(&times_key)
+            .copied()
+            .unwrap_or(EPOCH_FILETIME3);
+        drop(objects);
+        for (index, pointer) in [args.rdx, args.r8, args.r9].into_iter().enumerate() {
+            if pointer != 0 && memory.write_u64(pointer, times[index]).is_err() {
+                return get_file_time.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+            }
+        }
+        Ok(1)
+    });
+
+    registry.alias(FILE_API, KERNEL32, "GetFileTime");
     let set_system_time = Arc::clone(state);
     registry.register(KERNEL32, "SetSystemTime", move |args, cpu, memory| {
         let _ = (args, memory);
         set_system_time.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
     });
+
+    // LocalFileTimeToFileTime: bounded UTC identity (no timezone DB modeled).
+    let local_ft = Arc::clone(state);
+    registry.register(
+        KERNEL32,
+        "LocalFileTimeToFileTime",
+        move |args, cpu, memory| {
+            let Some(value) = read_filetime(memory, args.rcx) else {
+                return local_ft.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+            };
+            if args.rdx != 0 && memory.write_u64(args.rdx, value).is_err() {
+                return local_ft.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+            }
+            Ok(1)
+        },
+    );
+    registry.alias(FILE_API, KERNEL32, "LocalFileTimeToFileTime");
 
     // DeviceIoControl needs device drivers the machine does not have -
     // except the one control code the file system itself answers:

@@ -20,8 +20,6 @@ use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use std::sync::Arc;
 
-const MODULE: &str = "msvcp140.dll";
-
 /// One condition-variable slot: the registering thread, the mutex released
 /// one level at exit, the broadcast condition and the result slot, zero when
 /// the caller passed a null pointer.

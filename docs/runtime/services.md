@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 365 |
+| Services with a declared ABI | 366 |
 | Data exports (variables, not functions) | 10 |
-| Generated adapters | 355 |
-| Unique handler implementations | 333 |
+| Generated adapters | 356 |
+| Unique handler implementations | 334 |
 | Implemented | 122 |
-| Partial | 243 |
+| Partial | 244 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 365 |
-| API-set aliases (not services) | 391 |
+| Conformance-tested through guest dispatch | 366 |
+| API-set aliases (not services) | 392 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -384,3 +384,4 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Mtx_unlock` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_current_owns` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_getconcrtcs` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
+| `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |

@@ -18,6 +18,7 @@ exact revision and known limitations.
 
 
 ### Added
+- The ucrtbase `_get_stream_buffer_pointers` service moved into the typed runtime-service catalog as a partial-status entry with its stdio API-set alias — the documented out-pointer triple for standard streams with the null-file EINVAL answer — with new integration conformance covering the field triple, null out-pointer skipping and the errno rejection.
 
 - Command lists can copy bytes between two buffers with `cmd_copy_buffer_region`.
   The copy runs in command order when the list executes, so the draws recorded

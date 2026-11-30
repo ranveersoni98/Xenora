@@ -3126,3 +3126,15 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     fails with the object-validation answer malformed storage meets
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+# The ucrtbase stream buffer pointers accessor: the documented out-pointer
+# triple for a standard stream, with the null-file errno answer.
+
+service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64
+    handler get_stream_buffer_pointers
+    status partial
+    fails never of its own: the EINVAL answer on a null file is the documented contract
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    ref crt stdio streams
+    test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
+    test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval

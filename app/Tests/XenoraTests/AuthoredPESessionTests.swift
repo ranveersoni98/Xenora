@@ -542,6 +542,32 @@ struct AuthoredPESessionTests {
         }
     }
 
+    @Test func invalidOutputClosesTheOutputBeforeFinishingInput() async throws {
+        let worker = try sample("""
+            trap 'printf forced > "$0.outcome"; exit 7' TERM
+            trap '' PIPE
+            printf 'ready\\ninvalid\\n'
+            if IFS= read -r unexpected; then exit 8; fi
+            if LC_ALL=C /bin/dd if=/dev/zero bs=1 count=1 2>"$0.probe"; then
+                printf input-first > "$0.outcome"
+            else
+                printf graceful-eof > "$0.outcome"
+            fi
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 0.5)
+        defer { model.cancel() }
+        model.start(configuration())
+        try await wait(for: .failed, in: model)
+
+        #expect(model.statusText == "The session returned an invalid frame or completion record.")
+        #expect(model.completedReplayPlan == nil)
+        let outcome = try String(contentsOf: worker.appendingPathExtension("outcome"), encoding: .utf8)
+        try #require(outcome == "graceful-eof")
+        let probe = try String(contentsOf: worker.appendingPathExtension("probe"), encoding: .utf8)
+        #expect(probe.contains("Broken pipe"))
+    }
+
     @Test(arguments: [0, 9])
     func manualDoneDisablesCancellationAndStillRequiresSuccessfulExit(exitStatus: Int) async throws {
         let worker = try sample("""

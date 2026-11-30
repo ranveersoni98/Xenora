@@ -6,13 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 304 |
+| Services with a declared ABI | 311 |
+| Data exports (variables, not functions) | 7 |
 | Generated adapters | 304 |
 | Unique handler implementations | 286 |
 | Implemented | 101 |
-| Partial | 203 |
+| Partial | 210 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 304 |
+| Conformance-tested through guest dispatch | 311 |
 | API-set aliases (not services) | 379 |
 | Independently accepted | 0 |
 
@@ -322,3 +323,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `libstdc++-6.dll!__cxa_guard_abort` | `(guard: ptr) -> void` | partial | stops the guest for a guard the calling thread did not acquire |
 | `xaudio2_9.dll!XAudio2Create` | `(ppv: ptr, flags: u32, processor: u32) -> i32` | partial | E_POINTER for a null or an unwritable out pointer; E_NOTIMPL for a nonzero flag; the out pointer is set to null before a call that fails |
 | `xaudio2_9.dll!XAudio2CreateWithVersionInfo` | `(ppv: ptr, flags: u32, processor: u32, version: u32) -> i32` | partial | E_POINTER for a null or an unwritable out pointer; E_NOTIMPL for a nonzero flag; the version argument is accepted and recorded; the out pointer is set to null before a call that fails |
+| `msvcrt.dll!__argc` | `variable` | partial | never called |
+| `msvcrt.dll!__argv` | `variable` | partial | never called |
+| `msvcrt.dll!_environ` | `variable` | partial | never called |
+| `msvcrt.dll!__initenv` | `variable` | partial | never called |
+| `msvcrt.dll!_fmode` | `variable` | partial | never called |
+| `msvcrt.dll!_commode` | `variable` | partial | never called |
+| `msvcrt.dll!_timezone` | `variable` | partial | never called |

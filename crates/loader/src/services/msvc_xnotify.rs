@@ -31,6 +31,11 @@ pub(crate) struct ExitNotification {
     pub(crate) res: u64,
 }
 
+/// A fixed guest offset added to a registration pointer must never wrap.
+fn checked_field_address(base: u64, offset: u64) -> Option<u64> {
+    base.checked_add(offset)
+}
+
 /// Drain the registrations of one thread in insertion order, exactly the
 /// exported broadcast sequence. Best effort at thread exit: a faulting
 /// result slot or mutex is the guest's own bug and cannot be reported
@@ -56,7 +61,13 @@ pub(crate) fn drain_thread_exit(
         if entry.res != 0 {
             let _ = memory.write_u32(entry.res, 1);
         }
-        state.wake_condition(entry.cnd + CND_CV, true);
+        // A corrupt registration must not turn a best-effort exit drain into
+        // host arithmetic overflow. Both offsets are fixed guest offsets and
+        // are checked before they are used.
+        let Some(cv) = checked_field_address(entry.cnd, CND_CV) else {
+            continue;
+        };
+        state.wake_condition(cv, true);
         let count = msvc_mutex::read_count(memory, entry.mtx)
             .map(|count| count.wrapping_sub(1))
             .unwrap_or(0);
@@ -64,14 +75,11 @@ pub(crate) fn drain_thread_exit(
             continue;
         }
         if count == 0 {
+            let Some(srw) = checked_field_address(entry.mtx, MTX_SRW_LOCK) else {
+                continue;
+            };
             let _ = msvc_mutex::write_thread_id(memory, entry.mtx, UNOWNED);
-            let _ = synch::release_srw(
-                state,
-                memory,
-                entry.mtx + MTX_SRW_LOCK,
-                teb,
-                SrwMode::Exclusive,
-            );
+            let _ = synch::release_srw(state, memory, srw, teb, SrwMode::Exclusive);
         }
     }
 }
@@ -117,4 +125,21 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             Ok(0)
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x5_0000;
+
+    #[test]
+    fn exit_notification_offsets_refuse_to_wrap() {
+        assert_eq!(checked_field_address(u64::MAX, CND_CV), None);
+        assert_eq!(checked_field_address(u64::MAX, MTX_SRW_LOCK), None);
+        assert_eq!(
+            checked_field_address(BASE, MTX_SRW_LOCK),
+            Some(BASE + MTX_SRW_LOCK)
+        );
+    }
 }

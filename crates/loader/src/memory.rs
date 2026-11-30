@@ -203,6 +203,11 @@ pub struct GuestMemory {
     /// `__C_specific_handler` calls waiting for a guest filter or termination
     /// handler, by TEB and stack slot.
     pub(crate) scope_frames: std::collections::BTreeMap<(u64, u64), crate::exceptions::ScopeWalk>,
+    /// Microsoft C++ EH3 funclet calls waiting to return, by TEB and stack slot.
+    pub(crate) eh3_frames: std::collections::BTreeMap<(u64, u64), crate::exceptions::Eh3Frame>,
+    /// EH3 catch plans that survive the unwind to their catch frame, by TEB
+    /// and establisher frame.
+    pub(crate) eh3_catches: std::collections::BTreeMap<(u64, u64), crate::exceptions::Eh3Catch>,
     /// The unmapped address the last failed checked write stopped at. A data
     /// fault at this address was a write, which an access-violation record
     /// reports; [`MemoryError::UnmappedAddress`] does not say.

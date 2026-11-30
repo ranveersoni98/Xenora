@@ -797,6 +797,60 @@ fn point_clamp_sampling_off_centre_and_outside_unit_range() {
     assert_ne!(outcome.pixels, texture_a());
 }
 
+/// A textured draw is a triangle list (#2172). Records 0..3 are the
+/// fullscreen triangle that shows texture A and records 3..6 the fullscreen
+/// clamped triangle, so six vertices from record 0 draw texture A and then
+/// the clamped image over it. A trailing partial triangle is discarded, and
+/// fewer than three vertices draw nothing.
+#[test]
+fn a_textured_draw_is_a_triangle_list_drawn_in_order() {
+    let mut rig = rig();
+    for (name, draw, first_vertex, expected, draws) in [
+        ("both triangles", (6, 1, 0), 0, Some(clamped_pixels()), 1),
+        (
+            "partial triangle discarded",
+            (5, 1, 0),
+            0,
+            Some(texture_a()),
+            1,
+        ),
+        (
+            "second triangle only",
+            (3, 1, 0),
+            3,
+            Some(clamped_pixels()),
+            1,
+        ),
+        ("fewer than three vertices", (2, 1, 0), 0, None, 0),
+    ] {
+        let outcome = run(
+            &mut rig,
+            Binding {
+                draw,
+                first_vertex,
+                ..SLOT_0
+            },
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(outcome.draw_count, draws, "{name}");
+        if let Some(expected) = expected {
+            assert_eq!(outcome.pixels, expected, "{name}");
+        }
+    }
+    // Vertices 3..9 run past the six records of the buffer.
+    assert!(
+        run(
+            &mut rig,
+            Binding {
+                draw: (6, 1, 0),
+                first_vertex: 3,
+                ..SLOT_0
+            },
+        )
+        .is_err()
+    );
+}
+
 fn clamped_pixels() -> Vec<u8> {
     let texture = texture_a();
     (0..16)
@@ -1068,8 +1122,9 @@ fn heap_and_root_signature_changes_invalidate_tables() {
     }
 }
 
-/// Zero vertices or instances draw nothing; any other shape than one
-/// instance of three vertices is unsupported. Neither reaches the backend.
+/// Zero instances or fewer than three vertices draw nothing; more than one
+/// instance or a nonzero start instance is unsupported (a longer vertex count
+/// is a triangle list since #2172). Neither reaches the backend.
 #[test]
 fn textured_draw_shapes() {
     let mut rig = rig();
@@ -1079,11 +1134,11 @@ fn textured_draw_shapes() {
         counter.fetch_add(1, Ordering::SeqCst);
         Ok(vec![0; 64])
     });
-    for draw in [(3, 0, 0), (0, 1, 0)] {
+    for draw in [(3, 0, 0), (0, 1, 0), (2, 1, 0)] {
         let outcome = run(&mut rig, Binding { draw, ..SLOT_0 }).unwrap();
         assert_eq!(outcome.draw_count, 0, "{draw:?}");
     }
-    for draw in [(6, 1, 0), (3, 2, 0), (3, 1, 1)] {
+    for draw in [(3, 2, 0), (3, 1, 1)] {
         let result = run(&mut rig, Binding { draw, ..SLOT_0 });
         assert!(
             matches!(result, Err(GraphicsError::Unsupported(_))),
@@ -1380,6 +1435,17 @@ fn native_metal_textured_draw_matches_references() {
         "clamped: native vs software"
     );
     assert_ne!(native.pixels, texture_a());
+    // A textured triangle list draws both records in order on Metal too.
+    let list = Binding {
+        draw: (6, 1, 0),
+        ..SLOT_0
+    };
+    let native = run(&mut rig, list).expect("native textured list");
+    assert_eq!(
+        native.pixels,
+        clamped_pixels(),
+        "list: native vs hand-derived"
+    );
 
     let index = index_buffer(&mut rig, R32_UINT);
     let indexed =

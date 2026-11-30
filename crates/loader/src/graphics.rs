@@ -2416,29 +2416,34 @@ impl GraphicsContext {
                     start_instance_location,
                 } => {
                     if let Some((_, root_signature)) = bindings.root_signature {
-                        if *vertex_count_per_instance == 0 || *instance_count == 0 {
+                        // A textured triangle list: every complete triangle
+                        // from the start vertex is drawn in order, and a
+                        // trailing partial triangle is discarded. Fewer than
+                        // three vertices, or no instance, draws nothing.
+                        if *vertex_count_per_instance < 3 || *instance_count == 0 {
                             continue;
                         }
-                        if *vertex_count_per_instance != 3
-                            || *instance_count != 1
-                            || *start_instance_location != 0
-                        {
+                        if *instance_count != 1 || *start_instance_location != 0 {
                             return Err(GraphicsError::Unsupported(
-                                "textured draw other than one instance of three vertices",
+                                "textured draw other than one instance",
                             ));
                         }
-                        let first = *start_vertex_location as usize;
-                        let (pixels, coverage) = self.textured_draw(
-                            memory,
-                            &bindings,
-                            root_signature,
-                            (vertex_resource, vertex_offset, vertex_stride),
-                            [first, first + 1, first + 2],
-                            (viewport, clear_color),
-                            (textured_renderer, backend_id),
-                        )?;
                         draw_count += 1;
-                        commit_draw!(pixels, coverage);
+                        for triangle in 0..*vertex_count_per_instance / 3 {
+                            let first = (*start_vertex_location as usize)
+                                .checked_add(triangle as usize * 3)
+                                .ok_or(GraphicsError::IndexOutOfRange)?;
+                            let (pixels, coverage) = self.textured_draw(
+                                memory,
+                                &bindings,
+                                root_signature,
+                                (vertex_resource, vertex_offset, vertex_stride),
+                                [first, first + 1, first + 2],
+                                (viewport, clear_color),
+                                (textured_renderer, backend_id),
+                            )?;
+                            commit_draw!(pixels, coverage);
+                        }
                         continue;
                     }
                     // Zero instances, or fewer vertices than one triangle,

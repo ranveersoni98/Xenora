@@ -2505,8 +2505,9 @@ that every backend performs every check in the same place.
   `DrawInstanced` is a triangle list that starts at `startVertex`, reads every
   vertex at the bound vertex buffer view's stride and draws each complete
   triangle in order, discarding a trailing partial triangle; a textured
-  `DrawInstanced` accepts three vertices; and `DrawIndexedInstanced` accepts
-  three indices. A flat draw accepts any instance count and `startInstance`:
+  `DrawInstanced` is a triangle list of one instance in the same way
+  (#2172); and `DrawIndexedInstanced` accepts three indices. A flat draw
+  accepts any instance count and `startInstance`:
   it has no per-instance data, so every instance draws the same triangles and
   the image is that of one instance (#2106). A textured or indexed draw is one
   instance; a textured draw requires zero `startInstance` and allows

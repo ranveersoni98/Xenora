@@ -18,6 +18,11 @@ exact revision and known limitations.
 
 
 ### Added
+- A textured `DrawInstanced` draws a triangle list: every complete triangle
+  from the start vertex, each with its own texture coordinates, is drawn in
+  order, a trailing partial triangle is discarded and fewer than three
+  vertices draw nothing. Textured instancing stays refused (#2172).
+
 - A flat (untextured) `DrawInstanced` accepts any instance count and start
   instance. It has no vertex shader or per-instance data, so every instance
   draws the same triangles and the image is that of one instance; zero

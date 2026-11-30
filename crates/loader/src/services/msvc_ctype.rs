@@ -17,7 +17,7 @@
 
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
-use crate::memory::{GuestMemory, PROCESS_HEAP};
+use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::{Arc, Mutex};
 
 const MODULE: &str = "msvcp140.dll";
@@ -119,9 +119,10 @@ fn case_convert(
 ) -> Result<u64, ExitReason> {
     let c = args_rcx as u32 as i32;
     if args_rdx != 0 {
-        let name = memory
-            .read_u64(args_rdx + 24)
-            .map_err(ExitReason::MemoryFault)?;
+        let vector = args_rdx
+            .checked_add(24)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        let name = memory.read_u64(vector).map_err(ExitReason::MemoryFault)?;
         if name != 0 {
             // A vector naming a non-classic locale needs the operating
             // system string conversion the bounded runtime does not model.
@@ -157,6 +158,37 @@ pub(super) fn register(registry: &mut ImportRegistry) {
             symbol,
             ServiceStatus::Partial,
             move |args, _, memory| case_convert(args.rcx, args.rdx, memory, lower),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_conversion_reports_overflowing_locale_vector_as_guest_fault() {
+        let mut memory = GuestMemory::new();
+        for lower in [true, false] {
+            let result = case_convert(b'a' as u64, u64::MAX - 8, &mut memory, lower);
+            assert_eq!(
+                result,
+                Err(ExitReason::MemoryFault(MemoryError::Overflow)),
+                "lower={lower}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_conversion_still_converts_ascii_without_a_vector() {
+        let mut memory = GuestMemory::new();
+        assert_eq!(
+            case_convert(b'A' as u64, 0, &mut memory, true),
+            Ok(b'a' as u64)
+        );
+        assert_eq!(
+            case_convert(b'z' as u64, 0, &mut memory, false),
+            Ok(b'Z' as u64)
         );
     }
 }

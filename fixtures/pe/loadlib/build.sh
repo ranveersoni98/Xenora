@@ -38,6 +38,7 @@ cat > xenora_loadlib.def <<'DEF'
 LIBRARY xenora_loadlib.dll
 EXPORTS
     XenoraTriple
+    XenoraLibArm
     XenoraLibInit DATA
     XenoraLibTls DATA
     XenoraLibDetach DATA

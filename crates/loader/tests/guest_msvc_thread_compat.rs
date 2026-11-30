@@ -9,7 +9,8 @@
 //! The witness covers the hardware-concurrency topology matching the Win32
 //! system information processor count, and the abrupt abort exit taken from
 //! the main thread and from a worker thread: the process ends with the CRT
-//! abort status and never runs the trailing normal exit.
+//! abort status without running a registered exit callback. An ordinary CRT
+//! exit control runs that same callback.
 
 use std::path::Path;
 use std::process::Command;
@@ -37,8 +38,10 @@ fn build_witness(output: &Path) {
     );
 }
 
-fn run(image: &[u8], name: &str) -> (ExitReason, Arc<ServicesState>) {
-    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+fn run(image: &[u8], name: &str, processors: u32) -> (ExitReason, Arc<ServicesState>) {
+    let mut services = ServicesState::new(Arc::new(MockClock::new(0)));
+    services.guest_profile.processors = processors;
+    let state = Arc::new(services);
     state.set_program_arguments(&[name]).unwrap();
     let mut imports = ImportRegistry::new();
     register_standard_services(&mut imports, Arc::clone(&state));
@@ -65,51 +68,60 @@ fn thread_compat_topology_and_abort_follow_the_microsoft_contract() {
         .join(format!("msvc-thread-compat-{}", std::process::id()));
     build_witness(&output);
 
-    let image = std::fs::read(output.join("msvc-thread-compat.exe")).expect("read the compiled PE");
+    let topology = "msvc-thread-compat.exe";
+    let image = std::fs::read(output.join(topology)).expect("read the compiled topology PE");
     let probe = probe_pe_bytes(&image, &ProbeConfig::default()).expect("inspect PE imports");
     assert_eq!(probe.import_error, None);
-    assert!(
-        probe
-            .imports
-            .iter()
-            .any(|import| import.symbol == "_Thrd_hardware_concurrency"),
-        "missing import _Thrd_hardware_concurrency"
-    );
+    assert!(probe.imports.iter().any(|import| {
+        import.dll.eq_ignore_ascii_case("msvcp140.dll")
+            && import.symbol == "_Thrd_hardware_concurrency"
+    }));
 
-    // The topology run compares the STL answer with the Win32 system
-    // information processor count inside the guest and exits normally.
-    let (reason, state) = run(&image, "msvc-thread-compat.exe");
-    assert_eq!(
-        reason,
-        ExitReason::ProcessExit(0),
-        "{}",
-        String::from_utf8_lossy(&state.standard_error())
-    );
-    assert_eq!(state.exit_status(), Some(0));
-
-    // Both abort runs end with the CRT abort status: the trailing normal
-    // exits with their distinctive codes never run, which is also the
-    // absence of normal exit callbacks the contract documents.
-    for (binary, unreachable) in [
-        ("msvc-thread-abort-main.exe", 90),
-        ("msvc-thread-abort-worker.exe", 92),
-    ] {
-        let image = std::fs::read(output.join(binary)).expect("read the compiled PE");
-        let probe = probe_pe_bytes(&image, &ProbeConfig::default()).expect("inspect PE imports");
-        assert!(
-            probe
-                .imports
-                .iter()
-                .any(|import| import.symbol == "_Thrd_abort"),
-            "{binary}: missing import _Thrd_abort"
-        );
-        let (reason, state) = run(&image, binary);
+    for (configured, expected) in [(0, 1), (1, 1), (7, 7), (64, 64), (65, 64)] {
+        let (reason, state) = run(&image, topology, configured);
         assert_eq!(
             reason,
-            ExitReason::ProcessExit(3),
-            "{binary}: the abort status is 3, neither {unreachable} nor 0"
+            ExitReason::ProcessExit(0x100 + expected),
+            "processor profile {configured}"
         );
+        assert_eq!(state.exit_status(), Some(0x100 + expected));
+    }
+
+    let control = "msvc-thread-normal-exit.exe";
+    let image = std::fs::read(output.join(control)).expect("read the compiled normal exit PE");
+    let (reason, state) = run(&image, control, 1);
+    assert_eq!(reason, ExitReason::ProcessExit(0));
+    assert_eq!(state.exit_status(), Some(0));
+    assert_eq!(state.standard_output(), b"normal-exit");
+
+    for binary in ["msvc-thread-abort-main.exe", "msvc-thread-abort-worker.exe"] {
+        let image = std::fs::read(output.join(binary)).expect("read the compiled abort PE");
+        let probe = probe_pe_bytes(&image, &ProbeConfig::default()).expect("inspect PE imports");
+        assert_eq!(probe.import_error, None);
+        assert!(
+            probe.imports.iter().any(|import| {
+                import.dll.eq_ignore_ascii_case("msvcp140.dll") && import.symbol == "_Thrd_abort"
+            }),
+            "{binary}: missing the MSVCP140 abort import"
+        );
+        assert!(
+            probe.imports.iter().any(|import| {
+                import.dll.eq_ignore_ascii_case("ucrtbase.dll") && import.symbol == "atexit"
+            }),
+            "{binary}: missing atexit registration"
+        );
+
+        let (reason, state) = run(&image, binary, 1);
+        assert_eq!(reason, ExitReason::ProcessExit(3), "{binary}");
         assert_eq!(state.exit_status(), Some(3));
+        assert!(
+            state.standard_output().is_empty(),
+            "{binary}: exit callback ran"
+        );
+        assert!(
+            state.standard_error().is_empty(),
+            "{binary}: a diagnostic was printed"
+        );
     }
 
     std::fs::remove_dir_all(&output).expect("remove generated fixture images");

@@ -2845,3 +2845,19 @@ mod region_lookup_differential_tests {
         assert!(overlaps > 0, "no two non-empty mappings ever overlapped");
     }
 }
+impl GuestMemory {
+    /// Every half-open interval of the address space that module placement
+    /// must treat as occupied: committed regions and retained module
+    /// reservation spans. Runtime module loading needs the true state of the
+    /// address space, not the startup-only static list.
+    pub(crate) fn occupied_intervals(&self) -> Vec<(u64, u64)> {
+        let mut intervals: Vec<(u64, u64)> = self
+            .regions
+            .iter()
+            .map(|region| (region.base, region.base + region.data.len() as u64))
+            .collect();
+        intervals.extend_from_slice(&self.module_reservations);
+        intervals.sort_unstable();
+        intervals
+    }
+}

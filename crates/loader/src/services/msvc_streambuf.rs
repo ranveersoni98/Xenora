@@ -77,6 +77,7 @@ const NARROW_GETLOC: &str =
     "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ";
 const NARROW_SPUTC: &str = "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z";
 const NARROW_SBUMPC: &str = "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ";
+const NARROW_SGETC: &str = "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ";
 const WIDE_CTOR: &str = "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ";
 const WIDE_DTOR: &str = "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ";
 const WIDE_LOCK: &str = "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ";
@@ -390,6 +391,189 @@ fn stream_virtual(memory: &GuestMemory, object: u64, index: u64) -> Result<u64, 
         .map_err(ExitReason::MemoryFault)
 }
 
+/// Read the get cursor and remaining count through the documented pointer
+/// indirection: `_IGnext` and `_IGcount` hold the addresses of the actual
+/// cursor and count fields.
+pub(super) fn get_area(memory: &GuestMemory, object: u64) -> Result<(u64, i32), ExitReason> {
+    let next_indirect = memory
+        .read_u64(field(object, IGNEXT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let count_indirect = memory
+        .read_u64(field(object, IGCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if next_indirect == 0 || count_indirect == 0 {
+        return Ok((0, 0));
+    }
+    let cursor = memory
+        .read_u64(next_indirect)
+        .map_err(ExitReason::MemoryFault)?;
+    let count = memory
+        .read_u32(count_indirect)
+        .map_err(ExitReason::MemoryFault)? as i32;
+    Ok((cursor, count))
+}
+
+/// Consume one character through the documented `_Gninc` update: advance the
+/// cursor and decrement the count through the indirection.
+pub(super) fn get_area_commit(memory: &mut GuestMemory, object: u64) -> Result<(), ExitReason> {
+    let next_indirect = memory
+        .read_u64(field(object, IGNEXT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let count_indirect = memory
+        .read_u64(field(object, IGCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let cursor = memory
+        .read_u64(next_indirect)
+        .map_err(ExitReason::MemoryFault)?;
+    let count = memory
+        .read_u32(count_indirect)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(next_indirect, cursor.wrapping_add(1))
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(count_indirect, count.wrapping_sub(1))
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(())
+}
+
+/// An empty get area calls the guest's virtual `underflow` or `uflow` and
+/// answers exactly what it answers: the next character or EOF.
+struct InputVirtualTask;
+
+impl CallbackTask for InputVirtualTask {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        _: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        Ok(CallbackStep::Return(result & 0xFFFF_FFFF))
+    }
+}
+
+/// The documented `sgetc` and `sbumpc`: read through the get area when
+/// positions remain — `sbumpc` additionally consumes — otherwise fall to the
+/// virtual `underflow` or `uflow`. Narrow only.
+fn narrow_input_char(
+    args: &crate::imports::Win64Args,
+    memory: &mut GuestMemory,
+    consume: bool,
+) -> Result<CallbackStart, ExitReason> {
+    let object = args.rcx;
+    compat_validate(memory, object)?;
+    let (cursor, count) = get_area(memory, object)?;
+    if cursor != 0 && count > 0 {
+        let byte = memory.read_u8(cursor).map_err(ExitReason::MemoryFault)?;
+        if consume {
+            get_area_commit(memory, object)?;
+        }
+        return Ok(CallbackStart::Return(u64::from(byte)));
+    }
+    let entry = stream_virtual(memory, object, if consume { 7 } else { 6 })?;
+    if entry == 0 {
+        return Ok(CallbackStart::Return(u64::from(EOF)));
+    }
+    Ok(CallbackStart::Call {
+        task: Box::new(InputVirtualTask),
+        entry,
+        args: [object, 0, 0, 0],
+    })
+}
+
+/// Read the put cursor and remaining count through the documented pointer
+/// indirection: `_IPnext` and `_IPcount` hold the addresses of the actual
+/// cursor and count fields.
+pub(super) fn put_area(memory: &GuestMemory, object: u64) -> Result<(u64, i32), ExitReason> {
+    let next_indirect = memory
+        .read_u64(field(object, IPNEXT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let count_indirect = memory
+        .read_u64(field(object, IPCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if next_indirect == 0 || count_indirect == 0 {
+        return Ok((0, 0));
+    }
+    let cursor = memory
+        .read_u64(next_indirect)
+        .map_err(ExitReason::MemoryFault)?;
+    let count = memory
+        .read_u32(count_indirect)
+        .map_err(ExitReason::MemoryFault)? as i32;
+    Ok((cursor, count))
+}
+
+/// Write one character through the documented `_Pninc` update: store at the
+/// cursor, advance it and decrement the count through the indirection.
+pub(super) fn put_area_commit(
+    memory: &mut GuestMemory,
+    object: u64,
+    ch: u8,
+) -> Result<(), ExitReason> {
+    let next_indirect = memory
+        .read_u64(field(object, IPNEXT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let count_indirect = memory
+        .read_u64(field(object, IPCOUNT)?)
+        .map_err(ExitReason::MemoryFault)?;
+    let cursor = memory
+        .read_u64(next_indirect)
+        .map_err(ExitReason::MemoryFault)?;
+    let count = memory
+        .read_u32(count_indirect)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_bytes(cursor, &[ch])
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(next_indirect, cursor.wrapping_add(1))
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(count_indirect, count.wrapping_sub(1))
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(())
+}
+
+/// A full put area calls the guest's virtual `overflow` and answers exactly
+/// what it answers: the written character or EOF.
+struct OverflowTask;
+
+impl CallbackTask for OverflowTask {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        _: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        Ok(CallbackStep::Return(result & 0xFFFF_FFFF))
+    }
+}
+
+/// The documented narrow `sputc`: write through the put area when positions
+/// remain, otherwise fall to the virtual `overflow`. Wide output is separate.
+fn narrow_sputc(
+    args: &crate::imports::Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<CallbackStart, ExitReason> {
+    let object = args.rcx;
+    compat_validate(memory, object)?;
+    let ch = args.rdx as u8;
+    let (cursor, count) = put_area(memory, object)?;
+    if cursor != 0 && count > 0 {
+        put_area_commit(memory, object, ch)?;
+        return Ok(CallbackStart::Return(u64::from(ch)));
+    }
+    let entry = stream_virtual(memory, object, 3)?;
+    if entry == 0 {
+        return Ok(CallbackStart::Return(u64::from(EOF)));
+    }
+    Ok(CallbackStart::Call {
+        task: Box::new(OverflowTask),
+        entry,
+        args: [object, u64::from(ch), 0, 0],
+    })
+}
+
 fn copy_guest_bytes(
     memory: &mut GuestMemory,
     source: u64,
@@ -699,12 +883,24 @@ fn register_wide_and_public_compatibility(registry: &mut ImportRegistry) {
         ServiceStatus::Partial,
         |args, _, memory| compat_getloc(memory, args.rcx, args.rdx),
     );
-    registry.register_with_status(MODULE, NARROW_SPUTC, ServiceStatus::Partial, |_, _, _| {
-        Ok(u64::from(EOF))
-    });
-    registry.register_with_status(MODULE, NARROW_SBUMPC, ServiceStatus::Partial, |_, _, _| {
-        Ok(u64::from(EOF))
-    });
+    registry.register_callback_task(
+        MODULE,
+        NARROW_SPUTC,
+        ServiceStatus::Partial,
+        move |args, _, memory, _| narrow_sputc(args, memory),
+    );
+    registry.register_callback_task(
+        MODULE,
+        NARROW_SBUMPC,
+        ServiceStatus::Partial,
+        move |args, _, memory, _| narrow_input_char(args, memory, true),
+    );
+    registry.register_callback_task(
+        MODULE,
+        NARROW_SGETC,
+        ServiceStatus::Partial,
+        move |args, _, memory, _| narrow_input_char(args, memory, false),
+    );
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, locale: LocaleShared) {

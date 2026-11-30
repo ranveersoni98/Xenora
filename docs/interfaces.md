@@ -2421,6 +2421,28 @@ on an M5 Pro), so the tests use endpoint colours only. Pipeline
 state objects do not exist yet, so the backend, not the guest, chooses the
 pixel shader. These entry points are not yet wired to guest imports.
 
+### Scissor rectangles
+
+A command list can set one scissor rectangle, which limits every later draw
+in that list to the pixels it covers. The rectangle follows the public D3D12
+rules: `left` and `top` are inclusive and `right` and `bottom` are exclusive,
+so a pixel `(x, y)` of the target is written only when
+`left <= x < right` and `top <= y < bottom`. Coordinates are signed and may
+fall outside the target, which then bounds the rectangle; a rectangle with
+`right == left` or `bottom == top` is empty and writes nothing.
+
+| Command | Behaviour |
+| --- | --- |
+| `cmd_set_viewport` | Sets the width and height of the area a draw covers. Both are from 1 through 4096. |
+| `cmd_set_scissor_rect` | Sets the one rectangle a draw is clipped to, with the inclusive and exclusive bounds described above. A rectangle with `right < left` or `bottom < top` is refused with `GraphicsError::InvalidScissorRect` and nothing is recorded. |
+
+One rectangle is in force at a time: a later rectangle replaces the earlier
+one, and the rectangle stays in force for the draws that follow it,
+including across a render-target bind. A list that sets no rectangle is not
+clipped at all. That is a deliberate deviation from D3D12, which requires a
+rectangle to be set before a draw. No guest export sets a rectangle yet, so
+the command list API is the only way to set one.
+
 ## Bounded GPU workload resource budget
 
 This is the consolidated description of the resource limits implemented today

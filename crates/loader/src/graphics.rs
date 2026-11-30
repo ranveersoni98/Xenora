@@ -124,6 +124,8 @@ pub enum GraphicsError {
     EmptyCommandList,
     InvalidDescriptor,
     InvalidViewport,
+    /// A scissor rectangle with `right < left` or `bottom < top`.
+    InvalidScissorRect,
     Memory(MemoryError),
     DeviceCreationFailure(String),
     BackendError(String),
@@ -164,6 +166,7 @@ impl std::fmt::Display for GraphicsError {
             Self::EmptyCommandList => write!(f, "attempted to submit an empty command list"),
             Self::InvalidDescriptor => write!(f, "invalid descriptor or descriptor range"),
             Self::InvalidViewport => write!(f, "invalid viewport extent or bounds"),
+            Self::InvalidScissorRect => write!(f, "invalid scissor rectangle bounds"),
             Self::Memory(e) => write!(f, "guest memory error: {e}"),
             Self::DeviceCreationFailure(msg) => write!(f, "device creation failure: {msg}"),
             Self::BackendError(msg) => write!(f, "metal backend error: {msg}"),
@@ -652,6 +655,13 @@ pub enum GraphicsCommand {
     SetViewport {
         width: usize,
         height: usize,
+    },
+    /// `RSSetScissorRects` with one rectangle; a later one replaces it.
+    SetScissorRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
     },
     SetVertexBuffer {
         resource: GraphicsHandle,
@@ -1295,6 +1305,39 @@ impl GraphicsContext {
         cmd_list
             .commands
             .push(GraphicsCommand::SetViewport { width, height });
+        Ok(())
+    }
+
+    /// Record a scissor rectangle.
+    ///
+    /// The rectangle limits every later draw in the list to the pixels it
+    /// covers. `left` and `top` are inclusive, `right` and `bottom` are
+    /// exclusive, as in D3D12. A rectangle with `right < left` or
+    /// `bottom < top` is refused and nothing is recorded.
+    pub fn cmd_set_scissor_rect(
+        &mut self,
+        list: GraphicsHandle,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        if right < left || bottom < top {
+            return Err(GraphicsError::InvalidScissorRect);
+        }
+        cmd_list.commands.push(GraphicsCommand::SetScissorRect {
+            left,
+            top,
+            right,
+            bottom,
+        });
         Ok(())
     }
 
@@ -1992,6 +2035,9 @@ impl GraphicsContext {
 
         // State machine parsing recorded commands
         let mut viewport = (4usize, 3usize);
+        // The list's current scissor rectangle; a later one replaces it, and
+        // without one the draws are not clipped.
+        let mut scissor: Option<(i32, i32, i32, i32)> = None;
         let mut clear_color = [0u8, 0u8, 0u8, 255u8];
         let mut target_handle: Option<GraphicsHandle> = None;
         let mut vertex_resource: Option<GraphicsHandle> = None;
@@ -2046,10 +2092,25 @@ impl GraphicsContext {
                     }
                 }
                 pending_clear = false;
-                for (offset, covered) in (0..total).step_by(4).zip(coverage.iter()) {
-                    if *covered {
-                        frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
+                for (index, covered) in coverage.iter().enumerate() {
+                    if !*covered {
+                        continue;
                     }
+                    // A pixel is written only when it is covered and inside
+                    // the scissor rectangle, when the list set one.
+                    if let Some((left, top, right, bottom)) = scissor {
+                        let x = (index % viewport.0) as i64;
+                        let y = (index / viewport.0) as i64;
+                        if x < left as i64
+                            || x >= right as i64
+                            || y < top as i64
+                            || y >= bottom as i64
+                        {
+                            continue;
+                        }
+                    }
+                    let offset = index * 4;
+                    frame[offset..offset + 4].copy_from_slice(&pixels[offset..offset + 4]);
                 }
                 if let Some(resource) = target {
                     if let Some(width) = target_width {
@@ -2088,6 +2149,14 @@ impl GraphicsContext {
                 }
                 GraphicsCommand::SetViewport { width, height } => {
                     viewport = (*width, *height);
+                }
+                GraphicsCommand::SetScissorRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                } => {
+                    scissor = Some((*left, *top, *right, *bottom));
                 }
                 GraphicsCommand::SetVertexBuffer {
                     resource,

@@ -170,6 +170,7 @@ dependencies = [
  "libc",
  "objc2-metal",
  "sha2",
+ "xenora",
  "xenora-loader",
  "xenora-metal",
  "xenora-shader",

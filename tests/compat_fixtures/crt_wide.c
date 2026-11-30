@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 
 static unsigned passed, total, first;
 
@@ -94,6 +96,29 @@ int main(void) {
     wchar_t *copy = _wcsdup(L"copy");
     check(copy != NULL && wide_equal(copy, L"copy"), "_wcsdup");
     free(copy);
+
+    // A null source or a count above INT_MAX is refused before the
+    // destination is touched: (size_t)-1 and errno EINVAL. The sentinels
+    // seeded in both destinations must survive the refusal.
+    wide[0] = 0xbeef;
+    errno = 0;
+    check(mbstowcs(wide, NULL, 4) == (size_t)-1 && errno == EINVAL && wide[0] == 0xbeef,
+          "mbstowcs null source");
+    text[0] = 'x';
+    errno = 0;
+    check(wcstombs(text, NULL, 4) == (size_t)-1 && errno == EINVAL && text[0] == 'x',
+          "wcstombs null source");
+    errno = 0;
+    check(mbstowcs(wide, "abc", (size_t)INT_MAX + 1) == (size_t)-1 && errno == EINVAL && wide[0] == 0xbeef,
+          "mbstowcs oversized count");
+    errno = 0;
+    check(wcstombs(text, L"abc", (size_t)INT_MAX + 1) == (size_t)-1 && errno == EINVAL && text[0] == 'x',
+          "wcstombs oversized count");
+
+    // A successful conversion after the refusals proves they corrupted
+    // neither the conversion state nor the destinations.
+    check(mbstowcs(wide, "abc", 8) == 3 && wide[0] == L'a' && wide[3] == 0,
+          "conversion after refusal");
 
 #ifdef CRT_WIDE_BREAK
     check(1 == 2, "control");

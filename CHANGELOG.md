@@ -98,6 +98,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- `scripts/audit/import_reprobe.py` now accepts a generated `docs/runtime/inventory.json` report as well as the raw live registry snapshot. It reconstructs the canonical and alias key rows from the published report while keeping the supplied file's digest, so the frozen import gaps can be re-probed against a committed revision without rerunning Cargo. A synthetic report regression covers exact aliases and cluster grouping; this remains offline registry state, not behavior or compatibility evidence (#1907).
 - The RDNA reference interpreter reports an unsupported image-sample mask when no components are selected. Both the interpreter and shader compiler preserve valid writes through the last vector register (#1812, #1813).
 - A persistent ARM64 DBT translation cache no longer makes misses expensive (#1810, split from #1779). A lookup now checks for the entry before taking the shared file lock, since entries appear only by atomic rename, and a cache handle remembers up to 4,096 keys it found absent until it inserts or invalidates them. Every hit keeps its full verification and a damaged entry is still rejected on every lookup. A miss over an empty cache fell from 32–37 µs to under 1 µs, and the V1 `calls` guest with an empty cache attached from about 1.2–1.7 ms to about 250 µs, in local release measurements on a loaded Apple M1 Max. The cache still stores almost no acceptance block, because blocks with helper calls or link exits are not portable; that part of #1779 remains open.
 

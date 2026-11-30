@@ -20,9 +20,12 @@ import sys
 
 from runtime_inventory import (
     MAX_WANTED_BYTES,
+    REPORT_SCHEMA,
+    SNAPSHOT_SCHEMA,
     WANTED_STATUSES,
     InventoryError,
     code,
+    exact_fields,
     first_unique,
     match_wanted,
     normalized_key,
@@ -34,6 +37,26 @@ from runtime_inventory import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+
+SNAPSHOT_SERVICE_FIELDS = (
+    "library",
+    "symbol",
+    "kind",
+    "status",
+    "status_explicit",
+    "source",
+    "data_import",
+)
+REPORT_ALIAS_FIELDS = (
+    "library",
+    "symbol",
+    "kind",
+    "canonical_library",
+    "canonical_symbol",
+    "canonical_kind",
+    "api_set",
+    "status",
+)
 
 
 def read_clusters(path):
@@ -68,9 +91,80 @@ def read_clusters(path):
     return clusters
 
 
+def snapshot_bytes_for(data):
+    """Return parseable snapshot bytes from a raw snapshot or generated report.
+
+    The generated inventory report omits the typed detail and canonical key rows
+    because it publishes only noncanonical aliases. Rebuild those rows from the
+    published services and aliases so the same parser validates either input.
+    The caller keeps the original bytes for the report digest.
+    """
+    try:
+        document = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise InventoryError(f"live registry input is not valid JSON: {error}") from error
+    if not isinstance(document, dict):
+        return data
+    report_shape = {"findings", "summary", "wanted"} <= set(document) or "aliases" in document
+    if not report_shape:
+        return data
+    if type(document.get("schema")) is not int or document["schema"] != REPORT_SCHEMA:
+        raise InventoryError(f"live registry inventory report: expected schema {REPORT_SCHEMA}")
+    expected = {"schema", "services", "aliases", "findings", "summary", "wanted"}
+    if set(document) != expected:
+        raise InventoryError(
+            "live registry inventory report: expected schema, services, aliases, "
+            "findings, summary and wanted"
+        )
+
+    services = []
+    for index, row in enumerate(document["services"]):
+        where = f"services[{index}]"
+        exact_fields(row, (*SNAPSHOT_SERVICE_FIELDS, "family"), where)
+        services.append({name: row[name] for name in SNAPSHOT_SERVICE_FIELDS})
+
+    keys = []
+    for row in services:
+        keys.append(
+            {
+                "library": row["library"],
+                "symbol": row["symbol"],
+                "kind": row["kind"],
+                "canonical_library": row["library"],
+                "canonical_symbol": row["symbol"],
+                "canonical_kind": row["kind"],
+                "canonical": True,
+                "api_set": False,
+            }
+        )
+    for index, row in enumerate(document["aliases"]):
+        where = f"aliases[{index}]"
+        exact_fields(row, REPORT_ALIAS_FIELDS, where)
+        keys.append(
+            {
+                "library": row["library"],
+                "symbol": row["symbol"],
+                "kind": row["kind"],
+                "canonical_library": row["canonical_library"],
+                "canonical_symbol": row["canonical_symbol"],
+                "canonical_kind": row["canonical_kind"],
+                "canonical": False,
+                "api_set": row["api_set"],
+            }
+        )
+
+    converted = {
+        "schema": SNAPSHOT_SCHEMA,
+        "services": services,
+        "keys": keys,
+        "typed": [],
+    }
+    return json.dumps(converted, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+
+
 def build_report(snapshot_path, wanted_path):
     snapshot_data = read_bounded(snapshot_path, 16 * 1024 * 1024, "live registry snapshot")
-    snapshot = parse_snapshot(snapshot_data)
+    snapshot = parse_snapshot(snapshot_bytes_for(snapshot_data))
     wanted = read_wanted(wanted_path)
     services = first_unique(snapshot["services"], service_key)
     keys = first_unique(snapshot["keys"], service_key)
@@ -156,7 +250,12 @@ def render_markdown(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", type=Path, required=True, help="saved live registry snapshot")
+    parser.add_argument(
+        "--snapshot",
+        type=Path,
+        required=True,
+        help="saved live registry snapshot or generated runtime inventory report",
+    )
     parser.add_argument("--wanted", type=Path, required=True, help="probe imports.csv or missing_imports.csv")
     parser.add_argument("--format", choices=("json", "markdown"), default="json")
     args = parser.parse_args(argv)

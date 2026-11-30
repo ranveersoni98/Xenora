@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 311 |
+| Services with a declared ABI | 312 |
 | Data exports (variables, not functions) | 7 |
-| Generated adapters | 304 |
-| Unique handler implementations | 286 |
+| Generated adapters | 305 |
+| Unique handler implementations | 287 |
 | Implemented | 101 |
-| Partial | 210 |
+| Partial | 211 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 311 |
-| API-set aliases (not services) | 379 |
+| Conformance-tested through guest dispatch | 312 |
+| API-set aliases (not services) | 380 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -202,6 +202,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!lstrlenW` | `(text: ptr) -> i32` | partial | never |
 | `kernel32.dll!lstrcpyA` | `(destination: ptr, source: ptr) -> ptr` | partial | never |
 | `kernel32.dll!lstrcmpA` | `(left: ptr, right: ptr) -> i32` | partial | never |
+| `kernel32.dll!lstrcmpW` | `(left: ptr, right: ptr) -> i32` | partial | never |
 | `kernel32.dll!lstrcmpiA` | `(left: ptr, right: ptr) -> i32` | partial | never |
 | `kernel32.dll!CompareStringA` | `(lcid: u32, flags: u32, left: ptr, left_count: i32, right: ptr, right_count: i32) -> i32` | partial | sets ERROR_INVALID_PARAMETER for another locale or unsupported flags |
 | `kernel32.dll!CompareStringW` | `(lcid: u32, flags: u32, left: ptr, left_count: i32, right: ptr, right_count: i32) -> i32` | partial | sets ERROR_INVALID_PARAMETER for another locale or unsupported flags |

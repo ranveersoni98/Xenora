@@ -59,3 +59,5 @@ build() {
 build msvc-polynomials
 build msvc-polynomials-refused -DREFUSE_DEGREE
 build msvc-polynomials-refused-order -DREFUSE_ORDER
+build msvc-polynomials-refused-domain -DREFUSE_DOMAIN
+build msvc-polynomials-refused-infinity -DREFUSE_INFINITY

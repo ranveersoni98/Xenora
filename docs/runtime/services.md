@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 432 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
+| Generated adapters | 417 |
+| Unique handler implementations | 390 |
 | Implemented | 141 |
-| Partial | 283 |
+| Partial | 291 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 432 |
+| API-set aliases (not services) | 401 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,11 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `advapi32.dll!RegOpenKeyW` | `(key: u64, subkey: ptr, output: u64, sam: u64, output_stack: u64) -> u64` | partial | ERROR_INVALID_PARAMETER for a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented |
+| `advapi32.dll!RegOpenKeyExW` | `(key: u64, subkey: ptr, reserved: u64, sam: u64, output: u64) -> u64` | partial | ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented |
+| `advapi32.dll!RegOpenKeyExA` | `(key: u64, subkey: ptr, reserved: u64, sam: u64, output: u64) -> u64` | partial | ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented |
+| `advapi32.dll!RegCreateKeyExW` | `(key: u64, subkey: ptr, reserved: u64, class: u64, options: u64, access: u64, security: u64, output: u64, disposition: u64) -> u64` | partial | ERROR_INVALID_PARAMETER for a null subkey, a nonzero reserved argument or a null output, ERROR_ACCESS_DENIED outside the current-user hive, ERROR_NOT_SUPPORTED for security attributes or options beyond the volatile flag, and ERROR_NOT_ENOUGH_MEMORY at the machine's key or handle budget, exactly as documented |
+| `advapi32.dll!RegSetValueExW` | `(key: u64, name: ptr, reserved: u64, value_type: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED outside the current-user hive or without set access, ERROR_NOT_SUPPORTED for a type other than the dword, ERROR_INVALID_PARAMETER for a nonzero reserved argument, a null data pointer or a size other than four, and ERROR_NOT_ENOUGH_MEMORY at the machine's value budget, exactly as documented |
+| `advapi32.dll!RegQueryValueExW` | `(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short, exactly as documented |
+| `advapi32.dll!RegQueryValueExA` | `(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short, exactly as documented |
+| `advapi32.dll!RegCloseKey` | `(key: u64) -> u64` | partial | ERROR_INVALID_HANDLE for a handle that is neither a predefined root nor an open key, answered directly as the return value exactly as documented |

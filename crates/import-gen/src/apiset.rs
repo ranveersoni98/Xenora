@@ -96,6 +96,11 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
         // Microsoft's "Windows API sets" page lists the COM base set as
         // forwarding to combase.dll, the module that has carried the COM base
         // entry points since Windows 8.
+        "advapi32.dll" => &[
+            // On Microsoft's "Windows API sets" page: the registry set
+            // carries the current-user hive services of winreg.h.
+            "api-ms-win-core-registry-l1-1-0.dll",
+        ],
         "combase.dll" => &[
             "api-ms-win-core-com-l1-1-0.dll",
             "api-ms-win-core-com-l1-1-1.dll",

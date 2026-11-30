@@ -111,6 +111,8 @@ exact revision and known limitations.
 - The MSVCP condition-variable surface (`_Cnd_init` and its in-situ forms, `_Cnd_destroy`, the wait pair and the wake operations) moved into the typed runtime-service catalog as implemented-status entries, the cooperative parking and the deadline conversion moving verbatim.
 - The MSVCP mutex surface (`_Mtx_init` and its in-situ forms, `_Mtx_destroy`, the admission trio and the inspection accessors) moved into the typed runtime-service catalog as implemented-status entries, the SRW-backed admission and recursion accounting moving verbatim.
 
+- The MSVCP locking surface moved into the typed runtime-service catalog: the `_Mtx` critical-section quartet, the `_Lockit` guard family and legacy statics, the shared `_lock_locales` pair under every import spelling, and the `_Locinfo` lifetime — including mangled C++ export names. The hidden slot-array state moved into the shared services state, and the locale-lock api-set registration became an honest alias of the ucrtbase canonical.
+
 - The MSVCP time surface (`_Xtime_get_ticks`, the `_Xtime_diff_to_millis` pair, `xtime_get` and the `_Query_perf_counter`/`_Query_perf_frequency` performance counters) moved into the typed runtime-service catalog as implemented-status entries, the guest-clock arithmetic moving verbatim.
 
 - The eight thread-local and fiber-local storage services (the TLS core five including `TlsGetValue2`, plus `FlsAlloc`, `FlsGetValue` and `FlsSetValue`) moved from hand-written registration into the typed runtime-service catalog as canonical kernel32 entries with generated processthreads and fibers api-set aliases; `FlsFree` stays hand-written because invoking its guest cleanup callback is beyond the catalog’s current typed dispatch.

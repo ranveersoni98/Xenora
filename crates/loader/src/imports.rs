@@ -890,6 +890,8 @@ impl ImportRegistry {
             || rip == crate::exceptions::EXCEPTION_RETURN
             || rip == crate::exceptions::SCOPE_RETURN
             || rip == crate::exceptions::FILTER_RETURN
+            || rip == crate::exceptions::EH3_RETURN
+            || rip == crate::exceptions::EH3_CATCH
             || rip == crate::tls::TLS_CALLBACK_RETURN
             || rip == crate::services::threads::THREAD_RETURN
             || self.trampoline_to_service.contains_key(&rip)
@@ -927,6 +929,12 @@ impl ImportRegistry {
         }
         if rip == crate::exceptions::FILTER_RETURN {
             return crate::exceptions::filter_resume(cpu, memory);
+        }
+        if rip == crate::exceptions::EH3_RETURN {
+            return crate::exceptions::eh3_resume(cpu, memory);
+        }
+        if rip == crate::exceptions::EH3_CATCH {
+            return crate::exceptions::eh3_catch(cpu, memory);
         }
         if rip == crate::tls::TLS_CALLBACK_RETURN || rip == crate::services::threads::THREAD_RETURN
         {

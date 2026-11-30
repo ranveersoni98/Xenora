@@ -2212,6 +2212,13 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             | Instruction::ImageSampleL {
                 dst, coord, dmask, ..
             } => {
+                let first_slot = usize::from(dst);
+                let end_slot = first_slot + dmask.count_ones() as usize;
+                if end_slot > registers.len() {
+                    return Err(error(
+                        "image sample destination span exceeds the register file",
+                    ));
+                }
                 // The synthetic binding (resource s[8:15] -> texture(0), sampler
                 // s[16:19] -> sampler(0)) was already checked in the verify loop.
                 // The descriptors must be the three s_buffer_load_dwordx4 words
@@ -2235,10 +2242,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 // Guide Table 41, printed page 69: DMASK bit 0 = red, bit 1 =
                 // green, bit 2 = blue, bit 3 = alpha; selected components are
                 // written to consecutive destination VGPRs in that order.
-                let mut next_dst = dst;
-                for component in 0..4u8 {
-                    if dmask & (1 << component) == 0 {
-                        continue;
+                let components = (0..4u8).filter(|&component| dmask & (1 << component) != 0);
+                for (slot, component) in (first_slot..end_slot).zip(components) {
+                    if slot == 0 || pending_load.is_some_and(|(register, _)| register == slot) {
+                        return Err(error(
+                            "instruction writes the index register or replaces a pending load",
+                        ));
                     }
                     let sample = Value(operations.len());
                     facts.push(KnownBits::UNKNOWN);
@@ -2253,12 +2262,6 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             exec,
                         },
                     ));
-                    let slot = usize::from(next_dst);
-                    if next_dst == 0 || pending_load.is_some_and(|(register, _)| register == slot) {
-                        return Err(error(
-                            "instruction writes the index register or replaces a pending load",
-                        ));
-                    }
                     registers[slot] = Some(merge_lanes(
                         &mut operations,
                         &mut facts,
@@ -2267,7 +2270,6 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         sample,
                         registers[slot],
                     )?);
-                    next_dst += 1;
                 }
                 continue;
             }

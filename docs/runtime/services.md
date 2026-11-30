@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 426 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
+| Generated adapters | 411 |
+| Unique handler implementations | 384 |
 | Implemented | 141 |
-| Partial | 283 |
+| Partial | 285 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 426 |
+| API-set aliases (not services) | 397 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!CreateFileW` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for a path the guest cannot read or resolve, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, exactly as documented |
+| `kernel32.dll!CreateFileA` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for a path the guest cannot read or resolve, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, exactly as documented |

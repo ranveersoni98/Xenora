@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The `CreateFileW` and `CreateFileA` services now generate from the runtime catalog over one shared typed core, preserving the contracts exactly: security attributes and template files unsupported, BACKUP_SEMANTICS and OPEN_REPARSE_POINT the only modeled flag bits, relative names resolving against the working directory, the NUL device under every disposition, symlink chains followed unless opened as reparse points, directories only with backup semantics, hard links canonicalized so sharing compares the file rather than the name, and CREATE_ALWAYS and OPEN_ALWAYS reporting ALREADY_EXISTS through the last-error channel of a successful open. The wide form keeps its documented file API-set alias. Verified locally against the synthetic fixtures of `crt_files` and `runtime_file_types`.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

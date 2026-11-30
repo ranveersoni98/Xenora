@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The CRT `_fullpath` service now generates from the runtime catalog alongside the kernel32 path resolution it mirrors, preserving the CRT contract exactly: GetFullPathName of the narrow form with errno and a null return instead of GetLastError and zero — a null buffer means the caller wants a heap copy it frees, an empty or invalid path sets EINVAL, a buffer too small or a result beyond the 260 characters a null buffer gets sets ERANGE, and the display form is lowercase because the drive's names are case-folded. Verified locally against the new synthetic fixtures of `runtime_crtfullpath`, written before the move.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

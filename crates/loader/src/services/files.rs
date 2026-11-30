@@ -820,6 +820,59 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed CRT fullpath service, one per catalog handler ----
+
+/// `_fullpath` is GetFullPathName of the narrow form with the CRT
+/// contract: a null buffer means the caller wants a heap copy it frees, an
+/// empty or invalid path sets EINVAL, and a buffer that is too small — or
+/// a result longer than the 260 characters a null buffer gets — sets
+/// ERANGE. The display form is lowercase because the drive's names are
+/// case-folded.
+pub(super) fn crt_fullpath_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    buffer_in: u64,
+    input: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    fn fail(memory: &mut GuestMemory, teb: u64, error: u32) -> Result<u64, ExitReason> {
+        super::crt::set_errno(memory, teb, error)?;
+        Ok(0)
+    }
+    let Some(name) = read_guest_path_a(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return fail(memory, teb, super::crt_files::EINVAL);
+    };
+    let cwd = state.crt_streams().working_directory();
+    let Some(resolved) = full_name(&cwd, &name) else {
+        return fail(memory, teb, super::crt_files::EINVAL);
+    };
+    // `full_name` already answers the machine's display form — the
+    // lowercase drive letter the case-folded drive uses everywhere.
+    let bytes = resolved.as_bytes();
+    let needed = bytes.len() + 1;
+    let buffer = if buffer_in == 0 {
+        if needed > 260 {
+            return fail(memory, teb, super::crt_files::ERANGE);
+        }
+        match memory.map_heap_allocation(crate::memory::PROCESS_HEAP, needed.max(1)) {
+            Ok(address) if address != 0 => address,
+            _ => return fail(memory, teb, super::crt_files::ENOMEM),
+        }
+    } else {
+        if size < needed as u64 {
+            return fail(memory, teb, super::crt_files::ERANGE);
+        }
+        buffer_in
+    };
+    if memory.write_bytes(buffer, bytes).is_err()
+        || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
+    {
+        return fail(memory, teb, super::crt_files::ENOMEM);
+    }
+    Ok(buffer)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -2495,54 +2548,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    // The CRT file-system services the runtime library links against
-    // `ucrtbase.dll`. `_fullpath` is GetFullPathName of the narrow form with
-    // the CRT contract: a null buffer means the caller wants a heap copy it
-    // frees, an empty or invalid path sets EINVAL, and a buffer that is too
-    // small - or a result longer than the 260 characters a null buffer gets -
-    // sets ERANGE. The display form is lowercase because the drive's names
-    // are case-folded.
-    let fullpath_state = Arc::clone(state);
-    registry.register(UCRT, "_fullpath", move |args, cpu, memory| {
-        let fail = |memory: &mut GuestMemory, error: u32| -> Result<u64, ExitReason> {
-            super::crt::set_errno(memory, cpu.gs_base, error)?;
-            Ok(0)
-        };
-        let Some(name) = read_guest_path_a(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return fail(memory, super::crt_files::EINVAL);
-        };
-        let cwd = fullpath_state.crt_streams().working_directory();
-        let Some(resolved) = full_name(&cwd, &name) else {
-            return fail(memory, super::crt_files::EINVAL);
-        };
-        // `full_name` already answers the machine's display form - the
-        // lowercase drive letter the case-folded drive uses everywhere.
-        let full_path = resolved;
-        let bytes = full_path.as_bytes();
-        let needed = bytes.len() + 1;
-        let buffer = if args.rcx == 0 {
-            if needed > 260 {
-                return fail(memory, super::crt_files::ERANGE);
-            }
-            match memory.map_heap_allocation(crate::memory::PROCESS_HEAP, needed.max(1)) {
-                Ok(address) if address != 0 => address,
-                _ => return fail(memory, super::crt_files::ENOMEM),
-            }
-        } else {
-            if args.r8 < needed as u64 {
-                return fail(memory, super::crt_files::ERANGE);
-            }
-            args.rcx
-        };
-        if memory.write_bytes(buffer, bytes).is_err()
-            || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
-        {
-            return fail(memory, super::crt_files::ENOMEM);
-        }
-        Ok(buffer)
-    });
-
     // The CRT search is the same snapshot the kernel32 search hands out;
     // only the record layout and the error channel differ: errno and -1
     // instead of GetLastError and INVALID_HANDLE_VALUE. A search that finds
@@ -2615,12 +2620,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(0)
     });
 
-    for symbol in [
-        "_fullpath",
-        "_findfirst64i32",
-        "_findnext64i32",
-        "_findclose",
-    ] {
+    for symbol in ["_findfirst64i32", "_findnext64i32", "_findclose"] {
         registry.alias(CRT_FILESYSTEM_API, UCRT, symbol);
         registry.set_status(UCRT, symbol, ServiceStatus::Partial);
     }

@@ -2445,6 +2445,17 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// _fullpath resolves the narrow CRT form with the errno contract.
+    pub fn crt_fullpath(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        input: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_fullpath_typed(context.state, teb, context.memory, buffer, input, size)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

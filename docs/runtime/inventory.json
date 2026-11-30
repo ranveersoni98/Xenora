@@ -16741,7 +16741,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z"
     },
@@ -16751,7 +16751,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z"
     },
@@ -16761,7 +16761,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z"
     },
@@ -16771,7 +16771,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z"
     },
@@ -16781,7 +16781,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z"
     },
@@ -16791,7 +16791,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z"
     },
@@ -16801,7 +16801,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z"
     },
@@ -16811,7 +16811,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z"
     },
@@ -16821,7 +16821,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z"
     },
@@ -16831,7 +16831,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z"
     },
@@ -16841,7 +16841,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z"
     },
@@ -16851,7 +16851,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z"
     },
@@ -16861,7 +16861,7 @@
       "kind": "name",
       "library": "msvcp140.dll",
       "source": "manual",
-      "status": "implemented",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z"
     },

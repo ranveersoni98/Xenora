@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 333] = [
+pub static SERVICES: [ServiceMetadata; 346] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3675,6 +3675,149 @@ pub static SERVICES: [ServiceMetadata; 333] = [
         reference: "xnotify.cpp _Cnd_do_broadcast_at_thread_exit",
         tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
     },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "f32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "f64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "f64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z",
+        parameters: &[Parameter { name: "ostream", kind: "ptr" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault the write answers on invalid object or buffer storage",
+        reference: "ostream operator<<",
+        tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -6568,6 +6711,123 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_do_broadcast_at_thread_exit(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_bool(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_i16(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_u16(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_i32(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_u32(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_i32(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_u32(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_i64(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_u64(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.f32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_float(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.f64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_double(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.f64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_double(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ostream_insert_ptr(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

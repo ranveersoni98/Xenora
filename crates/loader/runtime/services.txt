@@ -3054,6 +3054,7 @@ service msvcp140.dll ??1Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
 
+
 # The MSVCP ios_base sparse-storage surface: xalloc index allocation, the
 # iword/pword slot references and the _Findarr node resolution backing them,
 # plus the _Index counter data cell the compiled guests import at -O1.
@@ -3285,6 +3286,144 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     fails with the object-validation answer malformed storage meets
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+# The MSVCP locking surface, following the public STL contracts: the `_Mtx`
+# critical sections live in guest-owned storage, the `_Lockit` guards select
+# slots through the documented mask, and the shared CRT locale lock is one
+# slot of the same lazily-allocated array under every import spelling.
+
+service msvcp140.dll _Mtxinit(object: ptr) -> u64
+    handler mtx_legacy_init
+    status partial
+    fails unsupported for storage the critical-section machinery rejects
+    ref mutex.cpp _Mtxinit
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtxdst(object: ptr) -> u64
+    handler mtx_dst
+    status partial
+    fails with the critical-section machinery's answer for storage it does not carry
+    ref mutex.cpp _Mtxdst
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtxlock(object: ptr) -> u64
+    handler mtx_legacy_lock
+    status partial
+    fails never of its own: contention parks the caller through the cooperative machinery, exactly as the documented blocking behavior requires
+    ref mutex.cpp _Mtxlock
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+    test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
+service msvcp140.dll _Mtxunlock(object: ptr) -> u64
+    handler mtx_legacy_unlock
+    status partial
+    fails with the critical-section machinery's answer for an unowned release
+    ref mutex.cpp _Mtxunlock
+    test msvc_lockit::lockit_unowned_release_stops_the_guest
+
+service msvcp140.dll _lock_locales() -> u64
+    handler lock_locales
+    status partial
+    fails never of its own: contention parks the caller through the cooperative machinery
+    ref crt0init.cpp _lock_locales
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service msvcp140.dll _unlock_locales() -> u64
+    handler unlock_locales
+    status partial
+    fails never of its own beyond what the slot machinery reports
+    ref crt0init.cpp _unlock_locales
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service ucrtbase.dll _lock_locales() -> u64
+    handler lock_locales
+    status partial
+    alias api-ms-win-crt-locale-l1-1-0.dll
+    fails never of its own: contention parks the caller through the cooperative machinery
+    ref crt0init.cpp _lock_locales
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service ucrtbase.dll _unlock_locales() -> u64
+    handler unlock_locales
+    status partial
+    alias api-ms-win-crt-locale-l1-1-0.dll
+    fails never of its own beyond what the slot machinery reports
+    ref crt0init.cpp _unlock_locales
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service msvcp140.dll ??0_Lockit@std@@QEAA@XZ(object: ptr) -> u64
+    handler lockit_ctor_default
+    status partial
+    fails unsupported for the negative-kind shape the native runtime leaves undefined, exactly as the handwritten service reported it
+    ref xlock.cpp _Lockit constructor
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+    test msvc_lockit::lockit_negative_kind_stops_the_guest
+
+service msvcp140.dll ??0_Lockit@std@@QEAA@H@Z(object: ptr, kind: u32) -> u64
+    handler lockit_ctor_kind
+    status partial
+    fails unsupported for the negative-kind shape the native runtime leaves undefined
+    ref xlock.cpp _Lockit constructor
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+    test msvc_lockit::lockit_negative_kind_stops_the_guest
+
+service msvcp140.dll ??1_Lockit@std@@QEAA@XZ(object: ptr) -> u64
+    handler lockit_dtor
+    status partial
+    fails unsupported for a negative kind read back from the guard
+    ref xlock.cpp _Lockit destructor
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+    test msvc_lockit::lockit_unowned_release_stops_the_guest
+
+service msvcp140.dll ?_Lockit_ctor@_Lockit@std@@SAXH@Z(kind: u32) -> u64
+    handler lockit_legacy_ctor_kind
+    status partial
+    fails unsupported for the negative-kind shape the native runtime leaves undefined
+    ref xlock.cpp _Lockit_ctor
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service msvcp140.dll ?_Lockit_dtor@_Lockit@std@@SAXH@Z(kind: u32) -> u64
+    handler lockit_legacy_dtor_kind
+    status partial
+    fails unsupported for the negative-kind shape the native runtime leaves undefined
+    ref xlock.cpp _Lockit_dtor
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service msvcp140.dll ?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z() -> u64
+    handler lockit_static_ctor_object
+    status partial
+    fails never of its own: contention parks the caller through the cooperative machinery
+    ref xlock.cpp _Lockit_ctor object form
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service msvcp140.dll ?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z(object: ptr, kind: u32) -> u64
+    handler lockit_static_ctor_object_kind
+    status partial
+    fails with the memory fault a null object answers, exactly as the handwritten service answered it
+    ref xlock.cpp _Lockit_ctor object-and-kind form
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service msvcp140.dll ?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z(object: ptr) -> u64
+    handler lockit_static_dtor_object
+    status partial
+    fails unsupported for a slot index outside the documented array
+    ref xlock.cpp _Lockit_dtor object form
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service msvcp140.dll ??0_Locinfo@std@@QEAA@HPEBD@Z(this: ptr, category: u32, name: ptr) -> u64
+    handler locinfo_ctor
+    status partial
+    fails unsupported for a non-C locale name, which the synthetic-C surface does not carry
+    ref locale.cpp _Locinfo constructor
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
+service msvcp140.dll ??1_Locinfo@std@@QEAA@XZ(this: ptr) -> u64
+    handler locinfo_dtor
+    status partial
+    fails never of its own: the destructor releases what the constructor owned
+    ref locale.cpp _Locinfo destructor
+    test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
 
 # The MSVCP time surface, following the public STL contract: tick and
 # timespec queries plus the performance counters share the guest clock.

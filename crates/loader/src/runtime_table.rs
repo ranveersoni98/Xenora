@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 400] = [
+pub static SERVICES: [ServiceMetadata; 418] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4261,6 +4261,204 @@ pub static SERVICES: [ServiceMetadata; 400] = [
     },
     ServiceMetadata {
         library: "msvcp140.dll",
+        symbol: "_Mtxinit",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "unsupported for storage the critical-section machinery rejects",
+        reference: "mutex.cpp _Mtxinit",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtxdst",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the critical-section machinery's answer for storage it does not carry",
+        reference: "mutex.cpp _Mtxdst",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtxlock",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: contention parks the caller through the cooperative machinery, exactly as the documented blocking behavior requires",
+        reference: "mutex.cpp _Mtxlock",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption", "guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtxunlock",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the critical-section machinery's answer for an unowned release",
+        reference: "mutex.cpp _Mtxunlock",
+        tests: &["msvc_lockit::lockit_unowned_release_stops_the_guest"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_lock_locales",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: contention parks the caller through the cooperative machinery",
+        reference: "crt0init.cpp _lock_locales",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_unlock_locales",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own beyond what the slot machinery reports",
+        reference: "crt0init.cpp _unlock_locales",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_lock_locales",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-locale-l1-1-0.dll"],
+        failure: "never of its own: contention parks the caller through the cooperative machinery",
+        reference: "crt0init.cpp _lock_locales",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_unlock_locales",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-locale-l1-1-0.dll"],
+        failure: "never of its own beyond what the slot machinery reports",
+        reference: "crt0init.cpp _unlock_locales",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0_Lockit@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "unsupported for the negative-kind shape the native runtime leaves undefined, exactly as the handwritten service reported it",
+        reference: "xlock.cpp _Lockit constructor",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption", "msvc_lockit::lockit_negative_kind_stops_the_guest"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0_Lockit@std@@QEAA@H@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "kind", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "unsupported for the negative-kind shape the native runtime leaves undefined",
+        reference: "xlock.cpp _Lockit constructor",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption", "msvc_lockit::lockit_negative_kind_stops_the_guest"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??1_Lockit@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "unsupported for a negative kind read back from the guard",
+        reference: "xlock.cpp _Lockit destructor",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption", "msvc_lockit::lockit_unowned_release_stops_the_guest"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Lockit_ctor@_Lockit@std@@SAXH@Z",
+        parameters: &[Parameter { name: "kind", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "unsupported for the negative-kind shape the native runtime leaves undefined",
+        reference: "xlock.cpp _Lockit_ctor",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Lockit_dtor@_Lockit@std@@SAXH@Z",
+        parameters: &[Parameter { name: "kind", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "unsupported for the negative-kind shape the native runtime leaves undefined",
+        reference: "xlock.cpp _Lockit_dtor",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: contention parks the caller through the cooperative machinery",
+        reference: "xlock.cpp _Lockit_ctor object form",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "kind", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault a null object answers, exactly as the handwritten service answered it",
+        reference: "xlock.cpp _Lockit_ctor object-and-kind form",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "unsupported for a slot index outside the documented array",
+        reference: "xlock.cpp _Lockit_dtor object form",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0_Locinfo@std@@QEAA@HPEBD@Z",
+        parameters: &[Parameter { name: "this", kind: "ptr" }, Parameter { name: "category", kind: "u32" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "unsupported for a non-C locale name, which the synthetic-C surface does not carry",
+        reference: "locale.cpp _Locinfo constructor",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??1_Locinfo@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "this", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the destructor releases what the constructor owned",
+        reference: "locale.cpp _Locinfo destructor",
+        tests: &["msvc_lockit::lockit_guards_slots_and_contended_resumption"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
         symbol: "_Xtime_get_ticks",
         parameters: &[],
         result: "u64",
@@ -7740,6 +7938,149 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_getconcrtcs(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtxinit", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_legacy_init(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtxdst", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_dst(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtxlock", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_legacy_lock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtxunlock", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_legacy_unlock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_lock_locales", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lock_locales(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_unlock_locales", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unlock_locales(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_lock_locales", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lock_locales(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_unlock_locales", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unlock_locales(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0_Lockit@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lockit_ctor_default(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0_Lockit@std@@QEAA@H@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lockit_ctor_kind(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??1_Lockit@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lockit_dtor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Lockit_ctor@_Lockit@std@@SAXH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lockit_legacy_ctor_kind(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Lockit_dtor@_Lockit@std@@SAXH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lockit_legacy_dtor_kind(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lockit_static_ctor_object(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lockit_static_ctor_object_kind(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lockit_static_dtor_object(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0_Locinfo@std@@QEAA@HPEBD@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::locinfo_ctor(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??1_Locinfo@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::locinfo_dtor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 400 |
+| Services with a declared ABI | 418 |
 | Data exports (variables, not functions) | 11 |
-| Generated adapters | 389 |
-| Unique handler implementations | 364 |
+| Generated adapters | 407 |
+| Unique handler implementations | 380 |
 | Implemented | 141 |
-| Partial | 259 |
+| Partial | 277 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 400 |
-| API-set aliases (not services) | 392 |
+| Conformance-tested through guest dispatch | 418 |
+| API-set aliases (not services) | 394 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -405,6 +405,24 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Mtx_unlock` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_current_owns` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_getconcrtcs` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
+| `msvcp140.dll!_Mtxinit` | `(object: ptr) -> u64` | partial | unsupported for storage the critical-section machinery rejects |
+| `msvcp140.dll!_Mtxdst` | `(object: ptr) -> u64` | partial | with the critical-section machinery's answer for storage it does not carry |
+| `msvcp140.dll!_Mtxlock` | `(object: ptr) -> u64` | partial | never of its own: contention parks the caller through the cooperative machinery, exactly as the documented blocking behavior requires |
+| `msvcp140.dll!_Mtxunlock` | `(object: ptr) -> u64` | partial | with the critical-section machinery's answer for an unowned release |
+| `msvcp140.dll!_lock_locales` | `() -> u64` | partial | never of its own: contention parks the caller through the cooperative machinery |
+| `msvcp140.dll!_unlock_locales` | `() -> u64` | partial | never of its own beyond what the slot machinery reports |
+| `ucrtbase.dll!_lock_locales` | `() -> u64` | partial | never of its own: contention parks the caller through the cooperative machinery |
+| `ucrtbase.dll!_unlock_locales` | `() -> u64` | partial | never of its own beyond what the slot machinery reports |
+| `msvcp140.dll!??0_Lockit@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | unsupported for the negative-kind shape the native runtime leaves undefined, exactly as the handwritten service reported it |
+| `msvcp140.dll!??0_Lockit@std@@QEAA@H@Z` | `(object: ptr, kind: u32) -> u64` | partial | unsupported for the negative-kind shape the native runtime leaves undefined |
+| `msvcp140.dll!??1_Lockit@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | unsupported for a negative kind read back from the guard |
+| `msvcp140.dll!?_Lockit_ctor@_Lockit@std@@SAXH@Z` | `(kind: u32) -> u64` | partial | unsupported for the negative-kind shape the native runtime leaves undefined |
+| `msvcp140.dll!?_Lockit_dtor@_Lockit@std@@SAXH@Z` | `(kind: u32) -> u64` | partial | unsupported for the negative-kind shape the native runtime leaves undefined |
+| `msvcp140.dll!?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z` | `() -> u64` | partial | never of its own: contention parks the caller through the cooperative machinery |
+| `msvcp140.dll!?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z` | `(object: ptr, kind: u32) -> u64` | partial | with the memory fault a null object answers, exactly as the handwritten service answered it |
+| `msvcp140.dll!?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z` | `(object: ptr) -> u64` | partial | unsupported for a slot index outside the documented array |
+| `msvcp140.dll!??0_Locinfo@std@@QEAA@HPEBD@Z` | `(this: ptr, category: u32, name: ptr) -> u64` | partial | unsupported for a non-C locale name, which the synthetic-C surface does not carry |
+| `msvcp140.dll!??1_Locinfo@std@@QEAA@XZ` | `(this: ptr) -> u64` | partial | never of its own: the destructor releases what the constructor owned |
 | `msvcp140.dll!_Xtime_get_ticks` | `() -> u64` | implemented | never: reading the clock always succeeds |
 | `msvcp140.dll!_Xtime_diff_to_millis` | `(target: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |
 | `msvcp140.dll!_Xtime_diff_to_millis2` | `(target: ptr, now: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |

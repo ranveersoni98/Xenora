@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The current-user registry services of `advapi32.dll` now generate from the runtime catalog: `RegOpenKeyW`, `RegOpenKeyExA/W`, `RegCreateKeyExW`, `RegSetValueExW`, `RegQueryValueExA/W` and `RegCloseKey`. The guest registry store moves into the services state beside the other machine state, preserving the contracts exactly — keys and values live only in the guest's registry, the dword is the one supported value form, only the current-user hive carries data, the documented errors return as the status value, and `RegCloseKey` still answers directly rather than through the last-error channel. The registry API set joins the validated list as the documented forwarder of the winreg.h services. Verified locally against the synthetic fixtures of `runtime_registry`, `guest_registry` and `runtime_guest_registry_settings`.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

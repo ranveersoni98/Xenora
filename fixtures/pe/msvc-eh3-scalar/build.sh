@@ -7,13 +7,7 @@ out=${1:?usage: build.sh OUTPUT_DIRECTORY}
 mkdir -p "$out"
 out=$(cd -- "$out" && pwd)
 clang=${CLANG:-$(xcrun --find clang++)}
-linker=${LLD_LINK:-}
-if [ -z "$linker" ]; then
-    linker=/opt/homebrew/opt/lld/bin/lld-link
-    if [ ! -x "$linker" ]; then
-        linker="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
-    fi
-fi
+linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../../../scripts/find-win64-linker.sh")
 
 test "$(uname -m)" = arm64
 for tool in "$clang" "$linker"; do

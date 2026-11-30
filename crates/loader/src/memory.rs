@@ -1082,6 +1082,17 @@ impl GuestMemory {
         self.resolve(address, len, Some("read")).is_ok()
     }
 
+    /// Validate a complete guest span without mutating it, preserving the
+    /// exact unmapped, permission or overflow error from the shared resolver.
+    pub(crate) fn validate_access(
+        &self,
+        address: u64,
+        len: usize,
+        required: &'static str,
+    ) -> Result<(), MemoryError> {
+        self.resolve(address, len, Some(required)).map(|_| ())
+    }
+
     /// Read raw bytes from guest memory at the specified address, checking permissions.
     pub fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
         if let Some((index, range)) = self.contiguous_region(address, dst.len())

@@ -5,7 +5,7 @@
 
 mod support;
 
-use support::robustness::{ARG_REUSE_RESULT, ARG_ZERO, Driver};
+use support::robustness::{ARG_ALL_ONES, ARG_REUSE_RESULT, ARG_WRITABLE, ARG_ZERO, Driver};
 
 /// xorshift64*, so every run uses the same inputs.
 fn inputs(seed: u64, count: usize, length: usize) -> impl Iterator<Item = Vec<u8>> {
@@ -109,4 +109,78 @@ fn xmem_alloc_oom_artifact_fails_closed() {
     let driver = Driver::new();
     let stats = driver.run(&[242, 2, 24, 0, 248, 8, 9, 9, 8, 0, 0, 129, 191]);
     assert!(stats.calls >= 1, "{stats:?}");
+}
+
+/// Encode one call with explicit argument modes. Mode 1 supplies all ones and
+/// mode 2 supplies an offset inside the writable region, so the same corpus
+/// format as `Driver::encode_sequence` can carry adversarial pointers.
+fn encoded_call(index: usize, args: [(u16, u8); 7]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(&(index as u16).to_le_bytes());
+    for (offset, mode) in args {
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        bytes.push(mode);
+    }
+    bytes.push(0); // gs_base selector
+    bytes
+}
+
+#[test]
+fn mutex_and_xmem_services_reject_hostile_pointer_arithmetic() {
+    let driver = Driver::new();
+    let mut input = Vec::new();
+    let mut expected = 0;
+
+    // Every Microsoft mutex field offset previously used unchecked addition.
+    // An all-ones object pointer must fault in each service rather than wrap
+    // into the low mapped regions or panic the driver.
+    for symbol in [
+        "_Mtx_init_in_situ",
+        "_Mtx_lock",
+        "_Mtx_trylock",
+        "_Mtx_timedlock",
+        "_Mtx_unlock",
+        "_Mtx_current_owns",
+        "_Mtx_getconcrtcs",
+    ] {
+        let index = driver
+            .service_index("msvcp140.dll", symbol)
+            .unwrap_or_else(|| panic!("missing {symbol}"));
+        input.extend(encoded_call(index, [(0, ARG_ALL_ONES); 7]));
+        expected += 1;
+    }
+
+    // The critical-section query used to return `mtx + 8` without even
+    // checking guest memory. This pointer's whole 80-byte object crosses the
+    // end of the writable region while the returned field would not.
+    let index = driver
+        .service_index("msvcp140.dll", "_Mtx_getconcrtcs")
+        .expect("_Mtx_getconcrtcs");
+    let mut partial = [(0, ARG_ZERO); 7];
+    partial[0] = (65_457, ARG_WRITABLE); // writable_end - 79
+    input.extend(encoded_call(index, partial));
+    expected += 1;
+
+    // The XMem statistics call took an arbitrary caller size and added the
+    // loop index directly to a guest pointer. Both arguments being all ones
+    // must fault before the loop instead of overflowing host arithmetic.
+    let index = driver
+        .service_index("xmem.dll", "XMemGetWorkingSetStatistics")
+        .expect("XMemGetWorkingSetStatistics");
+    input.extend(encoded_call(
+        index,
+        [
+            (0, ARG_ALL_ONES),
+            (0, ARG_ALL_ONES),
+            (0, ARG_ALL_ONES),
+            (0, ARG_ALL_ONES),
+            (0, ARG_ALL_ONES),
+            (0, ARG_ALL_ONES),
+            (0, ARG_ALL_ONES),
+        ],
+    ));
+    expected += 1;
+
+    let stats = driver.run(&input);
+    assert_eq!(stats.calls, expected, "{stats:?}");
 }

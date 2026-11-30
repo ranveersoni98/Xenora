@@ -1717,6 +1717,58 @@ pub(crate) mod handlers {
         super::synch::fls_set_value(context.state, context.teb, index, value)
     }
 
+    /// _Cnd_init_in_situ: initialize the caller-owned storage.
+    pub fn cnd_init_in_situ(context: &mut ServiceContext<'_>, cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_init_in_situ_typed(context.memory, cnd)
+    }
+
+    /// _Cnd_destroy_in_situ: in-situ destruction is a no-op.
+    pub fn cnd_destroy_in_situ(_context: &mut ServiceContext<'_>, _cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_destroy_in_situ_typed()
+    }
+
+    /// _Cnd_init: allocate and initialize the object.
+    pub fn cnd_init(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_init_typed(context.memory, out)
+    }
+
+    /// _Cnd_destroy: release the object.
+    pub fn cnd_destroy(context: &mut ServiceContext<'_>, cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_destroy_typed(context.memory, cnd)
+    }
+
+    /// _Cnd_wait: sleep on the variable until a wake.
+    pub fn cnd_wait(context: &mut ServiceContext<'_>, cnd: u64, mtx: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_wait_typed(context.state, context.memory, context.teb, cnd, mtx)
+    }
+
+    /// _Cnd_timedwait: the deadline form.
+    pub fn cnd_timedwait(
+        context: &mut ServiceContext<'_>,
+        cnd: u64,
+        mtx: u64,
+        target: u64,
+    ) -> Outcome<u64> {
+        super::msvc_condition::cnd_timedwait_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            cnd,
+            mtx,
+            target,
+        )
+    }
+
+    /// _Cnd_signal: wake one sleeper.
+    pub fn cnd_signal(context: &mut ServiceContext<'_>, cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_signal_typed(context.state, context.memory, cnd)
+    }
+
+    /// _Cnd_broadcast: wake every sleeper.
+    pub fn cnd_broadcast(context: &mut ServiceContext<'_>, cnd: u64) -> Outcome<u64> {
+        super::msvc_condition::cnd_broadcast_typed(context.state, context.memory, cnd)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

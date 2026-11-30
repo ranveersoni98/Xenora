@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 322 |
+| Services with a declared ABI | 330 |
 | Data exports (variables, not functions) | 7 |
-| Generated adapters | 315 |
-| Unique handler implementations | 297 |
-| Implemented | 101 |
+| Generated adapters | 323 |
+| Unique handler implementations | 305 |
+| Implemented | 109 |
 | Partial | 221 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 322 |
+| Conformance-tested through guest dispatch | 330 |
 | API-set aliases (not services) | 390 |
 | Independently accepted | 0 |
 
@@ -341,3 +341,11 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!FlsAlloc` | `(callback: ptr) -> u64` | partial | FLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated |
 | `kernel32.dll!FlsGetValue` | `(index: u32) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot; success clears the last error |
 | `kernel32.dll!FlsSetValue` | `(index: u32, value: u64) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot |
+| `msvcp140.dll!_Cnd_init_in_situ` | `(cnd: ptr) -> u64` | implemented | with the memory fault unmapped storage answers |
+| `msvcp140.dll!_Cnd_destroy_in_situ` | `(cnd: ptr) -> u64` | implemented | never: in-situ destruction is a no-op, as the object carries no owning resources |
+| `msvcp140.dll!_Cnd_init` | `(out: ptr) -> u64` | implemented | never of its own: THRD_NOMEM is the documented allocation answer, not a failure |
+| `msvcp140.dll!_Cnd_destroy` | `(cnd: ptr) -> u64` | implemented | with the memory fault storage the heap does not carry answers |
+| `msvcp140.dll!_Cnd_wait` | `(cnd: ptr, mtx: ptr) -> u64` | implemented | never of its own: the wait parks the caller through the cooperative machinery, and an unowned mutex meets the documented boundary |
+| `msvcp140.dll!_Cnd_timedwait` | `(cnd: ptr, mtx: ptr, target: ptr) -> u64` | implemented | never of its own: THRD_TIMEDOUT is the documented expiration answer, not a failure |
+| `msvcp140.dll!_Cnd_signal` | `(cnd: ptr) -> u64` | implemented | with the memory fault malformed object storage answers |
+| `msvcp140.dll!_Cnd_broadcast` | `(cnd: ptr) -> u64` | implemented | with the memory fault malformed object storage answers |

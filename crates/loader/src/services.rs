@@ -34,6 +34,7 @@ mod crt_wformat;
 mod crt_wide;
 mod cxx;
 mod cxx_abi;
+mod datetime;
 mod environment;
 mod errors;
 mod events;
@@ -1639,6 +1640,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
     startup_info::register(registry, &state);
+    datetime::register(registry, &state);
     process::register(registry, &state);
     threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
@@ -3448,6 +3450,19 @@ pub(crate) mod handlers {
         let a = read_narrow_string(context.memory, left)?;
         let b = read_narrow_string(context.memory, right)?;
         Ok(compare::compare_bytes(&a, &b, false))
+    }
+
+    /// `lstrcmpW` compares wide units in order. Windows uses en-US collation;
+    /// for ASCII text the order is the same, and non-ASCII unit order is
+    /// documented in `services/compare.rs` as a simplification.
+    pub fn lstrcmp_w(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<i32> {
+        let a = read_wide_units(context.memory, left, -1)?;
+        let b = read_wide_units(context.memory, right, -1)?;
+        Ok(match a.cmp(&b) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        })
     }
 
     pub fn lstrcmpi_a(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<i32> {

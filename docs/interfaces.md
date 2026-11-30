@@ -597,10 +597,11 @@ unwinding.
  `skipws | dec`, precision to six, width and exception mask to zero, fill to the
  synthetic C-locale space, stores the caller's stream buffer, allocates the
  public one-pointer `std::locale` object, and sets `badbit` for a null buffer.
- Destruction frees that locale object; a standard-stream slot, sparse array or
- callback list is refused instead of silently skipped. Standard-stream
- registration remains the separate `ios_base::Init` and synthetic
- `std::cout`/`std::clog` boundary.
+ Destruction frees that locale object and releases the runtime-owned sparse
+ `iword`/`pword` nodes of the object; a standard-stream slot, a foreign or
+ corrupted array chain or a callback list is refused instead of silently
+ skipped. Standard-stream registration remains the separate `ios_base::Init`
+ and synthetic `std::cout`/`std::clog` boundary.
 
  The `_Ploc` member holds an opaque nonzero token; it is not a claimed
  Microsoft `_Locimp` layout and no service dereferences it. Every handler
@@ -612,9 +613,9 @@ unwinding.
  callback list. A separate compiler-built package constructs and initializes
  in one DLL, then reads state and destroys in another. This is local evidence
  for the narrow nonstandard lifecycle only: no Microsoft headers or binaries,
- wide streams, `cerr`, sparse arrays, callback invocation, full locale
- semantics, C++ exception unwinding, Xbox execution or independent acceptance
- is claimed.
+ wide streams, `cerr`, callback invocation, full locale semantics, C++
+ exception unwinding, Xbox execution or independent acceptance is claimed.
+ Sparse array access and release are the separate boundary below.
 
 ### Microsoft `basic_istream<char>` construction (#1582)
 
@@ -628,8 +629,9 @@ standalone layout places `_Chcount` at 8 and that virtual `basic_ios` base at
 offset 32. Xenora zeroes only `_Chcount`, initializes the virtual base through
 the existing bounded `basic_ios::init`, and leaves the guest-owned vbtable and
 virtual-base vtable words unchanged. Destruction releases the synthetic locale
-allocated by `init`; a standard-stream slot, sparse array or callback list is
-refused rather than silently skipped.
+allocated by `init` and the runtime-owned sparse nodes; a standard-stream
+slot, a foreign or corrupted array chain or a callback list is refused rather
+than silently skipped.
 
 Original freestanding guests compiled for the Microsoft x64 ABI verify both a
 present and a null stream buffer, `_Chcount`, every initialized field, storage
@@ -649,7 +651,8 @@ uninitialized `basic_ostream` base. Xenora therefore zeroes `_Chcount`, calls
 the already bounded `basic_ios::init(buffer, false)` once through the single
 virtual base, and leaves the guest-owned virtual-table, vbtable and vtordisp
 words unchanged. Destruction releases the synthetic locale allocated by
-`init`; a standard-stream slot, sparse array or callback list is refused.
+`init` and the runtime-owned sparse nodes; a standard-stream slot, a foreign
+or corrupted array chain or a callback list is refused.
 
 Original freestanding guests compiled for the Microsoft x64 ABI verify both a
 present and a null stream buffer, `_Chcount`, every initialized field, storage
@@ -667,8 +670,9 @@ The element type changes the decorated symbols and the two-byte Windows
 `wchar_t` fill member, not the documented x64 offsets shared with the narrow
 form. Xenora zeroes the character count, initializes the single virtual
 `basic_ios` subobject once, leaves guest-owned virtual-table, vbtable and
-vtordisp words unchanged, and releases the synthetic locale on destruction.
-Standard-stream slots, sparse arrays and callbacks stay explicit refusals.
+vtordisp words unchanged, and releases the synthetic locale and runtime-owned
+sparse nodes on destruction. Standard-stream slots, callbacks and foreign or
+corrupted array chains stay explicit refusals.
 
 Original ARM64-built guests compiled for the Microsoft x64 ABI verify both a
 present and a null stream buffer, every initialized field, storage reuse,
@@ -714,8 +718,8 @@ services follow what a compiled caller expects, as clang's
   `xenora_msvcp140_vtables.dll` module because callers never import it by name.
 
 Standard-stream registration (`isstd == true`), array deletion and other
-deleting-destructor flags, sparse arrays and callbacks stop the guest before
-any mutation. The tables live in guest heap memory, and the type-information
+deleting-destructor flags, callbacks and foreign or corrupted sparse chains
+stop the guest before any mutation. The tables live in guest heap memory, and the type-information
 word before the virtual table is zero, so `typeid` and `dynamic_cast` on these
 objects are unsupported.
 
@@ -732,6 +736,51 @@ preservation. This is local evidence on Apple Silicon for the narrow
 constructor and destructors only: no Microsoft headers or binaries, MSVC-built
 callers, wide output streams, formatted insertion, C++ unwinding, Xbox
 execution or independent acceptance is claimed.
+
+### Microsoft `ios_base` `xalloc` and sparse `iword`/`pword` storage (#1670)
+
+`msvcp140.dll` resolves the exact Microsoft x64 `ios_base::xalloc`, `iword`
+and `pword` entries, the private `_Findarr` entry and the exported `_Index`
+data cell for initialized tracked streams. The pinned public Microsoft STL
+[xiosbase header](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/xiosbase)
+and [ios.cpp](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/src/ios.cpp)
+define the contract: `xalloc` post-increments the static `_Index` cell, which
+starts at zero in every fresh guest process, and the exported data cell is
+the same storage the function entry reads, so callers that inline the small
+documented body and callers that import the function observe one monotonic
+index source. `_Findarr` walks the object's open-ended `_Iosarray` chain,
+answers the node whose signed 32-bit index matches, retitles the first walked
+node whose long and pointer fields are both zero to the requested index, and
+otherwise links a fresh zeroed node at the head. `iword` answers the node's
+32-bit long field and `pword` its pointer field. The Microsoft x64 node is 24
+bytes with the next link at 0, the signed index at 8, the long at 12 and the
+pointer at 16; the chain head word lives at offset 48 of the `ios_base`
+subobject, as clang's `x86_64-pc-windows-msvc` target emits it for original
+callers.
+
+Nodes are runtime-owned heap records. Access or destruction that meets a
+record the runtime never allocated, a cycle or a corrupted chain stops
+explicitly instead of interpreting foreign memory, and destruction releases
+only the runtime-owned nodes exactly as the pinned `_Tidy` does. Pointees
+stored through `pword` are borrowed and never released. Copyfmt, callback
+registration and invocation, custom locales and standard streams remain
+separate boundaries.
+
+The original compiled guests declare the class with the small documented
+member bodies and no `_Findarr` body, so the compiler itself chooses the
+import shape an ordinary caller produces: at -O0 the member functions are
+imported, while at -O1 they are inlined and the guest imports the `_Index`
+data cell and the `_Findarr` entry. Both shapes pass the same checks: the
+fresh-process zero start across two independent executions, monotonic
+consecutive indices, data-cell agreement, address identity for repeated
+access, corresponding long and pointer fields, negative keys, zero-value
+slot reuse, per-stream isolation, borrowed pointees surviving destruction,
+and release of every runtime-owned node and the locale at destruction. Raw
+controls cover foreign and corrupted chains, callback lists and memory
+faults, and the service-level witness checks Win64 nonvolatile-register
+preservation and refusal-before-mutation ordering. This is local Apple
+Silicon evidence only: no Microsoft headers or binaries, MSVC-built callers,
+Xbox execution or independent acceptance is claimed.
 
 ### Microsoft STL initialization count (#1163)
 

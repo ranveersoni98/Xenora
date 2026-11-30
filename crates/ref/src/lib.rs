@@ -1701,23 +1701,23 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 // Bounded scope (guide Table 41, printed page 69): non-NSA, DIM
                 // 2D, DLC/UNORM/GLC/DA/R128/TFE/LWE clear, a nonzero DMASK, and
                 // clear reserved/A16/D16 bits.
+                let dmask = *flags & 0xf;
                 if *low & 0xfe != 0x08
                     || *flags & 0xf0 != 0
+                    || dmask == 0
                     || *op_lo & 0x3 != 0
                     || *ssamp & 0xfc != 0
                 {
                     return Err(error(offset, "unsupported MIMG encoding or data mask"));
                 }
-                let dmask = *flags & 0xf;
                 let resource = (*srsrc & 0x1f) * 4;
                 let sampler = ((*srsrc >> 5) | ((*ssamp & 0x3) << 3)) * 4;
                 if resource > 98 || sampler > 102 {
                     return Err(error(offset, "unsupported MIMG descriptor registers"));
                 }
-                let components = u16::from(dmask.count_ones() as u8);
-                let address = if explicit_lod { 3 } else { 2 };
-                if u16::from(*vdata) + components - 1 > 255 || u16::from(*vaddr) + address - 1 > 255
-                {
+                let data_end = u32::from(*vdata) + dmask.count_ones();
+                let address_end = u32::from(*vaddr) + if explicit_lod { 3 } else { 2 };
+                if data_end > 256 || address_end > 256 {
                     return Err(error(offset, "unsupported MIMG register span"));
                 }
                 (
@@ -2661,7 +2661,7 @@ fn execute_wave(
                 // Active lanes sample and write one VGPR per DMASK component.
                 // All sources are read before any destination is written, so a
                 // destination may overlap a coordinate register.
-                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
+                let mut writes: Vec<(usize, usize, u32)> = Vec::new();
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let u = read(lane, coord)?;
                     let v = read(lane, coord + 1)?;
@@ -2679,7 +2679,7 @@ fn execute_wave(
                         f32::from_bits(v),
                     )
                     .map_err(|detail| error(offset, descriptor_detail(detail)))?;
-                    let mut slot = dst;
+                    let mut slot = usize::from(dst);
                     for component in 0..4u8 {
                         if dmask & (1 << component) == 0 {
                             continue;
@@ -2693,10 +2693,10 @@ fn execute_wave(
                     }
                 }
                 for (lane, dst, value) in writes {
-                    if dst == 0 || pending_read == Some(dst) {
+                    if dst == 0 || pending_read.map(usize::from) == Some(dst) {
                         return Err(error(offset, "write to immutable or pending VGPR"));
                     }
-                    registers[lane][usize::from(dst)] = Some(value);
+                    registers[lane][dst] = Some(value);
                 }
             }
         }

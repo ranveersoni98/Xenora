@@ -12996,7 +12996,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlsAlloc"
@@ -13016,7 +13016,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlsGetValue"
@@ -13026,7 +13026,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlsSetValue"
@@ -15506,7 +15506,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TlsAlloc"
@@ -15516,7 +15516,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TlsFree"
@@ -15526,7 +15526,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TlsGetValue"
@@ -15536,7 +15536,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TlsGetValue2"
@@ -15546,7 +15546,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TlsSetValue"
@@ -25338,16 +25338,16 @@
     "canonical_services": 1364,
     "data_import_services": 17,
     "duplicate_registrations": 0,
-    "implemented": 340,
+    "implemented": 327,
     "implicit_status_services": 83,
     "libraries": 38,
-    "manual_services": 1050,
+    "manual_services": 1042,
     "ordinal_aliases": 35,
-    "partial": 1024,
+    "partial": 1037,
     "structural_consistency_findings": 16,
     "stub": 0,
-    "typed_registry_entries": 314,
-    "typed_services": 314,
+    "typed_registry_entries": 322,
+    "typed_services": 322,
     "wanted_imports": null,
     "wanted_missing": null
   },

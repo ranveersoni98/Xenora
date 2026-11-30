@@ -7,6 +7,12 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- An original Microsoft x64 package verifies function-local static
+  initialization under the guest scheduler. One worker waits while the
+  initializer throws, then retries with isolated EXE and DLL thread-local
+  storage. The compiler-generated failure cleanup and normal CRT exit
+  leave an exact journal with one successful construction and one
+  destructor. The guard helpers are linked into the fixture (#1839).
 - `scripts/audit/import_module_rollup.py` regroups a reprobe JSON report by DLL instead of startup cluster, validating count agreement and label shape while explicitly refusing to infer ownership, semantics or compatibility from a module name. A synthetic fixture tests case-insensitive grouping and drift, malformed-label and duplicate-label rejection; `docs/diagnostics/import-audit/module-rollup.md` documents the command and evidence boundary (#1916).
 - `scripts/audit/import_reprobe.py` reports current binding statuses for a frozen wanted-import CSV from a saved live registry snapshot, grouped by the static audit's startup clusters, in JSON or Markdown. It reuses the runtime inventory parsers, rejects malformed or conflicting inputs, and never executes a guest or reads the candidate. Tests build synthetic snapshots for exact aliases, cluster grouping and failure cases; the tool is documented under `docs/diagnostics/import-audit/`. This is offline registry state, not a behavior, hardware or game-compatibility claim (#1907).
 - The static import-audit artifacts now have a public interpretation layer: a README that fixes their evidence boundary, a non-runtime gap triage that separates re-probe candidates from research-only console middleware, and an offline validator that checks agreement between the per-import table, the missing-import list, the cluster matrix, the summary report and the decoder-coverage blocker. A committed fixture keeps the validator testable without the ignored candidate data. This change adds documentation and tooling only; it does not execute the candidate, bind an import or claim current runtime coverage (#1905).

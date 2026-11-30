@@ -22,23 +22,23 @@ __declspec(dllimport) double __std_smf_assoc_legendre(u32, u32, double) noexcept
 __declspec(dllimport) float __std_smf_assoc_legendref(u32, u32, float) noexcept;
 }
 
-#define CHECK(condition) do { if (!(condition)) ExitProcess(__LINE__); } while (0)
+#define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
 
-extern "C" void entry() {
+static u32 verify_polynomials() {
 #ifdef REFUSE_DEGREE
     (void)__std_smf_hermite(65, 0.5);
     // Reaching here means the service accepted an out-of-scope degree.
-    ExitProcess(1);
+    return 1;
 #elif defined(REFUSE_ORDER)
     (void)__std_smf_assoc_laguerre(1, 65, 0.5);
-    ExitProcess(2);
+    return 2;
 #elif defined(REFUSE_DOMAIN)
     (void)__std_smf_legendref(2, 1.25f);
-    ExitProcess(3);
+    return 3;
 #elif defined(REFUSE_INFINITY)
     const double infinity = __builtin_bit_cast(double, 0x7ff0000000000000ULL);
     (void)__std_smf_laguerre(1, infinity);
-    ExitProcess(4);
+    return 4;
 #else
     // H1(x) = 2x and H3(x) = 8x^3 - 12x.
     CHECK(__std_smf_hermite(1, -1.5) == -3.0);
@@ -102,6 +102,28 @@ extern "C" void entry() {
     CHECK(__builtin_bit_cast(u32, __std_smf_assoc_legendref(3, 1, nanf)) == quietf);
     CHECK(__builtin_bit_cast(u64, __std_smf_assoc_legendre(65, 65, nan)) == quiet);
     CHECK(__builtin_bit_cast(u32, __std_smf_assoc_legendref(65, 65, nanf)) == quietf);
-    ExitProcess(0);
+    return 0;
 #endif
 }
+
+#ifdef POLYNOMIALS_DLL
+extern "C" {
+__declspec(dllexport) u32 PolynomialResult = 5;
+__declspec(dllexport) volatile u32 *PolynomialDetachCount = nullptr;
+}
+
+extern "C" int module_entry(void *, u32 reason, void *) {
+    if (reason == 1) {
+        // DLL_PROCESS_ATTACH must see the already-bound MSVCP imports.
+        PolynomialResult = verify_polynomials();
+    } else if (reason == 0 && PolynomialDetachCount != nullptr) {
+        // Keep the detach witness in storage owned by the executable.
+        *PolynomialDetachCount = *PolynomialDetachCount + 1;
+    }
+    return 1;
+}
+#else
+extern "C" void entry() {
+    ExitProcess(verify_polynomials());
+}
+#endif

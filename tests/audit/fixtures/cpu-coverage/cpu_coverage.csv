@@ -1,0 +1,5 @@
+rva,va,bytes,mnemonic,dbt_supported,interp_supported,notes
+0x00002000,0x0000000140002000,"48 83 ec 20","imm8_group modrm=0xec imm=0x20",true,true,""
+0x00002008,0x0000000140002008,"0f 01","0f_01",false,false,"unsupported two-byte opcode"
+0x00002010,0x0000000140002010,"cc","int3",false,false,""
+0x00002018,0x0000000140002018,"90","nop",true,true,""

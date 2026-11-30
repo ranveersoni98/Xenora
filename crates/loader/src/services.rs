@@ -1769,6 +1769,39 @@ pub(crate) mod handlers {
         super::msvc_condition::cnd_broadcast_typed(context.state, context.memory, cnd)
     }
 
+    /// _Cnd_register_at_thread_exit: record the exit-notification triple.
+    pub fn cnd_register_at_thread_exit(
+        context: &mut ServiceContext<'_>,
+        cnd: u64,
+        mtx: u64,
+        res: u64,
+    ) -> Outcome<u64> {
+        super::msvc_xnotify::cnd_register_at_thread_exit_typed(
+            context.state,
+            context.teb,
+            cnd,
+            mtx,
+            res,
+        )
+    }
+
+    /// _Cnd_unregister_at_thread_exit: drop the registrations for the mutex.
+    pub fn cnd_unregister_at_thread_exit(
+        context: &mut ServiceContext<'_>,
+        mtx: u64,
+    ) -> Outcome<u64> {
+        super::msvc_xnotify::cnd_unregister_at_thread_exit_typed(context.state, mtx)
+    }
+
+    /// _Cnd_do_broadcast_at_thread_exit: drain the calling thread's registrations.
+    pub fn cnd_do_broadcast_at_thread_exit(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_xnotify::cnd_do_broadcast_at_thread_exit_typed(
+            context.state,
+            context.memory,
+            context.teb,
+        )
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

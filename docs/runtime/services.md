@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 330 |
+| Services with a declared ABI | 333 |
 | Data exports (variables, not functions) | 7 |
-| Generated adapters | 323 |
-| Unique handler implementations | 305 |
-| Implemented | 109 |
+| Generated adapters | 326 |
+| Unique handler implementations | 308 |
+| Implemented | 112 |
 | Partial | 221 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 330 |
+| Conformance-tested through guest dispatch | 333 |
 | API-set aliases (not services) | 390 |
 | Independently accepted | 0 |
 
@@ -349,3 +349,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Cnd_timedwait` | `(cnd: ptr, mtx: ptr, target: ptr) -> u64` | implemented | never of its own: THRD_TIMEDOUT is the documented expiration answer, not a failure |
 | `msvcp140.dll!_Cnd_signal` | `(cnd: ptr) -> u64` | implemented | with the memory fault malformed object storage answers |
 | `msvcp140.dll!_Cnd_broadcast` | `(cnd: ptr) -> u64` | implemented | with the memory fault malformed object storage answers |
+| `msvcp140.dll!_Cnd_register_at_thread_exit` | `(cnd: ptr, mtx: ptr, res: ptr) -> u64` | implemented | never: recording the notification always succeeds |
+| `msvcp140.dll!_Cnd_unregister_at_thread_exit` | `(mtx: ptr) -> u64` | implemented | never: dropping the registrations always succeeds |
+| `msvcp140.dll!_Cnd_do_broadcast_at_thread_exit` | `() -> u64` | implemented | never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires |

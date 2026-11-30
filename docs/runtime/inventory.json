@@ -18136,7 +18136,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_broadcast"
@@ -18146,7 +18146,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_destroy"
@@ -18156,7 +18156,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_destroy_in_situ"
@@ -18166,7 +18166,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_do_broadcast_at_thread_exit"
@@ -18176,7 +18176,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_init"
@@ -18186,7 +18186,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_init_in_situ"
@@ -18196,7 +18196,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_register_at_thread_exit"
@@ -18206,7 +18206,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_signal"
@@ -18216,7 +18216,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_timedwait"
@@ -18226,7 +18226,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_unregister_at_thread_exit"
@@ -18236,7 +18236,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Cnd_wait"
@@ -25341,13 +25341,13 @@
     "implemented": 327,
     "implicit_status_services": 83,
     "libraries": 38,
-    "manual_services": 1042,
+    "manual_services": 1031,
     "ordinal_aliases": 35,
     "partial": 1037,
     "structural_consistency_findings": 16,
     "stub": 0,
-    "typed_registry_entries": 322,
-    "typed_services": 322,
+    "typed_registry_entries": 333,
+    "typed_services": 333,
     "wanted_imports": null,
     "wanted_missing": null
   },

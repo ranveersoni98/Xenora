@@ -2422,8 +2422,10 @@ least 32. Textured indexed draws are unsupported.
 
 The native backend receives a `TexturedDraw` with the bound level and must
 bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` arguments of
-the translated `image_sample_lz` pixel stage. `NativeCompute::render_rgba8_sampled_bc1`
-binds a BC1 level natively for that purpose. The software reference has no
+the translated `image_sample_lz` pixel stage. The shared hosted Metal adapter
+installs that renderer for both the CLI and XTRE: it uploads RGBA8 levels with
+`NativeCompute::render_rgba8_sampled` and BC1 levels with
+`NativeCompute::render_rgba8_sampled_bc1`, using the guest's point-sampler address modes (clamp, wrap or mirror). The software reference has no
 clipping or depth test. A pixel is covered when its centre lies inside or on
 an edge of the triangle. The texture coordinate is interpolated affinely, so
 `w = 1` is required, and point sampled with the sampler's address mode applied
@@ -2789,8 +2791,10 @@ line. A selected storage scope is published to the guest as the
 `XENORA_STORAGE_SCOPE` environment variable; it remains a logical name and is
 never converted to a host path. A selected `Metal` backend installs the
 existing `xenora::hosted_graphics::install_metal` adapter before launch and
-fails session creation if no native device is available; `Reference` selects
-the deterministic software rasterizer. `RuntimeSession::state()` exposes that
+fails session creation if no native device is available. That adapter installs
+both flat and translated textured renderers, so guest texture sampling uses the
+same production path as the CLI. `Reference` selects the deterministic software
+rasterizer. `RuntimeSession::state()` exposes that
 same state to host integrations.
 `RuntimeSession::launch(self)` or the convenience function `run(config)`
 register standard services, optionally register `register_synthetic_lifecycle`,

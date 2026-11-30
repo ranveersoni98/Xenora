@@ -37,6 +37,17 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+#[test]
+fn the_hosted_textured_shader_binds_the_guest_texture_and_sampler() {
+    let msl = xenora::hosted_graphics::compile_sampled_shader().expect("translate image_sample_lz");
+    assert!(
+        msl.contains("texture2d<float, access::sample> tex0 [[texture(0)]]"),
+        "{msl}"
+    );
+    assert!(msl.contains("sampler samp0 [[sampler(0)]]"), "{msl}");
+    assert!(msl.contains("tex0.sample(samp0, float2("), "{msl}");
+}
+
 fn runner(image: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_xenora"));
     command.args(["run", "--experimental", "--pe"]).arg(image);

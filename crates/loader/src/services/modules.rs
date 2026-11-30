@@ -1070,9 +1070,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             // A dynamic module whose last reference is gone unloads for real.
             // Its detach sequence runs first — TLS callbacks, then DllMain,
             // each with the detach reason — and the teardown happens only
-            // when the sequence completes. Dependency modules keep their
-            // process-resident pin, so only an explicitly unpinned root can
-            // reach this path.
+            // when the sequence completes. Batch members carry no pin: the
+            // cascade drops their batch references as the walk reaches them.
             let mut calls: std::collections::VecDeque<crate::module_runtime::InitializerCall> =
                 std::collections::VecDeque::new();
             if let Some(init) = modules.detach_init(args.rcx) {

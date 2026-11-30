@@ -380,6 +380,33 @@ fn map_thread(
     memory.write_u64_bypass(teb + TEB_SELF, teb)
 }
 
+/// Populate a created worker's static TLS: the array lives in the free tail
+/// of the thread slot right after the TEB, the TEB thread-local-storage
+/// pointer answers it as `gs:0x58` requires, and every initial package image's
+/// template becomes independent initialized storage whose slot the array
+/// carries before the worker enters. The compiler-emitted access sequence —
+/// index variable, `gs:0x58` array pointer, indexed slot — then reads the
+/// worker's own copy exactly as it does on the initial thread.
+fn prepare_worker_static_tls(
+    memory: &mut GuestMemory,
+    base: u64,
+    templates: &[crate::module_tls::StaticTlsTemplate],
+    allocations: &mut Vec<u64>,
+) -> Result<(), MemoryError> {
+    if templates.is_empty() {
+        return Ok(());
+    }
+    let teb = base + TEB_OFFSET;
+    let array = teb + TEB_SIZE;
+    allocations.push(memory.map_thread_region(
+        array,
+        crate::tls::TLS_ARRAY_SIZE,
+        MemoryPermissions::READ_WRITE,
+    )?);
+    memory.write_u64_bypass(teb + crate::startup::TEB_TLS_POINTER, array)?;
+    crate::module_tls::initialize_worker_static_tls(memory, array, templates, allocations)
+}
+
 impl ServicesState {
     /// Adopt the calling context as the main guest thread.
     pub(crate) fn attach_scheduler(&self, main: &CpuState) -> Result<u32, ExitReason> {
@@ -688,6 +715,7 @@ impl ServicesState {
             return self.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
         };
         // A slot the guest has mapped something into is skipped.
+        let tls_templates = self.static_tls_templates();
         let mut prepared = None;
         for slot in (0..2 * MAX_THREADS as u64).filter(|slot| !table.slots.contains(slot)) {
             let base = THREAD_AREA + slot * THREAD_STRIDE;
@@ -696,7 +724,10 @@ impl ServicesState {
             // and above it are the return address and a 32-byte home area.
             let rsp = base + PAGE_SIZE + stack - 40;
             let mapped = map_thread(memory, base, stack, &mut allocations)
-                .and_then(|()| memory.write_u64(rsp, THREAD_RETURN));
+                .and_then(|()| memory.write_u64(rsp, THREAD_RETURN))
+                .and_then(|()| {
+                    prepare_worker_static_tls(memory, base, &tls_templates, &mut allocations)
+                });
             if mapped.is_ok() {
                 prepared = Some((slot, base, rsp, allocations));
                 break;

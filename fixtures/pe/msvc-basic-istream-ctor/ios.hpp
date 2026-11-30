@@ -19,33 +19,38 @@ class basic_streambuf;
 struct Istream;
 using Streambuf = std::basic_streambuf<char, std::char_traits<char>>;
 
-// Read-only mirror of the x64 basic_istream<char> layout. The virtual-table
-// and vbtable words belong to the guest; only the data members the Microsoft
-// constructor initializes may change. The single virtual basic_ios base
-// starts at offset 16, unlike basic_iostream's offset 32.
+// Read-only mirror of the x64 basic_istream<char> layout. The virtual-table,
+// vbtable and vtordisp words belong to the guest; only the data members the
+// Microsoft constructor initializes may change. The pinned istream header
+// specifies #pragma vtordisp(push, 2): the single virtual basic_ios base
+// starts at offset 24 behind caller padding and the vtordisp word at 16/20,
+// unlike basic_iostream's offset 32.
 struct Mirror {
     u64 istream_vbtable; // 0
     u64 gcount; // 8
-    u64 ios_vptr; // 16
-    u64 standard; // 24
-    u32 state; // 32
-    u32 exceptions; // 36
-    u32 flags; // 40
-    u32 reserved_flags; // 44
-    u64 precision; // 48
-    u64 width; // 56
-    u64 array; // 64
-    u64 callbacks; // 72
-    u64 locale; // 80
-    u64 streambuf; // 88
-    u64 tie; // 96
-    u8 fill; // 104
+    u32 caller_padding; // 16
+    u32 vtordisp; // 20
+    u64 ios_vptr; // 24
+    u64 standard; // 32
+    u32 state; // 40
+    u32 exceptions; // 44
+    u32 flags; // 48
+    u32 reserved_flags; // 52
+    u64 precision; // 56
+    u64 width; // 64
+    u64 array; // 72
+    u64 callbacks; // 80
+    u64 locale; // 88
+    u64 streambuf; // 96
+    u64 tie; // 104
+    u8 fill; // 112
     u8 padding[7];
 };
-static_assert(sizeof(Mirror) == 112, "x64 basic_istream<char> size");
+static_assert(sizeof(Mirror) == 120, "x64 basic_istream<char> size");
 static_assert(__builtin_offsetof(Mirror, gcount) == 8, "gcount");
-static_assert(__builtin_offsetof(Mirror, ios_vptr) == 16, "virtual basic_ios");
-static_assert(__builtin_offsetof(Mirror, state) == 32, "state");
-static_assert(__builtin_offsetof(Mirror, locale) == 80, "locale");
-static_assert(__builtin_offsetof(Mirror, streambuf) == 88, "streambuf");
-static_assert(__builtin_offsetof(Mirror, fill) == 104, "fill");
+static_assert(__builtin_offsetof(Mirror, vtordisp) == 20, "vtordisp");
+static_assert(__builtin_offsetof(Mirror, ios_vptr) == 24, "virtual basic_ios");
+static_assert(__builtin_offsetof(Mirror, state) == 40, "state");
+static_assert(__builtin_offsetof(Mirror, locale) == 88, "locale");
+static_assert(__builtin_offsetof(Mirror, streambuf) == 96, "streambuf");
+static_assert(__builtin_offsetof(Mirror, fill) == 112, "fill");

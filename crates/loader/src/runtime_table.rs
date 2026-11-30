@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 354] = [
+pub static SERVICES: [ServiceMetadata; 364] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -2031,10 +2031,7 @@ pub static SERVICES: [ServiceMetadata; 354] = [
         parameters: &[Parameter { name: "left", kind: "ptr" }, Parameter { name: "right", kind: "ptr" }],
         result: "i32",
         status: ServiceStatus::Partial,
-        aliases: &[
-            "api-ms-win-core-string-l1-1-0.dll",
-            "api-ms-win-core-string-obsolete-l1-1-0.dll",
-        ],
+        aliases: &["api-ms-win-core-string-l1-1-0.dll"],
         failure: "never",
         reference: "winbase.h lstrcmpW",
         tests: &["the_string_comparison_services_answer_in_byte_order"],
@@ -3908,6 +3905,116 @@ pub static SERVICES: [ServiceMetadata; 354] = [
         failure: "with the limit answer a count underflow meets",
         reference: "iostream ios_base Init",
         tests: &["guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_init_in_situ",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }, Parameter { name: "kind", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault unmapped storage answers",
+        reference: "mutex.cpp _Mtx_init_in_situ",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_destroy_in_situ",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: release-semantics destruction is a no-op, as the object carries no owning resources",
+        reference: "mutex.cpp _Mtx_destroy_in_situ",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_init",
+        parameters: &[Parameter { name: "out", kind: "ptr" }, Parameter { name: "kind", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: THRD_NOMEM is the documented allocation answer, not a failure",
+        reference: "mutex.cpp _Mtx_init",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_destroy",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the memory fault storage the heap does not carry answers",
+        reference: "mutex.cpp _Mtx_destroy",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_lock",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: contention parks the caller through the cooperative machinery, exactly as the documented blocking behavior requires",
+        reference: "mutex.cpp _Mtx_lock",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_trylock",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: THRD_BUSY is the documented contention answer, not a failure",
+        reference: "mutex.cpp _Mtx_trylock",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_timedlock",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never of its own: THRD_TIMEDOUT is the documented expiration answer, not a failure",
+        reference: "mutex.cpp _Mtx_timedlock",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_unlock",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the object-validation answer malformed storage meets",
+        reference: "mutex.cpp _Mtx_unlock",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_current_owns",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the object-validation answer malformed storage meets",
+        reference: "mutex.cpp _Mtx_current_owns",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Mtx_getconcrtcs",
+        parameters: &[Parameter { name: "mtx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "with the object-validation answer malformed storage meets",
+        reference: "mutex.cpp _Mtx_getconcrtcs",
+        tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
     },
 ];
 
@@ -6964,6 +7071,89 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::init_dtor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_init_in_situ", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_init_in_situ(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_destroy_in_situ", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_destroy_in_situ(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_init", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_init(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_destroy", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_destroy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_lock", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_lock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_trylock", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_trylock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_timedlock", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_timedlock(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_unlock", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_unlock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_current_owns", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_current_owns(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Mtx_getconcrtcs", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mtx_getconcrtcs(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

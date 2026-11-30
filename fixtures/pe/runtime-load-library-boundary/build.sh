@@ -33,6 +33,7 @@ EXPORTS
     ExitProcess
     GetLastError
     GetModuleHandleA
+    GetProcAddress
     GetStdHandle
     LoadLibraryA
     SetLastError

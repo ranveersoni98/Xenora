@@ -59,6 +59,43 @@ def snapshot(services):
     }
 
 
+def inventory_report(document):
+    """Build the published inventory shape from a raw registry snapshot."""
+    services = [{**row, "family": "windows-system"} for row in document["services"]]
+    by_key = {(row["library"].lower(), "name", row["symbol"]): row for row in document["services"]}
+    aliases = []
+    for row in document["keys"]:
+        if row["canonical"]:
+            continue
+        target = by_key[
+            (
+                row["canonical_library"].lower(),
+                row["canonical_kind"],
+                row["canonical_symbol"],
+            )
+        ]
+        aliases.append(
+            {
+                "library": row["library"],
+                "symbol": row["symbol"],
+                "kind": row["kind"],
+                "canonical_library": row["canonical_library"],
+                "canonical_symbol": row["canonical_symbol"],
+                "canonical_kind": row["canonical_kind"],
+                "api_set": row["api_set"],
+                "status": target["status"],
+            }
+        )
+    return {
+        "aliases": aliases,
+        "findings": [],
+        "schema": 1,
+        "services": services,
+        "summary": {},
+        "wanted": None,
+    }
+
+
 class ImportReprobeTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -120,6 +157,37 @@ class ImportReprobeTest(unittest.TestCase):
         self.assertIn("## Missing by cluster", output)
         self.assertIn("kernel32.dll!Gamma (name)", output)
         self.assertIn("offline registry state", output)
+
+    def test_generated_inventory_report_is_accepted(self):
+        first = service("kernel32.dll", "Alpha", "implemented")
+        second = service("kernel32.dll", "Beta", "partial")
+        document = snapshot([first, second])
+        document["keys"].append(api_set_alias("Beta", second))
+        self.snapshot.write_text(json.dumps(inventory_report(document)), encoding="utf-8")
+
+        report = json.loads(self.run_tool().stdout)
+        self.assertEqual(report["distinct_imports"], 3)
+        self.assertEqual(report["status_counts"]["implemented"], 1)
+        self.assertEqual(report["status_counts"]["partial"], 1)
+        self.assertEqual(report["status_counts"]["missing"], 1)
+        clusters = {row["cluster"]: row for row in report["clusters"]}
+        self.assertEqual(
+            clusters["clocks and system information"]["partial_imports"],
+            ["api-ms-win-core-sysinfo-l1-1-0.dll!Beta (name)"],
+        )
+        self.assertEqual(
+            clusters["file and package I/O"]["missing_imports"],
+            ["kernel32.dll!Gamma (name)"],
+        )
+        self.assertEqual(len(report["snapshot_sha256"]), 64)
+
+    def test_malformed_inventory_report_is_rejected(self):
+        first = service("kernel32.dll", "Alpha", "implemented")
+        report = inventory_report(snapshot([first]))
+        del report["aliases"]
+        self.snapshot.write_text(json.dumps(report), encoding="utf-8")
+        result = self.run_tool(expected=2)
+        self.assertIn("expected schema, services, aliases", result.stderr)
 
     def test_conflicting_cluster_metadata_is_rejected(self):
         self.wanted.write_text(

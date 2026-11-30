@@ -223,6 +223,8 @@ pub(super) enum Pending {
         lock: u64,
         mode: SrwMode,
         ticket: u64,
+        /// Timed mutex waits end at the deadline even without a release.
+        deadline: Option<u64>,
     },
     Condition(ConditionSleep),
     Address(AddressWait),
@@ -250,7 +252,8 @@ impl Pending {
             Self::Sleep(deadline) => *deadline,
             Self::TaskQueue { deadline, .. } => *deadline,
             Self::Threadpool { deadline } => *deadline,
-            Self::Srw { .. } | Self::Condition(_) | Self::Address(_) => None,
+            Self::Srw { deadline, .. } => *deadline,
+            Self::Condition(_) | Self::Address(_) => None,
         }
     }
 
@@ -261,6 +264,7 @@ impl Pending {
                 lock,
                 mode: SrwMode::Exclusive,
                 ticket,
+                ..
             } => Some((lock, ticket)),
             Self::Condition(ConditionSleep {
                 lock: SleepLock::Srw(lock, SrwMode::Exclusive),

@@ -15,10 +15,12 @@
 //! data-member offsets used here. `init` allocates the one-pointer
 //! `std::locale` wrapper through the shared classic-locale lifetime, retaining
 //! one implementation reference until base destruction deletes the wrapper.
-//! The supported contract uses a nonstandard stream with an empty
-//! array/callback chain. Standard-stream registration, callback invocation,
-//! sparse arrays, wide stream operations and full locale semantics stay
-//! explicit refusals.
+//! The supported contract uses a nonstandard stream whose sparse
+//! `iword`/`pword` nodes are runtime-owned. Destruction releases those nodes
+//! exactly as the pinned `_Tidy` does, before the locale wrapper; standard-
+//! stream registration, callback invocation, foreign or corrupted array
+//! chains, wide stream operations and full locale semantics stay explicit
+//! refusals.
 //!
 //! Every handler reads only its Microsoft x64 argument registers and guest
 //! memory; none mutates CPU state, so volatile registers keep the values the
@@ -26,6 +28,7 @@
 
 use std::sync::Arc;
 
+use super::msvc_ios_storage::Storage;
 use super::msvc_locale::{Shared as LocaleShared, delete_locale, new_default_locale};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -173,16 +176,18 @@ pub(super) fn initialize(
 }
 
 /// `_Ios_base_dtor` calls `_Tidy()` and releases the locale. The supported
-/// contract never installs a standard-stream slot, sparse array or callback
-/// list; refusing their cleanup avoids inventing a guest callback or skipping
-/// an owned allocation.
-fn destroy_base(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+/// contract never installs a standard-stream slot or callback list; refusing
+/// their cleanup avoids inventing a guest callback or skipping an owned
+/// allocation. The sparse array chain is validated and its runtime-owned
+/// nodes are released exactly as `_Tidy` does, before the locale.
+fn destroy_base(
+    memory: &mut GuestMemory,
+    storage: &Storage,
+    object: u64,
+) -> Result<u64, ExitReason> {
     validate(memory, object, 64)?;
     let standard = memory
         .read_u64(field(object, 8)?)
-        .map_err(ExitReason::MemoryFault)?;
-    let array = memory
-        .read_u64(field(object, 48)?)
         .map_err(ExitReason::MemoryFault)?;
     let callbacks = memory
         .read_u64(field(object, 56)?)
@@ -190,18 +195,25 @@ fn destroy_base(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason
     let locale = memory
         .read_u64(field(object, 64)?)
         .map_err(ExitReason::MemoryFault)?;
-    if standard != 0 || array != 0 || callbacks != 0 {
+    if standard != 0 || callbacks != 0 {
         return Err(LIMIT);
     }
+    // Validates the whole chain before releasing anything, so a foreign or
+    // corrupted chain is still a refusal without mutation.
+    storage.release_nodes(memory, object)?;
     if locale != 0 {
         delete_locale(memory, locale)?;
     }
     Ok(0)
 }
 
-pub(super) fn destroy_basic_ios(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+pub(super) fn destroy_basic_ios(
+    memory: &mut GuestMemory,
+    storage: &Storage,
+    object: u64,
+) -> Result<u64, ExitReason> {
     validate(memory, object, 88)?;
-    destroy_base(memory, object)
+    destroy_base(memory, storage, object)
 }
 
 /// The public `basic_istream(buffer, isstd)` constructor zeroes `_Chcount` and
@@ -239,11 +251,16 @@ fn construct_basic_istream(
 }
 
 /// The public `basic_istream` destructor is empty; compiler-generated base
-/// destruction releases the locale allocated by `basic_ios::init`. Standard
-/// slots, sparse arrays and callbacks remain explicit refusals.
-fn destroy_basic_istream(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+/// destruction releases the sparse nodes and the locale allocated through
+/// `basic_ios::init`. Standard slots, callbacks and foreign or corrupted
+/// array chains remain explicit refusals.
+fn destroy_basic_istream(
+    memory: &mut GuestMemory,
+    storage: &Storage,
+    object: u64,
+) -> Result<u64, ExitReason> {
     validate(memory, object, ISTREAM_IOS + 88)?;
-    destroy_base(memory, field(object, ISTREAM_IOS)?)
+    destroy_base(memory, storage, field(object, ISTREAM_IOS)?)
 }
 
 /// `basic_iostream(buffer)` initializes the `basic_istream` `_Chcount` member
@@ -275,11 +292,16 @@ fn construct_basic_iostream(
 }
 
 /// The public `basic_iostream` destructor is empty; the compiler-generated
-/// base destruction releases the locale allocated by `basic_ios::init`. Standard
-/// slots, sparse arrays and callbacks remain explicit refusals.
-fn destroy_basic_iostream(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitReason> {
+/// base destruction releases the sparse nodes and the locale allocated
+/// through `basic_ios::init`. Standard slots, callbacks and foreign or
+/// corrupted array chains remain explicit refusals.
+fn destroy_basic_iostream(
+    memory: &mut GuestMemory,
+    storage: &Storage,
+    object: u64,
+) -> Result<u64, ExitReason> {
     validate(memory, object, IOSTREAM_IOS + 88)?;
-    destroy_base(memory, field(object, IOSTREAM_IOS)?)
+    destroy_base(memory, storage, field(object, IOSTREAM_IOS)?)
 }
 
 /// `rdbuf(new_buffer)`: answer the borrowed pointer, install the
@@ -307,7 +329,11 @@ fn rdbuf_replace(memory: &mut GuestMemory, ios: u64, buffer: u64) -> Result<u64,
     Ok(old)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared) {
+pub(super) fn register(
+    registry: &mut ImportRegistry,
+    locale_state: LocaleShared,
+    storage: &Arc<Storage>,
+) {
     registry.register_with_status(
         MODULE,
         IOS_BASE_CTOR,
@@ -327,17 +353,19 @@ pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared
         ServiceStatus::Partial,
         move |args, _, memory| initialize(memory, args.rcx, args.rdx, args.r8 != 0, false, &shared),
     );
+    let shared = Arc::clone(storage);
     registry.register_with_status(
         MODULE,
         IOS_BASE_DTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| destroy_base(memory, args.rcx),
+        move |args, _, memory| destroy_base(memory, &shared, args.rcx),
     );
+    let shared = Arc::clone(storage);
     registry.register_with_status(
         MODULE,
         BASIC_IOS_DTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_ios(memory, args.rcx),
+        move |args, _, memory| destroy_basic_ios(memory, &shared, args.rcx),
     );
     registry.register_with_status(
         MODULE,
@@ -345,11 +373,12 @@ pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared
         ServiceStatus::Partial,
         move |args, _, memory| construct_basic_ios(memory, args.rcx),
     );
+    let shared = Arc::clone(storage);
     registry.register_with_status(
         MODULE,
         WIDE_BASIC_IOS_DTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_ios(memory, args.rcx),
+        move |args, _, memory| destroy_basic_ios(memory, &shared, args.rcx),
     );
     let shared = Arc::clone(&locale_state);
     registry.register_with_status(
@@ -367,11 +396,12 @@ pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared
             )
         },
     );
+    let shared = Arc::clone(storage);
     registry.register_with_status(
         MODULE,
         BASIC_ISTREAM_DTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_istream(memory, args.rcx),
+        move |args, _, memory| destroy_basic_istream(memory, &shared, args.rcx),
     );
     let shared = Arc::clone(&locale_state);
     registry.register_with_status(
@@ -380,11 +410,12 @@ pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared
         ServiceStatus::Partial,
         move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, false, &shared),
     );
+    let shared = Arc::clone(storage);
     registry.register_with_status(
         MODULE,
         BASIC_IOSTREAM_DTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_iostream(memory, args.rcx),
+        move |args, _, memory| destroy_basic_iostream(memory, &shared, args.rcx),
     );
     let shared = Arc::clone(&locale_state);
     registry.register_with_status(
@@ -393,11 +424,12 @@ pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared
         ServiceStatus::Partial,
         move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, true, &shared),
     );
+    let shared = Arc::clone(storage);
     registry.register_with_status(
         MODULE,
         WIDE_BASIC_IOSTREAM_DTOR,
         ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_iostream(memory, args.rcx),
+        move |args, _, memory| destroy_basic_iostream(memory, &shared, args.rcx),
     );
     // The narrow buffer accessors. `rdbuf()` answers the borrowed pointer,
     // `rdbuf(new)` runs the replacement with the documented `clear()` update

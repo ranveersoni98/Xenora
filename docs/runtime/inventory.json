@@ -16155,6 +16155,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?_Getgloballocale@locale@std@@SAPEAV_Locimp@12@XZ"
     },
     {
@@ -16206,6 +16216,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Incref@facet@locale@std@@UEAAXXZ"
+    },
+    {
+      "data_import": true,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Index@ios_base@std@@0HA"
     },
     {
       "data_import": false,
@@ -16655,6 +16675,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?iword@ios_base@std@@QEAAAEAJH@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z"
     },
     {
@@ -16706,6 +16736,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?precision@ios_base@std@@QEAA_J_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?pword@ios_base@std@@QEAAAEAPEAXH@Z"
     },
     {
       "data_import": false,
@@ -16966,6 +17006,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?xalloc@ios_base@std@@SAHXZ"
     },
     {
       "data_import": false,

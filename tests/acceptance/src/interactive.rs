@@ -9,15 +9,13 @@
 //! either colour, because no tie rule is assumed. Replays and concurrent
 //! sessions must reproduce their frames byte for byte.
 
-use std::path::Path;
-use std::process::{Command, Stdio};
-
 use xenora_loader::graphics::GraphicsBackendId;
 use xenora_xtre::{
     ApplicationConfig, FailurePhase, FirstFailure, GraphicsBackend, PersistentFrame,
     PersistentInputs, PersistentReport, PersistentSession,
 };
 
+pub use crate::interactive_host::check_pe_session;
 use crate::raster::{Coverage, Rgba, SIZE, Triangle, coverage};
 use crate::record::{Failure, FailureClass, Record, digest};
 
@@ -199,21 +197,25 @@ pub fn session(backend: GraphicsBackend, requests: PersistentInputs) -> Session 
     }
 }
 
-fn frames(session: &Session) -> &[PersistentFrame] {
+pub(crate) fn frames(session: &Session) -> &[PersistentFrame] {
     session
         .result
         .as_ref()
         .map_or(&[], |report| report.frames.as_slice())
 }
 
-fn gpu(backend: GraphicsBackend) -> (&'static str, GraphicsBackendId) {
+pub(crate) fn gpu(backend: GraphicsBackend) -> (&'static str, GraphicsBackendId) {
     match backend {
         GraphicsBackend::Metal => ("metal", GraphicsBackendId::MetalNative),
         _ => ("reference", GraphicsBackendId::SoftwareReference),
     }
 }
 
-fn record(backend: GraphicsBackend, case: impl Into<String>, expected: String) -> Record {
+pub(crate) fn record(
+    backend: GraphicsBackend,
+    case: impl Into<String>,
+    expected: String,
+) -> Record {
     Record {
         milestone: "V6",
         fixture: FIXTURE.into(),
@@ -437,81 +439,4 @@ pub fn run_backend(backend: GraphicsBackend) -> Vec<Record> {
         &run(&first),
     ));
     records
-}
-
-/// Run the same inputs through the `xenora-pe-session` supervisor and worker,
-/// the second host of the shared protocol, and compare every frame digest.
-pub fn check_pe_session(binary: &Path, backend: GraphicsBackend) -> Record {
-    let values = inputs(0x5631_0001, FRAMES);
-    let mut record = record(
-        backend,
-        "pe-session-agrees",
-        "xenora-pe-session presents the same frames as XTRE".into(),
-    );
-    record.runtime = format!("xenora-pe-session, {} backend", gpu(backend).0);
-    record.cleanup = "worker process exits".into();
-    let compare = || -> Result<(usize, usize), String> {
-        let guest = std::env::temp_dir().join(format!(
-            "xenora-v6-{}-{}.exe",
-            std::process::id(),
-            gpu(backend).0
-        ));
-        std::fs::write(&guest, GUEST).map_err(|error| error.to_string())?;
-        let script: String = values.iter().map(|value| format!("{value}\n")).collect();
-        let input = guest.with_extension("txt");
-        std::fs::write(&input, script).map_err(|error| error.to_string())?;
-        // The child gets only the Metal validation settings. The supervisor's
-        // own phase deadlines bound how long it can run.
-        let output = Command::new(binary)
-            .env_clear()
-            .envs(
-                std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("MTL_")),
-            )
-            .args(["--experimental", "--deterministic-clock", "--pe"])
-            .arg(&guest)
-            .args(["--graphics-backend", gpu(backend).0])
-            .args(["--max-steps", "10000000"])
-            .stdin(Stdio::from(
-                std::fs::File::open(&input).map_err(|error| error.to_string())?,
-            ))
-            .output();
-        let _ = std::fs::remove_file(&guest);
-        let _ = std::fs::remove_file(&input);
-        let output = output.map_err(|error| format!("start {}: {error}", binary.display()))?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() || !text.lines().any(|line| line == "done frames=64") {
-            return Err(format!(
-                "{}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let reported: Vec<&str> = text
-            .lines()
-            .filter_map(|line| line.split_once(" sha256=").map(|(_, hash)| hash))
-            .collect();
-        let hosted = session(backend, plan(&values));
-        let expected: Vec<String> = frames(&hosted)
-            .iter()
-            .map(|frame| {
-                use sha2::{Digest, Sha256};
-                format!("{:x}", Sha256::digest(&frame.rgba))
-            })
-            .collect();
-        let matching = reported
-            .iter()
-            .zip(&expected)
-            .filter(|(a, b)| **a == b.as_str())
-            .count();
-        Ok((matching, reported.len()))
-    };
-    match compare() {
-        Ok((matching, total)) => {
-            record.actual = format!("{matching} of {total} frame digests match");
-            record.failure = (matching != FRAMES || total != FRAMES)
-                .then(|| Failure::new(FailureClass::Divergence, record.actual.clone()));
-        }
-        Err(error) => record.failure = Some(Failure::new(FailureClass::Setup, error)),
-    }
-    record
 }

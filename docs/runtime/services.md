@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 346 |
-| Data exports (variables, not functions) | 7 |
-| Generated adapters | 339 |
-| Unique handler implementations | 318 |
+| Services with a declared ABI | 354 |
+| Data exports (variables, not functions) | 10 |
+| Generated adapters | 344 |
+| Unique handler implementations | 322 |
 | Implemented | 112 |
-| Partial | 234 |
+| Partial | 242 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 346 |
+| Conformance-tested through guest dispatch | 354 |
 | API-set aliases (not services) | 390 |
 | Independently accepted | 0 |
 
@@ -365,3 +365,11 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z` | `(ostream: ptr, value: f64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z` | `(ostream: ptr, value: f64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z` | `(ostream: ptr, value: u64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
+| `msvcp140.dll!?_Init_cnt@Init@ios_base@std@@0HA` | `variable` | partial | never called |
+| `msvcp140.dll!?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ` | `() -> u64` | partial | never of its own: the lazy allocation answers the cell, exactly as the documented contract requires |
+| `msvcp140.dll!?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A` | `variable` | partial | never called |
+| `msvcp140.dll!?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A` | `variable` | partial | never called |
+| `msvcp140.dll!?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z` | `(object: ptr) -> u64` | partial | with the limit answer a count overflow meets |
+| `msvcp140.dll!??0Init@ios_base@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the limit answer a count overflow meets |
+| `msvcp140.dll!?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z` | `(object: ptr) -> u64` | partial | with the limit answer a count underflow meets |
+| `msvcp140.dll!??1Init@ios_base@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the limit answer a count underflow meets |

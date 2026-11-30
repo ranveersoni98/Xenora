@@ -17,7 +17,6 @@ use crate::app::{self, Launch};
 use crate::record::{Blocker, Failure, FailureClass, Record};
 
 /// `ReadFile` on the standard input handle fails with ERROR_INVALID_HANDLE.
-pub const READFILE_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1626";
 
 pub const APP: &[u8] = include_bytes!("../../../fixtures/pe/acceptance-lifecycle/app.exe");
 const ENGINE: &[u8] = include_bytes!("../../../fixtures/pe/acceptance-lifecycle/engine.dll");
@@ -404,17 +403,11 @@ pub fn run_v4() -> Vec<Record> {
             "ProcessExit(7)",
         ),
     ]);
-    let mut readfile = check_lifecycle(
+    let readfile = check_lifecycle(
         "lifecycle/input-through-readfile",
         SETTINGS[0],
         &launch(package(READFILE, 0), &SETTINGS[0].text()),
     );
-    readfile.blocker = Some(Blocker {
-        issue: READFILE_ISSUE,
-        class: FailureClass::WrongResult,
-        // The guest reads nothing and reports an incomplete configuration.
-        signature: "observed guest process exited with status 21",
-    });
     records.push(readfile);
     let after = launch(application(), &SETTINGS[0].text());
     records.push(check_lifecycle(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import Darwin
 import Foundation
 import Testing
 @testable import Xenora
@@ -151,6 +152,142 @@ struct AuthoredPESessionTests {
         model.cancel()
         try await wait(for: .failed, in: model)
         #expect(model.statusText == "The session output did not close before the shutdown deadline.")
+    }
+
+    @Test func replayShutdownDeadlineStartsWhileCompletionDeliveryIsBlocked() async throws {
+        let worker = try sample("""
+            trap 'printf timeout > "$0.timeout"; exit 0' TERM
+            printf 'ready\\n'
+            while [ ! -f "$0.start" ]; do /bin/sleep 0.01; done
+            printf 'done frames=0\\n'
+            while [ ! -f "$0.release" ]; do /bin/sleep 0.01; done
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let replay = worker.appendingPathExtension("txt")
+        try Data().write(to: replay)
+        var config = configuration()
+        config.replayInputFile = replay
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 0.25)
+        defer { model.cancel() }
+        model.start(config)
+        try await wait(for: .replaying, in: model)
+
+        func observeTimeoutBeforeDeliveringCompletion() throws -> Bool {
+            try Data().write(to: worker.appendingPathExtension("start"))
+            let timeoutMarker = worker.appendingPathExtension("timeout")
+            let deadline = ContinuousClock.now + .seconds(2)
+            // Delay delivery to the main actor while the reader and launcher keep running.
+            while !FileManager.default.fileExists(atPath: timeoutMarker.path), ContinuousClock.now < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            let timedOut = FileManager.default.fileExists(atPath: timeoutMarker.path)
+            try Data().write(to: worker.appendingPathExtension("release"))
+            return timedOut
+        }
+
+        #expect(try observeTimeoutBeforeDeliveringCompletion())
+        try await wait(for: .failed, in: model)
+        #expect(model.statusText == "The session output did not close before the shutdown deadline.")
+    }
+
+    @Test func anEmptyPollBeforeExitDoesNotDiscardBufferedDone() throws {
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        let writer = pipe.fileHandleForWriting
+        defer {
+            try? reader.close()
+            try? writer.close()
+        }
+        func pollReader() -> Int32 {
+            var watched = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            return Darwin.poll(&watched, 1, 0)
+        }
+
+        var exited = false
+        var written = 0
+        let done = Array("done frames=0\n".utf8)
+        let stale = pollAuthoredSessionOutput(hasExited: { exited }) {
+            let available = pollReader()
+            written = done.withUnsafeBytes { buffer in
+                Darwin.write(writer.fileDescriptor, buffer.baseAddress, buffer.count)
+            }
+            exited = true
+            return available
+        }
+        try #require(written == done.count)
+        try #require(stale.available == 0)
+        #expect(!stale.drained)
+
+        let ready = pollAuthoredSessionOutput(hasExited: { exited }, poll: pollReader)
+        try #require(ready.available == 1 && !ready.drained)
+        var received = [UInt8](repeating: 0, count: done.count)
+        let count = received.withUnsafeMutableBytes { buffer in
+            Darwin.read(reader.fileDescriptor, buffer.baseAddress, buffer.count)
+        }
+        try #require(count == done.count)
+        #expect(received == done)
+
+        // Keep the writer open, as if a descendant inherited it. A fresh
+        // post-exit poll with no buffered bytes can still finish the drain.
+        let empty = pollAuthoredSessionOutput(hasExited: { exited }, poll: pollReader)
+        #expect(empty.available == 0 && empty.drained)
+    }
+
+    @Test func anOnTimeExitAllowsBufferedDoneToBeDrainedAfterTheDeadline() throws {
+        let deadline = DispatchTime(uptimeNanoseconds: 100_000_000)
+        let onTime = DispatchTime(uptimeNanoseconds: 90_000_000)
+        let later = DispatchTime(uptimeNanoseconds: 110_000_000)
+        #expect(authoredSessionOutputPollTimeout(now: onTime, deadline: deadline, exitObservedAt: nil) == 100)
+        #expect(authoredSessionOutputPollTimeout(now: later, deadline: deadline, exitObservedAt: nil) == nil)
+        #expect(authoredSessionOutputPollTimeout(now: later, deadline: deadline, exitObservedAt: deadline) == nil)
+        #expect(authoredSessionOutputPollTimeout(now: later, deadline: deadline, exitObservedAt: later) == nil)
+        let timeout = try #require(
+            authoredSessionOutputPollTimeout(now: later, deadline: deadline, exitObservedAt: onTime)
+        )
+        #expect(timeout == 0)
+
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        let writer = pipe.fileHandleForWriting
+        defer {
+            try? reader.close()
+            try? writer.close()
+        }
+        let completion = Data("ready\ndone frames=0\n".utf8)
+        try writer.write(contentsOf: completion)
+        func pollReader() -> Int32 {
+            var watched = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            return Darwin.poll(&watched, 1, timeout)
+        }
+        let ready = pollAuthoredSessionOutput(hasExited: { true }, poll: pollReader)
+        try #require(ready.available == 1 && !ready.drained)
+        let bytes = try reader.read(upToCount: completion.count)
+        let received = try #require(bytes)
+        var transcript = AuthoredPESessionTranscript()
+        var records: [AuthoredPESessionRecord] = []
+        try Array(received).withUnsafeBufferPointer { bytes in
+            try transcript.append(bytes) { records.append($0) }
+        }
+        try transcript.end()
+        #expect(records == [.ready, .done])
+        let empty = pollAuthoredSessionOutput(hasExited: { true }, poll: pollReader)
+        #expect(empty.available == 0 && empty.drained)
+    }
+
+    @Test func aPendingExitSignalDoesNotMakeALateExitSuccessful() throws {
+        let deadline = DispatchTime(uptimeNanoseconds: 100_000_000)
+        let onTime = DispatchTime(uptimeNanoseconds: 90_000_000)
+        let late = DispatchTime(uptimeNanoseconds: 110_000_000)
+        let result = DispatchSemaphore(value: 0)
+        result.signal()
+        try #require(DispatchTime.now() > deadline)
+        try #require(result.wait(timeout: deadline) == .success)
+
+        let timeout = "The session launcher did not exit before the shutdown deadline."
+        #expect(authoredSessionExitProblem(observedAt: onTime, deadline: deadline) == nil)
+        #expect(authoredSessionExitProblem(observedAt: deadline, deadline: deadline) == timeout)
+        #expect(authoredSessionExitProblem(observedAt: late, deadline: deadline) == timeout)
+        #expect(authoredSessionExitProblem(observedAt: nil, deadline: deadline) != nil)
     }
 
     @Test func transcriptAcceptsSplitAndCoalescedRecords() throws {
@@ -405,6 +542,32 @@ struct AuthoredPESessionTests {
         }
     }
 
+    @Test func invalidOutputClosesTheOutputBeforeFinishingInput() async throws {
+        let worker = try sample("""
+            trap 'printf forced > "$0.outcome"; exit 7' TERM
+            trap '' PIPE
+            printf 'ready\\ninvalid\\n'
+            if IFS= read -r unexpected; then exit 8; fi
+            if LC_ALL=C /bin/dd if=/dev/zero bs=1 count=1 2>"$0.probe"; then
+                printf input-first > "$0.outcome"
+            else
+                printf graceful-eof > "$0.outcome"
+            fi
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 0.5)
+        defer { model.cancel() }
+        model.start(configuration())
+        try await wait(for: .failed, in: model)
+
+        #expect(model.statusText == "The session returned an invalid frame or completion record.")
+        #expect(model.completedReplayPlan == nil)
+        let outcome = try String(contentsOf: worker.appendingPathExtension("outcome"), encoding: .utf8)
+        try #require(outcome == "graceful-eof")
+        let probe = try String(contentsOf: worker.appendingPathExtension("probe"), encoding: .utf8)
+        #expect(probe.contains("Broken pipe"))
+    }
+
     @Test(arguments: [0, 9])
     func manualDoneDisablesCancellationAndStillRequiresSuccessfulExit(exitStatus: Int) async throws {
         let worker = try sample("""
@@ -529,19 +692,47 @@ struct AuthoredPESessionTests {
         #expect(model.frame == nil)
     }
 
+    @Test func outputClosingBeforeReadyStillReportsTheLauncherDiagnostic() async throws {
+        let worker = try sample("""
+            trap 'printf forced > "$0.outcome"; exit 7' TERM
+            exec 1>&-
+            if IFS= read -r unexpected; then exit 8; fi
+            printf eof > "$0.outcome"
+            printf 'startup rejected the package\\n' >&2
+            exit 23
+            """)
+        defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 0.5)
+        defer { model.cancel() }
+        model.start(configuration())
+        try await wait(for: .failed, in: model)
+
+        #expect(model.statusText == "startup rejected the package")
+        #expect(model.completedReplayPlan == nil)
+        let outcome = try String(contentsOf: worker.appendingPathExtension("outcome"), encoding: .utf8)
+        #expect(outcome == "eof")
+    }
+
     @Test func aClosedWorkerInputReportsAWriteFailure() async throws {
         let worker = try sample("""
             exec 0<&-
             printf 'ready\\n'
-            sleep 1
+            while [ ! -f "$0.release" ]; do /bin/sleep 0.01; done
             """)
         defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
         let model = AuthoredPESessionModel(executable: worker)
+        defer { model.cancel() }
         model.start(configuration())
         try await wait(for: .ready, in: model)
         model.send(10)
+        #expect(model.phase == .stopping)
+        #expect(!model.canCancel)
+        model.cancel()
+        #expect(model.statusText == "Could not write the session input.")
+        try Data().write(to: worker.appendingPathExtension("release"))
         try await wait(for: .failed, in: model)
         #expect(model.statusText == "Could not write the session input.")
+        #expect(model.completedReplayPlan == nil)
     }
 
     private func configuration(path: String = "/tmp/original.exe") -> AuthoredPESessionConfiguration {

@@ -189,6 +189,8 @@ Each FFI session owns one router. The `xenora_session_input_*` functions feed it
 
 No physical controller has been tested in this campaign so far. None was connected to the development Mac: GameController reported zero controllers. Every controller family named in the directive is untested here: Xbox Series X|S, Xbox One, Elite Series 2, DualShock 4, DualSense, DualSense Edge, Switch Pro, and third-party USB or Bluetooth controllers.
 
+[`scripts/controller-probe`](../../scripts/controller-probe/README.md) records what GameController reports for one physical controller, for comparison with the profiles above. It needs only the Xcode Command Line Tools. Its `--virtual` self-test runs on a virtual pad and is not hardware evidence; no report from a physical controller has been collected yet.
+
 ## Acceptance commands
 
 ```sh

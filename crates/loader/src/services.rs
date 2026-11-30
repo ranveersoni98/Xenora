@@ -1900,6 +1900,25 @@ pub(crate) mod handlers {
         super::msvc_ostream_insert::insert_ptr_typed(context.memory, ostream, value)
     }
 
+    /// facet::_Incref: increment the facet reference count.
+    pub fn facet_incref(context: &mut ServiceContext<'_>, facet: u64) -> Outcome<u64> {
+        super::msvc_stl::facet_incref_typed(context.memory, facet)
+    }
+
+    /// facet::_Decref: decrement the count, answering the facet at zero.
+    pub fn facet_decref(context: &mut ServiceContext<'_>, facet: u64) -> Outcome<u64> {
+        super::msvc_stl::facet_decref_typed(context.memory, facet)
+    }
+
+    /// ctype::do_widen: the identity widening of a narrow character.
+    pub fn ctype_do_widen(
+        _context: &mut ServiceContext<'_>,
+        _facet: u64,
+        narrow: u64,
+    ) -> Outcome<u64> {
+        super::msvc_stl::ctype_do_widen_typed(narrow)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

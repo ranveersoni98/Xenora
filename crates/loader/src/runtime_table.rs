@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 346] = [
+pub static SERVICES: [ServiceMetadata; 349] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3818,6 +3818,39 @@ pub static SERVICES: [ServiceMetadata; 346] = [
         reference: "ostream operator<<",
         tests: &["guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write"],
     },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Incref@facet@locale@std@@UEAAXXZ",
+        parameters: &[Parameter { name: "facet", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault unmapped count storage answers",
+        reference: "xlocale facet _Incref",
+        tests: &["guest_msvc_facet::facet_reference_count_and_narrow_widen"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ",
+        parameters: &[Parameter { name: "facet", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault unmapped count storage answers",
+        reference: "xlocale facet _Decref",
+        tests: &["guest_msvc_facet::facet_reference_count_and_narrow_widen"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?do_widen@?$ctype@D@std@@MEBADD@Z",
+        parameters: &[Parameter { name: "facet", kind: "ptr" }, Parameter { name: "narrow", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never: the identity widening always answers",
+        reference: "xlocale ctype do_widen",
+        tests: &["guest_msvc_facet::facet_reference_count_and_narrow_widen"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -6828,6 +6861,31 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_ptr(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Incref@facet@locale@std@@UEAAXXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::facet_incref(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::facet_decref(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?do_widen@?$ctype@D@std@@MEBADD@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ctype_do_widen(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

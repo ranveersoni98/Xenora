@@ -50,72 +50,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     // Microsoft x64 locale::facet has a 32-bit reference count at offset 8.
     // Both calls share a lock so their guest-memory update is indivisible.
-    let facet_lock = Arc::new(Mutex::new(()));
-    for (symbol, increment) in [
-        ("?_Incref@facet@locale@std@@UEAAXXZ", true),
-        ("?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", false),
-    ] {
-        let lock = Arc::clone(&facet_lock);
-        registry.register_with_status(
-            MODULE,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                let _guard = lock.lock().expect("Microsoft facet reference count");
-                let address = field(args.rcx, 8)?;
-                let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
-                let next = if increment {
-                    previous.wrapping_add(1)
-                } else {
-                    previous.wrapping_sub(1)
-                };
-                memory
-                    .write_u32(address, next)
-                    .map_err(ExitReason::MemoryFault)?;
-                Ok(if !increment && next == 0 { args.rcx } else { 0 })
-            },
-        );
-    }
-    registry.register_with_status(
-        MODULE,
-        "?do_widen@?$ctype@D@std@@MEBADD@Z",
-        ServiceStatus::Partial,
-        |args, _, _| Ok(args.rdx & 0xff),
-    );
-    register_ostream_flush(registry, state, Arc::clone(&standard_ostreams));
-    register_ostream_write(registry, state, Arc::clone(&standard_ostreams));
-    register_ostream_put(registry);
-    register_istream_input(registry);
-    register_stream_state(registry);
-    // x64 ios_base stores its iostate after the vptr and _Stdstr. These
-    // accessors inspect only that field; construction remains unsupported.
-    for (symbol, mask, raw) in [
-        ("?rdstate@ios_base@std@@QEBAHXZ", 0_u32, true),
-        ("?good@ios_base@std@@QEBA_NXZ", 0, false),
-        ("?eof@ios_base@std@@QEBA_NXZ", 1, false),
-        ("?fail@ios_base@std@@QEBA_NXZ", 6, false),
-        ("?bad@ios_base@std@@QEBA_NXZ", 4, false),
-    ] {
-        registry.register_with_status(
-            MODULE,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                let address = args
-                    .rcx
-                    .checked_add(16)
-                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-                let state = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
-                Ok(if raw {
-                    u64::from(state)
-                } else if mask == 0 {
-                    u64::from(state == 0)
-                } else {
-                    u64::from(state & mask != 0)
-                })
-            },
-        );
-    }
     // Microsoft STL ulocale.cpp defines one zero-initialized locale::id per
     // specialization. Each is a distinct pointer-sized guest object.
     for symbol in [
@@ -1238,4 +1172,46 @@ pub(super) fn register_stream_buffer_pointers(
         "ucrtbase.dll",
         "_get_stream_buffer_pointers",
     );
+}
+
+// ---- typed implementations, one per catalog handler ----
+
+/// facet::_Incref: increment the reference count, answering nothing.
+pub(super) fn facet_incref_typed(memory: &mut GuestMemory, facet: u64) -> Result<u64, ExitReason> {
+    let _guard = facet_lock()
+        .lock()
+        .expect("Microsoft facet reference count");
+    let address = field(facet, 8)?;
+    let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(address, previous.wrapping_add(1))
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(0)
+}
+
+/// facet::_Decref: decrement the reference count, answering the facet when
+/// the count reaches zero exactly as the documented contract requires.
+pub(super) fn facet_decref_typed(memory: &mut GuestMemory, facet: u64) -> Result<u64, ExitReason> {
+    let _guard = facet_lock()
+        .lock()
+        .expect("Microsoft facet reference count");
+    let address = field(facet, 8)?;
+    let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    let next = previous.wrapping_sub(1);
+    memory
+        .write_u32(address, next)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(if next == 0 { facet } else { 0 })
+}
+
+/// ctype::do_widen: the identity widening of a narrow character.
+pub(super) fn ctype_do_widen_typed(narrow: u64) -> Result<u64, ExitReason> {
+    Ok(narrow & 0xff)
+}
+
+/// The one lock ordering the facet reference-count arithmetic across the
+/// runtime, shared exactly as the handwritten registrations shared it.
+fn facet_lock() -> &'static Arc<Mutex<()>> {
+    static LOCK: std::sync::OnceLock<Arc<Mutex<()>>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(Mutex::new(())))
 }

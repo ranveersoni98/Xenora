@@ -2994,3 +2994,28 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
+# The MSVCP facet reference-counting and narrow ctype widening, following the
+# public STL contract: the count lives at the documented object offset and
+# zeroing it answers the facet for deletion.
+
+service msvcp140.dll ?_Incref@facet@locale@std@@UEAAXXZ(facet: ptr) -> u64
+    handler facet_incref
+    status partial
+    fails with the memory fault unmapped count storage answers
+    ref xlocale facet _Incref
+    test guest_msvc_facet::facet_reference_count_and_narrow_widen
+
+service msvcp140.dll ?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ(facet: ptr) -> u64
+    handler facet_decref
+    status partial
+    fails with the memory fault unmapped count storage answers
+    ref xlocale facet _Decref
+    test guest_msvc_facet::facet_reference_count_and_narrow_widen
+
+service msvcp140.dll ?do_widen@?$ctype@D@std@@MEBADD@Z(facet: ptr, narrow: u64) -> u64
+    handler ctype_do_widen
+    status partial
+    fails never: the identity widening always answers
+    ref xlocale ctype do_widen
+    test guest_msvc_facet::facet_reference_count_and_narrow_widen

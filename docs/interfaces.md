@@ -2903,3 +2903,32 @@ the runtime owner's lane. The XTRE fixture uses valid guest pointers and does
 not mask that defect. No Xbox startup, hardware execution, authenticated SDK
 material, commercial title, independent acceptance or game compatibility is
 claimed.
+
+### Native bounded presentation surfaces (#2181)
+
+`xenora-metal` exposes `MetalPresenter`, an original bounded presentation
+contract for native ARM64 macOS. A surface is either a configured
+`CAMetalLayer`/`CAMetalDrawable` target or a CI-safe headless ring of shared
+RGBA8 textures. Constructors accept dimensions from 1 through 4096 pixels per
+axis. Frame numbers start at one, and one `MTLSharedEvent` records GPU command
+completion. Before frame `n` is acquired the presenter waits for frame
+`n - 3`; therefore at most three frames are in flight and the headless ring
+does not reuse a texture until its earlier GPU work has completed. Waiting is
+bounded, and a `CAMetalLayer` that returns no drawable is surfaced as an
+explicit acquisition error rather than hidden or replaced with a fallback.
+Layer surfaces may be resized to zero while a native view is minimized; the
+next acquisition exercises the drawable-loss path. Resize first waits for already
+submitted frames so the three-frame bound survives the target exchange, then
+recreates the headless ring or updates the layer drawable size. `flush` waits
+for all submitted frame numbers during deterministic shutdown. Completion of
+the shared event means GPU command completion only; it is not evidence that a
+frame reached a physical display.
+
+The CLI example `xenora present --mode headless` renders authored RGBA8 clear
+frames into the headless ring and checks exact CPU readback. On native macOS,
+`xenora present --mode window` attaches the layer to a small AppKit window,
+pumps window events, applies bounded positive or zero resize dimensions,
+submits authored color frames and flushes before shutdown. These examples are
+synthetic host-authored frames only: they do not execute a game, do not use a
+compatibility layer, and make no display-compositor, Xbox hardware or
+independent-acceptance claim.

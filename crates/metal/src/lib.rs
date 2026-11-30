@@ -7,6 +7,9 @@ compile_error!("Xenora's Metal backend requires ARM64 macOS");
 mod compute;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod presentation;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod sampler;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -18,6 +21,12 @@ pub use compute::{
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, GuestBuffer, GuestBufferView,
     IndexBuffer, IndexedDraw, IndexedPass, MetalError, NativeCompute, RunProfile, Submission,
     SubmissionGate,
+};
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub use presentation::{
+    MAX_PRESENT_DIMENSION, MAX_PRESENT_FRAMES_IN_FLIGHT, MetalPresenter, PresentFrame,
+    PresentedFrame,
 };
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

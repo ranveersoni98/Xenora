@@ -18,6 +18,8 @@ mod indexed_cases;
 mod llvm_xcheck;
 #[path = "native/offscreen.rs"]
 mod offscreen;
+#[path = "native/presentation.rs"]
+mod presentation;
 #[path = "native/submission.rs"]
 mod submission;
 #[path = "native/texture.rs"]

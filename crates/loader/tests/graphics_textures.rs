@@ -542,10 +542,10 @@ fn unsupported_objects_fail_at_creation() {
         ),
         (
             SamplerDesc {
-                address_u: 5,
+                address_w: 4,
                 ..point
             },
-            "mirror-once addressing",
+            "border addressing on W",
         ),
         (
             SamplerDesc {

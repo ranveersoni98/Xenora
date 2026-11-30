@@ -8,8 +8,8 @@ use std::sync::Arc;
 use xenora_loader::ServicesState;
 use xenora_loader::graphics::{
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
-    D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation, GraphicsBackendId, GraphicsError, NativeFence,
-    TextureFormat, TexturedDraw,
+    D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation,
+    GraphicsBackendId, GraphicsError, NativeFence, TextureFormat, TexturedDraw,
 };
 use xenora_metal::NativeCompute;
 use xenora_metal::sampler::MetalSampler;
@@ -125,6 +125,7 @@ fn render_sampled(
         D3D12_TEXTURE_ADDRESS_MODE_CLAMP => Ok(AddressMode::ClampToEdge),
         D3D12_TEXTURE_ADDRESS_MODE_WRAP => Ok(AddressMode::Wrap),
         D3D12_TEXTURE_ADDRESS_MODE_MIRROR => Ok(AddressMode::Mirror),
+        D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => Ok(AddressMode::MirrorOnce),
         _ => Err(GraphicsError::Unsupported("sampler address mode")),
     };
     let mut sampler_desc = SamplerDesc::nearest_clamp();
@@ -217,10 +218,12 @@ mod sampler_tests {
         let msl = compile_sampled_shader().expect("translated shader");
         let rgba = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
         for vertical in [false, true] {
-            for (mode, expected) in [
-                (D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 10),
-                (D3D12_TEXTURE_ADDRESS_MODE_WRAP, 40),
-                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR, 10),
+            for (mode, coordinate, expected) in [
+                (D3D12_TEXTURE_ADDRESS_MODE_CLAMP, -0.375, 10),
+                (D3D12_TEXTURE_ADDRESS_MODE_WRAP, -0.375, 30),
+                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR, -0.375, 20),
+                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, -0.375, 20),
+                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, -1.375, 40),
             ] {
                 let mut guest_sampler = GuestSampler::point_clamp();
                 if vertical {
@@ -229,9 +232,9 @@ mod sampler_tests {
                     guest_sampler.address_u = mode;
                 }
                 let coord = if vertical {
-                    [0.5, -0.125, 0.0, 0.0]
+                    [0.5, coordinate, 0.0, 0.0]
                 } else {
-                    [-0.125, 0.5, 0.0, 0.0]
+                    [coordinate, 0.5, 0.0, 0.0]
                 };
                 let draw = TexturedDraw {
                     positions: [

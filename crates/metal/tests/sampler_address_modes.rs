@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Native Metal samplers honour WRAP and MIRROR addressing (#1915).
+//! Native Metal samplers honour WRAP, MIRROR and MIRROR_ONCE addressing
+//! (#1915, #2043).
 //!
 //! A four-texel texture is point-sampled at the centres of texel coordinates
 //! -4 to 7. The expected texels come from the D3D12 address modes applied in
@@ -9,6 +10,7 @@
 //! - CLAMP: `clamp(i, 0, 3)`
 //! - WRAP: `i mod 4`
 //! - MIRROR: `m = i mod 8`, then `m` if `m < 4`, else `7 - m`
+//! - MIRROR_ONCE: `clamp(i, 0, 3)` for `i >= 0`, `clamp(-1 - i, 0, 3)` below 0
 
 use xenora_metal::NativeCompute;
 use xenora_metal::sampler::MetalSampler;
@@ -18,6 +20,7 @@ use xenora_texture::{AddressMode, SamplerDesc};
 const CLAMP: [u32; 12] = [0, 0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 3];
 const WRAP: [u32; 12] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
 const MIRROR: [u32; 12] = [3, 2, 1, 0, 0, 1, 2, 3, 3, 2, 1, 0];
+const MIRROR_ONCE: [u32; 12] = [3, 2, 1, 0, 0, 1, 2, 3, 3, 3, 3, 3];
 
 /// Texel `k` is red `40 * k + 10`, opaque.
 fn texel(k: u32) -> [u8; 4] {
@@ -61,6 +64,7 @@ fn native_metal_samples_each_address_mode_on_both_axes() {
             (AddressMode::ClampToEdge, CLAMP),
             (AddressMode::Wrap, WRAP),
             (AddressMode::Mirror, MIRROR),
+            (AddressMode::MirrorOnce, MIRROR_ONCE),
         ] {
             let expected: Vec<u32> = expected.iter().map(|&k| packed(k)).collect();
             assert_eq!(

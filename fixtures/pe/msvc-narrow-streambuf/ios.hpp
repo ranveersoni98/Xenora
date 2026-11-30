@@ -76,6 +76,7 @@ private:
     Elem fill_;
 };
 
+#pragma vtordisp(push, 2)
 template <class Elem, class Traits>
 class basic_ostream : virtual public basic_ios<Elem, Traits> {
 public:
@@ -83,6 +84,7 @@ public:
     ~basic_ostream() noexcept override;
     basic_ostream& write(const Elem* text, i64 count);
 };
+#pragma vtordisp(pop)
 
 extern template class __declspec(dllimport) basic_ios<char, char_traits<char>>;
 extern template class __declspec(dllimport) basic_ostream<char, char_traits<char>>;
@@ -95,23 +97,25 @@ using Streambuf = std::basic_streambuf<char, std::char_traits<char>>;
 // lifecycle fixture mirrors it: vbtable at 0, virtual basic_ios base at 8.
 struct Mirror {
     const int* vbtable; // 0
-    void** vftable; // 8
-    u64 standard; // 16
-    u32 state; // 24
-    u32 exceptions; // 28
-    u32 flags; // 32
-    u32 reserved_flags; // 36
-    u64 precision; // 40
-    u64 width; // 48
-    u64 array; // 56
-    u64 callbacks; // 64
-    u64 locale; // 72
-    u64 streambuf; // 80
-    u64 tie; // 88
-    u8 fill; // 96
+    u32 padding_before_vtordisp; // 8
+    u32 vtordisp; // 12
+    void** vftable; // 16
+    u64 standard; // 24
+    u32 state; // 32
+    u32 exceptions; // 36
+    u32 flags; // 40
+    u32 reserved_flags; // 44
+    u64 precision; // 48
+    u64 width; // 56
+    u64 array; // 64
+    u64 callbacks; // 72
+    u64 locale; // 80
+    u64 streambuf; // 88
+    u64 tie; // 96
+    u8 fill; // 104
     u8 padding[7];
 };
-static_assert(sizeof(Mirror) == 104, "x64 basic_ostream<char> size");
+static_assert(sizeof(Mirror) == 112, "x64 basic_ostream<char> size");
 static_assert(sizeof(std::ostream) == sizeof(Mirror), "compiler layout");
 
 // A guest-owned stand-in for a stream buffer: only the virtual slots the

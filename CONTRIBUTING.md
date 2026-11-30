@@ -122,6 +122,23 @@ Sign off each commit under the [Developer Certificate of Origin](https://develop
 git commit -s -m "Describe the change"
 ```
 
-Use your configured Git identity and a privacy-preserving email address if desired. Sign-off is your certification of the contribution; do not sign off work on another person's behalf. Contributions are subject to the repository license and any applicable, compatible third-party notices.
+For privacy, you can use the GitHub noreply address shown in your account's
+email settings. Set it for this checkout only, leaving your global Git email
+unchanged:
+
+```sh
+git config --local user.email "YOUR_GITHUB_NOREPLY_ADDRESS"
+git var GIT_AUTHOR_IDENT
+git var GIT_COMMITTER_IDENT
+```
+
+Check both identities before committing. Commit metadata and DCO sign-offs
+are public; changing the configuration does not remove an email from existing
+commits. A `.mailmap` changes how identities are displayed and does not remove
+the original email from Git objects. Historical removal requires a coordinated
+history rewrite and may also require cleanup of forks, pull request references
+and cached views on the hosting service.
+
+Use your configured Git identity. Sign-off is your certification of the contribution; do not sign off work on another person's behalf. Contributions are subject to the repository license and any applicable, compatible third-party notices.
 
 For security-sensitive findings, see [SECURITY.md](SECURITY.md). Community expectations are in [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).

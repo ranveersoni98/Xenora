@@ -340,9 +340,16 @@ removed and the image memory releases together with the retained reservation
 span and the image's function table. Exactly the root handle the guest
 received is unpinned at load time; dependency modules of a batch keep their
 process-resident pin until inter-module reference tracking exists and never
-detach. Detach during process teardown, delay-load imports,
-`LOAD_LIBRARY_AS_DATAFILE`, `DONT_RESOLVE_DLL_REFERENCES` and loader-lock
-reentrancy remain unsupported. Sharing one already-resident dependency
+detach. Nested service calls from inside TLS callbacks and `DllMain` execute
+with correct Windows nesting order: a nested `LoadLibrary` completes the
+inner module's full initialization before the calling attach resumes,
+and a nested `FreeLibrary` completes the inner detach before the calling
+detach resumes — both locked by guest-observable fixture evidence.
+True loader-lock serialization is not meaningful in the cooperative
+single-threaded executor, and circular import graphs are refused before
+mutation as documented above. Detach during process teardown, delay-load
+imports, `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES`
+remain unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects
@@ -591,6 +598,32 @@ slots and virtual-base layout were inspected using Clang with those headers.
 The original synthetic-layout guests test callbacks, failure state and refusal
 paths with a guest-provided stream object. The bounded `std::cout` object below
 uses the CRT stream directly; neither validates general iostream ABI.
+
+### Microsoft wide formatted ostream insertion (#2036)
+
+The standard registry also binds the thirteen public Microsoft x64
+`basic_ostream<wchar_t, char_traits<wchar_t>>` formatted `operator<<` exports
+for the integral, floating-point and pointer value families. They share the
+narrow formatting implementation's guest `ios_base` flags, precision, width,
+fill and stream-buffer put area. The wide specialization reads the two-byte
+fill member and writes every fill, sign, prefix and digit unit as UTF-16 code
+units. Formatting follows the public Microsoft STL
+[ostream](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/__msvc_ostream.hpp)
+and [ios](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/ios)
+sources at the pinned commit, copyright Microsoft Corporation, Apache-2.0 WITH
+LLVM-exception.
+
+These entries remain `Partial`: they format directly into the guest put area
+and set `badbit` on a short write, but they do not implement sentry or
+unit-buffer construction, virtual overflow through `sputc`, tied-stream
+flushing, locale-dependent grouping or C++ exception unwinding. Those cases
+are not silently reported as successful. An original compiled guest declares
+the stream layout without vendor headers or binaries and checks the exact
+decorated imports, two-byte fill and digits, width reset and UTF-16 output;
+service unit tests cover both specializations, buffer exhaustion and the
+reported status. This is local Apple Silicon evidence only: no Microsoft
+headers or binaries, Windows or Xbox execution, game execution or independent
+acceptance is claimed.
 
 ### Microsoft locale facet primitives (#1163)
 
@@ -2099,7 +2132,7 @@ initialization use `api-ms-win-core-synch-l1-2-0`; SLists use
 
 ### C runtime startup configuration
 
-A C program's startup code configures the C runtime before `main`. Nine
+A C program's startup code configures the C runtime before `main`. Ten
 services record what it sets and return what their public documentation says.
 The startup settings are declared in the typed registry
 (`docs/runtime/services.md`). Each has the scope shown below.
@@ -2111,6 +2144,7 @@ The startup settings are declared in the typed registry
 | `_configthreadlocale(request)` | the setting before the call (1 enabled, 2 disabled; a program starts disabled); -1 and `errno` `EINVAL` unless the request is 0, 1 or 2 | There is no locale |
 | `__setusermatherr(handler)` | nothing | The handler is never called |
 | `_set_invalid_parameter_handler(handler)` | the previous global handler, null at first | The two explicit invalid-parameter entry points use the global handler. Thread-local overrides are unavailable |
+| `_set_fmode(mode)` | zero after writing the guest `_fmode` cell for `_O_TEXT`, `_O_BINARY` or `_O_WTEXT`; `EINVAL` with `errno` `EINVAL` for any other mode | The invalid-parameter callback and Unicode translation behavior are not modelled |
 | `__p__fmode()`, `__p__commode()` | the address of the guest `int` `_fmode` (initially `_O_TEXT`, `0x4000`, as documented) or `_commode` (initially 0; its documentation gives no initial value) | Nothing reads either until stdio exists |
 | `signal(sig, handler)` | the previous handler, `SIG_DFL` at first. Unsupported signal numbers return `SIG_ERR` and set `errno` to `EINVAL` | One table serves the process. The executable SEH filter delivers the two signals below |
 | `SetUnhandledExceptionFilter(filter)` | the previous filter, null at first | Called at the end of an unhandled search (see "Structured exceptions and CPU faults"); no debugger or error-mode handling |
@@ -2336,6 +2370,23 @@ must be closed before it is destroyed. A refusal is an explicit error.
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
 
+### Command list buffer copies
+
+A command list can copy bytes between two buffers. The copy runs in command
+order when the list executes, so the draws recorded around it observe the
+copied bytes: a draw recorded before the copy reads the old bytes and a draw
+recorded after it reads the new ones.
+
+| Command | Effect |
+| --- | --- |
+| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Texture copies, copies into guest memory and a guest export are not provided. |
+
+The handles are checked again when the list executes, so a resource destroyed
+after the recording fails the copy with `GraphicsError::InvalidResourceHandle`.
+Only buffer-to-buffer copies exist: there are no texture copies and no copy
+into guest memory, and the command has no guest export yet, so it is not
+reachable from `xenora_graphics.dll`.
+
 ### Guest texture binding (descriptor tables)
 
 `GraphicsContext` lets a guest command list sample one texture in the pixel
@@ -2354,7 +2405,7 @@ run.
 | `create_descriptor_heap` | Shader-visible `CBV_SRV_UAV` (0) or `SAMPLER` (1) heaps of 1–64 descriptors. RTV, DSV and CPU-only heaps are unsupported. |
 | `create_committed_texture2d` | One level of `R8G8B8A8_UNORM` (28) or `BC1_UNORM` (71), 1–64 texels per side. BC1 sizes must be multiples of four. Rows are linear: 4 bytes per texel, or 8 bytes per 4×4 block. Xbox tiling is not handled. |
 | `create_shader_resource_view` | A `Texture2D` view of mip 0 of a single-level, single-slice 2D texture, in the resource's own format. |
-| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), clamp addressing on U, V and W, no LOD bias and a minimum LOD of 0. |
+| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), wrap, mirror, mirror-once or clamp addressing on U, V and W, no LOD bias and a minimum LOD of 0. Every other address mode, including `BORDER` (4), is refused. |
 | `create_root_signature` | Exactly two pixel-visibility descriptor tables, in either order: one with a single SRV range for `t0`, and one with a single sampler range for `s0` (one descriptor each, space 0). Root constants, root descriptors, CBV and UAV ranges, extra tables or ranges and static samplers are unsupported. |
 | `cmd_set_descriptor_heaps` | At most one heap of each type. |
 | `cmd_set_graphics_root_descriptor_table` | The base must be a GPU handle to a slot of the bound heap of the table's type. The slot must hold a descriptor when a draw reads it. Changing the heaps or binding a different root signature clears every table. Setting the same heaps or the same root signature again keeps them. |
@@ -2371,17 +2422,47 @@ least 32. Textured indexed draws are unsupported.
 
 The native backend receives a `TexturedDraw` with the bound level and must
 bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` arguments of
-the translated `image_sample_lz` pixel stage. `NativeCompute::render_rgba8_sampled_bc1`
-binds a BC1 level natively for that purpose. The software reference has no
+the translated `image_sample_lz` pixel stage. The shared hosted Metal adapter
+installs that renderer for both the CLI and XTRE: it uploads RGBA8 levels with
+`NativeCompute::render_rgba8_sampled` and BC1 levels with
+`NativeCompute::render_rgba8_sampled_bc1`, using the guest's point-sampler address modes (clamp, wrap, mirror or mirror-once). The software reference has no
 clipping or depth test. A pixel is covered when its centre lies inside or on
 an edge of the triangle. The texture coordinate is interpolated affinely, so
-`w = 1` is required, and point sampled with
-`min(floor(clamp(u, 0, 1) × width), width − 1)`. It decodes BC1 with the
-spec-exact `xenora_texture::decode_bc1`. Apple's hardware rounds BC1's two
+`w = 1` is required, and point sampled with the sampler's address mode applied
+to the texel index `floor(coord × size)`, where `size` is the texture width
+along U and its height along V: wrap repeats the index with the period of the
+texture, mirror reflects it with the period of twice the texture size, and
+clamp limits it to `0 … size − 1`. Mirror-once takes the absolute value of
+the coordinate, so the index is `floor(|coord| × size)`, and then applies the
+same clamp. An unsupported sampler is refused instead of being sampled as if
+it were clamped. It decodes BC1 with the spec-exact
+`xenora_texture::decode_bc1`. Apple's hardware rounds BC1's two
 interpolated palette entries differently (171/84 against 170/85, measured
 on an M5 Pro), so the tests use endpoint colours only. Pipeline
 state objects do not exist yet, so the backend, not the guest, chooses the
 pixel shader. These entry points are not yet wired to guest imports.
+
+### Scissor rectangles
+
+A command list can set one scissor rectangle, which limits every later draw
+in that list to the pixels it covers. The rectangle follows the public D3D12
+rules: `left` and `top` are inclusive and `right` and `bottom` are exclusive,
+so a pixel `(x, y)` of the target is written only when
+`left <= x < right` and `top <= y < bottom`. Coordinates are signed and may
+fall outside the target, which then bounds the rectangle; a rectangle with
+`right == left` or `bottom == top` is empty and writes nothing.
+
+| Command | Behaviour |
+| --- | --- |
+| `cmd_set_viewport` | Sets the width and height of the area a draw covers. Both are from 1 through 4096. |
+| `cmd_set_scissor_rect` | Sets the one rectangle a draw is clipped to, with the inclusive and exclusive bounds described above. A rectangle with `right < left` or `bottom < top` is refused with `GraphicsError::InvalidScissorRect` and nothing is recorded. |
+
+One rectangle is in force at a time: a later rectangle replaces the earlier
+one, and the rectangle stays in force for the draws that follow it,
+including across a render-target bind. A list that sets no rectangle is not
+clipped at all. That is a deliberate deviation from D3D12, which requires a
+rectangle to be set before a draw. No guest export sets a rectangle yet, so
+the command list API is the only way to set one.
 
 ## Bounded GPU workload resource budget
 
@@ -2712,8 +2793,10 @@ line. A selected storage scope is published to the guest as the
 `XENORA_STORAGE_SCOPE` environment variable; it remains a logical name and is
 never converted to a host path. A selected `Metal` backend installs the
 existing `xenora::hosted_graphics::install_metal` adapter before launch and
-fails session creation if no native device is available; `Reference` selects
-the deterministic software rasterizer. `RuntimeSession::state()` exposes that
+fails session creation if no native device is available. That adapter installs
+both flat and translated textured renderers, so guest texture sampling uses the
+same production path as the CLI. `Reference` selects the deterministic software
+rasterizer. `RuntimeSession::state()` exposes that
 same state to host integrations.
 `RuntimeSession::launch(self)` or the convenience function `run(config)`
 register standard services, optionally register `register_synthetic_lifecycle`,

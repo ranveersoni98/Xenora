@@ -12,48 +12,45 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1355 |
-| Typed registry services | 349 |
-| Manual code registrations | 1006 |
-| Canonical libraries | 38 |
-| Implemented | 327 |
-| Partial | 1028 |
+| Canonical services | 1392 |
+| Typed registry services | 427 |
+| Manual code registrations | 965 |
+| Canonical libraries | 35 |
+| Implemented | 322 |
+| Partial | 1070 |
 | Stub | 0 |
-| Data-import services | 17 |
-| Aliases of every kind | 1098 |
-| API-set aliases | 883 |
+| Data-import services | 20 |
+| Aliases of every kind | 1108 |
+| API-set aliases | 893 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 83 |
+| Statuses never explicitly set | 78 |
 | Duplicate canonical registrations | 0 |
-| Structural consistency findings | 16 |
+| Structural consistency findings | 12 |
 
 ## Canonical services by library
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
-| <code>api-ms-win-core-localization-l1-2-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>api-ms-win-core-localization-l1-2-3.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-synch-l1-2-0.dll</code> | <code>windows-system</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>api-ms-win-core-windowserrorreporting-l1-1-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>api-ms-win-crt-locale-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-crt-math-l1-1-0.dll</code> | <code>c-runtime</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 363 | 70 | 293 | 0 | 46 | 317 | 0 | 32 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 365 | 72 | 293 | 0 | 46 | 319 | 0 | 32 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 226 | 27 | 199 | 6 | 51 | 175 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 261 | 95 | 166 | 9 | 51 | 210 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 12 | 0 | 12 | 0 | 2 | 10 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
-| <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
+| <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 20 | 21 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 349 | 213 | 136 | 0 | 125 | 224 | 0 | 11 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 350 | 217 | 133 | 0 | 120 | 230 | 0 | 6 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -61,7 +58,7 @@ independent acceptance or compatibility claims.
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 0 | 22 | 0 | 22 | 0 | 0 | 20 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 34 | 0 | 34 | 0 | 34 | 0 | 0 | 0 |
-| <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 6 | 0 | 6 | 0 | 0 | 6 | 0 | 0 |
+| <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
 | <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 43 | 0 | 43 | 0 | 0 | 43 | 0 | 0 |
 | <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 22 | 0 | 22 | 0 | 6 | 16 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 0 | 8 | 0 | 0 | 8 | 0 | 0 |
@@ -77,7 +74,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 883 |
+| API-set | 893 |
 | Ordinal | 35 |
 | Other module | 180 |
 
@@ -143,13 +140,8 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>ucrtbase.dll!_chdir (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_getcwd (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_onexit (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!_stricmp (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!_strnicmp (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!strcspn (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!strpbrk (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!strspn (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!strstr (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!strtok (name)</code> | implemented | manual |
 | <code>ws2_32.dll!WSAGetLastError (name)</code> | implemented | manual |
 | <code>ws2_32.dll!WSASetLastError (name)</code> | implemented | manual |
 | <code>ws2_32.dll!htonl (name)</code> | implemented | manual |
@@ -217,22 +209,18 @@ None.
 
 | Row | Detail |
 | --- | --- |
-| 1 | <code>{"kind": "name", "library": "api-ms-win-core-localization-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "LocaleNameToLCID"}</code> |
-| 2 | <code>{"kind": "name", "library": "api-ms-win-core-localization-l1-2-3.dll", "source": "manual", "status": "partial", "symbol": "GetUserDefaultGeoName"}</code> |
-| 3 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppStateChangeNotification"}</code> |
-| 4 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppStateChangeNotification"}</code> |
-| 5 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppConstrainedChangeNotification"}</code> |
-| 6 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppConstrainedChangeNotification"}</code> |
-| 7 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WaitOnAddress"}</code> |
-| 8 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WakeByAddressAll"}</code> |
-| 9 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WakeByAddressSingle"}</code> |
-| 10 | <code>{"kind": "name", "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "WerRegisterFile"}</code> |
-| 11 | <code>{"kind": "name", "library": "api-ms-win-crt-locale-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_lock_locales"}</code> |
-| 12 | <code>{"kind": "name", "library": "api-ms-win-crt-locale-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_unlock_locales"}</code> |
-| 13 | <code>{"kind": "name", "library": "api-ms-win-crt-math-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "nexttowardf"}</code> |
-| 14 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_cwait"}</code> |
-| 15 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_spawnve"}</code> |
-| 16 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_wspawnve"}</code> |
+| 1 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppStateChangeNotification"}</code> |
+| 2 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppStateChangeNotification"}</code> |
+| 3 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppConstrainedChangeNotification"}</code> |
+| 4 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppConstrainedChangeNotification"}</code> |
+| 5 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WaitOnAddress"}</code> |
+| 6 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WakeByAddressAll"}</code> |
+| 7 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WakeByAddressSingle"}</code> |
+| 8 | <code>{"kind": "name", "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "WerRegisterFile"}</code> |
+| 9 | <code>{"kind": "name", "library": "api-ms-win-crt-math-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "nexttowardf"}</code> |
+| 10 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_cwait"}</code> |
+| 11 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_spawnve"}</code> |
+| 12 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_wspawnve"}</code> |
 
 ## Wanted imports
 

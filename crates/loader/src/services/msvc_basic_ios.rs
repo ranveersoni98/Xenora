@@ -8,13 +8,11 @@
 //! clears, `precision` and `width` replace, and narrow `fill` replaces the
 //! one-byte fill member.
 
+use super::ServicesState;
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::GuestMemory;
 
 use super::msvc_ios_lifecycle::field;
-
-const MODULE: &str = "msvcp140.dll";
 
 /// Public x64 `basic_ios` field offsets relative to the `ios_base` subobject,
 /// shared with the lifecycle module: flags at 24, precision at 32, width at
@@ -101,47 +99,84 @@ fn fill(memory: &mut GuestMemory, object: u64, new: u32) -> Result<u64, ExitReas
     Ok(u64::from(old))
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
-    registry.register_with_status(
-        MODULE,
-        "?flags@ios_base@std@@QEAAHH@Z",
-        ServiceStatus::Partial,
-        |args, _, memory| flags(memory, args.rcx, args.rdx as u32),
-    );
-    registry.register_with_status(
-        MODULE,
-        "?setf@ios_base@std@@QEAAHH@Z",
-        ServiceStatus::Partial,
-        |args, _, memory| setf(memory, args.rcx, args.rdx as u32),
-    );
-    registry.register_with_status(
-        MODULE,
-        "?setf@ios_base@std@@QEAAHHH@Z",
-        ServiceStatus::Partial,
-        |args, _, memory| setf_masked(memory, args.rcx, args.rdx as u32, args.r8 as u32),
-    );
-    registry.register_with_status(
-        MODULE,
-        "?unsetf@ios_base@std@@QEAAXH@Z",
-        ServiceStatus::Partial,
-        |args, _, memory| unsetf(memory, args.rcx, args.rdx as u32),
-    );
-    registry.register_with_status(
-        MODULE,
-        "?precision@ios_base@std@@QEAA_J_J@Z",
-        ServiceStatus::Partial,
-        |args, _, memory| replace_size(memory, args.rcx, PRECISION, args.rdx),
-    );
-    registry.register_with_status(
-        MODULE,
-        "?width@ios_base@std@@QEAA_J_J@Z",
-        ServiceStatus::Partial,
-        |args, _, memory| replace_size(memory, args.rcx, WIDTH, args.rdx),
-    );
-    registry.register_with_status(
-        MODULE,
-        "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z",
-        ServiceStatus::Partial,
-        |args, _, memory| fill(memory, args.rcx, args.rdx as u32),
-    );
+// ---- typed implementations, one per catalog handler ----
+
+/// ios_base::flags: answer the previous flags, replacing them masked.
+pub(super) fn ios_flags_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    new: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    flags(memory, object, new as u32)
+}
+
+/// ios_base::setf, two-argument form: answer the previous flags, setting the
+/// masked bits.
+pub(super) fn ios_setf_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    new: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    setf(memory, object, new as u32)
+}
+
+/// ios_base::setf, three-argument form: clear the mask first, then apply the
+/// new bits intersected with the mask exactly as the STL documents.
+pub(super) fn ios_setf_masked_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    new: u64,
+    mask: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    setf_masked(memory, object, new as u32, mask as u32)
+}
+
+/// ios_base::unsetf: clear exactly the mask bits.
+pub(super) fn ios_unsetf_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    mask: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    unsetf(memory, object, mask as u32)
+}
+
+/// ios_base::precision: answer the previous precision, replacing it.
+pub(super) fn ios_precision_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    new: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    replace_size(memory, object, PRECISION, new)
+}
+
+/// ios_base::width: answer the previous width, replacing it.
+pub(super) fn ios_width_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    new: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    replace_size(memory, object, WIDTH, new)
+}
+
+/// basic_ios::fill: answer the previous fill character, replacing it.
+pub(super) fn ios_fill_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    new: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    fill(memory, object, new as u32)
 }

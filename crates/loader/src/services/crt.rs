@@ -1747,6 +1747,13 @@ pub(super) fn register_utilities(registry: &mut ImportRegistry) {
         });
     }
 
+    // The Universal CRT string API set forwards these canonical UCRT
+    // exports. Keep the forwarding spellings exact so a static import binds
+    // to the same bounded implementation instead of creating another handler.
+    for symbol in ["_stricmp", "_strnicmp", "strcspn", "strpbrk", "strtok"] {
+        registry.alias(CRT_STRING_API, UCRT, symbol);
+    }
+
     registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "strrchr");
     registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "strcpy");
     registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "strncpy");
@@ -1787,6 +1794,11 @@ pub(super) fn register_utilities(registry: &mut ImportRegistry) {
     }
 
     for (symbol, api) in [
+        ("_stricmp", CRT_STRING_API),
+        ("_strnicmp", CRT_STRING_API),
+        ("strcspn", CRT_STRING_API),
+        ("strpbrk", CRT_STRING_API),
+        ("strtok", CRT_STRING_API),
         ("strcpy", CRT_STRING_API),
         ("strncpy", CRT_STRING_API),
         ("strcat", CRT_STRING_API),

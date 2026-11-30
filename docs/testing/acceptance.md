@@ -117,7 +117,10 @@ Each blocked form runs on one input set.
 | Cases | Issue |
 | --- | --- |
 | `vex256-logic`, `vpmovzxbw-ymm`, `vpmovsxbw-ymm`, `vpalignr-ymm`, `vpblendw-ymm` | [#1602](https://github.com/ranveersoni98/Xenora/issues/1602): AVX2 256-bit forms are illegal instructions |
-| `pushfq` | [#1603](https://github.com/ranveersoni98/Xenora/issues/1603): `PUSHFQ` is an illegal instruction |
+
+`pushfq` was promoted in place when `PUSHFQ` and `POPFQ` began executing
+([#1603](https://github.com/ranveersoni98/Xenora/issues/1603)); its entry stays in
+the form table and now runs on all four input sets.
 
 ### Not covered by V1
 

@@ -23,13 +23,8 @@
 use super::ServicesState;
 use super::synch::{self, CS_SIZE, blocked, enter_section, initialize_section, leave_section};
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, PROCESS_HEAP};
-use std::sync::{Arc, Mutex};
 
-const MODULE: &str = "msvcp140.dll";
-const UCRT: &str = "ucrtbase.dll";
-const LOCALE_APISET: &str = "api-ms-win-crt-locale-l1-1-0.dll";
 const SPIN: u64 = 4000;
 const SLOTS: u64 = 8;
 const LOCALE_SLOT: u64 = SLOTS; // hidden section index 8 of the shared block
@@ -37,14 +32,9 @@ const GUARD_OFFSET: u64 = 0;
 
 /// Hidden critical-section storage for the eight raw slots plus the shared
 /// locale lock, lazily initialized inside the guest heap.
-type Hidden = Mutex<Option<u64>>;
-
-fn hidden_base(
-    hidden: &Hidden,
-    state: &ServicesState,
-    memory: &mut GuestMemory,
-) -> Result<u64, ExitReason> {
-    let mut slot = hidden
+fn hidden_base(state: &ServicesState, memory: &mut GuestMemory) -> Result<u64, ExitReason> {
+    let mut slot = state
+        .msvc_lockit_slots
         .lock()
         .map_err(|_| synch::unsupported::<u64>().unwrap_err())?;
     if let Some(base) = *slot {
@@ -62,13 +52,12 @@ fn hidden_base(
 }
 
 fn lock_slot(
-    hidden: &Hidden,
     state: &ServicesState,
     memory: &mut GuestMemory,
     teb: u64,
     index: u64,
 ) -> Result<u64, ExitReason> {
-    let base = hidden_base(hidden, state, memory)?;
+    let base = hidden_base(state, memory)?;
     if !enter_section(state, memory, base + index * CS_SIZE as u64, teb)? {
         return blocked(state);
     }
@@ -76,13 +65,12 @@ fn lock_slot(
 }
 
 fn unlock_slot(
-    hidden: &Hidden,
     state: &ServicesState,
     memory: &mut GuestMemory,
     teb: u64,
     index: u64,
 ) -> Result<u64, ExitReason> {
-    let base = hidden_base(hidden, state, memory)?;
+    let base = hidden_base(state, memory)?;
     leave_section(state, memory, base + index * CS_SIZE as u64, teb)?;
     Ok(0)
 }
@@ -92,7 +80,6 @@ fn unlock_slot(
 /// to seven and nothing beyond. Negative kinds index before the array in
 /// the native runtime, which is undefined; report explicitly.
 fn guard_ctor(
-    hidden: &Hidden,
     state: &ServicesState,
     memory: &mut GuestMemory,
     object: u64,
@@ -111,16 +98,15 @@ fn guard_ctor(
         return synch::unsupported();
     }
     if kind == 0 {
-        return lock_slot(hidden, state, memory, teb, LOCALE_SLOT);
+        return lock_slot(state, memory, teb, LOCALE_SLOT);
     }
     if kind < 8 {
-        return lock_slot(hidden, state, memory, teb, kind as u64);
+        return lock_slot(state, memory, teb, kind as u64);
     }
     Ok(0)
 }
 
 fn guard_dtor(
-    hidden: &Hidden,
     state: &ServicesState,
     memory: &mut GuestMemory,
     object: u64,
@@ -133,10 +119,10 @@ fn guard_dtor(
         return synch::unsupported();
     }
     if kind == 0 {
-        return unlock_slot(hidden, state, memory, teb, LOCALE_SLOT);
+        return unlock_slot(state, memory, teb, LOCALE_SLOT);
     }
     if kind < 8 {
-        return unlock_slot(hidden, state, memory, teb, kind as u64);
+        return unlock_slot(state, memory, teb, kind as u64);
     }
     Ok(0)
 }
@@ -144,7 +130,6 @@ fn guard_dtor(
 /// The legacy static helpers: kind zero takes the locale lock and every
 /// other kind selects a raw slot through the documented mask.
 fn legacy_lock(
-    hidden: &Hidden,
     state: &ServicesState,
     memory: &mut GuestMemory,
     teb: u64,
@@ -157,37 +142,11 @@ fn legacy_lock(
         (kind & 7) as u64
     };
     if lock {
-        lock_slot(hidden, state, memory, teb, slot)
+        lock_slot(state, memory, teb, slot)
     } else {
-        unlock_slot(hidden, state, memory, teb, slot)
+        unlock_slot(state, memory, teb, slot)
     }
 }
-
-macro_rules! svc {
-    ($registry:expr, $state:expr, $hidden:expr, $name:expr, $body:expr) => {{
-        let s = Arc::clone($state);
-        let h = Arc::clone($hidden);
-        $registry.register_with_status(
-            MODULE,
-            $name,
-            ServiceStatus::Partial,
-            move |args, cpu, memory| {
-                let body: fn(
-                    &Hidden,
-                    &ServicesState,
-                    &mut GuestMemory,
-                    u64,
-                    u64,
-                    u64,
-                ) -> Result<u64, ExitReason> = $body;
-                body(&h, &s, memory, args.rcx, args.rdx, cpu.gs_base)
-            },
-        );
-    }};
-}
-
-const LOCINFO_CTOR: &str = "??0_Locinfo@std@@QEAA@HPEBD@Z";
-const LOCINFO_DTOR: &str = "??1_Locinfo@std@@QEAA@XZ";
 
 fn read_c_string(memory: &GuestMemory, ptr: u64, max: usize) -> Result<Vec<u8>, ExitReason> {
     if ptr == 0 {
@@ -255,160 +214,180 @@ fn locinfo_dtor(memory: &mut GuestMemory, this: u64) -> Result<u64, ExitReason> 
     Ok(this)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let hidden = Arc::new(Hidden::new(None));
+// ---- typed implementations, one per catalog handler ----
 
-    // _Mtxinit/_Mtxdst/_Mtxlock/_Mtxunlock operate on guest-owned storage.
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Mtxinit",
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            if !initialize_section(&s, memory, args.rcx, SPIN)? {
-                return synch::unsupported();
-            }
-            Ok(0)
-        },
-    );
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Mtxdst",
-        ServiceStatus::Partial,
-        move |args, _, _| {
-            synch::delete_section(&s, args.rcx)?;
-            Ok(0)
-        },
-    );
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Mtxlock",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            if !enter_section(&s, memory, args.rcx, cpu.gs_base)? {
-                return blocked(&s);
-            }
-            Ok(0)
-        },
-    );
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Mtxunlock",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            leave_section(&s, memory, args.rcx, cpu.gs_base)?;
-            Ok(0)
-        },
-    );
-
-    // The shared CRT locale lock under every import spelling.
-    for module in [MODULE, UCRT, LOCALE_APISET] {
-        for (symbol, lock) in [("_lock_locales", true), ("_unlock_locales", false)] {
-            let s = Arc::clone(state);
-            let h = Arc::clone(&hidden);
-            registry.register_with_status(
-                module,
-                symbol,
-                ServiceStatus::Partial,
-                move |_, cpu, memory| {
-                    let slot = if lock { lock_slot } else { unlock_slot };
-                    slot(&h, &s, memory, cpu.gs_base, LOCALE_SLOT)
-                },
-            );
-        }
+/// `_Mtxinit`: initialize the guest-owned critical-section storage.
+pub(super) fn mtx_init_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    if !initialize_section(state, memory, object, SPIN)? {
+        return synch::unsupported();
     }
+    Ok(0)
+}
 
-    // The thiscall members write the raw kind into the borrowed four-byte
-    // guard and follow the documented selection.
-    svc!(
-        registry,
-        state,
-        &hidden,
-        "??0_Lockit@std@@QEAA@XZ",
-        |h, s, m, object, _, teb| { guard_ctor(h, s, m, object, 0, teb) }
-    );
-    svc!(
-        registry,
-        state,
-        &hidden,
-        "??0_Lockit@std@@QEAA@H@Z",
-        |h, s, m, object, kind, teb| { guard_ctor(h, s, m, object, kind as u32 as i32, teb) }
-    );
-    svc!(
-        registry,
-        state,
-        &hidden,
-        "??1_Lockit@std@@QEAA@XZ",
-        |h, s, m, object, _, teb| { guard_dtor(h, s, m, object, teb) }
-    );
+/// `_Mtxdst`: delete the guest-owned critical-section storage.
+pub(super) fn mtx_dst_typed(state: &ServicesState, object: u64) -> Result<u64, ExitReason> {
+    synch::delete_section(state, object)?;
+    Ok(0)
+}
 
-    // The legacy static helper overloads.
-    svc!(
-        registry,
-        state,
-        &hidden,
-        "?_Lockit_ctor@_Lockit@std@@SAXH@Z",
-        |h, s, m, kind, _, teb| { legacy_lock(h, s, m, teb, kind as u32 as i32, true) }
-    );
-    svc!(
-        registry,
-        state,
-        &hidden,
-        "?_Lockit_dtor@_Lockit@std@@SAXH@Z",
-        |h, s, m, kind, _, teb| { legacy_lock(h, s, m, teb, kind as u32 as i32, false) }
-    );
-    svc!(
-        registry,
-        state,
-        &hidden,
-        "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z",
-        |h, s, m, _, _, teb| { lock_slot(h, s, m, teb, 0) }
-    );
-    svc!(
-        registry,
-        state,
-        &hidden,
-        "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z",
-        |h, s, m, object, kind, teb| {
-            let kind = kind as u32 as i32;
-            if kind == 0 {
-                lock_slot(h, s, m, teb, LOCALE_SLOT)
-            } else {
-                let masked = (kind & 7) as u32;
-                memory_write(m, object, masked)?;
-                lock_slot(h, s, m, teb, u64::from(masked))
-            }
-        }
-    );
-    svc!(
-        registry,
-        state,
-        &hidden,
-        "?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z",
-        |h, s, m, object, _, teb| {
-            let index = m.read_u32(object).map_err(ExitReason::MemoryFault)?;
-            if index >= 8 {
-                return synch::unsupported();
-            }
-            unlock_slot(h, s, m, teb, u64::from(index))
-        }
-    );
+/// `_Mtxlock`: enter the section, parking through the cooperative machinery
+/// when it is contended.
+pub(super) fn mtx_lock_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    if !enter_section(state, memory, object, teb)? {
+        return synch::blocked(state);
+    }
+    Ok(0)
+}
 
-    registry.register_with_status(
-        MODULE,
-        LOCINFO_CTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| locinfo_ctor(memory, args.rcx, args.rdx as u32, args.r8),
-    );
-    registry.register_with_status(
-        MODULE,
-        LOCINFO_DTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| locinfo_dtor(memory, args.rcx),
-    );
+/// `_Mtxunlock`: leave the section.
+pub(super) fn mtx_unlock_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    leave_section(state, memory, object, teb)?;
+    Ok(0)
+}
+
+/// `_lock_locales`: the shared CRT locale lock, one slot in the lazily
+/// allocated array.
+pub(super) fn lock_locales_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+) -> Result<u64, ExitReason> {
+    lock_slot(state, memory, teb, LOCALE_SLOT)
+}
+
+/// `_unlock_locales`: release the shared CRT locale lock.
+pub(super) fn unlock_locales_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+) -> Result<u64, ExitReason> {
+    unlock_slot(state, memory, teb, LOCALE_SLOT)
+}
+
+/// `??0_Lockit@std@@QEAA@XZ`: the default guard constructor takes the locale
+/// lock, as the documented member behavior selects for kind zero.
+pub(super) fn lockit_ctor_default_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    guard_ctor(state, memory, object, 0, teb)
+}
+
+/// `??0_Lockit@std@@QEAA@H@Z`: the kind constructor, selecting the slot the
+/// documented mask selects.
+pub(super) fn lockit_ctor_kind_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    object: u64,
+    kind: u32,
+) -> Result<u64, ExitReason> {
+    guard_ctor(state, memory, object, kind as i32, teb)
+}
+
+/// `??1_Lockit@std@@QEAA@XZ`: the guard destructor releases the slot the
+/// constructor took.
+pub(super) fn lockit_dtor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    guard_dtor(state, memory, object, teb)
+}
+
+/// `?_Lockit_ctor@_Lockit@std@@SAXH@Z`: the legacy static lock by kind.
+pub(super) fn lockit_legacy_ctor_kind_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    kind: u32,
+) -> Result<u64, ExitReason> {
+    legacy_lock(state, memory, teb, kind as i32, true)
+}
+
+/// `?_Lockit_dtor@_Lockit@std@@SAXH@Z`: the legacy static unlock by kind.
+pub(super) fn lockit_legacy_dtor_kind_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    kind: u32,
+) -> Result<u64, ExitReason> {
+    legacy_lock(state, memory, teb, kind as i32, false)
+}
+
+/// `?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z`: the object form, slot zero.
+pub(super) fn lockit_static_ctor_object_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+) -> Result<u64, ExitReason> {
+    lock_slot(state, memory, teb, 0)
+}
+
+/// `?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z`: the object-and-kind form
+/// writes the masked kind into the object and takes the slot it selects.
+pub(super) fn lockit_static_ctor_object_kind_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    object: u64,
+    kind: u32,
+) -> Result<u64, ExitReason> {
+    let kind = kind as i32;
+    if kind == 0 {
+        lock_slot(state, memory, teb, LOCALE_SLOT)
+    } else {
+        let masked = (kind & 7) as u32;
+        memory_write(memory, object, masked)?;
+        lock_slot(state, memory, teb, u64::from(masked))
+    }
+}
+
+/// `?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z`: the object form reads the slot
+/// the constructor wrote and releases it.
+pub(super) fn lockit_static_dtor_object_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let index = memory.read_u32(object).map_err(ExitReason::MemoryFault)?;
+    if index >= 8 {
+        return synch::unsupported();
+    }
+    unlock_slot(state, memory, teb, u64::from(index))
+}
+
+/// `??0_Locinfo@std@@QEAA@HPEBD@Z`: the locale object constructor.
+pub(super) fn locinfo_ctor_typed(
+    memory: &mut GuestMemory,
+    this: u64,
+    category: u32,
+    name: u64,
+) -> Result<u64, ExitReason> {
+    locinfo_ctor(memory, this, category, name)
+}
+
+/// `??1_Locinfo@std@@QEAA@XZ`: the locale object destructor.
+pub(super) fn locinfo_dtor_typed(memory: &mut GuestMemory, this: u64) -> Result<u64, ExitReason> {
+    locinfo_dtor(memory, this)
 }
 
 fn memory_write(memory: &mut GuestMemory, object: u64, value: u32) -> Result<(), ExitReason> {

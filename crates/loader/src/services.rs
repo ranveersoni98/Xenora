@@ -2445,6 +2445,29 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// malloc allocates on the CRT heap.
+    pub fn crt_malloc(context: &mut ServiceContext<'_>, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_malloc(context.memory, teb, size)
+    }
+
+    /// calloc allocates the zeroed product.
+    pub fn crt_calloc(context: &mut ServiceContext<'_>, count: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_calloc(context.memory, teb, count, size)
+    }
+
+    /// realloc resizes the allocation.
+    pub fn crt_realloc(context: &mut ServiceContext<'_>, address: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_realloc(context.memory, teb, address, size)
+    }
+
+    /// free releases the allocation.
+    pub fn crt_free(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
+        super::crt::crt_free(context.memory, address)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

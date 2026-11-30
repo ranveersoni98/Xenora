@@ -18,6 +18,9 @@ exact revision and known limitations.
 
 
 ### Added
+
+- `ucrtbase.dll` now generates the CRT heap allocation family from the typed runtime-service catalog: `malloc`, `calloc`, `realloc` and `free`, each resolving through the heap API set and the legacy `msvcrt.dll` spelling. The zero-length clamp, the overflowing-product refusal, the null-address and zero-size `realloc` forms and the ENOMEM reporting through the thread errno are unchanged. `_expand` stays handwritten as a callback task behind the invalid-parameter machine. The thread-isolation unit test now resolves through the full standard registry and confirms the cataloged allocation failure lands in the same TEB-derived errno slot the handwritten accessors read. The compiled allocation and resize IAT guests, the legacy-import guest and the full x15 suite pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

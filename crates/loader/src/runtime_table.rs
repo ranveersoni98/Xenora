@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 424] = [
+pub static SERVICES: [ServiceMetadata; 428] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4679,6 +4679,50 @@ pub static SERVICES: [ServiceMetadata; 424] = [
         reference: "crt stdio streams",
         tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
     },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "malloc",
+        parameters: &[Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-heap-l1-1-0.dll", "msvcrt.dll"],
+        failure: "0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented",
+        reference: "malloc.h malloc",
+        tests: &["runtime_x15::test_guest_crt_allocation_and_resize_through_iat", "legacy_function_imports_run_the_same_services"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "calloc",
+        parameters: &[Parameter { name: "count", kind: "u64" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-heap-l1-1-0.dll", "msvcrt.dll"],
+        failure: "0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented",
+        reference: "malloc.h calloc",
+        tests: &["runtime_x15::test_guest_crt_allocation_and_resize_through_iat"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "realloc",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-heap-l1-1-0.dll", "msvcrt.dll"],
+        failure: "0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented",
+        reference: "malloc.h realloc",
+        tests: &["runtime_x15::test_guest_crt_allocation_and_resize_through_iat"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "free",
+        parameters: &[Parameter { name: "address", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-heap-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never of its own: a null address is a no-op exactly as documented; releasing a non-allocation stops the guest with the memory fault",
+        reference: "malloc.h free",
+        tests: &["legacy_function_imports_run_the_same_services"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -8295,6 +8339,40 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_stream_buffer_pointers(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "malloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_malloc(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "calloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_calloc(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "realloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_realloc(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "free", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_free(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

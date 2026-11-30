@@ -3589,3 +3589,43 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The CRT heap allocation family. `_expand` stays handwritten: it is a
+# callback task behind the invalid-parameter machine.
+
+service ucrtbase.dll malloc(size: u64) -> u64
+    handler crt_malloc
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    alias msvcrt.dll
+    fails 0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented
+    ref malloc.h malloc
+    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
+    test legacy_function_imports_run_the_same_services
+
+service ucrtbase.dll calloc(count: u64, size: u64) -> u64
+    handler crt_calloc
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    alias msvcrt.dll
+    fails 0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented
+    ref malloc.h calloc
+    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
+
+service ucrtbase.dll realloc(address: ptr, size: u64) -> u64
+    handler crt_realloc
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    alias msvcrt.dll
+    fails 0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented
+    ref malloc.h realloc
+    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
+
+service ucrtbase.dll free(address: ptr) -> u64
+    handler crt_free
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: a null address is a no-op exactly as documented; releasing a non-allocation stops the guest with the memory fault
+    ref malloc.h free
+    test legacy_function_imports_run_the_same_services

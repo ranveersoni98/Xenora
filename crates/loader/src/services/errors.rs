@@ -35,6 +35,7 @@ const ACCEPTED_FLAGS: u32 = ALLOCATE_BUFFER
 
 const ERRHANDLING_API: &str = "api-ms-win-core-errorhandling-l1-1-0.dll";
 const DEBUG_API: &str = "api-ms-win-core-debug-l1-1-0.dll";
+const WER_API: &str = "api-ms-win-core-windowserrorreporting-l1-1-0.dll";
 
 /// The system message table, in en-US, from the public winerror.h
 /// documentation. Entries end with the trailing newline real system
@@ -428,4 +429,25 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         crate::exceptions::debug_break,
     );
     registry.alias("api-ms-win-core-debug-l1-1-2.dll", KERNEL32, "DebugBreak");
+
+    // Bounded: no host WER/unhandled-filter integration; fail-safe no-op/success.
+    registry.register_with_status(
+        KERNEL32,
+        "UnhandledExceptionFilter",
+        ServiceStatus::Partial,
+        move |_args, _cpu, _mem| Ok(0),
+    );
+    registry.alias(ERRHANDLING_API, KERNEL32, "UnhandledExceptionFilter");
+    registry.register_with_status(
+        WER_API,
+        "WerRegisterFile",
+        ServiceStatus::Partial,
+        move |_args, _cpu, _mem| Ok(0),
+    );
+    registry.register_with_status(
+        KERNEL32,
+        "WerRegisterFile",
+        ServiceStatus::Partial,
+        move |_args, _cpu, _mem| Ok(0),
+    );
 }

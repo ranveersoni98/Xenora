@@ -66,3 +66,13 @@ pub(super) fn lookup(kind: u32) -> Option<&'static str> {
     let kind = kind & !LOCALE_NOUSEROVERRIDE;
     TABLE.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
 }
+
+/// Bounded locale name lookup. Only en-US is modeled; unknown names return 0.
+pub(super) fn locale_name_to_lcid(name: &str) -> u32 {
+    let n = name.trim_end_matches('\0');
+    if n.eq_ignore_ascii_case("en-US") || n.eq_ignore_ascii_case("en_US") || n.is_empty() {
+        EN_US
+    } else {
+        0
+    }
+}

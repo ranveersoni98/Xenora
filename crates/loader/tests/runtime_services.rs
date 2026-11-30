@@ -7517,6 +7517,15 @@ fn the_string_comparison_services_answer_in_byte_order() {
     // Ordinal: 'e'(0x65) > 'E'(0x45), so "Hello" sorts after "HELLO".
     assert!((guest.call("lstrcmpA", &[SCRATCH, SCRATCH + 0x10]) as i32) > 0);
     assert!((guest.call("lstrcmpA", &[SCRATCH + 0x10, SCRATCH]) as i32) < 0);
+
+    // The wide form compares UTF-16 units; "aBc" sorts after "AbC" because
+    // lowercase ASCII has higher code points than uppercase.
+    assert_eq!(
+        guest.call("lstrcmpW", &[SCRATCH + 0x30, SCRATCH + 0x30]) as i32,
+        0
+    );
+    assert!((guest.call("lstrcmpW", &[SCRATCH + 0x30, SCRATCH + 0x40]) as i32) < 0);
+    assert!((guest.call("lstrcmpW", &[SCRATCH + 0x40, SCRATCH + 0x30]) as i32) > 0);
     assert_eq!(
         guest.call("lstrcmpiA", &[SCRATCH, SCRATCH + 0x10]) as i32,
         0

@@ -612,7 +612,7 @@ fn unsupported_vector_encodings_are_rejected() {
         &[0xF2, 0x66, 0x0F, 0x38, 0x37, 0xC1],       // F2 over the 66 of pcmpgtq
         &[0x66, 0x0F, 0x38, 0x13, 0xC1],             // unassigned without VEX
         &[0x66, 0x0F, 0x3A, 0x18, 0xC1, 0x00],       // unassigned without VEX
-        &[0xC4, 0xE2, 0x71, 0xDC, 0xD0],             // vaesenc xmm0, xmm1, xmm2
+        &[0xC4, 0xE2, 0x75, 0xDC, 0xD0],             // vaesenc with the reserved VEX.L=1
         &[0xC4, 0xE3, 0x71, 0x44, 0xC2, 0x00],       // vpclmulqdq xmm0, xmm1, xmm2, 0
         &[0x66, 0x0F, 0x3A, 0x00, 0xC1, 0x00],       // unassigned without VEX
         &[0x66, 0x0F, 0x39, 0x00, 0xC1],             // 0F 39 is no escape
@@ -885,6 +885,12 @@ fn rex_w_changes_no_form_that_ignores_it() {
         let machine = random.machine();
         let (mut cpu, _) = load(&machine, &case.code, MemoryPermissions::READ_WRITE);
         masked(&mut cpu);
+        // MASKMOVDQU stores through the implicit RDI address, which this
+        // harness otherwise sets to an unmapped string address. Aim it at the
+        // data buffer so both forms store and their bytes are compared.
+        if name == "maskmovdqu" {
+            cpu.gpr[7] = DATA;
+        }
         for native in [false, true] {
             let plain = outcome(native, &cpu, &case.code, &machine.operand);
             assert_eq!(plain.0, ExitReason::StepLimitExceeded, "{}", case.text);

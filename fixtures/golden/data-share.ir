@@ -1,0 +1,11 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = const.u32 0x000003fc
+0014: t2 = and.b32 t0, t1
+0018: t3 = const.u32 0x00000001
+001c: t4 = add.u32 t0, t3
+0020: ds.write.b32 t2, t4 offset=0
+0028: barrier.threadgroup
+002c: t7 = const.u32 0x00000004
+0030: t8 = xor.b32 t2, t7
+0034: t9 = ds.read.b32 t8 offset=0
+0040: store.u32 output[index], t9

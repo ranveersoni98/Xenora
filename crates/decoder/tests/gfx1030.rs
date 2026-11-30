@@ -660,6 +660,61 @@ fn reference_op(instruction: Instruction) -> Op {
                 BufferStoreWidth::Dword => RefStoreWidth::Dword,
             },
         },
+        Instruction::DataShareWrite {
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareWrite {
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareWrite2 {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+        } => Op::DataShareWrite2 {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+        },
+        Instruction::DataShareRead { dst, addr, offset } => Op::DataShareRead { dst, addr, offset },
+        Instruction::DataShareRead2 {
+            dst,
+            addr,
+            offset0,
+            offset1,
+        } => Op::DataShareRead2 {
+            dst,
+            addr,
+            offset0,
+            offset1,
+        },
+        Instruction::DataShareAtomicAdd {
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicAdd {
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareAtomicAddReturn {
+            dst,
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicAddReturn {
+            dst,
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::Barrier => Op::Barrier,
         Instruction::WaitLoad => Op::WaitRead,
         Instruction::WaitScalarLoad => Op::WaitScalar,
         Instruction::ScalarBufferLoad {

@@ -26,9 +26,9 @@ pub use rdna2::{
 };
 
 pub use semantics_gen::{
-    ImageSampleOp, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp,
-    ScalarImmediateOp, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op,
-    VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
+    DataShareOp, ImageSampleOp, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp,
+    ScalarImmediateCompareOp, ScalarImmediateOp, ScalarUnaryOp, SoppControlOp, VectorAluOp,
+    VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
     VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op,
     VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op,
     VectorPackedOp, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
@@ -520,6 +520,36 @@ pub enum Instruction {
         src0: VectorSource,
         src1: u8,
     },
+    /// DS indexed dword write. `offset` is the combined 16-bit byte offset.
+    DataShareWrite { addr: u8, data0: u8, offset: u16 },
+    /// DS indexed pair of dword writes at two byte offsets scaled by four.
+    DataShareWrite2 {
+        addr: u8,
+        data0: u8,
+        data1: u8,
+        offset0: u8,
+        offset1: u8,
+    },
+    /// DS indexed dword read. `offset` is the combined 16-bit byte offset.
+    DataShareRead { dst: u8, addr: u8, offset: u16 },
+    /// DS indexed pair of dword reads into `dst` and `dst + 1`.
+    DataShareRead2 {
+        dst: u8,
+        addr: u8,
+        offset0: u8,
+        offset1: u8,
+    },
+    /// DS indexed wrapping unsigned dword add without a return value.
+    DataShareAtomicAdd { addr: u8, data0: u8, offset: u16 },
+    /// DS indexed wrapping unsigned dword add returning the previous memory value.
+    DataShareAtomicAddReturn {
+        dst: u8,
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
+    /// Synchronize the waves of the synthetic threadgroup.
+    Barrier,
     /// SOPP jump to a stream byte offset when SCC is clear.
     BranchSccZero { target: usize },
     /// SOPP jump when the Wave32 execution mask is empty.
@@ -682,6 +712,13 @@ impl Instruction {
             Self::VectorCompareVop3 { op, .. } => op.assembly_name(),
             Self::VectorCompareVop3Pair { op, .. } => op.assembly_name(),
             Self::VectorAlu { op, .. } => op.assembly_name(),
+            Self::DataShareWrite { .. } => "ds_write_b32",
+            Self::DataShareWrite2 { .. } => "ds_write2_b32",
+            Self::DataShareRead { .. } => "ds_read_b32",
+            Self::DataShareRead2 { .. } => "ds_read2_b32",
+            Self::DataShareAtomicAdd { .. } => "ds_add_u32",
+            Self::DataShareAtomicAddReturn { .. } => "ds_add_rtn_u32",
+            Self::Barrier => "s_barrier",
             Self::BranchSccZero { .. } => "s_cbranch_scc0",
             Self::BranchExecZero { .. } => "s_cbranch_execz",
             Self::BranchVccZero { .. } => "s_cbranch_vccz",
@@ -724,6 +761,72 @@ impl fmt::Display for Instruction {
                     " v{data}, v{index}, s[{resource}:{last}], 0 idxen"
                 )
             }
+            Self::DataShareWrite {
+                addr,
+                data0,
+                offset,
+            } => {
+                write!(formatter, " v{addr}, v{data0}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareWrite2 {
+                addr,
+                data0,
+                data1,
+                offset0,
+                offset1,
+            } => {
+                write!(
+                    formatter,
+                    " v{addr}, v{data0}, v{data1} offset0:{offset0} offset1:{offset1}"
+                )
+            }
+            Self::DataShareRead { dst, addr, offset } => {
+                write!(formatter, " v{dst}, v{addr}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareRead2 {
+                dst,
+                addr,
+                offset0,
+                offset1,
+            } => {
+                write!(
+                    formatter,
+                    " v[{dst}:{}], v{addr} offset0:{offset0} offset1:{offset1}",
+                    u16::from(dst) + 1
+                )
+            }
+            Self::DataShareAtomicAdd {
+                addr,
+                data0,
+                offset,
+            } => {
+                write!(formatter, " v{addr}, v{data0}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareAtomicAddReturn {
+                dst,
+                addr,
+                data0,
+                offset,
+            } => {
+                write!(formatter, " v{dst}, v{addr}, v{data0}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::Barrier => Ok(()),
             Self::WaitLoad => formatter.write_str(" vmcnt(0)"),
             Self::WaitScalarLoad => formatter.write_str(" lgkmcnt(0)"),
             Self::ScalarBufferLoad {

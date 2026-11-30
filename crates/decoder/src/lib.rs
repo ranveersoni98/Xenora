@@ -3,14 +3,14 @@
 use std::fmt;
 
 pub use xenora_isa::{
-    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, ExportTarget, ImageSampleOp,
-    Instruction, InterpolationPhase, PackedSelect, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp,
-    ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, SoppControlOp,
-    VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op,
-    VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op,
-    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op,
-    VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
-    VectorUnaryOp, VectorUnaryVop3Op,
+    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DataShareOp, ExportTarget,
+    ImageSampleOp, Instruction, InterpolationPhase, PackedSelect, ScalarAluOp, ScalarBitTestOp,
+    ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp,
+    SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op,
+    VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp,
+    VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op,
+    VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp,
+    VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
 };
 use xenora_isa::{
     BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
@@ -83,7 +83,7 @@ impl fmt::Display for DecodedInstruction {
 
 /// Decoder failures classified for callers.
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeErrorKind {
     /// An instruction, second word or literal extends past the available input.
     Truncated {
@@ -113,7 +113,7 @@ pub enum DecodeErrorKind {
 
 /// A decoder error and the offset of the offending instruction.
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeError {
     /// Byte offset from the start of the stream.
     pub offset: usize,
@@ -300,6 +300,68 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             }
         };
         return Ok((Instruction::Export { target, sources }, len));
+    }
+    if let Some(op) = DataShareOp::from_word(first) {
+        // Guide Table 80 (section 13.5): OFFSET0/OFFSET1 are the low bytes,
+        // bit 16 is reserved clear, bit 17 is GDS (outside the LDS subset),
+        // and the second word carries byte-wise VGPR operand fields.
+        if first & 0x0003_0000 != 0 {
+            return Err(unsupported(
+                op.mnemonic(),
+                "expected LDS with reserved bit 16 and GDS clear",
+            ));
+        }
+        let len = 8;
+        let second = word(bytes, len)?;
+        let [addr, data0, data1, vdst] = second.to_le_bytes();
+        let combined = (first & 0xffff) as u16;
+        let offset0 = first as u8;
+        let offset1 = (first >> 8) as u8;
+        let instruction = match op {
+            DataShareOp::WriteB32 => Instruction::DataShareWrite {
+                addr,
+                data0,
+                offset: combined,
+            },
+            DataShareOp::Write2B32 => Instruction::DataShareWrite2 {
+                addr,
+                data0,
+                data1,
+                offset0,
+                offset1,
+            },
+            DataShareOp::ReadB32 => Instruction::DataShareRead {
+                dst: vdst,
+                addr,
+                offset: combined,
+            },
+            DataShareOp::Read2B32 => {
+                if vdst == u8::MAX {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "VDST must start a two-register pair",
+                    ));
+                }
+                Instruction::DataShareRead2 {
+                    dst: vdst,
+                    addr,
+                    offset0,
+                    offset1,
+                }
+            }
+            DataShareOp::AddU32 => Instruction::DataShareAtomicAdd {
+                addr,
+                data0,
+                offset: combined,
+            },
+            DataShareOp::AddRtnU32 => Instruction::DataShareAtomicAddReturn {
+                dst: vdst,
+                addr,
+                data0,
+                offset: combined,
+            },
+        };
+        return Ok((instruction, len));
     }
     if let Some(op) = ImageSampleOp::from_word(first) {
         // Non-NSA MIMG is two dwords; the form never takes a literal.

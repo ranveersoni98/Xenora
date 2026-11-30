@@ -76,6 +76,91 @@ recognized = true
 decoded = true
 llvm = "three-way passed"
 
+
+[[instruction]]
+form = "ds_write_b32"
+encoding = "DS, LDS mode, VGPR byte address and one VGPR data word; unsigned 16-bit byte immediate offset; compiler accepts only translation-time-proven dword-aligned addresses below 1024 and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL threadgroup uint store in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write2_b32"
+encoding = "DS, LDS mode, VGPR byte address and two VGPR data words; OFFSET0/OFFSET1 scaled to dwords; equal offsets perform only the first write; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL two threadgroup uint stores in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_b32"
+encoding = "DS, LDS mode, VGPR byte address, one VGPR destination and unsigned 16-bit byte immediate offset; one outstanding return completed only by `s_waitcnt lgkmcnt(0)`; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL threadgroup uint load in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read2_b32"
+encoding = "DS, LDS mode, VGPR byte address, a consecutive VGPR destination pair and OFFSET0/OFFSET1 scaled to dwords; equal offsets return the same word twice; one outstanding return completed only by `s_waitcnt lgkmcnt(0)`; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL two threadgroup uint loads in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_add_u32"
+encoding = "DS, LDS mode, VGPR byte address and one VGPR addend, no return; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL threadgroup atomic fetch-add in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_add_rtn_u32"
+encoding = "DS, LDS mode, VGPR byte address, one VGPR addend and one VGPR old-value destination; one outstanding return completed only by `s_waitcnt lgkmcnt(0)`; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL threadgroup atomic fetch-add with returned old value"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "s_barrier"
+encoding = "SOPP, exact immediate zero; full Wave32 EXEC"
+representation = "4 B"
+lowering = "MSL threadgroup barrier for threadgroup memory"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
 [[instruction]]
 form = "s_buffer_load_dword"
 encoding = "SMEM, one dword into any normal SGPR destination from s8 (initialized); descriptor s[0:3], the dispatch input; unsigned 20-bit immediate and optional translation-time SGPR byte offset; GLC and DLC clear"

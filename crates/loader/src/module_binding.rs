@@ -36,6 +36,7 @@ use std::fmt;
 
 use crate::export_table::ExportTableError;
 use crate::import_table::{ImportName, ImportTableError};
+use crate::imports::{ImportDiagnostic, ImportDiagnosticStatus};
 use crate::module_graph::{
     ExportKey, ForwarderStep, ImportOutcome, ImportResolution, ModuleGraph, ModuleReference,
     UnresolvedImportReason,
@@ -237,6 +238,26 @@ impl ModuleBindingPlan {
     /// resolved; inspect each slot outcome for those facts.
     pub fn inspection_is_complete(&self) -> bool {
         self.inspection_errors.is_empty()
+    }
+
+    /// Structured diagnostics for every unresolved ordinary IAT slot, in plan
+    /// order. The owning image is the consuming module's file name, and the
+    /// exact import kind is preserved from the PE entry. These are observations
+    /// only: the plan still refuses to write an unresolved slot, and none of
+    /// them is counted as an implemented service.
+    pub fn missing_imports(&self) -> Vec<ImportDiagnostic> {
+        self.slots
+            .iter()
+            .filter(|slot| matches!(slot.outcome, BindingOutcome::Unresolved(_)))
+            .map(|slot| ImportDiagnostic {
+                module: slot.requested_module.clone(),
+                symbol: slot.requested_symbol.to_string(),
+                kind: slot.requested_symbol.kind(),
+                image: Some(slot.consumer.file_name.clone()),
+                iat_rva: Some(slot.slot_rva),
+                status: ImportDiagnosticStatus::Missing,
+            })
+            .collect()
     }
 }
 

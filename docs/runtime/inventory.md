@@ -12,18 +12,18 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1171 |
+| Canonical services | 1232 |
 | Typed registry services | 304 |
-| Manual code registrations | 867 |
-| Canonical libraries | 32 |
-| Implemented | 264 |
-| Partial | 907 |
+| Manual code registrations | 928 |
+| Canonical libraries | 38 |
+| Implemented | 268 |
+| Partial | 964 |
 | Stub | 0 |
-| Data-import services | 15 |
-| Aliases of every kind | 1072 |
-| API-set aliases | 858 |
+| Data-import services | 16 |
+| Aliases of every kind | 1077 |
+| API-set aliases | 863 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 81 |
+| Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 0 |
 
@@ -32,37 +32,43 @@ independent acceptance or compatibility claims.
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
+| <code>api-ms-win-core-localization-l1-2-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>api-ms-win-core-localization-l1-2-3.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-synch-l1-2-0.dll</code> | <code>windows-system</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| <code>api-ms-win-core-windowserrorreporting-l1-1-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-crt-locale-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-crt-math-l1-1-0.dll</code> | <code>c-runtime</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 356 | 59 | 297 | 0 | 44 | 312 | 0 | 30 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 360 | 59 | 301 | 0 | 46 | 314 | 0 | 32 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 101 | 0 | 101 | 4 | 6 | 95 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 133 | 0 | 133 | 5 | 6 | 127 | 0 | 0 |
+| <code>msvcp140_2.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 13 | 28 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 330 | 213 | 117 | 0 | 111 | 219 | 0 | 11 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 332 | 213 | 119 | 0 | 111 | 221 | 0 | 11 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
-| <code>vcruntime140.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| <code>vcruntime140.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 65 | 0 | 65 | 0 | 6 | 59 | 0 | 6 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 0 | 22 | 0 | 22 | 0 | 0 | 20 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 34 | 0 | 34 | 0 | 34 | 0 | 0 | 0 |
-| <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
+| <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 6 | 0 | 6 | 0 | 0 | 6 | 0 | 0 |
 | <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 43 | 0 | 43 | 0 | 0 | 43 | 0 | 0 |
 | <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 22 | 0 | 22 | 0 | 6 | 16 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 0 | 8 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput1_4.dll</code> | <code>other</code> | 8 | 0 | 8 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput9_1_0.dll</code> | <code>other</code> | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
 | <code>xinputuap.dll</code> | <code>other</code> | 7 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
-| <code>xmem.dll</code> | <code>xbox-gaming</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>xmem.dll</code> | <code>xbox-gaming</code> | 12 | 0 | 12 | 0 | 0 | 12 | 0 | 0 |
 
 The full canonical rows, including kind, data-import, source and explicit-status
 metadata, are in `inventory.json`.
@@ -71,7 +77,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 858 |
+| API-set | 863 |
 | Ordinal | 35 |
 | Other module | 179 |
 
@@ -100,11 +106,13 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!GetDriveTypeA (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetDriveTypeW (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetFileSize (name)</code> | implemented | manual |
+| <code>kernel32.dll!GetFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetLogicalDrives (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetProcessTimes (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
 | <code>kernel32.dll!IsWow64Process (name)</code> | implemented | manual |
+| <code>kernel32.dll!LocalFileTimeToFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!MapViewOfFileEx (name)</code> | implemented | manual |
 | <code>kernel32.dll!MoveFileExA (name)</code> | implemented | manual |
 | <code>kernel32.dll!MoveFileExW (name)</code> | implemented | manual |

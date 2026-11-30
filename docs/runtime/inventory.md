@@ -25,7 +25,7 @@ independent acceptance or compatibility claims.
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
-| Structural consistency findings | 0 |
+| Structural consistency findings | 18 |
 
 ## Canonical services by library
 
@@ -213,6 +213,29 @@ None.
 ### Typed/manual source mismatches
 
 None.
+
+### Canonical registrations on API-set modules
+
+| Row | Detail |
+| --- | --- |
+| 1 | <code>{"kind": "name", "library": "api-ms-win-core-datetime-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "GetDateFormatEx"}</code> |
+| 2 | <code>{"kind": "name", "library": "api-ms-win-core-datetime-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "GetTimeFormatEx"}</code> |
+| 3 | <code>{"kind": "name", "library": "api-ms-win-core-localization-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "LocaleNameToLCID"}</code> |
+| 4 | <code>{"kind": "name", "library": "api-ms-win-core-localization-l1-2-3.dll", "source": "manual", "status": "partial", "symbol": "GetUserDefaultGeoName"}</code> |
+| 5 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppStateChangeNotification"}</code> |
+| 6 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppStateChangeNotification"}</code> |
+| 7 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppConstrainedChangeNotification"}</code> |
+| 8 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppConstrainedChangeNotification"}</code> |
+| 9 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WaitOnAddress"}</code> |
+| 10 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WakeByAddressAll"}</code> |
+| 11 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WakeByAddressSingle"}</code> |
+| 12 | <code>{"kind": "name", "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "WerRegisterFile"}</code> |
+| 13 | <code>{"kind": "name", "library": "api-ms-win-crt-locale-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_lock_locales"}</code> |
+| 14 | <code>{"kind": "name", "library": "api-ms-win-crt-locale-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_unlock_locales"}</code> |
+| 15 | <code>{"kind": "name", "library": "api-ms-win-crt-math-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "nexttowardf"}</code> |
+| 16 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_cwait"}</code> |
+| 17 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_spawnve"}</code> |
+| 18 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_wspawnve"}</code> |
 
 ## Wanted imports
 

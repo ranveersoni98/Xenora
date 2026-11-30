@@ -606,7 +606,7 @@ final class AuthoredPESessionModel: ObservableObject {
     private var shouldRecordReplay: Bool { launchConfiguration?.deterministicClock == true && !isReplay }
 
     var canCancel: Bool {
-        process != nil && !cancelled && !receivedDone
+        process != nil && !cancelled && !receivedDone && failure == nil
     }
 
     func cancel() {

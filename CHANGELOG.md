@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 ### Added
+- Nested-load fixture: a runtime-loaded outer DLL whose `DllMain` itself calls `LoadLibrary` for the inner one, with guest-verified proof that the inner initialization completes before the outer attach resumes — the positive control exits exactly 66 and unprovisioned shapes fail at distinct honest steps (#2014).
 - The four SSE prefetch hints (`PREFETCHNTA`, `PREFETCHT0`, `PREFETCHT1` and `PREFETCHT2`) now execute in the interpreter and ARM64 dynamic binary translator as explicit no-fault no-ops. Their ModRM address is decoded but never read. Register operands and LOCK are #UD as documented; Xenora's decoder also continues to refuse operand-size and repeat prefixes on forms that do not declare them. LLVM-assembled fixtures cover every digit, and deterministic dual-engine controls check an unmapped address, complete state preservation and the refused encodings. The SSE CPUID witness is now an unsupported MMX-state conversion rather than a prefetch hint, and the feature bit remains clear. Local Apple Silicon verification only; no hardware, Windows, Xbox, game-execution or independent-acceptance claim is made.
 
 ### Fixed

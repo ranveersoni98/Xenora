@@ -176,6 +176,47 @@ static void check_padding_modifier(void) {
     }
 }
 
+static void check_composite_padding(void) {
+    static const struct {
+        int hour;
+        const character *expected;
+    } cases[] = {
+        {0, CALENDAR_TEXT("1/02/03|2003-01-02|12:02:03 AM|0:02|0:02:03|"
+                          "01/02/03|2003-01-02|12:02:03 AM|00:02|00:02:03|00:02:03")},
+        {1, CALENDAR_TEXT("1/02/03|2003-01-02|1:02:03 AM|1:02|1:02:03|"
+                          "01/02/03|2003-01-02|01:02:03 AM|01:02|01:02:03|01:02:03")},
+        {23, CALENDAR_TEXT("1/02/03|2003-01-02|11:02:03 PM|23:02|23:02:03|"
+                           "01/02/03|2003-01-02|11:02:03 PM|23:02|23:02:03|23:02:03")},
+    };
+    const character format[] = CALENDAR_TEXT("%#D|%#F|%#r|%#R|%#T|%D|%F|%r|%R|%T|%#X");
+    const character guard = 0x5a;
+    struct tm time = {3, 2, 0, 2, 0, 103, 4, 1, 0};
+    for (size_t index = 0; index < UNITS(cases); ++index) {
+        character buffer[128];
+        size_t length = 0;
+        while (cases[index].expected[length] != 0)
+            ++length;
+        if (length > UNITS(buffer) - 3)
+            ExitProcess(66);
+        time.tm_hour = cases[index].hour;
+        for (size_t unit = 0; unit < UNITS(buffer); ++unit)
+            buffer[unit] = guard;
+        if (FORMAT_TIME(buffer + 1, length + 1, format, &time) != length)
+            ExitProcess(58 + (unsigned int)index);
+        for (size_t unit = 0; unit <= length; ++unit)
+            if (buffer[unit + 1] != cases[index].expected[unit])
+                ExitProcess(61 + (unsigned int)index);
+        if (buffer[0] != guard || buffer[length + 2] != guard)
+            ExitProcess(64);
+
+        for (size_t unit = 0; unit < UNITS(buffer); ++unit)
+            buffer[unit] = guard;
+        if (FORMAT_TIME(buffer + 1, length, format, &time) != 0 ||
+            buffer[0] != guard || buffer[length + 1] != guard || buffer[length + 2] != guard)
+            ExitProcess(65);
+    }
+}
+
 void entry(void) {
     const struct tm leap_day = {0, 0, 0, 29, 1, 124, 4, 59, 0};
 #if WIDE_CALENDAR
@@ -232,6 +273,7 @@ void entry(void) {
     check_iso_weeks();
     check_twelve_hour_clock();
     check_padding_modifier();
+    check_composite_padding();
 #if WIDE_CALENDAR
     if (invalid_calls != 3)
         ExitProcess(39);

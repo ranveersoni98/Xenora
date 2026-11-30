@@ -97,6 +97,27 @@ pub(super) fn register_math_primitives(registry: &mut ImportRegistry) {
         );
         registry.alias(MATH_API, UCRT, symbol);
     }
+    for (symbol, function) in [
+        (
+            "erff",
+            (|x| host::erf(f64::from(x)) as f32) as fn(f32) -> f32,
+        ),
+        ("exp2f", f32::exp2),
+        ("log10f", f32::log10),
+        ("log2f", f32::log2),
+        ("sinhf", f32::sinh),
+    ] {
+        registry.register_with_status(
+            UCRT,
+            symbol,
+            ServiceStatus::Implemented,
+            move |args, cpu, memory| {
+                let input = Call::new(args, cpu, memory).f32(0)?;
+                Ok(result32(&[input], function(value32(input))).place(cpu))
+            },
+        );
+        registry.alias(MATH_API, UCRT, symbol);
+    }
     for (symbol, function) in [("acosf", f32::acos as fn(f32) -> f32), ("asinf", f32::asin)] {
         registry.register_with_status(
             UCRT,

@@ -1110,45 +1110,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt_jump::register(registry);
     xnetworking::register(registry);
 
-    // The legacy CRT variables a msvcrt.dll-linked image imports as data
-    // (#643). Each cell is the one the modern accessors maintain, so the
-    // legacy data view and the function view cannot disagree. `__initenv`
-    // shares the `_environ` cell: the environment never changes here, which
-    // keeps the two identical, as they start on Windows. `_timezone` stays
-    // zero with the documented UTC clock.
-    for (symbol, variable) in [
-        ("__argc", crt_arguments::Variable::Argc),
-        ("__argv", crt_arguments::Variable::Argv),
-        ("_environ", crt_arguments::Variable::Environ),
-        ("__initenv", crt_arguments::Variable::Environ),
-    ] {
-        let s = state.clone();
-        registry.register_data(
-            "msvcrt.dll",
-            symbol,
-            ServiceStatus::Partial,
-            move |memory| cell_memory(s.crt_arguments().address(memory, variable)),
-        );
-    }
-    for (symbol, index) in [("_fmode", 0_u64), ("_commode", 1_u64)] {
-        let s = state.clone();
-        registry.register_data(
-            "msvcrt.dll",
-            symbol,
-            ServiceStatus::Partial,
-            move |memory| cell_memory(s.crt_startup().file_mode_address(memory, index)),
-        );
-    }
-    {
-        let s = state.clone();
-        registry.register_data(
-            "msvcrt.dll",
-            "_timezone",
-            ServiceStatus::Partial,
-            move |memory| cell_memory(s.crt_startup().timezone_address(memory)),
-        );
-    }
-
     let s = state.clone();
     registry.register(KERNEL32, "GetThreadId", move |args, cpu, mem| {
         let handle = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
@@ -1651,6 +1612,62 @@ pub(crate) mod handlers {
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
+
+    // Data-export providers for the legacy CRT variables a msvcrt.dll-linked
+    // image imports as data (#643). Each cell is the one the modern accessors
+    // maintain, so the legacy data view and the function view cannot
+    // disagree. `__initenv` shares the `_environ` cell: the environment never
+    // changes here, which keeps the two identical, as they start on Windows.
+    // `_timezone` stays zero with the documented UTC clock.
+    fn crt_variable(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        variable: super::crt_arguments::Variable,
+    ) -> Result<u64, MemoryError> {
+        cell_memory(state.crt_arguments().address(memory, variable))
+    }
+
+    pub fn argc_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        crt_variable(state, memory, super::crt_arguments::Variable::Argc)
+    }
+
+    pub fn argv_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        crt_variable(state, memory, super::crt_arguments::Variable::Argv)
+    }
+
+    pub fn environ_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        crt_variable(state, memory, super::crt_arguments::Variable::Environ)
+    }
+
+    pub fn fmode_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        cell_memory(state.crt_startup().file_mode_address(memory, 0))
+    }
+
+    pub fn commode_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        cell_memory(state.crt_startup().file_mode_address(memory, 1))
+    }
+
+    pub fn timezone_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        cell_memory(state.crt_startup().timezone_address(memory))
+    }
 
     /// XAudio2Create: creates the engine a guest mixes through.
     pub fn xaudio2_create(

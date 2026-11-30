@@ -536,16 +536,18 @@ fn unsupported_objects_fail_at_creation() {
         (
             SamplerDesc {
                 address_v: 4,
+                border_color: [1.0, 0.0, 0.0, 1.0],
                 ..point
             },
-            "border addressing",
+            "border addressing with a colour Metal cannot represent",
         ),
         (
             SamplerDesc {
                 address_w: 4,
+                border_color: [0.5, 0.5, 0.5, 1.0],
                 ..point
             },
-            "border addressing on W",
+            "border addressing on W with a colour Metal cannot represent",
         ),
         (
             SamplerDesc {

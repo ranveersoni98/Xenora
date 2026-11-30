@@ -23,7 +23,9 @@ pub use bc7::{BC7_SUPPORTED_MODES, bc7_mode, decode_bc7};
 pub use footprint::{
     BcCopyAlignment, BcFootprint, BcFormat, BcTextureDesc, BcTextureLayout, PackedBcUpload,
 };
-pub use sampler::{AddressMode, FilterMode, SamplerDesc, SamplerError, TextureMetadata};
+pub use sampler::{
+    AddressMode, BorderColor, FilterMode, SamplerDesc, SamplerError, TextureMetadata,
+};
 pub use upload::{
     Bc1Subresource, Bc1Upload, Bc1UploadDesc, BcAlphaFormat, BcAlphaUpload, BcAlphaUploadDesc,
     BcChannelFormat, BcChannelUpload, BcChannelUploadDesc, BptcFormat, BptcUpload, BptcUploadDesc,

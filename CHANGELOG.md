@@ -18,6 +18,16 @@ exact revision and known limitations.
 
 
 ### Added
+- D3D12 samplers accept the `BORDER` (4) address mode beside `WRAP` (1),
+  `MIRROR` (2), `CLAMP` (3) and `MIRROR_ONCE` (5), with the three border
+  colours a native Metal sampler can hold: transparent black, opaque black
+  and opaque white. A border colour outside those three, including one with
+  a NaN component, is refused when an axis uses border addressing, and the
+  colour is ignored when no axis does, as in D3D12. The software reference
+  reads the border colour instead of a texel when a border axis is outside
+  the texture, and the native Metal sampler maps the mode to
+  `ClampToBorderColor` with the matching border colour (#2085).
+
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

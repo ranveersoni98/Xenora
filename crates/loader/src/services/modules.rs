@@ -247,6 +247,11 @@ impl References {
         next.is_some()
     }
 
+    /// Remove the process-resident pin of one handle, keeping any count.
+    fn unpin(&mut self, handle: u64) {
+        self.pinned.remove(&handle);
+    }
+
     /// Retract the reference a failed dynamic attach never published. The
     /// image stays mapped and catalogued — memory is never reclaimed — but
     /// with neither a count nor a pin it is invisible to `GetModuleHandle`
@@ -456,6 +461,49 @@ impl Modules {
             .lock()
             .expect("module references")
             .retract(base);
+    }
+
+    /// Remove the process-resident pin of a freshly registered module. The
+    /// LoadLibrary integration unpins exactly the root the guest receives:
+    /// dependency modules keep their pin in this iteration because reference
+    /// tracking across a batch is not yet implemented, so they stay resident
+    /// for the process lifetime rather than dangling inside a consumer.
+    pub(crate) fn unpin_dynamic_reference(&self, base: u64) {
+        self.references
+            .lock()
+            .expect("module references")
+            .unpin(base);
+    }
+
+    /// Whether a base belongs to the dynamic catalog.
+    pub(crate) fn is_dynamic_module(&self, base: u64) -> bool {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .by_base
+            .contains_key(&base)
+    }
+
+    /// Remove one dynamic module from the catalog, returning its logical
+    /// name. The name becomes available for a fresh load again. The caller
+    /// releases the image memory in the same service invocation, so no guest
+    /// observation can separate the two.
+    pub(crate) fn remove_dynamic(&self, base: u64) -> Option<String> {
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        let index = dynamic.by_base.get(&base).copied()?;
+        let removed = dynamic.modules.remove(index);
+        let entries: Vec<(u64, String)> = dynamic
+            .modules
+            .iter()
+            .map(|module| (module.base, module.name.to_ascii_lowercase()))
+            .collect();
+        dynamic.by_base.clear();
+        dynamic.by_name.clear();
+        for (index, (base, name)) in entries.into_iter().enumerate() {
+            dynamic.by_base.insert(base, index);
+            dynamic.by_name.insert(name, index);
+        }
+        Some(removed.name)
     }
 
     /// Resolve a procedure export. Guest-module direct exports are guest image
@@ -810,6 +858,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
                     }
                 }
+                // Exactly the root the guest receives is unpinned: it unloads
+                // when its count reaches zero. Dependency modules keep their
+                // process-resident pin until inter-module reference tracking
+                // exists.
+                modules.unpin_dynamic_reference(preparation.root_handle);
                 let mut calls: std::collections::VecDeque<_> = preparation.initializers.into();
                 match calls.pop_front() {
                     None => Ok(CallbackStart::Return(preparation.root_handle)),
@@ -868,18 +921,34 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let release_trampolines = registry.dynamic_trampolines();
     registry.register(KERNEL32, "FreeLibrary", move |args, cpu, memory| {
         let modules = release.get().expect("built-in module catalog");
-        let mut references = modules.references.lock().expect("module references");
-        let Some(count) = references.counts.get_mut(&args.rcx) else {
-            return release_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        *count -= 1;
-        if *count == 0 {
-            references.counts.remove(&args.rcx);
-            if !references.is_loaded(memory, args.rcx)
-                && let Some(exports) = modules.exports.get(&args.rcx)
-            {
-                release_trampolines.revoke(exports.values().copied());
+        let unload_dynamic = {
+            let mut references = modules.references.lock().expect("module references");
+            let Some(count) = references.counts.get_mut(&args.rcx) else {
+                return release_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+            };
+            *count -= 1;
+            if *count != 0 {
+                return Ok(1);
             }
+            references.counts.remove(&args.rcx);
+            if references.is_loaded(memory, args.rcx) {
+                return Ok(1);
+            }
+            if let Some(exports) = modules.exports.get(&args.rcx) {
+                release_trampolines.revoke(exports.values().copied());
+                return Ok(1);
+            }
+            modules.is_dynamic_module(args.rcx)
+        };
+        // A dynamic module whose last reference is gone unloads for real:
+        // the catalog entry goes first so a same-name load can start fresh,
+        // then the image memory and its function table release together.
+        // Detach notifications do not exist yet; dependency modules keep
+        // their process-resident pin, so only an explicitly unpinned root
+        // can reach this path.
+        if unload_dynamic {
+            let _name = modules.remove_dynamic(args.rcx);
+            memory.release_module_image(args.rcx);
         }
         Ok(1)
     });

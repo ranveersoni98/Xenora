@@ -66,7 +66,7 @@ void entry(void) {
     if (!FreeLibrary(module)) {
         ExitProcess(27);
     }
-    if (probe != 11) {
+    if (probe != 1111) {
         ExitProcess(29);
     }
     ExitProcess(checksum);

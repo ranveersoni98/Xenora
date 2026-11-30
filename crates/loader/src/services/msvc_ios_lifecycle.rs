@@ -67,12 +67,14 @@ const BADBIT: u32 = 4;
 /// constructor is written here.
 const IOSTREAM_GCOUNT: u64 = 8;
 const IOSTREAM_IOS: u64 = 32;
-/// Standalone narrow `basic_istream` x64 layout: vbtable at 0, `_Chcount` at 8
-/// and the single virtual `basic_ios` subobject at 16. It has no second
-/// vbtable or vtordisp word. The virtual-table and vbtable words remain guest
-/// owned.
+/// Standalone narrow `basic_istream` x64 layout: vbtable at 0, `_Chcount` at
+/// 8, caller-owned padding and the vtordisp word at 16/20 and the single
+/// virtual `basic_ios` subobject at 24. The pinned public Microsoft STL
+/// istream header specifies `#pragma vtordisp(push, 2)`; a Microsoft x64
+/// compiler emits a 120-byte object under that pragma. The virtual-table,
+/// vbtable and vtordisp words remain guest owned.
 const ISTREAM_GCOUNT: u64 = 8;
-const ISTREAM_IOS: u64 = 16;
+const ISTREAM_IOS: u64 = 24;
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
 /// Offset of the last `basic_ios` member, the fill character.
 pub(super) const BASIC_IOS_LAST_FIELD: u64 = 88;
@@ -206,14 +208,19 @@ pub(super) fn destroy_basic_ios(memory: &mut GuestMemory, object: u64) -> Result
 /// calls `basic_ios::init(buffer, isstd)` once through its one virtual base.
 /// A true `_Isstd` would claim a global standard-stream slot, which Xenora's
 /// synthesized standard streams do not own; refuse before mutating the object.
+/// The Microsoft x64 compiler passes a hidden trailing most-derived argument:
+/// a zero value means the object is being inherited into a further-derived
+/// stream, whose construction vtables and shared-base ownership stay explicit
+/// refusals here.
 fn construct_basic_istream(
     memory: &mut GuestMemory,
     object: u64,
     buffer: u64,
     standard: bool,
+    most_derived: bool,
     locale_state: &LocaleShared,
 ) -> Result<u64, ExitReason> {
-    if standard {
+    if standard || !most_derived {
         return Err(LIMIT);
     }
     validate(memory, object, ISTREAM_IOS + 88)?;
@@ -350,7 +357,14 @@ pub(super) fn register(registry: &mut ImportRegistry, locale_state: LocaleShared
         BASIC_ISTREAM_CTOR,
         ServiceStatus::Partial,
         move |args, _, memory| {
-            construct_basic_istream(memory, args.rcx, args.rdx, args.r8 != 0, &shared)
+            construct_basic_istream(
+                memory,
+                args.rcx,
+                args.rdx,
+                args.r8 != 0,
+                args.r9 != 0,
+                &shared,
+            )
         },
     );
     registry.register_with_status(

@@ -706,6 +706,9 @@ pub fn run_package_startup_with_entry_observer(
 
     let tls = prepare_module_tls(&images, &reservations, &mut memory, layout.thread_tls_base)
         .map_err(PackageStartupError::Tls)?;
+    if let Some((state, _)) = &scheduler {
+        state.set_static_tls_templates(crate::module_tls::static_tls_templates(&tls));
+    }
     diagnostics.modules = module_diagnostics(
         &graph,
         &bases,

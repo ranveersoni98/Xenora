@@ -49,6 +49,7 @@ mod msvc_basic_ios;
 mod msvc_ctype;
 mod msvc_ios_lifecycle;
 mod msvc_ios_storage;
+mod msvc_istream_float_ptr;
 mod msvc_istream_extract;
 mod msvc_locale;
 mod msvc_lockit;
@@ -1108,6 +1109,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     let locale_state = msvc_locale::shared_state();
     let ios_storage = msvc_ios_storage::Storage::new();
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
+    msvc_istream_float_ptr::register(registry);
     msvc_istream_extract::register(registry);
     msvc_basic_ios::register(registry);
     msvc_locale::register(registry, Arc::clone(&locale_state));

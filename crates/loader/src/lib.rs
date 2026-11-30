@@ -65,7 +65,10 @@ pub use graphics::{
     GraphicsContext, GraphicsError, GraphicsHandle, GraphicsResource, ResourceDesc,
     ResourceDimension, ResourceStates,
 };
-pub use imports::{ImportError, ImportRegistry, ServiceDescriptor, ServiceHandler, Win64Args};
+pub use imports::{
+    ImportDiagnosticLog, ImportDiagnosticStatus, ImportError, ImportRegistry, ServiceDescriptor,
+    ServiceHandler, ServiceStatus, Win64Args,
+};
 pub use jit::{JitError, JitMemory};
 pub use memory::{GuestMemory, MemoryError, MemoryPermissions};
 pub use module_exceptions::{

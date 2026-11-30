@@ -17,11 +17,12 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 sha2 = "0.10"
+xenora = { path = "../../crates/cli" }
 xenora-loader = { path = "../../crates/loader" }
 xenora-shader = { path = "../../crates/shader" }
 xenora-xtre = { path = "../../crates/xtre" }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
-objc2-metal = { version = "=0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLDevice"] }
+objc2-metal = { version = "=0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLCommandQueue", "MTLDevice"] }
 xenora-metal = { path = "../../crates/metal" }
 xenora-texture = { path = "../../crates/texture" }

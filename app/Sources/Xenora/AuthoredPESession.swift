@@ -115,7 +115,7 @@ struct AuthoredPESessionTranscript {
     static let maxDimension = 256
     private static let maxLine = maxDimension * maxDimension * 8 + 128
     private var line: [UInt8] = []
-    private var ready = false
+    private(set) var hasReceivedReady = false
     private var done = false
     private var frames = 0
 
@@ -144,11 +144,11 @@ struct AuthoredPESessionTranscript {
     private mutating func parseLine() throws -> AuthoredPESessionRecord {
         let malformed = AuthoredPESessionError("The session returned an invalid frame or completion record.")
         guard !done, let text = String(bytes: line, encoding: .ascii) else { throw malformed }
-        if !ready {
+        if !hasReceivedReady {
             guard text == "ready" else {
                 throw AuthoredPESessionError("The session did not start with a ready record.")
             }
-            ready = true
+            hasReceivedReady = true
             return .ready
         }
         if text == "done frames=\(frames)" {
@@ -200,41 +200,105 @@ private enum AuthoredPESessionEvent: Sendable {
     case exited(reaped: Bool, status: Int32?, problem: String?, diagnostics: String)
 }
 
-private final class SessionReadState: @unchecked Sendable {
+nonisolated func pollAuthoredSessionOutput(
+    hasExited: () -> Bool,
+    poll: () -> Int32
+) -> (available: Int32, drained: Bool) {
+    // The launcher can write and exit between a timeout and its inspection.
+    // Only an empty poll started after observing exit proves the pipe is drained.
+    let exitedBeforePoll = hasExited()
+    let available = poll()
+    return (available, available == 0 && exitedBeforePoll)
+}
+
+nonisolated func authoredSessionOutputPollTimeout(
+    now: DispatchTime, deadline: DispatchTime?, exitObservedAt: DispatchTime?
+) -> Int32? {
+    guard let deadline, now >= deadline else { return 100 }
+    // After an on-time exit, read buffered output without waiting on a pipe
+    // that another process might still hold open.
+    guard let exitObservedAt, exitObservedAt < deadline else { return nil }
+    return 0
+}
+
+nonisolated func authoredSessionExitProblem(
+    observedAt: DispatchTime?, deadline: DispatchTime
+) -> String? {
+    guard let observedAt else { return "The session launcher did not exit after shutdown." }
+    guard observedAt < deadline else {
+        return "The session launcher did not exit before the shutdown deadline."
+    }
+    return nil
+}
+
+private final class SessionProcessState: @unchecked Sendable {
     private let lock = NSLock()
+    private var input: FileHandle?
     private var cancelled = false
     private var outputClosed = false
     private var shutdownDeadline: DispatchTime?
-    private var exited = false
+    private var exitObservedAt: DispatchTime?
     private var status: Int32?
     private var stoppingDiagnostics = false
     private var diagnostics = ""
 
+    init(input: FileHandle?) { self.input = input }
+
     var isCancelled: Bool { lock.withLock { cancelled } }
     var deadline: DispatchTime? { lock.withLock { shutdownDeadline } }
-    var didExit: Bool { lock.withLock { exited } }
+    var observedExitTime: DispatchTime? { lock.withLock { exitObservedAt } }
+    var didExit: Bool { observedExitTime != nil }
     var exitStatus: Int32? { lock.withLock { status } }
     var shouldStopDiagnostics: Bool { lock.withLock { stoppingDiagnostics } }
-    /// Exactly one side observes the second of cancellation and output closure.
-    func cancel() -> Bool {
+    func cancel() {
         lock.withLock {
-            guard !cancelled else { return false }
+            guard !cancelled else { return }
             cancelled = true
-            return outputClosed
+            if outputClosed { try? closeInputLocked() }
         }
     }
 
-    func recordOutputClosed() -> Bool {
+    func disconnectOutput(_ output: FileHandle, abandonInput: Bool) {
         lock.withLock {
+            // EOF on stdin requests Finish. Disconnect output first so the
+            // supervisor abandons the session instead of publishing an export.
+            try? output.close()
             outputClosed = true
-            return cancelled
+            if cancelled || abandonInput { try? closeInputLocked() }
         }
     }
-    func beginShutdown(by deadline: DispatchTime) { lock.withLock { shutdownDeadline = deadline } }
+    func writeInput(_ bytes: Data) throws -> Bool {
+        try lock.withLock {
+            guard let input else { return false }
+            try input.write(contentsOf: bytes)
+            return true
+        }
+    }
+    func closeInput() throws {
+        try lock.withLock { try closeInputLocked() }
+    }
+    private func closeInputLocked() throws {
+        guard let input else { return }
+        self.input = nil
+        try input.close()
+    }
+    func beginShutdown(by deadline: DispatchTime) {
+        lock.withLock {
+            guard !cancelled, shutdownDeadline == nil else { return }
+            shutdownDeadline = deadline
+        }
+    }
+    func outputPollTimeout() -> Int32? {
+        lock.withLock {
+            authoredSessionOutputPollTimeout(
+                now: .now(), deadline: shutdownDeadline, exitObservedAt: exitObservedAt
+            )
+        }
+    }
     func recordExit(_ status: Int32?) {
         lock.withLock {
             self.status = status
-            exited = true
+            exitObservedAt = .now()
         }
     }
     func stopDiagnostics() { lock.withLock { stoppingDiagnostics = true } }
@@ -242,15 +306,14 @@ private final class SessionReadState: @unchecked Sendable {
     func readDiagnostics() -> String { lock.withLock { diagnostics } }
 }
 
-/// Input writes and Finish belong to the model's main actor. Each read
-/// descriptor has one background owner. Cancel closes the input writer
-/// only after the output reader has disconnected its pipe.
+/// The main actor sends input and requests Finish. Each read descriptor has
+/// one background owner. Failure and cancellation disconnect output before
+/// closing input so the launcher abandons the session.
 @MainActor
 private final class AuthoredPESessionProcess {
     let events: AsyncStream<AuthoredPESessionEvent>
-    private let input: FileHandle?
     private let shutdownGrace: TimeInterval
-    private let readState = SessionReadState()
+    private let state: SessionProcessState
 
     init(executable: URL, configuration: AuthoredPESessionConfiguration, shutdownGrace: TimeInterval) throws {
         let process = Process()
@@ -282,12 +345,12 @@ private final class AuthoredPESessionProcess {
             accessURLs.append(standardInputFile)
         }
         let scoped = accessURLs.filter { $0.startAccessingSecurityScopedResource() }
-        let state = readState
+        let state = SessionProcessState(input: input)
         let exit = DispatchSemaphore(value: 0)
         process.terminationHandler = { child in
             let status = child.terminationReason == .exit ? child.terminationStatus : nil
-            for url in scoped { url.stopAccessingSecurityScopedResource() }
             state.recordExit(status)
+            for url in scoped { url.stopAccessingSecurityScopedResource() }
             exit.signal()
         }
         do {
@@ -296,7 +359,7 @@ private final class AuthoredPESessionProcess {
             for url in scoped { url.stopAccessingSecurityScopedResource() }
             throw error
         }
-        self.input = input
+        self.state = state
         self.shutdownGrace = shutdownGrace
         try? stdin?.fileHandleForReading.close()
         try? stdout.fileHandleForWriting.close()
@@ -306,6 +369,7 @@ private final class AuthoredPESessionProcess {
         self.events = events
         let output = stdout.fileHandleForReading
         let errors = stderr.fileHandleForReading
+        let replayShutdownGrace = stdin == nil ? shutdownGrace : nil
         let drain = DispatchGroup()
         drain.enter()
         DispatchQueue.global(qos: .userInitiated).async {
@@ -314,16 +378,15 @@ private final class AuthoredPESessionProcess {
             drain.leave()
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            let problem = Self.readRecords(output, state: state, continuation: continuation)
-            try? output.close()
-            if state.recordOutputClosed() {
-                // EOF on stdin requests Finish. Disconnect output first so the
-                // supervisor abandons the session instead of publishing an export.
-                try? input?.close()
-            }
-            let exitProblem = Self.awaitExit(
-                process, semaphore: exit, deadline: state.deadline ?? .now() + shutdownGrace
+            let (problem, abandonInput) = Self.readRecords(
+                output, state: state, replayShutdownGrace: replayShutdownGrace, continuation: continuation
             )
+            state.disconnectOutput(output, abandonInput: abandonInput)
+            let deadline = state.deadline ?? .now() + shutdownGrace
+            // A pending semaphore signal can succeed even after its wait
+            // deadline. Check the recorded exit before reporting a success.
+            let exitProblem = Self.awaitExit(process, semaphore: exit, deadline: deadline)
+                ?? authoredSessionExitProblem(observedAt: state.observedExitTime, deadline: deadline)
             if drain.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
                 state.stopDiagnostics()
                 _ = drain.wait(timeout: .now() + .milliseconds(250))
@@ -337,27 +400,21 @@ private final class AuthoredPESessionProcess {
         }
     }
 
-    func send(_ value: UInt32) throws {
-        guard let input else { throw AuthoredPESessionError("Replay has no manual input.") }
-        try input.write(contentsOf: Data("\(value)\n".utf8))
+    func send(_ value: UInt32) throws -> Bool {
+        try state.writeInput(Data("\(value)\n".utf8))
     }
 
     func finish() throws {
-        guard let input else { throw AuthoredPESessionError("Replay finishes automatically.") }
-        beginShutdown()
-        try input.close()
-    }
-
-    func beginShutdown() {
-        readState.beginShutdown(by: .now() + shutdownGrace)
+        state.beginShutdown(by: .now() + shutdownGrace)
+        try state.closeInput()
     }
 
     func cancel() {
-        if readState.cancel() { try? input?.close() }
+        state.cancel()
     }
 
     deinit {
-        if readState.cancel() { try? input?.close() }
+        state.cancel()
     }
 
     private nonisolated static func awaitExit(
@@ -384,45 +441,53 @@ private final class AuthoredPESessionProcess {
 
     private nonisolated static func readRecords(
         _ output: FileHandle,
-        state: SessionReadState,
+        state: SessionProcessState,
+        replayShutdownGrace: TimeInterval?,
         continuation: AsyncStream<AuthoredPESessionEvent>.Continuation
-    ) -> String? {
+    ) -> (problem: String?, abandonInput: Bool) {
         let descriptor = output.fileDescriptor
         var watched = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
         var transcript = AuthoredPESessionTranscript()
         var buffer = [UInt8](repeating: 0, count: 8192)
         do {
             while !state.isCancelled {
-                if let deadline = state.deadline, DispatchTime.now() >= deadline {
+                guard let timeout = state.outputPollTimeout() else {
                     throw AuthoredPESessionError("The session output did not close before the shutdown deadline.")
                 }
-                let available = Darwin.poll(&watched, 1, 100)
-                if available == 0 && state.didExit {
+                let (available, drained) = pollAuthoredSessionOutput(
+                    hasExited: { state.didExit },
+                    poll: { Darwin.poll(&watched, 1, timeout) }
+                )
+                if drained {
                     try transcript.end()
-                    return nil
+                    return (nil, !transcript.hasReceivedReady)
                 }
                 if available == 0 || (available < 0 && errno == EINTR) { continue }
                 guard available > 0 else { throw AuthoredPESessionError("Could not monitor session output.") }
                 let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
                 if count == 0 {
                     try transcript.end()
-                    return nil
+                    return (nil, !transcript.hasReceivedReady)
                 }
                 if count < 0 && errno == EINTR { continue }
                 guard count > 0 else { throw AuthoredPESessionError("Could not read session output.") }
                 try buffer.withUnsafeBufferPointer { bytes in
                     try transcript.append(UnsafeBufferPointer(start: bytes.baseAddress, count: count)) { record in
+                        // Start the replay deadline before the main actor receives Done.
+                        if case .done = record, let replayShutdownGrace {
+                            state.beginShutdown(by: .now() + replayShutdownGrace)
+                        }
                         continuation.yield(.record(record))
                     }
                 }
             }
-            return nil
+            return (nil, false)
         } catch {
-            return error.localizedDescription
+            return (error.localizedDescription, true)
         }
     }
 
-    private nonisolated static func collectDiagnostics(_ errors: FileHandle, state: SessionReadState) -> String {
+    private nonisolated static func collectDiagnostics(_ errors: FileHandle, state: SessionProcessState) -> String {
         let limit = 16 * 1024
         var diagnostics = Data()
         var truncated = false
@@ -517,9 +582,10 @@ final class AuthoredPESessionModel: ObservableObject {
 
     func send(_ input: UInt32) {
         guard phase == .ready, frames < AuthoredPESessionTranscript.maxFrames, let process else { return }
-        setPhase(.rendering, "Waiting for frame \(frames + 1)…")
         do {
-            try process.send(input)
+            // The reader may have abandoned the session before its error reaches the model.
+            guard try process.send(input) else { return }
+            setPhase(.rendering, "Waiting for frame \(frames + 1)…")
             if shouldRecordReplay { pendingReplayInput = input }
         } catch {
             abort("Could not write the session input.")
@@ -540,7 +606,7 @@ final class AuthoredPESessionModel: ObservableObject {
     private var shouldRecordReplay: Bool { launchConfiguration?.deterministicClock == true && !isReplay }
 
     var canCancel: Bool {
-        process != nil && !cancelled && !receivedDone
+        process != nil && !cancelled && !receivedDone && failure == nil
     }
 
     func cancel() {
@@ -578,7 +644,6 @@ final class AuthoredPESessionModel: ObservableObject {
                 setPhase(.ready, status)
             case .done where phase == .replaying || phase == .stopping:
                 receivedDone = true
-                if phase == .replaying { process?.beginShutdown() }
                 setPhase(.stopping, "Waiting for the session launcher to exit…")
             default:
                 abort("The session returned a record outside the expected phase.")

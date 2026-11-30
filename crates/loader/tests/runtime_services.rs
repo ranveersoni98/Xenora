@@ -6127,6 +6127,30 @@ fn named(name: &str) -> ImportName {
 }
 
 #[test]
+fn candidate_string_api_set_imports_resolve_to_existing_handlers() {
+    let (registry, _) = standard(0);
+
+    for symbol in ["_stricmp", "_strnicmp", "strcspn", "strpbrk", "strtok"] {
+        let canonical = registry.resolve("ucrtbase.dll", &named(symbol)).unwrap();
+        let api_set = registry
+            .resolve("api-ms-win-crt-string-l1-1-0.dll", &named(symbol))
+            .unwrap();
+        assert!(std::ptr::eq(api_set, canonical), "{symbol}");
+    }
+
+    let canonical = registry
+        .resolve("kernel32.dll", &named("lstrcmpW"))
+        .unwrap();
+    let api_set = registry
+        .resolve(
+            "api-ms-win-core-string-obsolete-l1-1-0.dll",
+            &named("lstrcmpW"),
+        )
+        .unwrap();
+    assert!(std::ptr::eq(api_set, canonical));
+}
+
+#[test]
 fn generated_metadata_matches_the_live_registry() {
     let (registry, _) = standard(0);
     for service in &SERVICES {

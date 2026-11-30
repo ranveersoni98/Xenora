@@ -711,7 +711,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, _cpu, memory| {
             let buf = args.rcx;
             let len = args.rdx as usize;
-            let name: Vec<u16> = "US ".encode_utf16().collect();
+            let name: Vec<u16> = "US".encode_utf16().chain([0]).collect();
             if len < name.len() {
                 return Ok(0);
             }

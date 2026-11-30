@@ -3589,3 +3589,24 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The file information queries of kernel32. The attributes, size, link
+# count and times of an open file answer in the fixed layout the pages
+# document, and nothing on the drive is compressed, so the compressed size
+# is the size.
+
+service kernel32.dll GetFileInformationByHandle(handle: ptr, out: ptr) -> u64
+    handler get_file_information_by_handle
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not an open file, the file-gone error for a file no longer on the drive, and ERROR_NOACCESS for an output the guest cannot write, exactly as documented
+    ref fileapi.h GetFileInformationByHandle
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::handle_information_and_the_size_form
+
+service kernel32.dll GetCompressedFileSizeA(name: ptr, high_out: ptr) -> u64
+    handler get_compressed_file_size_a
+    status partial
+    fails with the low-word-no-error form of the documented contract: the invalid-name error for an unreadable input, the file-gone error for a path not on the drive, and ERROR_NOACCESS for a high-word output the guest cannot write, exactly as documented; nothing on the drive is compressed, so the compressed size is the size
+    ref fileapi.h GetCompressedFileSizeA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::the_compressed_size_is_the_size

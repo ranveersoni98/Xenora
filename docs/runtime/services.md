@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 426 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
+| Generated adapters | 411 |
+| Unique handler implementations | 384 |
 | Implemented | 141 |
-| Partial | 283 |
+| Partial | 285 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 426 |
+| API-set aliases (not services) | 398 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!GetFileInformationByHandle` | `(handle: ptr, out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not an open file, the file-gone error for a file no longer on the drive, and ERROR_NOACCESS for an output the guest cannot write, exactly as documented |
+| `kernel32.dll!GetCompressedFileSizeA` | `(name: ptr, high_out: ptr) -> u64` | partial | with the low-word-no-error form of the documented contract: the invalid-name error for an unreadable input, the file-gone error for a path not on the drive, and ERROR_NOACCESS for a high-word output the guest cannot write, exactly as documented; nothing on the drive is compressed, so the compressed size is the size |

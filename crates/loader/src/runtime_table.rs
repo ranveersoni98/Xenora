@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 424] = [
+pub static SERVICES: [ServiceMetadata; 426] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4679,6 +4679,28 @@ pub static SERVICES: [ServiceMetadata; 424] = [
         reference: "crt stdio streams",
         tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileInformationByHandle",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not an open file, the file-gone error for a file no longer on the drive, and ERROR_NOACCESS for an output the guest cannot write, exactly as documented",
+        reference: "fileapi.h GetFileInformationByHandle",
+        tests: &["runtime_file_types::handle_information_and_the_size_form"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetCompressedFileSizeA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "high_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the low-word-no-error form of the documented contract: the invalid-name error for an unreadable input, the file-gone error for a path not on the drive, and ERROR_NOACCESS for a high-word output the guest cannot write, exactly as documented; nothing on the drive is compressed, so the compressed size is the size",
+        reference: "fileapi.h GetCompressedFileSizeA",
+        tests: &["runtime_file_types::the_compressed_size_is_the_size"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -8295,6 +8317,24 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_stream_buffer_pointers(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileInformationByHandle", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_information_by_handle(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetCompressedFileSizeA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_compressed_file_size_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

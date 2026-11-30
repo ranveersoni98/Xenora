@@ -6,6 +6,7 @@ typedef unsigned int u32;
 __declspec(dllimport) void *LoadLibraryA(const char *name);
 __declspec(dllimport) void *GetProcAddress(void *module, const char *name);
 __declspec(dllimport) void *GetModuleHandleA(const char *name);
+__declspec(dllimport) int FreeLibrary(void *module);
 __declspec(dllimport) void ExitProcess(u32 status);
 
 void entry(void) {
@@ -34,6 +35,18 @@ void entry(void) {
        first saw the other's pure-code function through its IAT binding. */
     if (*a_seen != 13 || *b_seen != 7) {
         ExitProcess(41);
+    }
+
+    /* Unload side: freeing the root must cascade through the circular batch
+       — both members fully release, no deadlock, no leak. */
+    if (FreeLibrary(a) == 0) {
+        ExitProcess(42);
+    }
+    if (GetModuleHandleA("xenora_cycle_a.dll") != (void *)0) {
+        ExitProcess(43);
+    }
+    if (GetModuleHandleA("xenora_cycle_b.dll") != (void *)0) {
+        ExitProcess(44);
     }
     ExitProcess(99);
 }

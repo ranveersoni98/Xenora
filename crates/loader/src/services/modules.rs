@@ -881,8 +881,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             MODULE_NOT_FOUND
                         }
                         crate::module_runtime::RuntimeLoadError::UnsupportedDataImport { .. }
-                        | crate::module_runtime::RuntimeLoadError::StubService { .. }
-                        | crate::module_runtime::RuntimeLoadError::CircularDependency { .. } => {
+                        | crate::module_runtime::RuntimeLoadError::StubService { .. } => {
                             ERROR_NOT_SUPPORTED
                         }
                         _ => ERROR_DLL_INIT_FAILED,

@@ -24,7 +24,7 @@ use crate::imports::{CallbackStep, DynamicTrampolines, ImportRegistry, ServiceSt
 use crate::memory::GuestMemory;
 use crate::module_binding::{ModuleBindingError, ModuleBindingPlan};
 use crate::module_exceptions::{ModuleExceptionError, register_module_exception_directories};
-use crate::module_graph::{DependencyComponent, ModuleGraph, ModuleGraphError, PackageModule};
+use crate::module_graph::{ModuleGraph, ModuleGraphError, PackageModule};
 use crate::module_iat::{ModuleIatError, bind_module_iat};
 use crate::module_init::{
     ModuleInitializationComponent, ModuleInitializationEntry, ModuleInitializationError,
@@ -94,9 +94,6 @@ pub(crate) enum RuntimeLoadError {
         name: String,
     },
     Graph(ModuleGraphError),
-    CircularDependency {
-        modules: Vec<String>,
-    },
     Pe(PeError),
     Layout(ModuleLayoutError),
     ImageNotPlaced {
@@ -138,9 +135,6 @@ impl fmt::Display for RuntimeLoadError {
                 write!(f, "no provisioned module is named {name:?}")
             }
             Self::Graph(error) => write!(f, "module graph rejected: {error}"),
-            Self::CircularDependency { modules } => {
-                write!(f, "circular module dependency: {}", modules.join(", "))
-            }
             Self::Pe(error) => write!(f, "image parse failed: {error}"),
             Self::Layout(error) => write!(f, "module layout rejected: {error}"),
             Self::ImageNotPlaced {
@@ -309,16 +303,6 @@ pub(crate) fn prepare_runtime_module_load(
         })
         .collect();
     let graph = ModuleGraph::build(&selected_package).map_err(RuntimeLoadError::Graph)?;
-    for component in graph.dependency_order() {
-        if let DependencyComponent::Circular(indexes) = component {
-            return Err(RuntimeLoadError::CircularDependency {
-                modules: indexes
-                    .iter()
-                    .map(|&index| graph.modules()[index].file_name.clone())
-                    .collect(),
-            });
-        }
-    }
 
     let parsed: Vec<ParsedPe> = selected_package
         .iter()
@@ -459,25 +443,32 @@ pub(crate) fn prepare_runtime_module_load(
 
     let mut initializers = Vec::new();
     for component in &init_plan.components {
-        let ModuleInitializationComponent::Acyclic(metadata) = component else {
-            // The graph-level circular check above rejects these first, so a
-            // circular component here means the plan disagrees with the graph.
-            return Err(RuntimeLoadError::CircularDependency { modules: vec![] });
+        // Circular strongly connected components initialize in package-index
+        // member order — deterministic per batch. Import binding completed
+        // for the whole batch before this sequence runs, so cross-component
+        // calls bind exactly as on Windows; the member order itself is not
+        // contractual on either system, since correct software cannot depend
+        // on initialization order inside a cycle.
+        let members: Vec<&crate::module_init::ModuleInitializationMetadata> = match component {
+            ModuleInitializationComponent::Acyclic(metadata) => vec![metadata],
+            ModuleInitializationComponent::Circular(members) => members.iter().collect(),
         };
-        let base = bases[metadata.image_index];
-        for &callback in &metadata.tls_callbacks {
-            initializers.push(InitializerCall {
-                entry: callback,
-                args: [base, 1, 0, 0],
-                dll_main: false,
-            });
-        }
-        if let ModuleInitializationEntry::DllMain { address } = metadata.entry {
-            initializers.push(InitializerCall {
-                entry: address,
-                args: [base, 1, 0, 0],
-                dll_main: true,
-            });
+        for metadata in members {
+            let base = bases[metadata.image_index];
+            for &callback in &metadata.tls_callbacks {
+                initializers.push(InitializerCall {
+                    entry: callback,
+                    args: [base, 1, 0, 0],
+                    dll_main: false,
+                });
+            }
+            if let ModuleInitializationEntry::DllMain { address } = metadata.entry {
+                initializers.push(InitializerCall {
+                    entry: address,
+                    args: [base, 1, 0, 0],
+                    dll_main: true,
+                });
+            }
         }
     }
 

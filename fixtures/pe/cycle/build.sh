@@ -38,6 +38,7 @@ EXPORTS
     LoadLibraryA
     GetProcAddress
     GetModuleHandleA
+    FreeLibrary
     ExitProcess
 DEF
 link /lib /machine:x64 "/def:a.def" "/out:a.lib"
@@ -48,6 +49,7 @@ flags="--target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror -ffreestanding 
 "$clang" $flags -c "$here/moda.c" -o moda.obj
 "$clang" $flags -c "$here/modb.c" -o modb.obj
 "$clang" $flags -c "$here/consumer.c" -o consumer.obj
+"$clang" $flags -c "$here/static_consumer.c" -o static_consumer.obj
 
 link /dll /entry:DllMain /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
     "/def:a.def" "/out:$outdir/xenora_cycle_a.dll" moda.obj b.lib
@@ -55,5 +57,7 @@ link /dll /entry:DllMain /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
     "/def:b.def" "/out:$outdir/xenora_cycle_b.dll" modb.obj a.lib
 link /entry:entry /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
     "/out:$outdir/cycle-consumer.exe" consumer.obj kernel32.lib
+link /entry:entry /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
+    "/out:$outdir/cycle-static-consumer.exe" static_consumer.obj a.lib b.lib kernel32.lib
 
-chmod 644 "$outdir/xenora_cycle_a.dll" "$outdir/xenora_cycle_b.dll" "$outdir/cycle-consumer.exe"
+chmod 644 "$outdir/xenora_cycle_a.dll" "$outdir/xenora_cycle_b.dll" "$outdir/cycle-consumer.exe" "$outdir/cycle-static-consumer.exe"

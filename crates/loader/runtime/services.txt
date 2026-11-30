@@ -2811,3 +2811,66 @@ service kernel32.dll FlsSetValue(index: u32, value: u64) -> u32
     fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot
     ref fibersapi.h FlsSetValue
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
+# The MSVCP condition-variable surface, following the public STL contract:
+# the object layout is the guest-visible one, the waits park through the
+# cooperative machinery and the deadline conversion is the compiled
+# library's own rounding.
+
+service msvcp140.dll _Cnd_init_in_situ(cnd: ptr) -> u64
+    handler cnd_init_in_situ
+    status implemented
+    fails with the memory fault unmapped storage answers
+    ref cond.cpp _Cnd_init_in_situ
+    test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
+service msvcp140.dll _Cnd_destroy_in_situ(cnd: ptr) -> u64
+    handler cnd_destroy_in_situ
+    status implemented
+    fails never: in-situ destruction is a no-op, as the object carries no owning resources
+    ref cond.cpp _Cnd_destroy_in_situ
+    test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
+service msvcp140.dll _Cnd_init(out: ptr) -> u64
+    handler cnd_init
+    status implemented
+    fails never of its own: THRD_NOMEM is the documented allocation answer, not a failure
+    ref cond.cpp _Cnd_init
+    test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
+service msvcp140.dll _Cnd_destroy(cnd: ptr) -> u64
+    handler cnd_destroy
+    status implemented
+    fails with the memory fault storage the heap does not carry answers
+    ref cond.cpp _Cnd_destroy
+    test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
+service msvcp140.dll _Cnd_wait(cnd: ptr, mtx: ptr) -> u64
+    handler cnd_wait
+    status implemented
+    fails never of its own: the wait parks the caller through the cooperative machinery, and an unowned mutex meets the documented boundary
+    ref cond.cpp _Cnd_wait
+    test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+    test guest_msvc_condition::condition_wait_on_an_unowned_mutex_meets_the_boundary
+
+service msvcp140.dll _Cnd_timedwait(cnd: ptr, mtx: ptr, target: ptr) -> u64
+    handler cnd_timedwait
+    status implemented
+    fails never of its own: THRD_TIMEDOUT is the documented expiration answer, not a failure
+    ref cond.cpp _Cnd_timedwait
+    test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+    test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
+
+service msvcp140.dll _Cnd_signal(cnd: ptr) -> u64
+    handler cnd_signal
+    status implemented
+    fails with the memory fault malformed object storage answers
+    ref cond.cpp _Cnd_signal
+    test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
+service msvcp140.dll _Cnd_broadcast(cnd: ptr) -> u64
+    handler cnd_broadcast
+    status implemented
+    fails with the memory fault malformed object storage answers
+    ref cond.cpp _Cnd_broadcast
+    test guest_msvc_condition::condition_waits_follow_the_microsoft_contract

@@ -25,7 +25,7 @@ const TEB_SIZE: usize = 0x2000;
 const TEB_STACK_BASE: u64 = 0x08;
 const TEB_STACK_LIMIT: u64 = 0x10;
 const TEB_SELF: u64 = 0x30;
-const TEB_TLS_POINTER: u64 = 0x58;
+pub(crate) const TEB_TLS_POINTER: u64 = 0x58;
 
 /// Guest addresses reserved by the fixture harness.
 pub struct StartupLayout {

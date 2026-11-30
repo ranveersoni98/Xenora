@@ -23,6 +23,7 @@ mod crt_ctype;
 mod crt_files;
 mod crt_float;
 mod crt_format;
+mod crt_fpenv;
 mod crt_jump;
 mod crt_legacy;
 mod crt_math;
@@ -44,6 +45,7 @@ mod graphics;
 mod heap;
 mod locale;
 pub(crate) mod modules;
+mod msvc_basic_ios;
 mod msvc_ctype;
 mod msvc_ios_lifecycle;
 mod msvc_locale;
@@ -504,6 +506,11 @@ pub struct ServicesState {
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
     /// The XAudio2 objects of the guest process.
     xaudio2: Mutex<xaudio2::XAudio2>,
+    /// Static TLS templates of the initial package images, captured once the
+    /// package preparation assigns the process-global indexes. Every created
+    /// worker replicates them into independent per-thread storage; empty in
+    /// synthetic startup and module-free runs.
+    static_tls_templates: Mutex<Vec<crate::module_tls::StaticTlsTemplate>>,
 }
 
 /// The console state: the mode bits round-tripping per handle and the
@@ -525,6 +532,27 @@ struct ConsoleState {
 impl ServicesState {
     pub(crate) fn threadpool(&self) -> &Mutex<threadpool::ThreadpoolState> {
         &self.threadpool
+    }
+
+    /// Record the static TLS templates of the initial package images.
+    /// Replacing an earlier batch is correct because a state object belongs
+    /// to one package run at a time.
+    pub(crate) fn set_static_tls_templates(
+        &self,
+        templates: Vec<crate::module_tls::StaticTlsTemplate>,
+    ) {
+        *self
+            .static_tls_templates
+            .lock()
+            .expect("static TLS template state") = templates;
+    }
+
+    /// The templates every created worker replicates, in package order.
+    pub(crate) fn static_tls_templates(&self) -> Vec<crate::module_tls::StaticTlsTemplate> {
+        self.static_tls_templates
+            .lock()
+            .expect("static TLS template state")
+            .clone()
     }
 }
 
@@ -609,6 +637,7 @@ impl ServicesState {
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             xaudio2: Mutex::default(),
+            static_tls_templates: Mutex::default(),
         }
     }
 
@@ -927,6 +956,20 @@ impl ServicesState {
         self.console.lock().expect("console state")
     }
 
+    /// The current standard input handle exactly as `GetStdHandle` answers
+    /// it, after any `SetStdHandle` replacement.
+    pub(crate) fn standard_input_handle(&self) -> u64 {
+        let mut console = self.console();
+        console.initialize();
+        console.input_handle.expect("initialized input handle")
+    }
+
+    /// Bytes read from the captured standard input for the Win32 handle
+    /// layer; empty once the finite captured input is consumed.
+    pub(crate) fn read_standard_input(&self, count: usize) -> Vec<u8> {
+        self.crt_streams().stdin_bytes(count)
+    }
+
     fn com(&self) -> std::sync::MutexGuard<'_, com::Com> {
         self.com.lock().expect("COM state")
     }
@@ -1052,13 +1095,14 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     threads::register(registry, &state);
     static_cxx::register(registry, &state);
     msvc_stl::register(registry, &state);
-    msvc_lockit::register(registry);
+    msvc_lockit::register(registry, &state);
     msvc_ctype::register(registry);
     let locale_state = msvc_locale::shared_state();
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state));
+    msvc_basic_ios::register(registry);
     msvc_locale::register(registry, Arc::clone(&locale_state));
-    msvc_ostream_lifecycle::register(registry, locale_state);
-    msvc_streambuf::register(registry);
+    msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state));
+    msvc_streambuf::register(registry, locale_state);
     msvc_xtime::register(registry, &state);
     msvc_stl::register_stream_buffer_pointers(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
@@ -1242,6 +1286,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_spawn(registry, &state);
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
+    crt_fpenv::register(registry);
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
     environment::register(registry, &state);

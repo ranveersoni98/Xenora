@@ -2302,6 +2302,25 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     .map_err(ExitReason::MemoryFault)?;
                 return Ok(1);
             }
+            if !writing && args.rcx == state.standard_input_handle() {
+                // The standard input handle reads the captured input bytes,
+                // exactly as on Windows when input is redirected: the CRT
+                // streams and the handle layer name the same device.
+                if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
+                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+                }
+                let bytes = state.read_standard_input(count);
+                let transferred = bytes.len();
+                if transferred != 0
+                    && (args.rdx == 0 || memory.write_bytes(args.rdx, &bytes).is_err())
+                {
+                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+                }
+                memory
+                    .write_u32(args.r9, transferred as u32)
+                    .map_err(ExitReason::MemoryFault)?;
+                return Ok(1);
+            }
             let now = {
                 let objects = state.objects.lock().expect("guest object state");
                 objects.stamp_now()

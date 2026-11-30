@@ -12,11 +12,11 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1244 |
-| Typed registry services | 304 |
-| Manual code registrations | 940 |
+| Canonical services | 1234 |
+| Typed registry services | 311 |
+| Manual code registrations | 923 |
 | Canonical libraries | 38 |
-| Implemented | 278 |
+| Implemented | 268 |
 | Partial | 966 |
 | Stub | 0 |
 | Data-import services | 16 |
@@ -51,7 +51,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_2.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
-| <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 13 | 28 | 7 | 14 | 27 | 0 | 14 |
+| <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 20 | 21 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>ucrtbase.dll</code> | <code>c-runtime</code> | 334 | 213 | 121 | 0 | 111 | 223 | 0 | 11 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |

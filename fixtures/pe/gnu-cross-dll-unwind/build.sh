@@ -11,7 +11,7 @@ if [ ! -x "$gxx" ] && [ -z "${MINGW_GXX:-}" ]; then
     gxx=$(command -v x86_64-w64-mingw32-g++ || true)
 fi
 clang=${CLANG:-$(xcrun --find clang)}
-linker=${LLD_LINK:-$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld}
+linker=$(sh "$here/../../../scripts/find-win64-linker.sh")
 if [ ! -x "$linker" ] && [ -z "${LLD_LINK:-}" ]; then
     linker=$(command -v lld-link || true)
 fi

@@ -39,6 +39,7 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
         "kernel32.dll" => &[
             "api-ms-win-core-processthreads-l1-1-0.dll",
             "api-ms-win-core-processthreads-l1-1-1.dll",
+            "api-ms-win-core-processtopology-l1-1-0.dll",
             "api-ms-win-core-processthreads-l1-1-2.dll",
             "api-ms-win-core-processthreads-l1-1-8.dll",
             "api-ms-win-core-synch-l1-1-0.dll",

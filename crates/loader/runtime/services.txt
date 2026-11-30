@@ -3589,3 +3589,39 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The thread-query services of kernel32. The machine's threads are honest
+# objects with rights-checked handles; the one process owns them all, the
+# calling thread's stack bounds live in its TEB, and exactly one processor
+# group exists.
+
+service kernel32.dll GetProcessIdOfThread(handle: ptr) -> u64
+    handler get_process_id_of_thread
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a thread and ERROR_ACCESS_DENIED without the query rights, exactly as documented
+    ref processthreadsapi.h GetProcessIdOfThread
+    test guest_thread_process_id::get_process_id_of_thread_resolves_owned_handles_and_checks_rights
+
+service kernel32.dll GetCurrentThreadStackLimits(low_out: ptr, high_out: ptr) -> u64
+    handler get_current_thread_stack_limits
+    status partial
+    fails never with a last error: the bounds come from the calling thread's own TEB, and an output the guest cannot write stops it with a memory fault instead, exactly as documented for a service that returns nothing
+    ref processthreadsapi.h GetCurrentThreadStackLimits
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    test process_lifecycle::a_c_program_uses_the_lifecycle_services_and_terminates_itself
+
+service kernel32.dll GetThreadGroupAffinity(handle: ptr, output: ptr) -> u64
+    handler get_thread_group_affinity
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the query rights and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref processtopologyapi.h GetThreadGroupAffinity
+    alias api-ms-win-core-processtopology-l1-1-0.dll
+    test guest_thread_group_affinity::original_guest_checks_thread_group_affinity_through_the_exact_api_set
+
+service kernel32.dll SetThreadGroupAffinity(handle: ptr, requested: ptr, previous: ptr) -> u64
+    handler set_thread_group_affinity
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the set and query rights, ERROR_NOACCESS for an unreadable request or unwritable previous, ERROR_INVALID_PARAMETER for a mask outside the one group or nonzero reserved words, and ERROR_NOT_SUPPORTED for a restriction that has no meaning when guest threads take turns on one host thread, exactly as documented
+    ref processtopologyapi.h SetThreadGroupAffinity
+    alias api-ms-win-core-processtopology-l1-1-0.dll
+    test guest_thread_group_affinity::original_guest_checks_thread_group_affinity_through_the_exact_api_set

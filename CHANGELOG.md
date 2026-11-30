@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The kernel32 thread-query services `GetProcessIdOfThread`, `GetCurrentThreadStackLimits`, `GetThreadGroupAffinity` and `SetThreadGroupAffinity` now generate from the runtime catalog alongside the other thread services, preserving the documented contracts exactly: the one owning process behind the query rights, the calling thread's stack bounds read from its own TEB, and the one processor group whose mask validates exactly — a restriction to fewer processors refused rather than ignored, since it has no meaning when guest threads take turns on one host thread. The `api-ms-win-core-processtopology-l1-1-0` aliases move with them, and the API set joins the validated list. Verified locally against the synthetic fixtures of `guest_thread_process_id`, `guest_thread_group_affinity` and `process_lifecycle`.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

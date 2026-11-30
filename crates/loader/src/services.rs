@@ -2445,6 +2445,61 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// GetProcessIdOfThread answers the owning process behind the query rights.
+    pub fn get_process_id_of_thread(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::get_process_id_of_thread_typed(context.state, teb, handle)
+    }
+
+    /// GetCurrentThreadStackLimits answers the stack bounds of the calling thread.
+    pub fn get_current_thread_stack_limits(
+        context: &mut ServiceContext<'_>,
+        low_out: u64,
+        high_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::get_current_thread_stack_limits_typed(
+            context.memory,
+            teb,
+            low_out,
+            high_out,
+        )
+    }
+
+    /// GetThreadGroupAffinity answers the one group's mask.
+    pub fn get_thread_group_affinity(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::get_thread_group_affinity_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    /// SetThreadGroupAffinity validates against the one group.
+    pub fn set_thread_group_affinity(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        requested: u64,
+        previous: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::set_thread_group_affinity_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            requested,
+            previous,
+        )
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

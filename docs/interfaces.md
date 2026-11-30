@@ -331,9 +331,14 @@ callback-task sequence on the calling thread: TLS callbacks first, then
 fails the load with `ERROR_DLL_INIT_FAILED`; the mapped images stay resident,
 which is the documented deviation from Windows' failed-attach unwind.
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
-Delay-load imports, `LOAD_LIBRARY_AS_DATAFILE`,
-`DONT_RESOLVE_DLL_REFERENCES`, loader-lock reentrancy, detach notifications
-and unloading remain unsupported. Sharing one already-resident dependency
+`FreeLibrary` unloads a dynamically loaded module when its count reaches
+zero and it is neither pinned nor resident: the catalog entry is removed and
+the image memory releases together with the retained reservation span and
+the image's function table. Exactly the root handle the guest received is
+unpinned at load time; dependency modules of a batch keep their
+process-resident pin until inter-module reference tracking exists. Detach
+notifications, delay-load imports, `LOAD_LIBRARY_AS_DATAFILE`,
+`DONT_RESOLVE_DLL_REFERENCES` and loader-lock reentrancy remain unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects

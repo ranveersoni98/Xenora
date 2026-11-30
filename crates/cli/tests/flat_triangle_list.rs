@@ -81,6 +81,7 @@ struct Draw {
     vertex_count: u32,
     start_vertex: u32,
     instance_count: u32,
+    start_instance: u32,
 }
 
 impl Draw {
@@ -91,6 +92,7 @@ impl Draw {
             vertex_count,
             start_vertex,
             instance_count: 1,
+            start_instance: 0,
         }
     }
 }
@@ -136,14 +138,17 @@ fn run(state: &ServicesState, draw: &Draw) -> Result<Vec<(usize, usize)>, Graphi
             draw.vertex_count,
             draw.instance_count,
             draw.start_vertex,
-            0,
+            draw.start_instance,
         )
         .unwrap();
     graphics.close_command_list(list).unwrap();
     let outcome = graphics.execute_command_list(queue, list, &memory)?;
     // A draw with fewer than three vertices draws nothing and is not
     // counted, as on main.
-    assert_eq!(outcome.draw_count, usize::from(draw.vertex_count >= 3));
+    assert_eq!(
+        outcome.draw_count,
+        usize::from(draw.vertex_count >= 3 && draw.instance_count > 0)
+    );
     assert_eq!((outcome.width, outcome.height), (WIDTH, HEIGHT));
     let red = [255, 0, 0, 255];
     let texels = outcome.pixels.as_chunks::<4>().0;
@@ -193,6 +198,25 @@ fn check_triangle_lists(state: &ServicesState, backend: &str) {
             pixels(in_b),
         ),
         ("fewer than three vertices", Draw::new(&[&A], 2, 0), vec![]),
+        // The flat path has no per-instance data, so every instance draws
+        // the same triangles and the image is that of one instance (#2106).
+        (
+            "three instances from instance five",
+            Draw {
+                instance_count: 3,
+                start_instance: 5,
+                ..Draw::new(&[&A, &B], 3, 3)
+            },
+            pixels(in_b),
+        ),
+        (
+            "no instances",
+            Draw {
+                instance_count: 0,
+                ..Draw::new(&[&A, &B], 6, 0)
+            },
+            vec![],
+        ),
     ];
     for (name, draw, expected) in cases {
         assert_eq!(run(state, &draw).unwrap(), expected, "{backend}, {name}");
@@ -214,7 +238,7 @@ fn native_metal_draws_flat_triangle_lists() {
 }
 
 #[test]
-fn draws_past_the_vertex_buffer_or_with_instances_are_refused() {
+fn draws_past_the_vertex_buffer_are_refused() {
     let state = ServicesState::new(Arc::new(MockClock::new(0)));
     // Six vertices are drawn but the buffer holds three.
     assert_eq!(
@@ -226,12 +250,4 @@ fn draws_past_the_vertex_buffer_or_with_instances_are_refused() {
         run(&state, &Draw::new(&[&A], 3, 3)),
         Err(GraphicsError::IndexOutOfRange)
     );
-    let instanced = Draw {
-        instance_count: 2,
-        ..Draw::new(&[&A], 3, 0)
-    };
-    assert!(matches!(
-        run(&state, &instanced),
-        Err(GraphicsError::Unsupported(_))
-    ));
 }

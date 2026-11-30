@@ -1599,6 +1599,14 @@ service kernel32.dll lstrcmpA(left: ptr, right: ptr) -> i32
     ref winbase.h lstrcmpA
     test the_string_comparison_services_answer_in_byte_order
 
+service kernel32.dll lstrcmpW(left: ptr, right: ptr) -> i32
+    handler lstrcmp_w
+    status partial
+    alias api-ms-win-core-string-l1-1-0.dll
+    fails never
+    ref winbase.h lstrcmpW
+    test the_string_comparison_services_answer_in_byte_order
+
 service kernel32.dll lstrcmpiA(left: ptr, right: ptr) -> i32
     handler lstrcmpi_a
     status partial

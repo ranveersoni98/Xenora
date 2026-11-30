@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 424] = [
+pub static SERVICES: [ServiceMetadata; 426] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4679,6 +4679,28 @@ pub static SERVICES: [ServiceMetadata; 424] = [
         reference: "crt stdio streams",
         tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFullPathNameW",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "file_part", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for an unreadable or invalid input and ERROR_NOACCESS for a buffer the guest cannot write, exactly as documented; the too-small answer counts the terminator and writes nothing",
+        reference: "fileapi.h GetFullPathNameW",
+        tests: &["runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFullPathNameA",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "file_part", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for an unreadable or invalid input and ERROR_NOACCESS for a buffer the guest cannot write, exactly as documented; the too-small answer counts the terminator and writes nothing",
+        reference: "fileapi.h GetFullPathNameA",
+        tests: &["runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -8295,6 +8317,28 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_stream_buffer_pointers(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFullPathNameW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_full_path_name_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFullPathNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_full_path_name_a(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

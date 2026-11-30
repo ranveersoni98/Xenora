@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The kernel32 path resolution services `GetFullPathNameW` and `GetFullPathNameA` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: a relative input resolves against the working directory of the synthetic drive and answers the `c:\` form in either width, the drive canonicalizes lowercase with dot segments folded the way it does everywhere, and the buffer-too-small answer counts the terminator as the pages document. Verified locally against the new synthetic fixtures of `runtime_fullpath`, written before the move.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

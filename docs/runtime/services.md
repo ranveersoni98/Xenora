@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 426 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
+| Generated adapters | 411 |
+| Unique handler implementations | 384 |
 | Implemented | 141 |
-| Partial | 283 |
+| Partial | 285 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 426 |
+| API-set aliases (not services) | 398 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!GetFullPathNameW` | `(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64` | partial | 0 with the invalid-name error for an unreadable or invalid input and ERROR_NOACCESS for a buffer the guest cannot write, exactly as documented; the too-small answer counts the terminator and writes nothing |
+| `kernel32.dll!GetFullPathNameA` | `(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64` | partial | 0 with the invalid-name error for an unreadable or invalid input and ERROR_NOACCESS for a buffer the guest cannot write, exactly as documented; the too-small answer counts the terminator and writes nothing |

@@ -3590,6 +3590,90 @@ impl Op {
     }
 }
 
+/// Lane-wise integer primitive selected by a generated execution rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LaneBinaryKind {
+    AddSaturateSigned,
+    AddSaturateUnsigned,
+    AddWrap,
+    AverageUnsigned,
+    BitAnd,
+    BitAndNot,
+    BitOr,
+    BitXor,
+    Equal,
+    GreaterSigned,
+    MaxSigned,
+    MaxUnsigned,
+    MinSigned,
+    MinUnsigned,
+    MultiplyLow,
+    SubSaturateSigned,
+    SubSaturateUnsigned,
+    SubWrap,
+}
+
+/// Shared execution metadata for one lane-wise packed integer operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneBinaryRule {
+    /// Lane width in bits. Bitwise operations cover the whole vector and use 128.
+    pub bits: u8,
+    pub kind: LaneBinaryKind,
+    /// ARM64 NEON base word and whether the x86 source order is swapped, when exact.
+    pub neon: Option<(u32, bool)>,
+}
+
+/// Generated execution rule for a lane-wise packed integer operation.
+pub const fn lane_binary_rule(op: Op) -> Option<LaneBinaryRule> {
+    match op {
+        Op::Pand => Some(LaneBinaryRule { bits: 128, kind: LaneBinaryKind::BitAnd, neon: Some((0x4e201c00, false)) }),
+        Op::Por => Some(LaneBinaryRule { bits: 128, kind: LaneBinaryKind::BitOr, neon: Some((0x4ea01c00, false)) }),
+        Op::Pxor => Some(LaneBinaryRule { bits: 128, kind: LaneBinaryKind::BitXor, neon: Some((0x6e201c00, false)) }),
+        Op::Pandn => Some(LaneBinaryRule { bits: 128, kind: LaneBinaryKind::BitAndNot, neon: Some((0x4e601c00, true)) }),
+        Op::Paddb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::AddWrap, neon: Some((0x4e208400, false)) }),
+        Op::Paddw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::AddWrap, neon: Some((0x4e608400, false)) }),
+        Op::Paddd => Some(LaneBinaryRule { bits: 32, kind: LaneBinaryKind::AddWrap, neon: Some((0x4ea08400, false)) }),
+        Op::Paddq => Some(LaneBinaryRule { bits: 64, kind: LaneBinaryKind::AddWrap, neon: Some((0x4ee08400, false)) }),
+        Op::Psubb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::SubWrap, neon: Some((0x6e208400, false)) }),
+        Op::Psubw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::SubWrap, neon: Some((0x6e608400, false)) }),
+        Op::Psubd => Some(LaneBinaryRule { bits: 32, kind: LaneBinaryKind::SubWrap, neon: Some((0x6ea08400, false)) }),
+        Op::Psubq => Some(LaneBinaryRule { bits: 64, kind: LaneBinaryKind::SubWrap, neon: Some((0x6ee08400, false)) }),
+        Op::Paddsb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::AddSaturateSigned, neon: Some((0x4e200c00, false)) }),
+        Op::Paddsw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::AddSaturateSigned, neon: Some((0x4e600c00, false)) }),
+        Op::Psubsb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::SubSaturateSigned, neon: Some((0x4e202c00, false)) }),
+        Op::Psubsw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::SubSaturateSigned, neon: Some((0x4e602c00, false)) }),
+        Op::Paddusb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::AddSaturateUnsigned, neon: Some((0x6e200c00, false)) }),
+        Op::Paddusw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::AddSaturateUnsigned, neon: Some((0x6e600c00, false)) }),
+        Op::Psubusb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::SubSaturateUnsigned, neon: Some((0x6e202c00, false)) }),
+        Op::Psubusw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::SubSaturateUnsigned, neon: Some((0x6e602c00, false)) }),
+        Op::Pcmpeqb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::Equal, neon: Some((0x6e208c00, false)) }),
+        Op::Pcmpeqw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::Equal, neon: Some((0x6e608c00, false)) }),
+        Op::Pcmpeqd => Some(LaneBinaryRule { bits: 32, kind: LaneBinaryKind::Equal, neon: Some((0x6ea08c00, false)) }),
+        Op::Pcmpeqq => Some(LaneBinaryRule { bits: 64, kind: LaneBinaryKind::Equal, neon: Some((0x6ee08c00, false)) }),
+        Op::Pcmpgtb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::GreaterSigned, neon: Some((0x4e203400, false)) }),
+        Op::Pcmpgtw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::GreaterSigned, neon: Some((0x4e603400, false)) }),
+        Op::Pcmpgtd => Some(LaneBinaryRule { bits: 32, kind: LaneBinaryKind::GreaterSigned, neon: Some((0x4ea03400, false)) }),
+        Op::Pcmpgtq => Some(LaneBinaryRule { bits: 64, kind: LaneBinaryKind::GreaterSigned, neon: Some((0x4ee03400, false)) }),
+        Op::Pminub => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::MinUnsigned, neon: Some((0x6e206c00, false)) }),
+        Op::Pmaxub => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::MaxUnsigned, neon: Some((0x6e206400, false)) }),
+        Op::Pminsw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::MinSigned, neon: Some((0x4e606c00, false)) }),
+        Op::Pmaxsw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::MaxSigned, neon: Some((0x4e606400, false)) }),
+        Op::Pavgb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::AverageUnsigned, neon: Some((0x6e201400, false)) }),
+        Op::Pavgw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::AverageUnsigned, neon: Some((0x6e601400, false)) }),
+        Op::Pmullw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::MultiplyLow, neon: Some((0x4e609c00, false)) }),
+        Op::Pminsb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::MinSigned, neon: Some((0x4e206c00, false)) }),
+        Op::Pminsd => Some(LaneBinaryRule { bits: 32, kind: LaneBinaryKind::MinSigned, neon: Some((0x4ea06c00, false)) }),
+        Op::Pmaxsb => Some(LaneBinaryRule { bits: 8, kind: LaneBinaryKind::MaxSigned, neon: Some((0x4e206400, false)) }),
+        Op::Pmaxsd => Some(LaneBinaryRule { bits: 32, kind: LaneBinaryKind::MaxSigned, neon: Some((0x4ea06400, false)) }),
+        Op::Pminuw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::MinUnsigned, neon: Some((0x6e606c00, false)) }),
+        Op::Pminud => Some(LaneBinaryRule { bits: 32, kind: LaneBinaryKind::MinUnsigned, neon: Some((0x6ea06c00, false)) }),
+        Op::Pmaxuw => Some(LaneBinaryRule { bits: 16, kind: LaneBinaryKind::MaxUnsigned, neon: Some((0x6e606400, false)) }),
+        Op::Pmaxud => Some(LaneBinaryRule { bits: 32, kind: LaneBinaryKind::MaxUnsigned, neon: Some((0x6ea06400, false)) }),
+        Op::Pmulld => Some(LaneBinaryRule { bits: 32, kind: LaneBinaryKind::MultiplyLow, neon: Some((0x4ea09c00, false)) }),
+        _ => None,
+    }
+}
+
 pub static FORMS: [Form; 892] = [
     Form { op: Op::Movsxd, encoding: Encoding::RegRm, size: OperandSize::Wide, immediate: Immediate::None, source: 4, has_modrm: true, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: false, lockable: false },
     Form { op: Op::Push, encoding: Encoding::OpReg, size: OperandSize::Quad, immediate: Immediate::None, source: 0, has_modrm: false, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: false, lockable: false },

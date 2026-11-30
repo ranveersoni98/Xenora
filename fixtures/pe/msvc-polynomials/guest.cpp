@@ -32,6 +32,13 @@ extern "C" void entry() {
 #elif defined(REFUSE_ORDER)
     (void)__std_smf_assoc_laguerre(1, 65, 0.5);
     ExitProcess(2);
+#elif defined(REFUSE_DOMAIN)
+    (void)__std_smf_legendref(2, 1.25f);
+    ExitProcess(3);
+#elif defined(REFUSE_INFINITY)
+    const double infinity = __builtin_bit_cast(double, 0x7ff0000000000000ULL);
+    (void)__std_smf_laguerre(1, infinity);
+    ExitProcess(4);
 #else
     // H1(x) = 2x and H3(x) = 8x^3 - 12x.
     CHECK(__std_smf_hermite(1, -1.5) == -3.0);
@@ -72,8 +79,8 @@ extern "C" void entry() {
     const float phase_freef = __std_smf_assoc_legendref(1, 1, 0.75f);
     CHECK(phase_free > 0.66143 && phase_free < 0.66145);
     CHECK(phase_freef > 0.66143f && phase_freef < 0.66145f);
-    CHECK(__std_smf_assoc_legendre(1, 2, 0.5) == 0.0);
-    CHECK(__std_smf_assoc_legendref(1, 2, 0.5f) == 0.0f);
+    CHECK(__builtin_bit_cast(u64, __std_smf_assoc_legendre(1, 2, 0.5)) == 0);
+    CHECK(__builtin_bit_cast(u32, __std_smf_assoc_legendref(1, 2, 0.5f)) == 0);
     // The odd-order wrapper negates the positive zero for m > n.
     CHECK(__builtin_bit_cast(u64, __std_smf_assoc_legendre(0, 1, 0.5)) == 0x8000000000000000ULL);
     CHECK(__builtin_bit_cast(u32, __std_smf_assoc_legendref(0, 1, 0.5f)) == 0x80000000U);

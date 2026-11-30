@@ -29,7 +29,7 @@ const EXPORTS: [&str; 10] = [
 ];
 
 #[test]
-fn polynomial_guests_verify_all_ten_exports_and_the_iteration_limits() {
+fn polynomial_guests_verify_all_ten_exports_and_supported_inputs() {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("msvc-polynomials-{}", std::process::id()));
     let script =
@@ -46,36 +46,40 @@ fn polynomial_guests_verify_all_ten_exports_and_the_iteration_limits() {
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
-    let witness = fs::read(directory.join("msvc-polynomials.exe")).expect("read polynomial guest");
-    let refused =
-        fs::read(directory.join("msvc-polynomials-refused.exe")).expect("read refusal guest");
-    let refused_order = fs::read(directory.join("msvc-polynomials-refused-order.exe"))
-        .expect("read order refusal guest");
-    fs::remove_dir_all(directory).expect("remove generated images");
-
-    for (name, image, imports, exit, status) in [
+    for (name, imports, exit, status) in [
         (
             "msvc-polynomials.exe",
-            witness,
             EXPORTS.as_slice(),
             ExitReason::ProcessExit(0),
             Some(0),
         ),
         (
             "msvc-polynomials-refused.exe",
-            refused,
             &EXPORTS[..1],
             ExitReason::IllegalInstruction(0xFE),
             None,
         ),
         (
             "msvc-polynomials-refused-order.exe",
-            refused_order,
             &["__std_smf_assoc_laguerre"][..],
             ExitReason::IllegalInstruction(0xFE),
             None,
         ),
+        (
+            "msvc-polynomials-refused-domain.exe",
+            &["__std_smf_legendref"][..],
+            ExitReason::IllegalInstruction(0xFE),
+            None,
+        ),
+        (
+            "msvc-polynomials-refused-infinity.exe",
+            &["__std_smf_laguerre"][..],
+            ExitReason::IllegalInstruction(0xFE),
+            None,
+        ),
     ] {
+        let image =
+            fs::read(directory.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
         let probe = probe_pe_bytes(&image, &ProbeConfig::default()).expect("inspect guest imports");
         assert_eq!(probe.import_error, None);
         let imported: Vec<_> = probe
@@ -112,4 +116,5 @@ fn polynomial_guests_verify_all_ten_exports_and_the_iteration_limits() {
         assert_eq!(state.exit_status(), status, "{name}");
         assert_eq!(state.open_handle_count(), 0, "{name}");
     }
+    fs::remove_dir_all(directory).expect("remove generated images");
 }

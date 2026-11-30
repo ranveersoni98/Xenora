@@ -196,7 +196,7 @@ pub const FORMS: [Form; 6] = [
     Form::blocked(202, "vpmovsxbw-ymm", AVX2_ISSUE, "bytes c4 e2 7d 20 d0"),
     Form::blocked(203, "vpalignr-ymm", AVX2_ISSUE, "bytes c4 e3 7d 0f d1"),
     Form::blocked(204, "vpblendw-ymm", AVX2_ISSUE, "bytes c4 e3 7d 0e d1"),
-    Form::blocked(205, "pushfq", PUSHF_ISSUE, "bytes 9c"),
+    Form::executes(205, "pushfq"),
 ];
 
 /// Run one form on one input set. Its expected result is complete, so it is

@@ -1016,19 +1016,24 @@ and `strrchr` - the private API set mingw imports them through: `strcpy`,
 zero padding and termination of the bounded forms. `strrchr` scans to the
 terminator included. `_strdup` copies into process-heap memory the caller
 owns. `_strlwr`, `_strupr` and `_strrev` convert or reverse in place with
-the ASCII semantics of the C locale, as do the collation forms `strcoll`
-(byte-wise) and `strxfrm` (the identity copy with the documented length
-answer). `memcpy_s` and `memmove_s` enforce the Annex K constraints: a null
-pointer is invalid, a count over the destination size zeroes the destination
-and answers ERANGE, and `memcpy_s` also rejects overlapping ranges. The
+the ASCII semantics of the C locale. The C-locale collation forms compare
+in code-unit order: `strcoll` over bytes and `wcscoll` over unsigned 16-bit
+Windows code units. `strxfrm` and `wcsxfrm` use the identity copy, answer
+the untruncated length without the terminator and never write outside the
+supplied character count; wide counts are in code units. Named locales
+remain separate, unsupported evidence. `memcpy_s` and `memmove_s` enforce
+the Annex K constraints: a null pointer is invalid, a count over the
+destination size zeroes the destination and answers ERANGE, and `memcpy_s`
+also rejects overlapping ranges. The
 integer formatting family `_itoa`, `_ltoa`, `_i64toa`, `_ultoa`, `_ui64toa`
 and `_itoa_s` formats radix 2 through 36 with lowercase digits; negative
 numbers in radix ten carry a minus sign, in every other radix the value is
 its unsigned width. The `_s` form answers EINVAL when the buffer cannot hold
 the digits. `getenv_s` answers the documented empty over the empty
 environment: length zero, no error. All of this is implemented behaviour
-verified through the unit tests and the hosted `crt_crtutils` fixture.
-Nothing here was compared with Windows or with an Xbox console.
+verified through the unit tests, the hosted `crt_crtutils` fixture and
+original compiled collation guests. Nothing here was compared with Windows
+or with an Xbox console.
 
 ### Program arguments and environment
 

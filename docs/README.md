@@ -71,6 +71,7 @@ retired prototype's fixture and coverage record is in
 - [Engineering progress](progress.md) — Verification commands, metric definitions, and open release gates.
 - [CPU test runtime and shard selection](testing/cpu-coverage.md) — Measured CPU gate cost and deterministic test-target shards.
 - [Test inventory comparison](testing/test-inventory.md) — Detect missing or newly ignored Cargo tests across commits.
+- [Static import gap re-probe](diagnostics/import-audit/reprobe.md) — Group current registry bindings from a saved snapshot by the frozen audit's startup clusters, without guest execution.
 - [Persistent resource and translated rendering acceptance](testing/x9-acceptance.md) — Pinned upstream tests, native ARM64 results and unsupported cases.
 - [Baseline acceptance](testing/phase-02-baseline.md), [Phase 01 assurance](testing/phase01-assurance.md), and [independent reviews](testing/review-log.md) — Candidate-specific results and release findings.
 - [LLVM ARM64/gfx1030 integer cross-check](testing/llvm-xcheck.md) — Supplemental compiler evidence, its synthetic ABI mapping and Metal readback limits.

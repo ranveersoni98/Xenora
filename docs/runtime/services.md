@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 394 |
+| Services with a declared ABI | 400 |
 | Data exports (variables, not functions) | 11 |
-| Generated adapters | 383 |
-| Unique handler implementations | 358 |
-| Implemented | 135 |
+| Generated adapters | 389 |
+| Unique handler implementations | 364 |
+| Implemented | 141 |
 | Partial | 259 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 394 |
+| Conformance-tested through guest dispatch | 400 |
 | API-set aliases (not services) | 392 |
 | Independently accepted | 0 |
 
@@ -405,6 +405,12 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Mtx_unlock` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_current_owns` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_getconcrtcs` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
+| `msvcp140.dll!_Xtime_get_ticks` | `() -> u64` | implemented | never: reading the clock always succeeds |
+| `msvcp140.dll!_Xtime_diff_to_millis` | `(target: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |
+| `msvcp140.dll!_Xtime_diff_to_millis2` | `(target: ptr, now: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |
+| `msvcp140.dll!xtime_get` | `(out: ptr, base: u32) -> u64` | implemented | never of its own: a zero answer for an unsupported base is the documented contract, not a failure |
+| `msvcp140.dll!_Query_perf_counter` | `() -> u64` | implemented | never: reading the performance counter always succeeds |
+| `msvcp140.dll!_Query_perf_frequency` | `() -> u64` | implemented | never: the frequency is a documented constant |
 | `msvcp140.dll!??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z` | `(istream: ptr, out: ptr) -> u64` | implemented | never of its own: extraction arithmetic and the failbit contract is the whole documented behavior |
 | `msvcp140.dll!??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z` | `(istream: ptr, out: ptr) -> u64` | implemented | never of its own: extraction arithmetic and the failbit contract is the whole documented behavior |
 | `msvcp140.dll!??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAO@Z` | `(istream: ptr, out: ptr) -> u64` | implemented | never of its own: extraction arithmetic and the failbit contract is the whole documented behavior |

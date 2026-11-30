@@ -1173,7 +1173,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ostream_insert::register(registry);
     crt_probe_strings::register(registry);
     msvc_streambuf::register(registry, locale_state);
-    msvc_xtime::register(registry, &state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
@@ -2224,6 +2223,40 @@ pub(crate) mod handlers {
         memory: &mut GuestMemory,
     ) -> Result<u64, MemoryError> {
         super::msvc_ios_storage::index_data(state, memory)
+    }
+
+    /// _Xtime_get_ticks: the current time in documented tick units.
+    pub fn xtime_get_ticks(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_xtime::xtime_get_ticks_typed(context.state)
+    }
+
+    /// _Xtime_diff_to_millis: milliseconds from now to the target timespec.
+    pub fn xtime_diff_to_millis(context: &mut ServiceContext<'_>, target: u64) -> Outcome<u64> {
+        super::msvc_xtime::xtime_diff_to_millis_typed(context.state, context.memory, target)
+    }
+
+    /// _Xtime_diff_to_millis2: milliseconds between two caller-supplied timespecs.
+    pub fn xtime_diff_to_millis2(
+        context: &mut ServiceContext<'_>,
+        target: u64,
+        now: u64,
+    ) -> Outcome<u64> {
+        super::msvc_xtime::xtime_diff_to_millis2_typed(context.memory, target, now)
+    }
+
+    /// xtime_get: write the current timespec, honoring the TIME_UTC contract.
+    pub fn xtime_get(context: &mut ServiceContext<'_>, out: u64, base: u32) -> Outcome<u64> {
+        super::msvc_xtime::xtime_get_typed(context.state, context.memory, out, base)
+    }
+
+    /// _Query_perf_counter: the current performance-counter value.
+    pub fn query_perf_counter(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_xtime::query_perf_counter_typed(context.state)
+    }
+
+    /// _Query_perf_frequency: the documented performance-counter frequency.
+    pub fn query_perf_frequency(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_xtime::query_perf_frequency_typed()
     }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.

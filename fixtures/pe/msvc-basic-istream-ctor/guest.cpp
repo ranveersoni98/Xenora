@@ -17,7 +17,7 @@ __declspec(dllimport) Istream* raw_construct(Istream* object, Streambuf* buffer,
                                              u32 most_derived)
     __asm("??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
 __declspec(dllimport) void raw_destroy(Istream* object)
-    __asm("??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ");
+    __asm("??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ");
 }
 
 static_assert(sizeof(Istream*) == 8, "x64 pointer");

@@ -1650,7 +1650,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
     startup_info::register(registry, &state);
-    datetime::register(registry, &state);
     process::register(registry, &state);
     threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
@@ -1677,6 +1676,53 @@ pub(crate) mod handlers {
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
+
+    /// GetDateFormatEx: the date in the caller's picture or the numeric short
+    /// default, returning the required length in UTF-16 units.
+    pub fn get_date_format_ex(
+        context: &mut ServiceContext<'_>,
+        locale: u64,
+        flags: u32,
+        time: u64,
+        picture: u64,
+        buffer: u64,
+        capacity: u32,
+    ) -> Outcome<u32> {
+        super::datetime::get_date_format_ex(
+            context.state,
+            context.memory,
+            context.teb,
+            locale,
+            flags,
+            time,
+            picture,
+            buffer,
+            capacity,
+        )
+    }
+
+    /// GetTimeFormatEx: the time-of-day twin of the same contract.
+    pub fn get_time_format_ex(
+        context: &mut ServiceContext<'_>,
+        locale: u64,
+        flags: u32,
+        time: u64,
+        picture: u64,
+        buffer: u64,
+        capacity: u32,
+    ) -> Outcome<u32> {
+        super::datetime::get_time_format_ex(
+            context.state,
+            context.memory,
+            context.teb,
+            locale,
+            flags,
+            time,
+            picture,
+            buffer,
+            capacity,
+        )
+    }
 
     // Data-export providers for the legacy CRT variables a msvcrt.dll-linked
     // image imports as data (#643). Each cell is the one the modern accessors

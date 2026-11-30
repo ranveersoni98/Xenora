@@ -13,13 +13,9 @@
 //! `GetTimeFormatEx` documentation and `datetimeapi.h`. The results are guest
 //! formatting behaviour, not a claim about Xbox or Microsoft binary parity.
 
-use std::sync::Arc;
-
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::services::ServicesState;
 
-const DATE_API: &str = "api-ms-win-core-datetime-l1-1-1.dll";
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000;
@@ -254,111 +250,105 @@ fn write_result(
     Ok(required as u64)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let date_state = Arc::clone(state);
-    registry.register_with_status(
-        DATE_API,
-        "GetDateFormatEx",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let locale = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
-            let flags = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
-            let time = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
-            let picture = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
-            let buffer = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let capacity = args.get(5, memory).map_err(ExitReason::MemoryFault)? as usize;
+/// `GetDateFormatEx`: the date in the caller's picture or the numeric short
+/// default, UTF-16, returning the required length in units whether or not the
+/// buffer holds it. The format is the one locale-independent picture the
+/// supported-locale contract documents.
+pub(super) fn get_date_format_ex(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    locale: u64,
+    flags: u32,
+    time: u64,
+    picture: u64,
+    buffer: u64,
+    capacity: u32,
+) -> Result<u32, ExitReason> {
+    if flags & !(LOCALE_NOUSEROVERRIDE | DATE_SHORTDATE | DATE_LONGDATE | DATE_USE_ALT_CALENDAR)
+        != 0
+        || flags & DATE_LONGDATE != 0
+        || flags & DATE_USE_ALT_CALENDAR != 0
+        || !locale_is_supported(memory, locale)?
+    {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let fields = read_time(memory, time)?;
+    if !date_is_valid(fields) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let picture = read_wide(memory, picture)?;
+    let default = "M/d/yyyy".encode_utf16().collect::<Vec<_>>();
+    let picture = if picture.is_empty() {
+        &default[..]
+    } else {
+        &picture[..]
+    };
+    let text = match render(picture, fields, push_date_field) {
+        Ok(text) => text,
+        Err(()) => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
+    };
+    write_result(state, teb, memory, buffer, capacity as usize, text).map(|units| units as u32)
+}
 
-            if flags
-                & !(LOCALE_NOUSEROVERRIDE | DATE_SHORTDATE | DATE_LONGDATE | DATE_USE_ALT_CALENDAR)
-                != 0
-                || flags & DATE_LONGDATE != 0
-                || flags & DATE_USE_ALT_CALENDAR != 0
-                || !locale_is_supported(memory, locale)?
-            {
-                return date_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let fields = read_time(memory, time)?;
-            if !date_is_valid(fields) {
-                return date_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let picture = read_wide(memory, picture)?;
-            let default = "M/d/yyyy".encode_utf16().collect::<Vec<_>>();
-            let picture = if picture.is_empty() {
-                &default[..]
-            } else {
-                &picture[..]
-            };
-            let text = match render(picture, fields, push_date_field) {
-                Ok(text) => text,
-                Err(()) => return date_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0),
-            };
-            write_result(&date_state, cpu.gs_base, memory, buffer, capacity, text)
-        },
-    );
-
-    let time_state = Arc::clone(state);
-    registry.register_with_status(
-        DATE_API,
-        "GetTimeFormatEx",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let locale = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
-            let flags = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
-            let time = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
-            let picture = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
-            let buffer = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let capacity = args.get(5, memory).map_err(ExitReason::MemoryFault)? as usize;
-
-            if flags
-                & !(LOCALE_NOUSEROVERRIDE
-                    | TIME_NOSECONDS
-                    | TIME_NOTIMEMARKER
-                    | TIME_FORCE24HOURFORMAT)
-                != 0
-                || !locale_is_supported(memory, locale)?
-            {
-                return time_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let fields = read_time(memory, time)?;
-            if !time_is_valid(fields) {
-                return time_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let picture = read_wide(memory, picture)?;
-            let mut default = if flags & TIME_FORCE24HOURFORMAT != 0 {
-                "HH:mm:ss"
-            } else {
-                "h:mm:ss tt"
-            }
-            .encode_utf16()
-            .collect::<Vec<_>>();
-            if flags & TIME_NOSECONDS != 0 {
-                default = if flags & TIME_FORCE24HOURFORMAT != 0 {
-                    "HH:mm".encode_utf16().collect()
-                } else {
-                    "h:mm tt".encode_utf16().collect()
-                };
-            }
-            if flags & TIME_NOTIMEMARKER != 0
-                && let Some(index) = default.iter().position(|unit| *unit == u16::from(b't'))
-            {
-                default.truncate(index);
-                while default.last() == Some(&u16::from(b' ')) {
-                    default.pop();
-                }
-            }
-            let picture = if picture.is_empty() {
-                &default[..]
-            } else {
-                if flags & !(LOCALE_NOUSEROVERRIDE) != 0 {
-                    return time_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-                }
-                &picture[..]
-            };
-            let text = match render(picture, fields, push_time_field) {
-                Ok(text) => text,
-                Err(()) => return time_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0),
-            };
-            write_result(&time_state, cpu.gs_base, memory, buffer, capacity, text)
-        },
-    );
+/// `GetTimeFormatEx`: the same contract for the time of day, with the seconds,
+/// marker and 24-hour flags shaping the default picture exactly as documented.
+pub(super) fn get_time_format_ex(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    locale: u64,
+    flags: u32,
+    time: u64,
+    picture: u64,
+    buffer: u64,
+    capacity: u32,
+) -> Result<u32, ExitReason> {
+    if flags
+        & !(LOCALE_NOUSEROVERRIDE | TIME_NOSECONDS | TIME_NOTIMEMARKER | TIME_FORCE24HOURFORMAT)
+        != 0
+        || !locale_is_supported(memory, locale)?
+    {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let fields = read_time(memory, time)?;
+    if !time_is_valid(fields) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let picture = read_wide(memory, picture)?;
+    let mut default = if flags & TIME_FORCE24HOURFORMAT != 0 {
+        "HH:mm:ss"
+    } else {
+        "h:mm:ss tt"
+    }
+    .encode_utf16()
+    .collect::<Vec<_>>();
+    if flags & TIME_NOSECONDS != 0 {
+        default = if flags & TIME_FORCE24HOURFORMAT != 0 {
+            "HH:mm".encode_utf16().collect()
+        } else {
+            "h:mm tt".encode_utf16().collect()
+        };
+    }
+    if flags & TIME_NOTIMEMARKER != 0
+        && let Some(index) = default.iter().position(|unit| *unit == u16::from(b't'))
+    {
+        default.truncate(index);
+        while default.last() == Some(&u16::from(b' ')) {
+            default.pop();
+        }
+    }
+    let picture = if picture.is_empty() {
+        &default[..]
+    } else {
+        if flags & !(LOCALE_NOUSEROVERRIDE) != 0 {
+            return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+        }
+        &picture[..]
+    };
+    let text = match render(picture, fields, push_time_field) {
+        Ok(text) => text,
+        Err(()) => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
+    };
+    write_result(state, teb, memory, buffer, capacity as usize, text).map(|units| units as u32)
 }

@@ -29,8 +29,7 @@ use crate::module_exceptions::{
     ModuleExceptionError, ModuleExceptionReport, register_module_exception_directories,
 };
 use crate::module_graph::{
-    DependencyComponent, FileNameError, ModuleGraph, ModuleGraphError, PackageModule,
-    validate_file_name,
+    FileNameError, ModuleGraph, ModuleGraphError, PackageModule, validate_file_name,
 };
 use crate::module_iat::{ModuleIatError, ModuleIatReport, bind_module_iat};
 use crate::module_layout::{

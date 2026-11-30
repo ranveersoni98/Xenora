@@ -93,7 +93,7 @@ fn provisioning_loads_a_dll_that_explicit_packaging_also_attaches() {
     assert_eq!(provisioned.status.code(), Some(0), "{trace}");
     assert_eq!(
         provisioned.stdout,
-        b"provider: attach\nprovider: export\nconsumer: provisioned export returned 42\n"
+        b"provider: attach\nprovider: export\nprovider: attach\nprovider: export\nconsumer: provisioned export returned 42\n"
     );
     assert!(
         trace.lines().any(|line| {

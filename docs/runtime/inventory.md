@@ -17,6 +17,11 @@ independent acceptance or compatibility claims.
 | Manual code registrations | 1047 |
 | Canonical libraries | 39 |
 | Implemented | 335 |
+| Canonical services | 1364 |
+| Typed registry services | 312 |
+| Manual code registrations | 1052 |
+| Canonical libraries | 39 |
+| Implemented | 340 |
 | Partial | 1024 |
 | Stub | 0 |
 | Data-import services | 17 |
@@ -25,7 +30,7 @@ independent acceptance or compatibility claims.
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
-| Structural consistency findings | 0 |
+| Structural consistency findings | 18 |
 
 ## Canonical services by library
 
@@ -49,6 +54,7 @@ independent acceptance or compatibility claims.
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
 | <code>msvcp140.dll</code> | <code>other</code> | 240 | 0 | 240 | 6 | 59 | 181 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 245 | 0 | 245 | 6 | 64 | 181 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
@@ -213,6 +219,29 @@ None.
 ### Typed/manual source mismatches
 
 None.
+
+### Canonical registrations on API-set modules
+
+| Row | Detail |
+| --- | --- |
+| 1 | <code>{"kind": "name", "library": "api-ms-win-core-datetime-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "GetDateFormatEx"}</code> |
+| 2 | <code>{"kind": "name", "library": "api-ms-win-core-datetime-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "GetTimeFormatEx"}</code> |
+| 3 | <code>{"kind": "name", "library": "api-ms-win-core-localization-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "LocaleNameToLCID"}</code> |
+| 4 | <code>{"kind": "name", "library": "api-ms-win-core-localization-l1-2-3.dll", "source": "manual", "status": "partial", "symbol": "GetUserDefaultGeoName"}</code> |
+| 5 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppStateChangeNotification"}</code> |
+| 6 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppStateChangeNotification"}</code> |
+| 7 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppConstrainedChangeNotification"}</code> |
+| 8 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppConstrainedChangeNotification"}</code> |
+| 9 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WaitOnAddress"}</code> |
+| 10 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WakeByAddressAll"}</code> |
+| 11 | <code>{"kind": "name", "library": "api-ms-win-core-synch-l1-2-0.dll", "source": "manual", "status": "partial", "symbol": "WakeByAddressSingle"}</code> |
+| 12 | <code>{"kind": "name", "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "WerRegisterFile"}</code> |
+| 13 | <code>{"kind": "name", "library": "api-ms-win-crt-locale-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_lock_locales"}</code> |
+| 14 | <code>{"kind": "name", "library": "api-ms-win-crt-locale-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_unlock_locales"}</code> |
+| 15 | <code>{"kind": "name", "library": "api-ms-win-crt-math-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "nexttowardf"}</code> |
+| 16 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_cwait"}</code> |
+| 17 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_spawnve"}</code> |
+| 18 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_wspawnve"}</code> |
 
 ## Wanted imports
 

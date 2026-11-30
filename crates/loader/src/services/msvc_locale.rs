@@ -326,6 +326,23 @@ fn prepare(memory: &mut GuestMemory, shared: &Shared) -> Result<(), ExitReason> 
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, shared: Shared) {
+    static NEXT_FACET_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    registry.register_with_status(
+        MODULE,
+        "??Bid@locale@std@@QEAA_KXZ",
+        ServiceStatus::Implemented,
+        |args, _, memory| {
+            let id = memory.read_u64(args.rcx).map_err(ExitReason::MemoryFault)?;
+            if id != 0 {
+                return Ok(id);
+            }
+            let allocated = NEXT_FACET_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            memory
+                .write_u64(args.rcx, allocated)
+                .map_err(ExitReason::MemoryFault)?;
+            Ok(allocated)
+        },
+    );
     registry.register_with_status(
         VTABLE_MODULE,
         DELETING_DTOR,

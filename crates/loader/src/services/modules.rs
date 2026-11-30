@@ -102,7 +102,7 @@ const MODULE_INFO_SIZE: usize = 24;
 const MAX_DYNAMIC_FORWARDER_HOPS: usize = crate::module_graph::MAX_FORWARDER_HOPS;
 
 #[derive(Default)]
-struct Modules {
+pub(crate) struct Modules {
     names: BTreeMap<String, u64>,
     exports: BTreeMap<u64, HashMap<ImportName, usize>>,
     references: Mutex<References>,
@@ -127,7 +127,7 @@ pub(crate) struct ModuleCatalog {
 }
 
 impl ModuleCatalog {
-    fn get(&self) -> Option<&Modules> {
+    pub(crate) fn get(&self) -> Option<&Modules> {
         self.inner.get()
     }
 
@@ -245,6 +245,21 @@ impl References {
             *count = next;
         }
         next.is_some()
+    }
+
+    /// Remove the process-resident pin of one handle, keeping any count.
+    fn unpin(&mut self, handle: u64) {
+        self.pinned.remove(&handle);
+    }
+
+    /// Retract the reference a failed dynamic attach never published. The
+    /// image stays mapped and catalogued — memory is never reclaimed — but
+    /// with neither a count nor a pin it is invisible to `GetModuleHandle`
+    /// and `GetProcAddress`, matching the loaded-ness a failed `DllMain`
+    /// attach would leave on Windows.
+    fn retract(&mut self, handle: u64) {
+        self.counts.remove(&handle);
+        self.pinned.remove(&handle);
     }
 }
 
@@ -435,6 +450,60 @@ impl Modules {
         references.counts.insert(base, 1);
         references.pinned.insert(base);
         Ok(base)
+    }
+
+    /// Undo the reference publication of [`Modules::register_dynamic`] for a
+    /// module batch whose initialization failed. The catalog entries stay —
+    /// the memory is process-resident — so a later load of the same name
+    /// fails its registration collision check rather than double-mapping.
+    pub(crate) fn retract_dynamic_reference(&self, base: u64) {
+        self.references
+            .lock()
+            .expect("module references")
+            .retract(base);
+    }
+
+    /// Remove the process-resident pin of a freshly registered module. The
+    /// LoadLibrary integration unpins exactly the root the guest receives:
+    /// dependency modules keep their pin in this iteration because reference
+    /// tracking across a batch is not yet implemented, so they stay resident
+    /// for the process lifetime rather than dangling inside a consumer.
+    pub(crate) fn unpin_dynamic_reference(&self, base: u64) {
+        self.references
+            .lock()
+            .expect("module references")
+            .unpin(base);
+    }
+
+    /// Whether a base belongs to the dynamic catalog.
+    pub(crate) fn is_dynamic_module(&self, base: u64) -> bool {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .by_base
+            .contains_key(&base)
+    }
+
+    /// Remove one dynamic module from the catalog, returning its logical
+    /// name. The name becomes available for a fresh load again. The caller
+    /// releases the image memory in the same service invocation, so no guest
+    /// observation can separate the two.
+    pub(crate) fn remove_dynamic(&self, base: u64) -> Option<String> {
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        let index = dynamic.by_base.get(&base).copied()?;
+        let removed = dynamic.modules.remove(index);
+        let entries: Vec<(u64, String)> = dynamic
+            .modules
+            .iter()
+            .map(|module| (module.base, module.name.to_ascii_lowercase()))
+            .collect();
+        dynamic.by_base.clear();
+        dynamic.by_name.clear();
+        for (index, (base, name)) in entries.into_iter().enumerate() {
+            dynamic.by_base.insert(base, index);
+            dynamic.by_name.insert(name, index);
+        }
+        Some(removed.name)
     }
 
     /// Resolve a procedure export. Guest-module direct exports are guest image
@@ -695,6 +764,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             symbol,
             ServiceStatus::Partial,
             move |args, teb, memory, _scratch| {
+                let catalog_handle = modules.clone();
                 let modules = modules.get().expect("built-in module catalog");
                 // Already-loaded built-in or dynamic module: count one more reference.
                 let existing = match args.rcx {
@@ -770,6 +840,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 // initializer runs, matching the visibility a `DllMain` expects
                 // of its own module. Registration pins the module process-resident;
                 // unloading does not exist.
+                let bases: Vec<u64> = preparation
+                    .registrations
+                    .iter()
+                    .map(|(_, base, _, _)| *base)
+                    .collect();
                 for (name, base, size, exports) in preparation.registrations {
                     if modules
                         .register_dynamic(crate::services::modules::DynamicModuleRegistration {
@@ -783,6 +858,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
                     }
                 }
+                // Exactly the root the guest receives is unpinned: it unloads
+                // when its count reaches zero. Dependency modules keep their
+                // process-resident pin until inter-module reference tracking
+                // exists.
+                modules.unpin_dynamic_reference(preparation.root_handle);
                 let mut calls: std::collections::VecDeque<_> = preparation.initializers.into();
                 match calls.pop_front() {
                     None => Ok(CallbackStart::Return(preparation.root_handle)),
@@ -792,6 +872,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             handle: preparation.root_handle,
                             pending_dll_main: first.dll_main,
                             state: Arc::clone(&load_state),
+                            catalog: catalog_handle,
+                            bases,
                         };
                         Ok(CallbackStart::Call {
                             task: Box::new(task),
@@ -839,18 +921,34 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let release_trampolines = registry.dynamic_trampolines();
     registry.register(KERNEL32, "FreeLibrary", move |args, cpu, memory| {
         let modules = release.get().expect("built-in module catalog");
-        let mut references = modules.references.lock().expect("module references");
-        let Some(count) = references.counts.get_mut(&args.rcx) else {
-            return release_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        *count -= 1;
-        if *count == 0 {
-            references.counts.remove(&args.rcx);
-            if !references.is_loaded(memory, args.rcx)
-                && let Some(exports) = modules.exports.get(&args.rcx)
-            {
-                release_trampolines.revoke(exports.values().copied());
+        let unload_dynamic = {
+            let mut references = modules.references.lock().expect("module references");
+            let Some(count) = references.counts.get_mut(&args.rcx) else {
+                return release_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+            };
+            *count -= 1;
+            if *count != 0 {
+                return Ok(1);
             }
+            references.counts.remove(&args.rcx);
+            if references.is_loaded(memory, args.rcx) {
+                return Ok(1);
+            }
+            if let Some(exports) = modules.exports.get(&args.rcx) {
+                release_trampolines.revoke(exports.values().copied());
+                return Ok(1);
+            }
+            modules.is_dynamic_module(args.rcx)
+        };
+        // A dynamic module whose last reference is gone unloads for real:
+        // the catalog entry goes first so a same-name load can start fresh,
+        // then the image memory and its function table release together.
+        // Detach notifications do not exist yet; dependency modules keep
+        // their process-resident pin, so only an explicitly unpinned root
+        // can reach this path.
+        if unload_dynamic {
+            let _name = modules.remove_dynamic(args.rcx);
+            memory.release_module_image(args.rcx);
         }
         Ok(1)
     });
@@ -1678,6 +1776,38 @@ mod tests {
         registry.dispatch(ordinal, &mut cpu, &mut memory).unwrap();
         assert_eq!(cpu.get(Register::Rax), 42);
         assert_eq!(cpu.rip, 0x1234);
+    }
+
+    #[test]
+    fn retracted_dynamic_reference_hides_a_failed_attach() {
+        let mut registry = ImportRegistry::new();
+        registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let modules = registry.module_catalog.clone();
+        let base = 0x180_0000_0000;
+        modules
+            .get()
+            .expect("built-in module catalog")
+            .register_dynamic(crate::services::modules::DynamicModuleRegistration {
+                name: "synthetic_failed.dll".to_owned(),
+                base,
+                size: 0x1000,
+                exports: None,
+            })
+            .expect("fresh registration");
+        let memory = GuestMemory::new();
+        {
+            let catalog = modules.get().expect("built-in module catalog");
+            let references = catalog.references.lock().expect("module references");
+            assert!(references.is_loaded(&memory, base));
+        }
+        let catalog = modules.get().expect("built-in module catalog");
+        catalog.retract_dynamic_reference(base);
+        let references = catalog.references.lock().expect("module references");
+        assert!(!references.is_loaded(&memory, base));
     }
 
     #[test]

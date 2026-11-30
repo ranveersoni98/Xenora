@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 436 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
+| Generated adapters | 421 |
+| Unique handler implementations | 394 |
 | Implemented | 141 |
-| Partial | 283 |
+| Partial | 295 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 436 |
+| API-set aliases (not services) | 423 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `ucrtbase.dll!memset` | `(dest: ptr, value: u64, count: u64) -> u64` | partial | never of its own: the fill writes the low byte of the value and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!memcpy` | `(dest: ptr, source: ptr, count: u64) -> u64` | partial | never of its own: the copy reads the whole source before writing, so overlap resolves as memmove requires, and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!memmove` | `(dest: ptr, source: ptr, count: u64) -> u64` | partial | never of its own: the copy tolerates overlap in either direction and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!memcmp` | `(left: ptr, right: ptr, count: u64) -> u64` | partial | never of its own: the answer is the zero-extended difference of the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!strlen` | `(text: ptr) -> u64` | partial | never of its own: the answer is the length in bytes before the terminator; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!strnlen` | `(text: ptr, bound: u64) -> u64` | partial | never of its own: the answer is the length in bytes capped at the bound; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!strcmp` | `(left: ptr, right: ptr) -> u64` | partial | never of its own: the answer orders the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!strncmp` | `(left: ptr, right: ptr, bound: u64) -> u64` | partial | never of its own: the answer orders the first mismatching byte pair within the bound; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!wcslen` | `(text: ptr) -> u64` | partial | never of its own: the answer is the length in 16-bit units before the terminator; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!wcsnlen` | `(text: ptr, bound: u64) -> u64` | partial | never of its own: the answer is the length in 16-bit units capped at the bound; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!wcscmp` | `(left: ptr, right: ptr) -> u64` | partial | never of its own: the answer orders the first mismatching 16-bit unit pair; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!wcsncmp` | `(left: ptr, right: ptr, bound: u64) -> u64` | partial | never of its own: the answer orders the first mismatching 16-bit unit pair within the bound; an unmappable guest pointer stops the guest with the memory fault |

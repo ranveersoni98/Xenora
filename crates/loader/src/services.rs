@@ -1310,7 +1310,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     files::register(registry, &state);
     console::register(registry, &state);
     graphics::register(registry, &state);
-    crt::register(registry);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
     crt::register_errno(registry);
@@ -2443,6 +2442,96 @@ pub(crate) mod handlers {
         memory: &mut GuestMemory,
     ) -> Result<u64, MemoryError> {
         codecvt_id_data(state, memory, 3)
+    }
+
+    /// memset fills and answers the destination.
+    pub fn crt_memset(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        value: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memset(context.memory, dest, value, count)
+    }
+
+    /// memcpy copies and answers the destination.
+    pub fn crt_memcpy(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memcpy(context.memory, dest, source, count)
+    }
+
+    /// memmove copies with overlap tolerance and answers the destination.
+    pub fn crt_memmove(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memcpy(context.memory, dest, source, count)
+    }
+
+    /// memcmp compares byte-wise.
+    pub fn crt_memcmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memcmp(context.memory, left, right, count)
+    }
+
+    /// strlen measures the narrow string.
+    pub fn crt_strlen(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_strlen(context.memory, text)
+    }
+
+    /// strnlen measures the narrow string up to the bound.
+    pub fn crt_strnlen(context: &mut ServiceContext<'_>, text: u64, bound: u64) -> Outcome<u64> {
+        super::crt::crt_strnlen(context.memory, text, bound)
+    }
+
+    /// strcmp orders the narrow strings.
+    pub fn crt_strcmp(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_strcmp(context.memory, left, right)
+    }
+
+    /// strncmp orders the narrow strings up to the bound.
+    pub fn crt_strncmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        bound: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strncmp(context.memory, left, right, bound)
+    }
+
+    /// wcslen measures the wide string.
+    pub fn crt_wcslen(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_wcslen(context.memory, text)
+    }
+
+    /// wcsnlen measures the wide string up to the bound.
+    pub fn crt_wcsnlen(context: &mut ServiceContext<'_>, text: u64, bound: u64) -> Outcome<u64> {
+        super::crt::crt_wcsnlen(context.memory, text, bound)
+    }
+
+    /// wcscmp orders the wide strings.
+    pub fn crt_wcscmp(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_wcscmp(context.memory, left, right)
+    }
+
+    /// wcsncmp orders the wide strings up to the bound.
+    pub fn crt_wcsncmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        bound: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_wcsncmp(context.memory, left, right, bound)
     }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.

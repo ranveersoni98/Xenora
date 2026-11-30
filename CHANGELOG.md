@@ -59,6 +59,9 @@ exact revision and known limitations.
   Local translated-service evidence only; no Windows, Xbox hardware, game
   execution or independent-acceptance claim is made (#2041).
 
+- `ucrtbase.dll` now generates the CRT memory operations and the narrow and wide string length and comparison family from the typed runtime-service catalog: `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strnlen`, `strcmp`, `strncmp`, `wcslen`, `wcsnlen`, `wcscmp` and `wcsncmp`, each resolving through the `api-ms-win-crt-string-l1-1-0.dll` API set and the legacy `msvcrt.dll` spelling, with the three memory operations also answering the mingw private API set. The copy operations read the whole source through a bounce buffer before writing, so overlap resolves as `memmove` requires. This completes the migration of the plain `crt::register` surface; the conversion, spawn and spawn-wait registrations are separate functions. The compiled IAT guests exercising both modules — memory fill and overlap, byte-wise and unit-wise comparison, bounded and unbounded lengths — and the legacy-import guest all pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
+
 - Exact static imports for the five existing bounded Universal CRT string
   handlers now resolve through `api-ms-win-crt-string-l1-1-0.dll`, and
   `lstrcmpW` also resolves through the obsolete core-string API-set spelling

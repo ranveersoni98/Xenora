@@ -8,7 +8,6 @@ use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use crate::services::msvc_ios_lifecycle::{BASIC_IOS_LAST_FIELD, field};
 
-const MSVCP140: &str = "msvcp140.dll";
 const OSTREAM_IOS: u64 = 16;
 
 // ios_base / basic_ios x64 offsets
@@ -56,45 +55,6 @@ enum InsertKind {
     I64,
     U64,
 }
-
-const EXPORTS: &[(&str, InsertKind)] = &[
-    (
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z",
-        InsertKind::Bool,
-    ),
-    (
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z",
-        InsertKind::I16,
-    ),
-    (
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z",
-        InsertKind::U16,
-    ),
-    (
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z",
-        InsertKind::I32,
-    ),
-    (
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z",
-        InsertKind::U32,
-    ),
-    (
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z",
-        InsertKind::I32,
-    ),
-    (
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z",
-        InsertKind::U32,
-    ),
-    (
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z",
-        InsertKind::I64,
-    ),
-    (
-        "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z",
-        InsertKind::U64,
-    ),
-];
 
 fn sputc(memory: &mut GuestMemory, rdbuf: u64, byte: u8) -> Result<bool, ExitReason> {
     let pcount_ptr = memory

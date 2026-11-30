@@ -16738,6 +16738,16 @@
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z"
     },
     {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "??Bid@locale@std@@QEAA_KXZ"
+    },
+    {
       "data_import": true,
       "family": "other",
       "kind": "name",
@@ -25191,13 +25201,13 @@
   "summary": {
     "aliases": 1096,
     "api_set_aliases": 881,
-    "canonical_services": 1363,
+    "canonical_services": 1364,
     "data_import_services": 17,
     "duplicate_registrations": 0,
-    "implemented": 339,
+    "implemented": 340,
     "implicit_status_services": 83,
     "libraries": 39,
-    "manual_services": 1051,
+    "manual_services": 1052,
     "ordinal_aliases": 35,
     "partial": 1024,
     "structural_consistency_findings": 0,

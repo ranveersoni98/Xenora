@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 const SYSINFO_API: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
 const SYSINFO_API_2: &str = "api-ms-win-core-sysinfo-l1-2-0.dll";
+const GEO_API: &str = "api-ms-win-core-localization-l1-2-3.dll";
+const LOCALE_API_2: &str = "api-ms-win-core-localization-l1-2-0.dll";
 const TIMEZONE_API: &str = "api-ms-win-core-timezone-l1-1-0.dll";
 const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
 const SYNCH_API_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
@@ -677,6 +679,50 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.alias(api_set, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
+
+    // Bounded locale/geo probes for probe 220445; only en-US/US modeled.
+    registry.register_with_status(
+        LOCALE_API_2,
+        "LocaleNameToLCID",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            let ptr = args.rcx;
+            if ptr == 0 {
+                return Ok(u64::from(super::locale::EN_US));
+            }
+            let mut units = Vec::new();
+            for i in 0..64u64 {
+                let u = memory
+                    .read_u16(ptr + i * 2)
+                    .map_err(ExitReason::MemoryFault)?;
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            let name = String::from_utf16_lossy(&units);
+            Ok(u64::from(super::locale::locale_name_to_lcid(&name)))
+        },
+    );
+    registry.register_with_status(
+        GEO_API,
+        "GetUserDefaultGeoName",
+        ServiceStatus::Partial,
+        move |args, _cpu, memory| {
+            let buf = args.rcx;
+            let len = args.rdx as usize;
+            let name: Vec<u16> = "US".encode_utf16().chain([0]).collect();
+            if len < name.len() {
+                return Ok(0);
+            }
+            for (i, u) in name.iter().enumerate() {
+                memory
+                    .write_u16(buf + (i as u64) * 2, *u)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+            Ok(name.len() as u64)
+        },
+    );
 }
 
 #[cfg(test)]

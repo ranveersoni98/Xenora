@@ -35,6 +35,7 @@ type Outcome<T> = Result<T, ExitReason>;
 
 const DEFAULT_NAN64: u64 = 0xFFF8_0000_0000_0000;
 const DEFAULT_NAN32: u32 = 0xFFC0_0000;
+const EDOM: u32 = 33;
 const QUIET64: u64 = 1 << 51;
 const QUIET32: u32 = 1 << 22;
 const SIGN64: u64 = 1 << 63;
@@ -96,6 +97,28 @@ pub(super) fn register_math_primitives(registry: &mut ImportRegistry) {
         );
         registry.alias(MATH_API, UCRT, symbol);
     }
+    for (symbol, function) in [("acosf", f32::acos as fn(f32) -> f32), ("asinf", f32::asin)] {
+        registry.register_with_status(
+            UCRT,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, cpu, memory| {
+                let input = Call::new(args, cpu, memory).f32(0)?;
+                // Quiet input NaNs without comparing or evaluating a signaling
+                // operand in the host floating-point environment.
+                let magnitude_bits = input.0 & 0x7fff_ffff;
+                if magnitude_bits > f32::INFINITY.to_bits() {
+                    return Ok(Float32(input.0 | QUIET32).place(cpu));
+                }
+                if magnitude_bits > 1.0_f32.to_bits() {
+                    set_errno(memory, cpu.gs_base, EDOM)?;
+                    return Ok(Float32(DEFAULT_NAN32).place(cpu));
+                }
+                Ok(result32(&[input], function(value32(input))).place(cpu))
+            },
+        );
+        registry.alias(MATH_API, UCRT, symbol);
+    }
     registry.register_with_status(
         MATH_API,
         "nexttowardf",
@@ -150,6 +173,58 @@ fn result32(arguments: &[Float32], result: f32) -> Float32 {
     }
     let first_nan = arguments.iter().find(|x| value32(**x).is_nan());
     Float32(first_nan.map_or(DEFAULT_NAN32, |x| x.0 | QUIET32))
+}
+
+/// Three-dimensional norm of the MSVCP140_2 `__std_smf_hypot3` exports.
+/// Scaling by the maximum magnitude avoids the intermediate overflow and
+/// underflow of the naive sum of squares; an infinity overrides even a NaN
+/// input exactly as ISO C Annex F requires, and a NaN input propagates
+/// quietened. The last-place rounding follows the host square root.
+fn hypot3_scaled(ax: f64, ay: f64, az: f64) -> f64 {
+    let maximum = ax.max(ay).max(az);
+    if maximum == 0.0 {
+        return 0.0;
+    }
+    let sx = ax / maximum;
+    let sy = ay / maximum;
+    let sz = az / maximum;
+    maximum * (sx * sx + sy * sy + sz * sz).sqrt()
+}
+
+pub fn hypot3(_: &mut ServiceContext<'_>, x: Float64, y: Float64, z: Float64) -> Outcome<Float64> {
+    let (x, y, z) = (value64(x), value64(y), value64(z));
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    if ax.is_infinite() || ay.is_infinite() || az.is_infinite() {
+        return Ok(Float64(f64::INFINITY.to_bits()));
+    }
+    let arguments = [
+        Float64(x.to_bits()),
+        Float64(y.to_bits()),
+        Float64(z.to_bits()),
+    ];
+    if x.is_nan() || y.is_nan() || z.is_nan() {
+        return Ok(result64(&arguments, f64::NAN));
+    }
+    Ok(result64(&arguments, hypot3_scaled(ax, ay, az)))
+}
+
+pub fn hypot3f(_: &mut ServiceContext<'_>, x: Float32, y: Float32, z: Float32) -> Outcome<Float32> {
+    let (x, y, z) = (value32(x), value32(y), value32(z));
+    if x.abs().is_infinite() || y.abs().is_infinite() || z.abs().is_infinite() {
+        return Ok(Float32(f32::INFINITY.to_bits()));
+    }
+    let arguments = [
+        Float32(x.to_bits()),
+        Float32(y.to_bits()),
+        Float32(z.to_bits()),
+    ];
+    if x.is_nan() || y.is_nan() || z.is_nan() {
+        return Ok(result32(&arguments, f32::NAN));
+    }
+    // The single-precision export evaluates in double precision, which is at
+    // least as accurate as the float evaluation and keeps the scaling exact.
+    let result = hypot3_scaled(f64::from(x.abs()), f64::from(y.abs()), f64::from(z.abs())) as f32;
+    Ok(result32(&arguments, result))
 }
 
 macro_rules! unary {

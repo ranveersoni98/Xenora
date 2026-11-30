@@ -111,7 +111,7 @@ impl SchedulerHooks {
         }
     }
 
-    fn yield_turn(&self) {
+    pub(crate) fn yield_turn(&self) {
         self.switch.store(SWITCH_YIELD, Ordering::SeqCst);
     }
 
@@ -787,7 +787,30 @@ impl ServicesState {
     }
 
     /// Thread object and granted rights behind a handle.
-    fn thread_handle(&self, teb: u64, handle: u64) -> Result<(Arc<Mutex<Waitable>>, u32), u32> {
+    /// Close a thread object handle the way CloseHandle does, refusing any
+    /// other object kind so file locks and pipe state are never corrupted
+    /// through this narrower path.
+    pub(crate) fn close_thread_waitable(&self, handle: u64) -> bool {
+        let mut objects = self.objects.lock().expect("guest object state");
+        let is_thread = matches!(
+            objects.handles.get(&handle),
+            Some(GuestObject::Waitable { state, .. })
+                if matches!(
+                    *state.lock().expect("guest waitable state"),
+                    Waitable::Thread { .. }
+                )
+        );
+        if is_thread {
+            objects.handles.remove(&handle);
+        }
+        is_thread
+    }
+
+    pub(super) fn thread_handle(
+        &self,
+        teb: u64,
+        handle: u64,
+    ) -> Result<(Arc<Mutex<Waitable>>, u32), u32> {
         if handle == CURRENT_THREAD {
             let mut table = self.threads.lock().expect("guest thread table");
             let id = table.id_of(teb).ok_or(ERROR_INVALID_HANDLE)?;

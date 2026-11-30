@@ -45,6 +45,31 @@ exact revision and known limitations.
 ### Added
 - `msvcp140.dll` binds the nine Microsoft x64 mutex exports of the public STL `mutex.cpp`: `_Mtx_init` allocates the 80-byte object in the guest heap while `_Mtx_init_in_situ` initializes caller storage, the SRW cell at offset 16 shares the Win32 slim-lock machinery and the cooperative scheduler so a blocked guest worker never blocks the host, and the plain fast path plus the recursive count follow the documented owner/count fields at offsets 72 and 76. `_Mtx_trylock` refuses a non-recursive relock with the count restored, `_Mtx_current_owns` and `_Mtx_getconcrtcs` answer the documented queries, and null destruction is a no-op. An original compiled C++ witness verifies allocated and in-situ lifetimes, the exact layout, recursive counting and cross-thread contention in which a worker blocks inside `_Mtx_lock` until the main thread releases the mutex (#1468).
 - An original hosted C numeric-report workload exercises the UCRT `strtod` and `ldexp` conversions together at runtime: decimal and hexadecimal records are parsed, scaled by powers of two and written as an exact little-endian binary64 report through guest CRT streams. The loader regression asserts the imported conversions — `ldexp` reaches the UCRT through its import slot because mingw-w64 statically links its own implementation — the exact report bytes at both optimization levels, rejection of malformed and out-of-range input without a report, and byte-identical reproducibility in fresh state (#1819).
+- Microsoft STL thread services `_Thrd_start`, `_Thrd_join`, `_Thrd_detach`,
+  `_Thrd_exit`, `_Thrd_equal`, `_Thrd_current`, `_Thrd_id`, `_Thrd_yield` and
+  `_Thrd_sleep` following the pinned cthread.cpp contracts: the sixteen-byte
+  aggregate passes by value through hidden pointers and returns through the
+  hidden slot exactly as the Microsoft x64 ABI emits it, join consumes the
+  descriptor with the signed exit code preserved bit-for-bit and closes the
+  handle, detach releases ownership without waiting, and the sleep suspends
+  until the target time through the documented timespec conversion. The
+  original compiled witness exercises the full lifecycle at several
+  scheduler quanta.
+
+
+### Added
+
+- Microsoft STL thread compatibility exports `_Thrd_abort` and
+  `_Thrd_hardware_concurrency`, both partial: the abort follows the guest C
+  runtime abort path with its legacy diagnostic argument unused, and the
+  topology reports the configured guest processor count of the bounded
+  single-group model the Win32 system information services expose. The
+  original compiled witness matches the topology against the GetSystemInfo
+  result and exercises the abrupt abort exit from the main thread and from
+  a worker thread, verifying the trailing normal exit never runs.
+
+
+### Added
 - Implement the exact Win64 Universal CRT `_expand` export and its CRT heap API-set alias on the shared process heap: growth never moves the block, refusal when a live neighbour prevents growth answers null with `errno` `ENOMEM` and leaves the allocation untouched, and a null block runs the documented invalid-parameter dispatch — terminating with `STATUS_INVALID_CRUNTIME_PARAMETER` by default or answering null with `errno` `EINVAL` when a returning handler is installed (#1756).
 - Bind the exact signed Microsoft x64 iostate mutators for `ios_base::clear`/`setstate` in both arities, the `exceptions` mask accessors and the narrow `basic_ios<char>` `clear`/`setstate` pair: replacement is distinguished from merging, incoming bits normalize through the documented `0x17` mask, the narrow forms merge `badbit` for a null stream buffer before delegating, the exceptions setter re-clears the current state, and an intersecting mask takes the explicit runtime limit after the documented state update pending `ios_base::failure` throws (#1561).
 - Implement the Microsoft x64 narrow input-character path: `basic_streambuf::sgetc` reads through the documented get-area indirection without consuming, `sbumpc` consumes through the `_Gninc` bookkeeping, empty areas fall to the guest `underflow`/`uflow` overrides, and `basic_istream::peek` with both single-character `get` overloads lock the buffer, zero `_Chcount`, peek before consuming, merge `eofbit` or `eofbit|failbit` exactly as the pinned source sequences them and unlock, with tied-stream and exception-mask configurations bounded explicitly. The `basic_istream` destructor is split into the documented empty body and the virtual-base destructor so compiler-driven destruction releases the locale exactly once (#1500).

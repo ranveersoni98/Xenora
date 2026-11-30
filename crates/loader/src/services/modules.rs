@@ -271,11 +271,6 @@ impl References {
         next.is_some()
     }
 
-    /// Remove the process-resident pin of one handle, keeping any count.
-    fn unpin(&mut self, handle: u64) {
-        self.pinned.remove(&handle);
-    }
-
     /// Retract the reference a failed dynamic attach never published. The
     /// image stays mapped and catalogued — memory is never reclaimed — but
     /// with neither a count nor a pin it is invisible to `GetModuleHandle`
@@ -491,17 +486,6 @@ impl Modules {
     }
 
     /// Remove the process-resident pin of a freshly registered module. The
-    /// LoadLibrary integration unpins exactly the root the guest receives:
-    /// dependency modules keep their pin in this iteration because reference
-    /// tracking across a batch is not yet implemented, so they stay resident
-    /// for the process lifetime rather than dangling inside a consumer.
-    pub(crate) fn unpin_dynamic_reference(&self, base: u64) {
-        self.references
-            .lock()
-            .expect("module references")
-            .unpin(base);
-    }
-
     /// Whether a base belongs to the dynamic catalog.
     pub(crate) fn is_dynamic_module(&self, base: u64) -> bool {
         self.dynamic
@@ -536,6 +520,7 @@ impl Modules {
     /// Add one reference of a live module, mirroring what an already loaded
     /// `LoadLibrary` does. Crate-internal: the cascade test uses it to model
     /// a dependency the guest separately loaded.
+    #[allow(dead_code)] // Test-only modeling seam until resident sharing loads count.
     pub(crate) fn increment_count(&self, base: u64) -> bool {
         let mut references = self.references.lock().expect("module references");
         references.add(base)

@@ -15,8 +15,8 @@
 //! Microsoft runner invokes after the user function returns runs for every
 //! guest thread at exit; see `msvc_xnotify`.
 
-use super::ServicesState;
 use super::threads::ThreadRequest;
+use super::{ERROR_NOACCESS, ServicesState};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::GuestMemory;
@@ -25,11 +25,12 @@ use std::sync::Arc;
 const MODULE: &str = "msvcp140.dll";
 
 const THRD_SUCCESS: u64 = 0;
-const THRD_ERROR: u64 = 2;
+const THRD_ERROR: u64 = 4;
 
 /// The `_Thrd_t` descriptor offsets: the thread handle in the first word,
 /// the identifier at offset eight of the sixteen-byte record.
 const THRD_ID: u64 = 8;
+const DESCRIPTOR_OUTPUT_BYTES: usize = THRD_ID as usize + size_of::<u32>();
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let s = Arc::clone(state);
@@ -43,6 +44,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let parameter = args.r8;
             if thr == 0 || start == 0 || !s.hooks.is_attached() {
                 return Ok(THRD_ERROR);
+            }
+            // create_thread writes the ID and publishes the worker. Validate
+            // both output fields before either write and omit the ABI padding.
+            if memory.check_write(thr, DESCRIPTOR_OUTPUT_BYTES).is_err() {
+                return s.fail(cpu.gs_base, ERROR_NOACCESS, THRD_ERROR);
             }
             let request = ThreadRequest {
                 stack: 0,

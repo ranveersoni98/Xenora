@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! V1 cases that must stop: controlled faults, and instruction forms tracked
-//! as blocked until they execute.
+//! V1 cases outside the main workloads: controlled faults, which must stop, and
+//! instruction forms that are tracked as blocked until they execute.
 
 use xenora_loader::cpu::ExitReason;
 use xenora_loader::memory::MemoryError;
 
 use crate::cpu::{
-    Engine, MISSING, OUTPUT, Run, check_case, describe, divergence, execute, opcode_at,
+    self, Engine, MISSING, OUTPUT, Run, check_case, describe, divergence, execute, opcode_at,
     output_difference, record,
 };
 use crate::cpu_oracle::{self, Inputs, OUTPUTS, UNWRITTEN};
@@ -135,51 +135,78 @@ pub fn check_fault(fault: &Fault) -> Vec<Record> {
         .collect()
 }
 
-const AVX2_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1602";
-const PUSHF_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1603";
+pub const AVX2_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1602";
+pub const PUSHF_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1603";
 
-/// A workload stopped by a missing instruction form.
+/// An instruction form that needed work. It stays here for good: `blocker` is
+/// the only thing that changes when it starts executing.
 #[derive(Clone, Copy, Debug)]
-pub struct BlockedForm {
+pub struct Form {
     pub id: u64,
     pub name: &'static str,
-    pub blocker: Blocker,
+    /// The tracked gap, or `None` once the form must execute correctly.
+    pub blocker: Option<Blocker>,
 }
 
-const fn unsupported(
-    id: u64,
-    name: &'static str,
-    issue: &'static str,
-    signature: &'static str,
-) -> BlockedForm {
-    BlockedForm {
-        id,
-        name,
-        blocker: Blocker {
-            issue,
-            class: FailureClass::UnsupportedInstruction,
-            signature,
-        },
+impl Form {
+    /// A form that stops as an illegal instruction with these bytes.
+    pub const fn blocked(
+        id: u64,
+        name: &'static str,
+        issue: &'static str,
+        signature: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            blocker: Some(Blocker {
+                issue,
+                class: FailureClass::UnsupportedInstruction,
+                signature,
+            }),
+        }
+    }
+
+    /// A form that is verified. To promote a blocked one, replace its
+    /// `Form::blocked(id, name, ..)` with `Form::executes(id, name)`.
+    pub const fn executes(id: u64, name: &'static str) -> Self {
+        Self {
+            id,
+            name,
+            blocker: None,
+        }
+    }
+
+    /// The input sets this form runs on: one while blocked, where it only has
+    /// to stop as predicted, and every set once it has to be right.
+    pub fn input_sets(&self) -> Vec<(&'static str, Inputs)> {
+        let sets = cpu::input_sets();
+        if self.blocker.is_some() {
+            vec![sets[1]]
+        } else {
+            sets
+        }
     }
 }
 
-pub const BLOCKED: [BlockedForm; 6] = [
-    unsupported(200, "vex256-logic", AVX2_ISSUE, "bytes c5 fd db d1"),
-    unsupported(201, "vpmovzxbw-ymm", AVX2_ISSUE, "bytes c4 e2 7d 30 d0"),
-    unsupported(202, "vpmovsxbw-ymm", AVX2_ISSUE, "bytes c4 e2 7d 20 d0"),
-    unsupported(203, "vpalignr-ymm", AVX2_ISSUE, "bytes c4 e3 7d 0f d1"),
-    unsupported(204, "vpblendw-ymm", AVX2_ISSUE, "bytes c4 e3 7d 0e d1"),
-    unsupported(205, "pushfq", PUSHF_ISSUE, "bytes 9c"),
+/// Promote by editing an entry in place. Removing one fails the V1 tests.
+pub const FORMS: [Form; 6] = [
+    Form::blocked(200, "vex256-logic", AVX2_ISSUE, "bytes c5 fd db d1"),
+    Form::blocked(201, "vpmovzxbw-ymm", AVX2_ISSUE, "bytes c4 e2 7d 30 d0"),
+    Form::blocked(202, "vpmovsxbw-ymm", AVX2_ISSUE, "bytes c4 e2 7d 20 d0"),
+    Form::blocked(203, "vpalignr-ymm", AVX2_ISSUE, "bytes c4 e3 7d 0f d1"),
+    Form::blocked(204, "vpblendw-ymm", AVX2_ISSUE, "bytes c4 e3 7d 0e d1"),
+    Form::blocked(205, "pushfq", PUSHF_ISSUE, "bytes 9c"),
 ];
 
-/// Run one blocked workload. Its expected result is complete, so the case is
+/// Run one form on one input set. Its expected result is complete, so it is
 /// verified as soon as the instruction executes.
-pub fn check_blocked(form: &BlockedForm, set: &str, input: &Inputs) -> Vec<Record> {
+pub fn check_form(form: &Form, set: &str, input: &Inputs) -> Vec<Record> {
     let expected = cpu_oracle::expected_blocked(form.id, input);
     check_case(form.id, &format!("{}/{set}", form.name), input, &expected)
         .into_iter()
         .map(|mut record| {
-            record.blocker = Some(form.blocker);
+            record.blocker = form.blocker;
             record
         })
         .collect()

@@ -152,6 +152,10 @@ exact revision and known limitations.
 - `CreateHardLinkA`/`CreateHardLinkW` create hard links in the virtual drive: several names share the one file's content, times, attributes and locks exactly as the directory entries of Windows do, writes through any name are visible through all of them, deleting one name keeps the file alive through the others with a surviving alias taking over the canonical entry, and `GetFileInformationByHandle` reports the true link count. busybox `ln` now creates working hard links, measured with the public mingw64 binary on Apple Silicon.
 
 ### Fixed
+- STL thread startup checks the handle output before publishing a worker.
+  Timed sleeps handle deadlines beyond the signed 32-bit millisecond range
+  by repeating finite waits. A following short sleep keeps its own deadline
+  (#1497).
 - Failed Microsoft STL thread operations return the pinned error value 4.
   A join that lacks exit-query rights preserves the handle and caller's
   output, and consecutive sleeps use separate scheduler deadlines (#1497).

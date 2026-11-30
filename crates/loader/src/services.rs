@@ -434,6 +434,7 @@ pub struct ServicesState {
     /// child process shares the one machine-wide filesystem with its parent
     /// while every other piece of process state is its own.
     objects: Arc<Mutex<ObjectState>>,
+    provisioned_modules: Mutex<Option<Arc<crate::module_store::ProvisionedModuleStore>>>,
     last_errors: Mutex<BTreeMap<u64, u32>>,
     error_mode: Mutex<u32>,
     /// The mode reported by AreFileApisANSI. The synthetic drive keeps its
@@ -601,6 +602,7 @@ impl ServicesState {
                 };
                 Arc::new(Mutex::new(objects))
             },
+            provisioned_modules: Mutex::new(None),
             last_errors: Mutex::default(),
             error_mode: Mutex::new(0),
             file_apis_ansi: AtomicBool::new(true),
@@ -682,6 +684,26 @@ impl ServicesState {
     /// run. Text mode is applied when they are stored: CR LF pairs become
     /// one line feed. Calling it after the guest started has no effect on
     /// what it already read, so hosts should call it before running.
+    /// Admit the closed-world provisioned module store for runtime loading.
+    /// The host calls this once before execution; `LoadLibrary` never turns a
+    /// guest string into a host path, it only ever names one of these images.
+    pub fn set_provisioned_modules(&self, store: crate::module_store::ProvisionedModuleStore) {
+        *self
+            .provisioned_modules
+            .lock()
+            .expect("provisioned modules") = Some(Arc::new(store));
+    }
+
+    /// The provisioned module store, if the host admitted one.
+    pub(crate) fn provisioned_modules(
+        &self,
+    ) -> Option<Arc<crate::module_store::ProvisionedModuleStore>> {
+        self.provisioned_modules
+            .lock()
+            .expect("provisioned modules")
+            .clone()
+    }
+
     pub fn set_standard_input(&self, bytes: &[u8]) {
         self.crt_streams().set_input(bytes);
     }
@@ -783,6 +805,12 @@ impl ServicesState {
         // files the parent wrote are visible to the child and vice versa.
         Arc::new(ServicesState {
             objects: Arc::clone(&self.objects),
+            provisioned_modules: Mutex::new(
+                self.provisioned_modules
+                    .lock()
+                    .expect("provisioned modules")
+                    .clone(),
+            ),
             environment: Mutex::new(
                 self.environment
                     .lock()
@@ -1003,7 +1031,7 @@ impl ServicesState {
             .is_some()
     }
 
-    fn set_last_error(&self, teb: u64, error: u32) {
+    pub(crate) fn set_last_error(&self, teb: u64, error: u32) {
         let mut errors = self.last_errors.lock().expect("guest last-error state");
         if error == 0 {
             errors.remove(&teb);

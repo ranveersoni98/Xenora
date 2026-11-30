@@ -4,10 +4,12 @@
 //! --test runtime_load_library_boundary` on Apple Silicon. The test builds
 //! the provider and both original callers with native Clang and LLD.
 //!
-//! The provisioning path leaves the provider unavailable. Explicit package
-//! startup uses the same DLL and executes process attach before the export.
-//! The missing-provider run checks the exact unresolved import before entry.
-//! A fresh package run reproduces the exact attach, export and result markers.
+//! The provisioning path now loads the provider at runtime: `LoadLibraryA`
+//! maps it from the closed-world store, runs its process attach, and the
+//! consumer resolves and calls the export. Explicit package startup uses the
+//! same DLL and executes process attach before the export. The
+//! missing-provider run checks the exact unresolved import before entry. A
+//! fresh package run reproduces the exact attach, export and result markers.
 //!
 //! Build the standalone images with `sh fixtures/pe/runtime-load-library-boundary/build.sh
 //! artifacts/runtime-load-library-boundary`. The fixture supplies a baseline
@@ -65,7 +67,7 @@ fn assert_packaged_success(result: &Output) {
 }
 
 #[test]
-fn provisioning_does_not_publish_a_dll_that_explicit_packaging_attaches() {
+fn provisioning_loads_a_dll_that_explicit_packaging_also_attaches() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/pe/runtime-load-library-boundary/build.sh");
     let output = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -91,7 +93,7 @@ fn provisioning_does_not_publish_a_dll_that_explicit_packaging_attaches() {
     assert_eq!(provisioned.status.code(), Some(0), "{trace}");
     assert_eq!(
         provisioned.stdout,
-        b"consumer: provisioned DLL unavailable\n"
+        b"provider: attach\nprovider: export\nconsumer: provisioned export returned 42\n"
     );
     assert!(
         trace.lines().any(|line| {

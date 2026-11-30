@@ -24,6 +24,7 @@ pub mod module_iat;
 pub mod module_init;
 pub mod module_layout;
 pub mod module_memory;
+pub mod module_runtime;
 pub mod module_store;
 pub mod module_tls;
 pub mod output_path;

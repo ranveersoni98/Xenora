@@ -18,6 +18,19 @@ exact revision and known limitations.
 
 
 ### Added
+- A command list can clear a render target explicitly with
+  `cmd_clear_render_target`, which fills every texel of the target with one
+  colour when the command is reached in the list. The scissor rectangle and
+  the viewport do not limit the clear, the draws recorded after it compose
+  over the cleared texels, and a clear of the bound target replaces the frame
+  the execution reports, so a list that only clears still shows the cleared
+  colour. Only an `R8G8B8A8_UNORM` 2D texture can be cleared: a buffer and a
+  texture in another format are refused with `GraphicsError::Unsupported` and
+  nothing is recorded, and an unknown target is refused with
+  `GraphicsError::InvalidResourceHandle`. Rectangles, depth and stencil
+  clears and float colours are not supported, and the command has no guest
+  export yet (#2071).
+
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

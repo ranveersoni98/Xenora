@@ -665,6 +665,12 @@ pub enum GraphicsCommand {
         color_target: Option<GraphicsHandle>,
         clear_color: [u8; 4],
     },
+    /// `ClearRenderTargetView` with no rectangles: fill the whole target
+    /// with one colour when the command is reached.
+    ClearRenderTarget {
+        target: GraphicsHandle,
+        color: [u8; 4],
+    },
     SetViewport {
         width: usize,
         height: usize,
@@ -1303,6 +1309,51 @@ impl GraphicsContext {
             color_target,
             clear_color,
         });
+        Ok(())
+    }
+
+    /// Record an explicit clear of a render target.
+    ///
+    /// The clear runs in command order when the list executes: it fills
+    /// every texel of `target` with `color` at the point the command is
+    /// reached. The scissor rectangle and the viewport do not limit it, and
+    /// the draws recorded after it compose over the cleared texels. A clear
+    /// of the target that is currently bound also replaces the frame the
+    /// execution reports, so a list that only clears still shows the
+    /// cleared colour.
+    ///
+    /// Only a 2D texture in the `R8G8B8A8_UNORM` format can be cleared. A
+    /// buffer, a texture in another format and every other resource are
+    /// refused with [`GraphicsError::Unsupported`], and nothing is recorded.
+    /// Rectangles, depth and stencil clears and float colours are not
+    /// supported.
+    pub fn cmd_clear_render_target(
+        &mut self,
+        list: GraphicsHandle,
+        target: GraphicsHandle,
+        color: [u8; 4],
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let resource = self
+            .resources
+            .get(&target)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if resource.desc.dimension != ResourceDimension::Texture2D
+            || resource.texture_format != Some(TextureFormat::Rgba8Unorm)
+        {
+            return Err(GraphicsError::Unsupported(
+                "clear of a target that is not an R8G8B8A8_UNORM 2D texture",
+            ));
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::ClearRenderTarget { target, color });
         Ok(())
     }
 
@@ -2031,6 +2082,7 @@ impl GraphicsContext {
             GraphicsCommand::SetRenderTargets { color_target, .. } => {
                 color_target == &Some(resource)
             }
+            GraphicsCommand::ClearRenderTarget { target, .. } => *target == resource,
             GraphicsCommand::SetVertexBuffer {
                 resource: named, ..
             } => *named == resource,
@@ -2231,6 +2283,27 @@ impl GraphicsContext {
                     target_handle = *color_target;
                     clear_color = *cc;
                     pending_clear = true;
+                }
+                GraphicsCommand::ClearRenderTarget { target, color } => {
+                    let resource = self
+                        .resources
+                        .get_mut(target)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    // The target is an R8G8B8A8_UNORM texture, so its storage
+                    // is a whole number of texels and each takes the colour.
+                    for texel in resource.data.as_chunks_mut::<4>().0 {
+                        *texel = *color;
+                    }
+                    // A clear of the bound target replaces the frame the
+                    // execution reports, and it counts as the clear of that
+                    // bind, so the bind does not clear the target again.
+                    if target_handle == Some(*target) {
+                        pending_clear = false;
+                        let width = resource.desc.width as usize;
+                        let mut frame = clear_color.repeat(viewport.0 * viewport.1);
+                        Self::copy_rgba_rows(&resource.data, width, &mut frame, viewport.0);
+                        rendered_output = Some((viewport, frame));
+                    }
                 }
                 GraphicsCommand::SetViewport { width, height } => {
                     viewport = (*width, *height);

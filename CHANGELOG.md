@@ -96,6 +96,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- The DBT now treats `PUSHFQ` and `POPFQ` as stack instructions that can leave a block, like `PUSH` and `POP`. A `POPFQ` that faulted on an unmapped stack had let dead-flag elimination drop the previous instruction's flags, so the DBT and the interpreter stopped with different RFLAGS. The x86 integer fixture now executes both forms against an independent reference, which restores `every_declared_form_is_executed_by_a_fixture` on `main` (#2049).
 - Strict Clippy passes the stream-buffer pointer service documentation after its catalog migration.
 - The shared hosted Metal adapter used by the CLI and XTRE now installs the translated textured renderer alongside the flat renderer, sampling RGBA8 and BC1 guest textures with their bound point-sampler address modes. Acceptance's `frame/textured` and `frame/textured-indexed32` cases on the hosted adapter are no longer expected to fail with `NativeMetalRequired` (#1613).
 - The static loadlib fixture test now expects the `XenoraLibArm` export that the committed provider and negative-control DLLs already carry. The earlier expectation predated the detach-sequence fixture change and made `cargo test --locked --workspace` fail on current `main`; no runtime behavior, tolerance or gate changed.

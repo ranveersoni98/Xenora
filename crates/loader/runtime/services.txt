@@ -2743,3 +2743,71 @@ service kernel32.dll GetTimeFormatEx(locale: ptr, flags: u32, time: ptr, picture
     fails 0 with ERROR_INVALID_PARAMETER for unsupported flags, an unsupported locale or an invalid time; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small
     ref winnls.h GetTimeFormatEx
     test runtime_datetime::time_honours_seconds_marker_and_24_hour_flags
+
+# Thread-local and fiber-local storage documented in processthreadsapi.h and
+# fibersapi.h: per-thread values, allocation failure shapes exactly as the
+# contracts document them.
+
+service kernel32.dll TlsAlloc() -> u64
+    handler tls_alloc
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    fails TLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated
+    ref processthreadsapi.h TlsAlloc
+    test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
+service kernel32.dll TlsFree(index: u32) -> u32
+    handler tls_free
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot
+    ref processthreadsapi.h TlsFree
+    test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
+service kernel32.dll TlsGetValue(index: u32) -> u64
+    handler tls_get_value
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot; success clears the last error so a zero value is distinguishable
+    ref processthreadsapi.h TlsGetValue
+    test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
+service kernel32.dll TlsGetValue2(index: u32) -> u64
+    handler tls_get_value2
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    fails never: an invalid index is the documented zero answer and the last error is untouched in both cases
+    ref processthreadsapi.h TlsGetValue2
+    test runtime_synch::tls_get_value2_preserves_each_threads_last_error
+
+service kernel32.dll TlsSetValue(index: u32, value: u64) -> u32
+    handler tls_set_value
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot
+    ref processthreadsapi.h TlsSetValue
+    test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
+service kernel32.dll FlsAlloc(callback: ptr) -> u64
+    handler fls_alloc
+    status partial
+    alias api-ms-win-core-fibers-l1-1-0.dll
+    fails FLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated
+    ref fibersapi.h FlsAlloc
+    test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
+service kernel32.dll FlsGetValue(index: u32) -> u64
+    handler fls_get_value
+    status partial
+    alias api-ms-win-core-fibers-l1-1-0.dll
+    fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot; success clears the last error
+    ref fibersapi.h FlsGetValue
+    test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
+service kernel32.dll FlsSetValue(index: u32, value: u64) -> u32
+    handler fls_set_value
+    status partial
+    alias api-ms-win-core-fibers-l1-1-0.dll
+    fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot
+    ref fibersapi.h FlsSetValue
+    test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation

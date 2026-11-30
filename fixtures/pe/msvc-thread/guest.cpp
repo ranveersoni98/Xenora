@@ -13,6 +13,7 @@ using size_t = decltype(sizeof(0));
 extern "C" {
 __declspec(dllimport) __declspec(noreturn) void ExitProcess(u32);
 __declspec(dllimport) u32 GetCurrentThreadId();
+__declspec(dllimport) void* OpenThread(u32 access, int inherit, u32 id);
 __declspec(dllimport) void Sleep(u32);
 
 }
@@ -41,7 +42,10 @@ __declspec(dllimport) void _Thrd_sleep(const timespec64*) noexcept;
 __declspec(dllimport) u64 _Xtime_get_ticks() noexcept;
 }
 
+static constexpr int thrd_error = 4;
+static constexpr u32 synchronize = 0x00100000;
 static volatile u32 stage[8];
+static volatile u32 allow_worker_exit;
 static void* seen_parameter;
 static int cookie;
 
@@ -65,6 +69,7 @@ static long long ticks_now() {
 static u32 worker(void* parameter) {
     seen_parameter = parameter;
     stage[0] = 1;
+    while (allow_worker_exit == 0) Sleep(1);
     _Thrd_yield();
     return (u32)-3;
 }
@@ -93,10 +98,11 @@ extern "C" void entry() {
 
     // Invalid cases before any thread exists.
     thrd_t blank = {};
-    if (_Thrd_start(&blank, nullptr, nullptr) != 2) ExitProcess(6);
-    if (_Thrd_start(nullptr, &worker, nullptr) != 2) ExitProcess(7);
-    if (_Thrd_join(blank, nullptr) != 2) ExitProcess(8);
-    if (_Thrd_detach(blank) != 2) ExitProcess(9);
+    if (_Thrd_start(&blank, nullptr, nullptr) != thrd_error) ExitProcess(6);
+    if (_Thrd_start(nullptr, &worker, nullptr) != thrd_error) ExitProcess(7);
+    int rejected_code = 123;
+    if (_Thrd_join(blank, &rejected_code) != thrd_error || rejected_code != 123) ExitProcess(8);
+    if (_Thrd_detach(blank) != thrd_error) ExitProcess(9);
 
     // Raw start: the descriptor is filled, the worker takes its parameter.
     thrd_t thread = {};
@@ -108,19 +114,26 @@ extern "C" void entry() {
     while (stage[0] == 0) Sleep(1);
     if (seen_parameter != &cookie) ExitProcess(15);
 
+    // Waiting and querying the exit status require separate access rights.
+    thrd_t wait_only = {OpenThread(synchronize, 0, thread.id), thread.id, 0};
+    if (wait_only.handle == nullptr) ExitProcess(27);
+    allow_worker_exit = 1;
+    if (_Thrd_join(wait_only, &rejected_code) != thrd_error || rejected_code != 123) ExitProcess(28);
+    if (_Thrd_join(wait_only, nullptr) != 0) ExitProcess(29);
+
     // Join consumes the descriptor: success, the signed status bit-for-bit,
     // the handle closed afterwards.
     int code = 0;
     if (_Thrd_join(thread, &code) != 0) ExitProcess(16);
     if (code != -3) ExitProcess(17);
     // The handle is closed: a second join of the stale copy fails.
-    if (_Thrd_join(thread, nullptr) != 2) ExitProcess(18);
+    if (_Thrd_join(thread, &rejected_code) != thrd_error || rejected_code != 123) ExitProcess(18);
 
     // Detach releases the handle without waiting.
     thrd_t orphan = {};
     if (_Thrd_start(&orphan, &detached, nullptr) != 0) ExitProcess(19);
     if (_Thrd_detach(orphan) != 0) ExitProcess(20);
-    if (_Thrd_detach(orphan) != 2) ExitProcess(21);
+    if (_Thrd_detach(orphan) != thrd_error) ExitProcess(21);
     while (stage[1] == 0) Sleep(1);
 
     // The thread-exit export publishes its status exactly like a return.
@@ -136,7 +149,22 @@ extern "C" void entry() {
     _Thrd_sleep(&target);
     long long elapsed = ticks_now() - before;
     if (elapsed < 350000) ExitProcess(25); // 35 ms in 100-ns units
-    // An already-expired target returns without a measurable wait.
+    before = ticks_now();
+    target = target_in(40);
+    _Thrd_sleep(&target);
+    if (ticks_now() - before < 350000) ExitProcess(30);
+    // The deterministic clock advances through the signed 32-bit boundary.
+    constexpr long long long_wait_ms = 2147483648LL;
+    before = ticks_now();
+    target = target_in(long_wait_ms);
+    _Thrd_sleep(&target);
+    if (ticks_now() - before < long_wait_ms * 10000LL) ExitProcess(31);
+
+    before = ticks_now();
+    target = target_in(40);
+    _Thrd_sleep(&target);
+    if (ticks_now() - before < 350000) ExitProcess(32);
+    // An already-expired target gives up its turn without a timed wait.
     before = ticks_now();
     timespec64 past = {1, 0};
     _Thrd_sleep(&past);

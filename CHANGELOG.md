@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The kernel32 file-position and pipe-peek services `SetFilePointer`, `SetFilePointerEx`, `SetEndOfFile` and `PeekNamedPipe` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: the split signed distance and high-word round trip of `SetFilePointer`, the full signed distance and position copy-out of `SetFilePointerEx`, position-sized truncation and zero-filled growth within the drive budget of `SetEndOfFile`, and the take-nothing peek of `PeekNamedPipe` whose empty pipe answers broken in the synchronous process world. Verified locally against the synthetic fixtures of `crt_files`, `runtime_x15` and `runtime_pipes`.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

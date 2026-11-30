@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 428 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
+| Generated adapters | 413 |
+| Unique handler implementations | 386 |
 | Implemented | 141 |
-| Partial | 283 |
+| Partial | 287 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 428 |
+| API-set aliases (not services) | 397 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!SetFilePointer` | `(handle: ptr, low: u64, high: ptr, method: u64) -> u64` | partial | with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_INVALID_PARAMETER for an unknown method and ERROR_NEGATIVE_SEEK for a negative result, answering the documented low word of -1 with the last error telling it apart from a real position |
+| `kernel32.dll!SetFilePointerEx` | `(handle: ptr, distance: u64, output: ptr, method: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, ERROR_INVALID_PARAMETER for an unknown method or an overflowing result, ERROR_NEGATIVE_SEEK for a negative result and ERROR_NOACCESS for an unwritable output, exactly as documented |
+| `kernel32.dll!SetEndOfFile` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write access and ERROR_DISK_FULL beyond the drive budget, exactly as documented |
+| `kernel32.dll!PeekNamedPipe` | `(handle: ptr, buffer: ptr, buffer_size: u64, copied_out: ptr, total_out: ptr, left_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented |

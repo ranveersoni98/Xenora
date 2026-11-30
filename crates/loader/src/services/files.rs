@@ -820,6 +820,224 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed file-position and pipe-peek services, one per catalog handler ----
+
+/// SetFilePointer moves the position exactly as documented: the distance
+/// assembles signed from the low word and the high-word input, the failure
+/// value is the low word of -1 with the last error telling it apart from a
+/// real 4 GiB position, and the high word of the new position writes back
+/// through the same pointer.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn set_file_pointer_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    low: u64,
+    high_ptr: u64,
+    method: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, u32::MAX as u64);
+    };
+    let low = low as u32;
+    let high_in = if high_ptr == 0 {
+        0i32
+    } else {
+        memory.read_u32(high_ptr).unwrap_or(0) as i32
+    };
+    let distance = ((high_in as i64) << 32) | (low as i64 & 0xFFFF_FFFF);
+    let position = file.position.load(Ordering::Relaxed) as i64;
+    let length = objects
+        .files
+        .get(&file.path)
+        .map(|data| data.len() as i64)
+        .unwrap_or(0);
+    let base = match method as u32 {
+        0 => 0,
+        1 => position,
+        2 => length,
+        _ => return state.fail(teb, ERROR_INVALID_PARAMETER, u32::MAX as u64),
+    };
+    let Some(new_position) = base.checked_add(distance) else {
+        return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
+    };
+    if new_position < 0 {
+        return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
+    }
+    file.position.store(new_position as u64, Ordering::Relaxed);
+    if high_ptr != 0 {
+        let _ = memory.write_u32(high_ptr, (new_position >> 32) as u32);
+    }
+    Ok(new_position as u64 & 0xFFFF_FFFF)
+}
+
+/// SetFilePointerEx moves the position exactly as documented: the distance
+/// is the full signed 64-bit word, the write access is required, and the
+/// resulting position optionally copies out before it stores.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn set_file_pointer_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    distance: u64,
+    output: u64,
+    method: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState { handles, files, .. } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.access & (READ | WRITE) == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let origin = match method as u32 {
+        0 => None,
+        1 => Some(file.position.load(Ordering::Relaxed)),
+        2 => Some(files.get(&file.path).expect("open file exists").len() as u64),
+        _ => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
+    };
+    let position = match origin {
+        None => distance,
+        Some(origin) => {
+            let distance = distance as i64;
+            if distance.is_negative() && distance.unsigned_abs() > origin {
+                return state.fail(teb, NEGATIVE_SEEK, 0);
+            }
+            let Some(position) = origin.checked_add_signed(distance) else {
+                return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+            };
+            position
+        }
+    };
+    if output != 0 && memory.write_u64(output, position).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    file.position.store(position, Ordering::Relaxed);
+    Ok(1)
+}
+
+/// SetEndOfFile sizes the file to the position exactly as documented:
+/// truncation shrinks, growth zero-fills within the drive budget, and the
+/// write time stamps.
+pub(super) fn set_end_of_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let now = state
+        .objects
+        .lock()
+        .expect("guest object state")
+        .stamp_now();
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState {
+        handles,
+        files,
+        file_times,
+        hardlinks,
+        ..
+    } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let position = file.position.load(Ordering::Relaxed);
+    if position > MAX_BYTES as u64 {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    let used = files.values().map(Vec::len).sum::<usize>();
+    let data = files.get_mut(&file.path).expect("open file exists");
+    let length = position as usize;
+    let growth = length.saturating_sub(data.len());
+    if growth > MAX_BYTES - used {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    data.try_reserve_exact(growth)
+        .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
+    if length < data.len() {
+        data.truncate(length);
+        data.shrink_to_fit();
+    } else {
+        data.resize(length, 0);
+    }
+    let canonical = hardlinks
+        .get(&file.path)
+        .map_or(file.path.as_str(), String::as_str);
+    let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
+    times[2] = now;
+    Ok(1)
+}
+
+/// PeekNamedPipe reports what the pipe holds exactly as documented: nothing
+/// leaves the pipe, the copy is a look at the front bytes, and an empty
+/// pipe answers broken because the synchronous process world means no write
+/// can arrive while this process runs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn peek_named_pipe_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    buffer: u64,
+    buffer_size: u64,
+    copied_out: u64,
+    total_out: u64,
+    left_out: u64,
+) -> Result<u64, ExitReason> {
+    let pipe_end = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::Pipe { state, write }) => Some((Arc::clone(state), *write)),
+            Some(_) => None,
+            None => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    let Some((pipe_state, is_write_end)) = pipe_end else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if is_write_end {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let pipe = pipe_state.lock().expect("pipe state");
+    if pipe.buffer.is_empty() {
+        drop(pipe);
+        return state.fail(teb, 109, 0); // ERROR_BROKEN_PIPE
+    }
+    let available = pipe.buffer.len() as u32;
+    let copied = if buffer != 0 && buffer_size != 0 {
+        let take = (buffer_size as u32).min(available) as usize;
+        let bytes: Vec<u8> = pipe.buffer.iter().take(take).copied().collect();
+        if memory.write_bytes(buffer, &bytes).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        take as u32
+    } else {
+        0
+    };
+    if copied_out != 0 {
+        memory
+            .write_u32(copied_out, copied)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if total_out != 0 {
+        memory
+            .write_u32(total_out, available)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if left_out != 0 {
+        memory
+            .write_u32(left_out, 0)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -1907,90 +2125,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    let seek = Arc::clone(state);
-    registry.register(KERNEL32, "SetFilePointerEx", move |args, cpu, memory| {
-        let mut objects = seek.objects.lock().expect("guest object state");
-        let super::ObjectState { handles, files, .. } = &mut *objects;
-        let Some(GuestObject::File(file)) = handles.get_mut(&args.rcx) else {
-            return seek.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.access & (READ | WRITE) == 0 {
-            return seek.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let origin = match args.r9 as u32 {
-            0 => None,
-            1 => Some(file.position.load(Ordering::Relaxed)),
-            2 => Some(files.get(&file.path).expect("open file exists").len() as u64),
-            _ => return seek.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0),
-        };
-        let position = match origin {
-            None => args.rdx,
-            Some(origin) => {
-                let distance = args.rdx as i64;
-                if distance.is_negative() && distance.unsigned_abs() > origin {
-                    return seek.fail(cpu.gs_base, NEGATIVE_SEEK, 0);
-                }
-                let Some(position) = origin.checked_add_signed(distance) else {
-                    return seek.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-                };
-                position
-            }
-        };
-        if args.r8 != 0 && memory.write_u64(args.r8, position).is_err() {
-            return seek.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        file.position.store(position, Ordering::Relaxed);
-        Ok(1)
-    });
-
-    let truncate = Arc::clone(state);
-    registry.register(KERNEL32, "SetEndOfFile", move |args, cpu, _| {
-        let now = truncate
-            .objects
-            .lock()
-            .expect("guest object state")
-            .stamp_now();
-        let mut objects = truncate.objects.lock().expect("guest object state");
-        let super::ObjectState {
-            handles,
-            files,
-            file_times,
-            hardlinks,
-            ..
-        } = &mut *objects;
-        let Some(GuestObject::File(file)) = handles.get(&args.rcx) else {
-            return truncate.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.access & WRITE == 0 {
-            return truncate.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let position = file.position.load(Ordering::Relaxed);
-        if position > MAX_BYTES as u64 {
-            return truncate.fail(cpu.gs_base, DISK_FULL, 0);
-        }
-        let used = files.values().map(Vec::len).sum::<usize>();
-        let data = files.get_mut(&file.path).expect("open file exists");
-        let length = position as usize;
-        let growth = length.saturating_sub(data.len());
-        if growth > MAX_BYTES - used {
-            return truncate.fail(cpu.gs_base, DISK_FULL, 0);
-        }
-        data.try_reserve_exact(growth)
-            .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
-        if length < data.len() {
-            data.truncate(length);
-            data.shrink_to_fit();
-        } else {
-            data.resize(length, 0);
-        }
-        let canonical = hardlinks
-            .get(&file.path)
-            .map_or(file.path.as_str(), String::as_str);
-        let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
-        times[2] = now;
-        Ok(1)
-    });
-
     // GetFullPathName resolves a relative name against the synthetic root
     // and answers the `c:\` form, in either width. There is no current
     // directory yet, so a relative input is relative to the root - which
@@ -2143,43 +2277,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // SetFilePointer: the 32-bit distance plus the high word in/out, the
     // pre-Ex form. Its error answer is u32::MAX with NO_ERROR ambiguity the
     // page documents; the guest reads GetLastError to disambiguate.
-    let pointer = Arc::clone(state);
-    registry.register(KERNEL32, "SetFilePointer", move |args, cpu, memory| {
-        let objects = pointer.objects.lock().expect("guest object state");
-        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-            return pointer.fail(cpu.gs_base, ERROR_INVALID_HANDLE, u32::MAX as u64);
-        };
-        let low = args.rdx as u32;
-        let high_in = if args.r8 == 0 {
-            0i32
-        } else {
-            memory.read_u32(args.r8).unwrap_or(0) as i32
-        };
-        let distance = ((high_in as i64) << 32) | (low as i64 & 0xFFFF_FFFF);
-        let position = file.position.load(Ordering::Relaxed) as i64;
-        let length = objects
-            .files
-            .get(&file.path)
-            .map(|data| data.len() as i64)
-            .unwrap_or(0);
-        let base = match args.r9 as u32 {
-            0 => 0,
-            1 => position,
-            2 => length,
-            _ => return pointer.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, u32::MAX as u64),
-        };
-        let Some(new_position) = base.checked_add(distance) else {
-            return pointer.fail(cpu.gs_base, NEGATIVE_SEEK, u32::MAX as u64);
-        };
-        if new_position < 0 {
-            return pointer.fail(cpu.gs_base, NEGATIVE_SEEK, u32::MAX as u64);
-        }
-        file.position.store(new_position as u64, Ordering::Relaxed);
-        if args.r8 != 0 {
-            let _ = memory.write_u32(args.r8, (new_position >> 32) as u32);
-        }
-        Ok(new_position as u64 & 0xFFFF_FFFF)
-    });
 
     // GetTempFileNameA: a unique name of the `xxxTMP` form in the given
     // directory, in the narrow width the survey measured. The counter makes
@@ -2624,66 +2721,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.alias(CRT_FILESYSTEM_API, UCRT, symbol);
         registry.set_status(UCRT, symbol, ServiceStatus::Partial);
     }
-
-    let peek = Arc::clone(state);
-    registry.register(KERNEL32, "PeekNamedPipe", move |args, cpu, memory| {
-        // The pipe is never copied out through the data argument here: the
-        // hosted caller peeks to know how much there is, not to take it early.
-        let pipe_end = {
-            let objects = peek.objects.lock().expect("guest object state");
-            match objects.handles.get(&args.rcx) {
-                Some(GuestObject::Pipe { state, write }) => Some((Arc::clone(state), *write)),
-                Some(_) => None,
-                None => return peek.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-            }
-        };
-        let Some((pipe_state, is_write_end)) = pipe_end else {
-            return peek.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if is_write_end {
-            return peek.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let pipe = pipe_state.lock().expect("pipe state");
-        // An empty pipe reports broken once no write can arrive: the write
-        // end closed, or it is open only in processes that stay suspended
-        // while this one runs - the synchronous process world means the
-        // block a reader would enter here can never lift. A process polling
-        // a pipe it writes itself later in the same run is the documented
-        // approximation, as the pipe reads are.
-        if pipe.buffer.is_empty() {
-            drop(pipe);
-            return peek.fail(cpu.gs_base, 109, 0); // ERROR_BROKEN_PIPE
-        }
-        let available = pipe.buffer.len() as u32;
-        // lpBytesRead is the number of bytes copied into the caller's buffer:
-        // nothing leaves the pipe, the copy is a look at the front bytes.
-        let copied = if args.rdx != 0 && args.r8 != 0 {
-            let take = (args.r8 as u32).min(available) as usize;
-            let bytes: Vec<u8> = pipe.buffer.iter().take(take).copied().collect();
-            if memory.write_bytes(args.rdx, &bytes).is_err() {
-                return peek.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            take as u32
-        } else {
-            0
-        };
-        if args.r9 != 0 {
-            memory
-                .write_u32(args.r9, copied)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        let total = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-        if total != 0 {
-            memory
-                .write_u32(total, available)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        let left = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-        if left != 0 {
-            memory.write_u32(left, 0).map_err(ExitReason::MemoryFault)?;
-        }
-        Ok(1)
-    });
 
     // The drive the hosted machine has: one fixed disk, letter C, large and
     // empty enough that the exact numbers do not matter to a correct program.

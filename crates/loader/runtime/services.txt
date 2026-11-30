@@ -3589,3 +3589,37 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The file-position and pipe-peek services of kernel32. The memory drive
+# tracks positions honestly per handle, truncation and growth behave exactly
+# as a filesystem does within the byte budget, and the pipe peek never takes
+# what it reports.
+
+service kernel32.dll SetFilePointer(handle: ptr, low: u64, high: ptr, method: u64) -> u64
+    handler set_file_pointer
+    status partial
+    fails with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_INVALID_PARAMETER for an unknown method and ERROR_NEGATIVE_SEEK for a negative result, answering the documented low word of -1 with the last error telling it apart from a real position
+    ref fileapi.h SetFilePointer
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll SetFilePointerEx(handle: ptr, distance: u64, output: ptr, method: u64) -> u64
+    handler set_file_pointer_ex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, ERROR_INVALID_PARAMETER for an unknown method or an overflowing result, ERROR_NEGATIVE_SEEK for a negative result and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref fileapi.h SetFilePointerEx
+    test runtime_x15::test_guest_synthetic_file_io_through_iat
+
+service kernel32.dll SetEndOfFile(handle: ptr) -> u64
+    handler set_end_of_file
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write access and ERROR_DISK_FULL beyond the drive budget, exactly as documented
+    ref fileapi.h SetEndOfFile
+    test runtime_x15::test_guest_synthetic_file_io_through_iat
+
+service kernel32.dll PeekNamedPipe(handle: ptr, buffer: ptr, buffer_size: u64, copied_out: ptr, total_out: ptr, left_out: ptr) -> u64
+    handler peek_named_pipe
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented
+    ref namedpipeapi.h PeekNamedPipe
+    test runtime_pipes::peek_reports_without_taking

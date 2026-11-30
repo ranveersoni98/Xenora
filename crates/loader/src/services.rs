@@ -2445,6 +2445,77 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// SetFilePointer moves the position with the split signed distance.
+    pub fn set_file_pointer(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        low: u64,
+        high_ptr: u64,
+        method: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_pointer_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            low,
+            high_ptr,
+            method,
+        )
+    }
+
+    /// SetFilePointerEx moves the position with the full signed distance.
+    pub fn set_file_pointer_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        distance: u64,
+        output: u64,
+        method: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_pointer_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            distance,
+            output,
+            method,
+        )
+    }
+
+    /// SetEndOfFile sizes the file to the position.
+    pub fn set_end_of_file(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_end_of_file_typed(context.state, teb, handle)
+    }
+
+    /// PeekNamedPipe reports what the pipe holds without taking it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn peek_named_pipe(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        buffer: u64,
+        buffer_size: u64,
+        copied_out: u64,
+        total_out: u64,
+        left_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::peek_named_pipe_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            buffer,
+            buffer_size,
+            copied_out,
+            total_out,
+            left_out,
+        )
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

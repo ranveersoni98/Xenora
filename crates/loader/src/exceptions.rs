@@ -112,6 +112,14 @@ pub(crate) struct FunctionTable {
     count: u64,
 }
 
+impl FunctionTable {
+    /// Base address of the image this table describes, for release when the
+    /// image unloads.
+    pub(crate) fn image_base(&self) -> u64 {
+        self.base
+    }
+}
+
 pub(crate) fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
 }

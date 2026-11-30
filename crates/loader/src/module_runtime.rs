@@ -477,6 +477,12 @@ pub(crate) struct RuntimeLoadTask {
     /// Host service state, for the `ERROR_DLL_INIT_FAILED` last-error of a
     /// zero `DllMain` result.
     pub state: std::sync::Arc<crate::services::ServicesState>,
+    /// Module catalog the batch registered in, for reference retraction.
+    pub catalog: crate::services::modules::ModuleCatalog,
+    /// Bases of every module in the batch, retracted together when one
+    /// `DllMain` refuses the attach: the batch's images stay mapped but
+    /// invisible, since memory is never reclaimed.
+    pub bases: Vec<u64>,
 }
 
 impl crate::imports::CallbackTask for RuntimeLoadTask {
@@ -491,6 +497,11 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
             if result == 0 {
                 self.calls.clear();
                 self.state.set_last_error(_teb, ERROR_DLL_INIT_FAILED);
+                if let Some(modules) = self.catalog.get() {
+                    for &base in &self.bases {
+                        modules.retract_dynamic_reference(base);
+                    }
+                }
                 return Ok(CallbackStep::Return(0));
             }
         }

@@ -2,8 +2,8 @@
 
 // Original compiled witness for the Microsoft x64 MSVCP140 legacy thread
 // creation: the startup handoff, a worker waiting for the creator to
-// continue, the signed exit status consumed through the sixteen-byte
-// descriptor exactly as `_Thrd_join` would, the automatic condition
+// continue, the signed exit status consumed by the actual `_Thrd_join`
+// import, the automatic condition
 // notification delivery, the descriptor and handle lifetime and the failure
 // answers for invalid arguments.
 
@@ -13,13 +13,14 @@ using size_t = decltype(sizeof(0));
 
 extern "C" {
 __declspec(dllimport) __declspec(noreturn) void ExitProcess(u32);
-__declspec(dllimport) u32 WaitForSingleObject(void*, u32);
-__declspec(dllimport) int GetExitCodeThread(void*, u32*);
 __declspec(dllimport) int CloseHandle(void*);
 __declspec(dllimport) void Sleep(u32);
 __declspec(dllimport) u32 GetCurrentThreadId();
+__declspec(dllimport) u32 GetLastError();
+__declspec(dllimport) void* VirtualAlloc(void*, size_t, u32, u32);
+__declspec(dllimport) int VirtualProtect(void*, size_t, u32, u32*);
+__declspec(dllimport) int VirtualFree(void*, size_t, u32);
 
-__declspec(dllimport) u32 _Thrd_create(void*, int(*)(void*), void*) noexcept;
 __declspec(dllimport) int _Mtx_init(void**, int) noexcept;
 __declspec(dllimport) int _Mtx_lock(void*) noexcept;
 __declspec(dllimport) void _Mtx_destroy(void*) noexcept;
@@ -34,7 +35,21 @@ struct thrd {
     u32 padding;
 };
 
+extern "C" {
+__declspec(dllimport) u32 _Thrd_create(thrd*, int(*)(void*), void*) noexcept;
+__declspec(dllimport) u32 _Thrd_join(thrd, int*) noexcept;
+}
+
+static constexpr u32 thrd_error = 4;
+static constexpr size_t page_size = 4096;
+static constexpr u32 page_read_only = 0x02;
+static constexpr u32 page_read_write = 0x04;
+static constexpr u32 reserve_and_commit = 0x3000;
+static constexpr u32 release = 0x8000;
+static constexpr u32 error_no_access = 998;
+
 static volatile u32 stage[8];
+static u32 worker_id;
 static volatile int result_slot = 0;
 static void* mutex;
 static void* cond;
@@ -45,9 +60,10 @@ static int cookie;
 // continued past `_Thrd_create`, registers its exit notification and
 // returns a signed negative status while still owning the mutex.
 static int worker(void* parameter) {
-    seen_parameter = parameter;
+    worker_id = GetCurrentThreadId();
     stage[0] = 1;
     while (stage[1] == 0) Sleep(1);
+    seen_parameter = parameter;
     if (_Mtx_lock(mutex) != 0) ExitProcess(40);
     _Cnd_register_at_thread_exit(cond, mutex, (int*)&result_slot);
     return -7;
@@ -58,13 +74,23 @@ extern "C" void entry() {
     if (_Cnd_init(&cond) != 0 || cond == nullptr) ExitProcess(3);
 
     // Failure answers before any thread exists: null descriptor, null start.
-    if (_Thrd_create(nullptr, &worker, nullptr) != 2) ExitProcess(4);
-    thrd blank = {};
-    if (_Thrd_create(&blank, nullptr, nullptr) != 2) ExitProcess(5);
-    if (blank.handle != nullptr) ExitProcess(6);
-    // Invalid storage: the descriptor in the never-mapped low page fails
-    // without creating a thread.
-    if (_Thrd_create((void*)0x1000, &worker, nullptr) != 2) ExitProcess(7);
+    if (_Thrd_create(nullptr, &worker, nullptr) != thrd_error) ExitProcess(4);
+    thrd blank = {nullptr, 123, 456};
+    if (_Thrd_create(&blank, nullptr, nullptr) != thrd_error) ExitProcess(5);
+    if (blank.handle != nullptr || blank.id != 123 || blank.padding != 456) ExitProcess(6);
+
+    auto* pages = static_cast<unsigned char*>(
+        VirtualAlloc(nullptr, 2 * page_size, reserve_and_commit, page_read_write));
+    if (pages == nullptr) ExitProcess(7);
+    auto* split = reinterpret_cast<thrd*>(pages + page_size - sizeof(void*));
+    *split = {nullptr, 123, 456};
+    u32 previous = 0;
+    if (!VirtualProtect(pages, page_size, page_read_only, &previous)
+        || previous != page_read_write) ExitProcess(12);
+    if (_Thrd_create(split, &worker, nullptr) != thrd_error
+        || GetLastError() != error_no_access) ExitProcess(13);
+    if (split->handle != nullptr || split->id != 123 || split->padding != 456) ExitProcess(19);
+    if (!VirtualFree(pages, 0, release)) ExitProcess(20);
 
     thrd thread = {};
     if (_Thrd_create(&thread, &worker, &cookie) != 0) ExitProcess(8);
@@ -73,18 +99,14 @@ extern "C" void entry() {
     if (thread.handle == nullptr) ExitProcess(9);
     if (thread.id == 0 || thread.id == GetCurrentThreadId()) ExitProcess(10);
 
-    // Let the worker start, then continue: the worker waits for this point.
+    // Let the worker observe the copied parameter after the creator continues.
     while (stage[0] == 0) Sleep(1);
-    if (seen_parameter != &cookie) ExitProcess(11);
+    if (worker_id != thread.id) ExitProcess(11);
     stage[1] = 1;
 
-    // Consume the descriptor exactly as `_Thrd_join` does.
-    if (WaitForSingleObject(thread.handle, 0xFFFFffff) != 0) ExitProcess(12);
-    u32 code = 0;
-    if (GetExitCodeThread(thread.handle, &code) != 1) ExitProcess(13);
-    // The signed negative status survives bit-for-bit.
-    if (code != (u32)-7) ExitProcess(14);
-    if (CloseHandle(thread.handle) != 1) ExitProcess(15);
+    int code = 0;
+    if (_Thrd_join(thread, &code) != 0 || code != -7 || seen_parameter != &cookie) ExitProcess(14);
+    if (CloseHandle(thread.handle) != 0) ExitProcess(15);
 
     // The automatic notification drain ran at the worker's exit: the result
     // slot is one and the mutex the worker owned is released one level.

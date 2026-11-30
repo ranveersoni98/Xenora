@@ -31,6 +31,7 @@ cat > kernel32.def <<'DEF'
 LIBRARY kernel32.dll
 EXPORTS
     ExitProcess
+    FreeLibrary
     GetLastError
     GetModuleHandleA
     GetProcAddress

@@ -330,6 +330,42 @@ mod module_binding {
     }
 
     #[test]
+    fn missing_import_diagnostics_preserve_identity_kind_and_owning_image() {
+        // The root image requests a named import that no package module or
+        // export provides, and an ordinal from the same absent module.
+        let root = build_image(
+            false,
+            &[named("absent.dll", "AbsentName"), ordinal("absent.dll", 42)],
+            None,
+        );
+        let expected_slot = root.import_slots[0];
+        let items = [("root.exe", root)];
+        let bases = [ROOT_BASE];
+        let plan = analyze(&items, &bases);
+
+        let diagnostics = plan.missing_imports();
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].module, "absent.dll");
+        assert_eq!(diagnostics[0].symbol, "AbsentName");
+        assert_eq!(
+            diagnostics[0].kind,
+            xenora_loader::import_table::ImportKind::Name
+        );
+        assert_eq!(diagnostics[0].image.as_deref(), Some("root.exe"));
+        assert_eq!(diagnostics[0].iat_rva, Some(expected_slot));
+        assert_eq!(
+            diagnostics[0].status,
+            xenora_loader::imports::ImportDiagnosticStatus::Missing
+        );
+        assert_eq!(diagnostics[1].symbol, "Ordinal#42");
+        assert_eq!(
+            diagnostics[1].kind,
+            xenora_loader::import_table::ImportKind::Ordinal
+        );
+        assert_eq!(diagnostics[1].image.as_deref(), Some("root.exe"));
+    }
+
+    #[test]
     fn an_empty_package_has_an_empty_complete_plan() {
         let graph = ModuleGraph::build(&[]).unwrap();
         let plan = ModuleBindingPlan::build(&graph, &[]).unwrap();

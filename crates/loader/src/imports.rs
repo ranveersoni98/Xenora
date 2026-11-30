@@ -180,6 +180,67 @@ impl ServiceStatus {
     }
 }
 
+/// Why an import was recorded as a diagnostic. This reports unsupported
+/// contracts; it is deliberately not a service status and never contributes to
+/// implemented-service coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportDiagnosticStatus {
+    /// No binding exists for the exact import key.
+    Missing,
+    /// An explicitly registered unsupported service was invoked. Its own
+    /// handler still decides the guest result; no value is synthesized here.
+    UnsupportedStub,
+}
+
+impl ImportDiagnosticStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::UnsupportedStub => "unsupported-stub",
+        }
+    }
+}
+
+/// One structured import diagnostic, recorded separately from the service
+/// registry so coverage accounting stays independent of observed failures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportDiagnostic {
+    /// Requested module spelling, exactly as written in the import descriptor.
+    pub module: String,
+    /// Requested symbol display: a name or an `Ordinal#n` spelling.
+    pub symbol: String,
+    /// Whether the request was a name or an ordinal.
+    pub kind: ImportKind,
+    /// Owning image file name when the consuming image is known. A standalone
+    /// PE has no package identity, so this is `None` in that path.
+    pub image: Option<String>,
+    /// Import address table RVA when the entry came from a PE import table.
+    pub iat_rva: Option<u32>,
+    /// Why the import was recorded.
+    pub status: ImportDiagnosticStatus,
+}
+
+/// Shareable log of structured import diagnostics. A caller can keep a handle
+/// while moving the registry into startup, then read what the loader observed.
+#[derive(Clone, Default)]
+pub struct ImportDiagnosticLog(Arc<Mutex<Vec<ImportDiagnostic>>>);
+
+impl ImportDiagnosticLog {
+    /// Snapshot the recorded diagnostics in observation order.
+    pub fn snapshot(&self) -> Vec<ImportDiagnostic> {
+        self.0.lock().expect("import diagnostics").clone()
+    }
+
+    /// Remove recorded diagnostics; registrations are unaffected.
+    pub fn clear(&self) {
+        self.0.lock().expect("import diagnostics").clear();
+    }
+
+    fn record(&self, diagnostic: ImportDiagnostic) {
+        self.0.lock().expect("import diagnostics").push(diagnostic);
+    }
+}
+
 /// Registration entry for an imported symbol.
 pub struct ServiceDescriptor {
     pub module: String,
@@ -356,6 +417,10 @@ pub struct ImportRegistry {
     /// initializes its built-in portion during service registration; the
     /// dynamic half is crate-internal and per registry, not process-global.
     pub(crate) module_catalog: crate::services::modules::ModuleCatalog,
+    /// Structured import diagnostics observed through this registry. Kept
+    /// separate from `handlers` so an observed failure never counts as a
+    /// registered or implemented service.
+    diagnostics: ImportDiagnosticLog,
 }
 
 impl Default for ImportRegistry {
@@ -376,7 +441,32 @@ impl ImportRegistry {
             trampoline_to_service: HashMap::new(),
             dynamic_trampolines: DynamicTrampolines::default(),
             module_catalog: crate::services::modules::ModuleCatalog::default(),
+            diagnostics: ImportDiagnosticLog::default(),
         }
+    }
+
+    fn record_diagnostic(&self, diagnostic: ImportDiagnostic) {
+        self.diagnostics.record(diagnostic);
+    }
+
+    /// Snapshot of structured import diagnostics recorded by this registry, in
+    /// observation order. Missing imports are recorded at binding time; an
+    /// explicitly registered unsupported service is recorded when invoked.
+    /// Diagnostics are not service registrations and do not change binding.
+    pub fn diagnostics(&self) -> Vec<ImportDiagnostic> {
+        self.diagnostics.snapshot()
+    }
+
+    /// Shareable handle to the same diagnostics. Keep it before moving the
+    /// registry into startup to inspect what the loader observed afterwards.
+    pub fn diagnostic_log(&self) -> ImportDiagnosticLog {
+        self.diagnostics.clone()
+    }
+
+    /// Remove previously recorded diagnostics. A later binding attempt starts
+    /// with a clean observation log; service registrations are unaffected.
+    pub fn clear_diagnostics(&self) {
+        self.diagnostics.clear();
     }
 
     /// The one lookup used by binding, inspection and reports. Module names
@@ -760,6 +850,14 @@ impl ImportRegistry {
         memory: &mut GuestMemory,
     ) -> Result<SlotBinding, ImportError> {
         let Some(index) = self.index(module, name) else {
+            self.record_diagnostic(ImportDiagnostic {
+                module: module.to_owned(),
+                symbol: name.to_string(),
+                kind: name.kind(),
+                image: None,
+                iat_rva: None,
+                status: ImportDiagnosticStatus::Missing,
+            });
             return Err(ImportError::UnresolvedImport {
                 module: module.to_owned(),
                 symbol: name.to_string(),
@@ -805,6 +903,14 @@ impl ImportRegistry {
         let mut slots = Vec::with_capacity(entries.len());
         for entry in entries {
             if self.index(&entry.module, &entry.name).is_none() {
+                self.record_diagnostic(ImportDiagnostic {
+                    module: entry.module.clone(),
+                    symbol: entry.name.to_string(),
+                    kind: entry.name.kind(),
+                    image: None,
+                    iat_rva: Some(entry.iat_rva),
+                    status: ImportDiagnosticStatus::Missing,
+                });
                 return Err(ImportError::UnresolvedImport {
                     module: entry.module,
                     symbol: entry.name.to_string(),
@@ -1008,6 +1114,19 @@ impl ImportRegistry {
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
 
         let descriptor = &self.handlers[service_idx];
+        if descriptor.status == ServiceStatus::Stub && descriptor.status_explicit {
+            // Record the invocation without changing the call: the registered
+            // handler still decides whether to refuse, and no return value is
+            // synthesized for a contract we do not implement.
+            self.record_diagnostic(ImportDiagnostic {
+                module: descriptor.module.clone(),
+                symbol: descriptor.symbol.clone(),
+                kind: descriptor.kind,
+                image: None,
+                iat_rva: None,
+                status: ImportDiagnosticStatus::UnsupportedStub,
+            });
+        }
 
         // Read the return address first, so a call that cannot return has no effect.
         let rsp = cpu.get(Register::Rsp);
@@ -1309,5 +1428,124 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn missing_import_diagnostic_keeps_exact_key_and_kind() {
+        let mut registry = ImportRegistry::new();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x2000, 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let ordinal = ImportName::Ordinal(42);
+        let error = registry
+            .bind_slot("absent.dll", &ordinal, 0x2000, &mut memory)
+            .unwrap_err();
+        // Normal rejection is unchanged.
+        assert_eq!(
+            error,
+            ImportError::UnresolvedImport {
+                module: "absent.dll".to_owned(),
+                symbol: "Ordinal#42".to_owned(),
+            }
+        );
+        assert_eq!(
+            registry.diagnostics(),
+            vec![ImportDiagnostic {
+                module: "absent.dll".to_owned(),
+                symbol: "Ordinal#42".to_owned(),
+                kind: ImportKind::Ordinal,
+                image: None,
+                iat_rva: None,
+                status: ImportDiagnosticStatus::Missing,
+            }]
+        );
+        // A named spelling that looks like an ordinal stays a name.
+        registry.clear_diagnostics();
+        let named = ImportName::Name("Ordinal#42".to_owned());
+        let _ = registry
+            .bind_slot("absent.dll", &named, 0x2000, &mut memory)
+            .unwrap_err();
+        assert_eq!(registry.diagnostics()[0].kind, ImportKind::Name);
+        assert!(
+            registry
+                .diagnostics()
+                .iter()
+                .all(|d| d.image.is_none() && d.iat_rva.is_none())
+        );
+    }
+
+    #[test]
+    fn bind_imports_records_missing_import_with_iat_rva() {
+        let bytes = include_bytes!("../../../fixtures/pe/trusted-runner.exe");
+        let pe = ParsedPe::parse(bytes).unwrap();
+        let mut memory = pe.load_into_memory(bytes).unwrap().memory;
+        let mut registry = ImportRegistry::new();
+        let error = registry
+            .bind_imports(&pe, bytes, pe.image_base, &mut memory)
+            .unwrap_err();
+        assert!(matches!(error, ImportError::UnresolvedImport { .. }));
+        let missing = registry
+            .diagnostics()
+            .into_iter()
+            .find(|diagnostic| diagnostic.symbol == "fixture_draw")
+            .expect("the fixture's unregistered draw import is reported");
+        assert_eq!(missing.module.to_ascii_lowercase(), "xenora.dll");
+        assert_eq!(missing.kind, ImportKind::Name);
+        assert!(missing.iat_rva.is_some());
+        assert_eq!(missing.status, ImportDiagnosticStatus::Missing);
+        // No successful slot binding is reported for an unresolved image.
+        assert!(
+            registry
+                .diagnostics()
+                .iter()
+                .all(|d| d.kind == ImportKind::Name)
+        );
+    }
+
+    #[test]
+    fn explicit_unsupported_stub_invocation_is_recorded_without_a_value() {
+        let mut registry = ImportRegistry::new();
+        registry.register_with_status("trap.dll", "RefuseMe", ServiceStatus::Stub, |_, _, _| {
+            Err(ExitReason::IllegalInstruction(0xFE))
+        });
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x3000, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(0x3000, 0x4000).unwrap(); // return address
+        let slot = 0x3010;
+        let binding = registry
+            .bind_slot(
+                "trap.dll",
+                &ImportName::Name("RefuseMe".to_owned()),
+                slot,
+                &mut memory,
+            )
+            .unwrap();
+        let SlotBinding::Function { trampoline, .. } = binding else {
+            panic!("a function stub binds as a function import");
+        };
+        assert!(registry.diagnostics().is_empty());
+
+        let mut cpu = CpuState::new(trampoline, 0x3000);
+        assert_eq!(
+            registry.dispatch(trampoline, &mut cpu, &mut memory),
+            Err(ExitReason::IllegalInstruction(0xFE))
+        );
+        assert_eq!(
+            registry.diagnostics(),
+            vec![ImportDiagnostic {
+                module: "trap.dll".to_owned(),
+                symbol: "RefuseMe".to_owned(),
+                kind: ImportKind::Name,
+                image: None,
+                iat_rva: None,
+                status: ImportDiagnosticStatus::UnsupportedStub,
+            }]
+        );
+        // The handler did not complete: no return address was consumed and no
+        // value was fabricated by the diagnostic layer.
+        assert_eq!(cpu.get(Register::Rsp), 0x3000);
     }
 }

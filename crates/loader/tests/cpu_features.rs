@@ -282,7 +282,10 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         ("CLFSH", 1, EDX, 19, &[0x0F, 0xAE, 0x3E]), // clflush [rsi]
         ("MMX", 1, EDX, 23, &[0x0F, 0x77]),         // emms
         ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0x06]),  // fxsave [rsi]
-        ("SSE", 1, EDX, 25, &[0x0F, 0x18, 0x06]),   // prefetchnta [rsi]
+        // The four prefetch hints now run. SSE's MMX-state conversion forms
+        // remain absent, so one of them is the honest witness while MMX itself
+        // is unsupported (Intel SDM Vol. 1, Table 2-4 and Vol. 2, CVTPI2PS).
+        ("SSE", 1, EDX, 25, &[0x0F, 0x2A, 0xC1]), // cvtpi2ps xmm0, mm1
         // MASKMOVDQU itself now runs; its memory form is architecturally
         // invalid (both operands are registers), an honest permanent refusal.
         ("SSE2", 1, EDX, 26, &[0x66, 0x0F, 0xF7, 0x01]), // maskmovdqu xmm0, [rcx]
@@ -341,6 +344,59 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
                  once all of it is implemented"
             );
             assert_eq!(state, cpu, "{feature} on the {engine}");
+        }
+    }
+}
+
+/// PREFETCHh may be ignored and must not fault on an address the guest cannot
+/// access (Intel SDM Vol. 2, "PREFETCHh"). Each 0F 18 digit names one of the
+/// four locality hints; none may read or write the decoded address.
+#[test]
+fn prefetch_hints_are_dual_engine_no_ops() {
+    let hints = [
+        ("prefetchnta", 0x06),
+        ("prefetcht0", 0x0E),
+        ("prefetcht1", 0x16),
+        ("prefetcht2", 0x1E),
+    ];
+    for (name, modrm) in hints {
+        let code = [0x0F, 0x18, modrm]; // prefetchh byte ptr [rsi]
+        let mut cpu = CpuState::new(ENTRY, 0);
+        // A canonical but unmapped address: any attempted access would fault.
+        cpu.gpr[RSI] = u64::MAX - 0x1000;
+        let mut expected = cpu.clone();
+        expected.rip = ENTRY + code.len() as u64;
+        for (engine, state, exit) in both(&cpu, &code, 1) {
+            assert!(
+                matches!(exit, ExitReason::StepLimitExceeded),
+                "{name}: {engine}: {exit:?}"
+            );
+            assert_eq!(state, expected, "{name} on the {engine}");
+        }
+    }
+}
+
+/// The prefetch group is memory-only. A register operand and LOCK are #UD; the
+/// decoder also refuses operand-size and repeat prefixes on forms that do not
+/// declare them, even though hardware ignores those prefixes here. Every
+/// refused encoding stops explicitly in both engines.
+#[test]
+fn prefetch_hint_encoding_restrictions_are_refused() {
+    let cases: &[(&str, &[u8])] = &[
+        ("register prefetchnta", &[0x0F, 0x18, 0xC0]),
+        ("LOCK prefetcht0", &[0xF0, 0x0F, 0x18, 0x06]),
+        ("66-prefixed prefetcht1", &[0x66, 0x0F, 0x18, 0x0E]),
+        ("F3-prefixed prefetcht2", &[0xF3, 0x0F, 0x18, 0x16]),
+    ];
+    for &(name, code) in cases {
+        let mut cpu = CpuState::new(ENTRY, 0);
+        cpu.gpr[RSI] = ENTRY;
+        for (engine, state, exit) in both(&cpu, code, 1) {
+            assert!(
+                matches!(exit, ExitReason::IllegalInstruction(_)),
+                "{name} ran on the {engine} ({exit:?})"
+            );
+            assert_eq!(state, cpu, "{name} on the {engine}");
         }
     }
 }

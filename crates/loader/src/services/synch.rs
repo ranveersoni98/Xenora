@@ -22,8 +22,6 @@ use std::sync::Arc;
 const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
 const SYNCH_API_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
 const SLIST_API: &str = "api-ms-win-core-interlocked-l1-1-0.dll";
-const TLS_API: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
-const TLS_GET_VALUE_2_API: &str = "api-ms-win-core-processthreads-l1-1-8.dll";
 const FLS_API: &str = "api-ms-win-core-fibers-l1-1-0.dll";
 
 const ERROR_GEN_FAILURE: u32 = 31;
@@ -1202,88 +1200,139 @@ fn register_slist(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     }
 }
 
+/// `TlsAlloc`: allocate a slot index, clearing any leftover values of a
+/// recycled one.
+pub(super) fn tls_alloc(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    let Some(index) = (0..TLS_MAX_INDEXES).find(|i| !synch.tls_allocated.contains_key(i)) else {
+        drop(synch);
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, TLS_OUT_OF_INDEXES);
+    };
+    synch.tls_allocated.insert(index, ());
+    synch.tls_values.retain(|&(_, slot), _| slot != index);
+    Ok(u64::from(index))
+}
+
+/// `TlsFree`: release a slot and every thread's value in it.
+pub(super) fn tls_free(state: &ServicesState, teb: u64, index: u32) -> Result<u32, ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    if synch.tls_allocated.remove(&index).is_none() {
+        drop(synch);
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    synch.tls_values.retain(|&(_, slot), _| slot != index);
+    Ok(1)
+}
+
+/// `TlsGetValue`: the caller thread's value, clearing the last error on
+/// success so a zero value is distinguishable.
+pub(super) fn tls_get_value(
+    state: &ServicesState,
+    teb: u64,
+    index: u32,
+) -> Result<u64, ExitReason> {
+    let value = state
+        .synch
+        .lock()
+        .expect("guest synchronization state")
+        .tls_value(teb, index);
+    let Some(value) = value else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    };
+    // A successful call clears the last error, so zero is distinguishable.
+    state.set_last_error(teb, 0);
+    Ok(value)
+}
+
+/// `TlsGetValue2`: the same read, leaving the last error untouched in both
+/// the empty-slot and the invalid-index cases.
+pub(super) fn tls_get_value2(
+    state: &ServicesState,
+    teb: u64,
+    index: u32,
+) -> Result<u64, ExitReason> {
+    // A zero return can mean either an empty slot or an invalid index.
+    // This API leaves the thread's last error untouched in both cases.
+    let value = state
+        .synch
+        .lock()
+        .expect("guest synchronization state")
+        .tls_value(teb, index);
+    Ok(value.unwrap_or(0))
+}
+
+/// `TlsSetValue`: write the caller thread's value, zero clearing the slot.
+pub(super) fn tls_set_value(
+    state: &ServicesState,
+    teb: u64,
+    index: u32,
+    value: u64,
+) -> Result<u32, ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    if !synch.tls_allocated.contains_key(&index) {
+        drop(synch);
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if value == 0 {
+        synch.tls_values.remove(&(teb, index));
+    } else {
+        synch.tls_values.insert((teb, index), value);
+    }
+    Ok(1)
+}
+
+/// `FlsAlloc`: allocate a fiber slot carrying its cleanup callback.
+pub(super) fn fls_alloc(state: &ServicesState, teb: u64, callback: u64) -> Result<u64, ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    let Some(index) = (0..FLS_MAX_INDEXES).find(|i| !synch.fls_slots.contains_key(i)) else {
+        drop(synch);
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, FLS_OUT_OF_INDEXES);
+    };
+    synch.fls_slots.insert(index, FlsSlot { callback });
+    synch.fls_values.retain(|&(_, slot), _| slot != index);
+    Ok(u64::from(index))
+}
+
+/// `FlsGetValue`: the caller thread's fiber value, clearing the last error
+/// on success exactly as the TLS read does.
+pub(super) fn fls_get_value(
+    state: &ServicesState,
+    teb: u64,
+    index: u32,
+) -> Result<u64, ExitReason> {
+    let synch = state.synch.lock().expect("guest synchronization state");
+    if !synch.fls_slots.contains_key(&index) {
+        drop(synch);
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let value = synch.fls_values.get(&(teb, index)).copied().unwrap_or(0);
+    drop(synch);
+    state.set_last_error(teb, 0);
+    Ok(value)
+}
+
+/// `FlsSetValue`: write the caller thread's fiber value, zero clearing the
+/// slot.
+pub(super) fn fls_set_value(
+    state: &ServicesState,
+    teb: u64,
+    index: u32,
+    value: u64,
+) -> Result<u32, ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    if !synch.fls_slots.contains_key(&index) {
+        drop(synch);
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if value == 0 {
+        synch.fls_values.remove(&(teb, index));
+    } else {
+        synch.fls_values.insert((teb, index), value);
+    }
+    Ok(1)
+}
+
 fn register_tls(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "TlsAlloc", move |_, cpu, _| {
-        let mut synch = s.synch.lock().expect("guest synchronization state");
-        let Some(index) = (0..TLS_MAX_INDEXES).find(|i| !synch.tls_allocated.contains_key(i))
-        else {
-            drop(synch);
-            return s.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, TLS_OUT_OF_INDEXES);
-        };
-        synch.tls_allocated.insert(index, ());
-        synch.tls_values.retain(|&(_, slot), _| slot != index);
-        Ok(u64::from(index))
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "TlsFree", move |args, cpu, _| {
-        let index = args.rcx as u32;
-        let mut synch = s.synch.lock().expect("guest synchronization state");
-        if synch.tls_allocated.remove(&index).is_none() {
-            drop(synch);
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        synch.tls_values.retain(|&(_, slot), _| slot != index);
-        Ok(1)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "TlsGetValue", move |args, cpu, _| {
-        let value = s
-            .synch
-            .lock()
-            .expect("guest synchronization state")
-            .tls_value(cpu.gs_base, args.rcx as u32);
-        let Some(value) = value else {
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        };
-        // A successful call clears the last error, so zero is distinguishable.
-        s.set_last_error(cpu.gs_base, 0);
-        Ok(value)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "TlsGetValue2", move |args, cpu, _| {
-        // A zero return can mean either an empty slot or an invalid index.
-        // This API leaves the thread's last error untouched in both cases.
-        let value = s
-            .synch
-            .lock()
-            .expect("guest synchronization state")
-            .tls_value(cpu.gs_base, args.rcx as u32);
-        Ok(value.unwrap_or(0))
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "TlsSetValue", move |args, cpu, _| {
-        let index = args.rcx as u32;
-        let mut synch = s.synch.lock().expect("guest synchronization state");
-        if !synch.tls_allocated.contains_key(&index) {
-            drop(synch);
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        if args.rdx == 0 {
-            synch.tls_values.remove(&(cpu.gs_base, index));
-        } else {
-            synch.tls_values.insert((cpu.gs_base, index), args.rdx);
-        }
-        Ok(1)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "FlsAlloc", move |args, cpu, _| {
-        let callback = args.rcx;
-        let mut synch = s.synch.lock().expect("guest synchronization state");
-        let Some(index) = (0..FLS_MAX_INDEXES).find(|i| !synch.fls_slots.contains_key(i)) else {
-            drop(synch);
-            return s.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, FLS_OUT_OF_INDEXES);
-        };
-        synch.fls_slots.insert(index, FlsSlot { callback });
-        synch.fls_values.retain(|&(_, slot), _| slot != index);
-        Ok(u64::from(index))
-    });
-
     let s = Arc::clone(state);
     registry.register_callback_task(
         KERNEL32,
@@ -1321,49 +1370,6 @@ fn register_tls(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         },
     );
 
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "FlsGetValue", move |args, cpu, _| {
-        let index = args.rcx as u32;
-        let synch = s.synch.lock().expect("guest synchronization state");
-        if !synch.fls_slots.contains_key(&index) {
-            drop(synch);
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        let value = synch
-            .fls_values
-            .get(&(cpu.gs_base, index))
-            .copied()
-            .unwrap_or(0);
-        drop(synch);
-        s.set_last_error(cpu.gs_base, 0);
-        Ok(value)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "FlsSetValue", move |args, cpu, _| {
-        let index = args.rcx as u32;
-        let mut synch = s.synch.lock().expect("guest synchronization state");
-        if !synch.fls_slots.contains_key(&index) {
-            drop(synch);
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        if args.rdx == 0 {
-            synch.fls_values.remove(&(cpu.gs_base, index));
-        } else {
-            synch.fls_values.insert((cpu.gs_base, index), args.rdx);
-        }
-        Ok(1)
-    });
-
-    for symbol in ["TlsAlloc", "TlsFree", "TlsGetValue", "TlsSetValue"] {
-        registry.alias(TLS_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
-    registry.alias(TLS_GET_VALUE_2_API, KERNEL32, "TlsGetValue2");
-    registry.set_status(KERNEL32, "TlsGetValue2", ServiceStatus::Partial);
-
-    for symbol in ["FlsAlloc", "FlsFree", "FlsGetValue", "FlsSetValue"] {
-        registry.alias(FLS_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
+    registry.alias(FLS_API, KERNEL32, "FlsFree");
+    registry.set_status(KERNEL32, "FlsFree", ServiceStatus::Partial);
 }

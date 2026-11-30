@@ -40,15 +40,7 @@ if [ -z "$gxx" ] || [ ! -x "$gxx" ]; then
     exit 1
 fi
 flavor=
-linker=${LLD_LINK:-}
-if [ -z "$linker" ]; then
-    linker=/opt/homebrew/opt/lld/bin/lld-link
-    if [ ! -x "$linker" ]; then
-        host=$(rustc -vV | sed -n 's/^host: //p')
-        linker="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
-        flavor="-flavor link"
-    fi
-fi
+linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../../scripts/find-win64-linker.sh")
 if [ -z "$linker" ] || [ ! -x "$linker" ]; then
     echo "missing tool: lld-link (set LLD_LINK, or install lld)" >&2
     exit 1

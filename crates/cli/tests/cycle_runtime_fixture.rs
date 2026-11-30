@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! End-to-end evidence for the designed refusal of circular runtime import
-//! graphs. Run `cargo test --locked --target aarch64-apple-darwin -p xenora
-//! --test cycle_runtime_fixture` on Apple Silicon.
+//! End-to-end evidence for circular runtime import graphs. Run `cargo test
+//! --locked --target aarch64-apple-darwin -p xenora --test
+//! cycle_runtime_fixture` on Apple Silicon.
 //!
 //! The committed fixture images form a true import cycle: module A imports a
 //! function module B exports, and module B imports one of A's, linked through
-//! def-generated import libraries. Windows loads such graphs (initialization
-//! order inside the cycle is first-encountered and not contractual); Xenora
-//! refuses them by explicit design today — `RuntimeLoadError::
-//! CircularDependency` — rather than inventing an order. This test locks the
-//! honesty of the refusal: the consumer's `LoadLibrary` must return null
-//! (its distinct exit 31), never a corrupted or half-initialized module.
-//! Supporting cycles is tracked as a feature question; this fixture is its
-//! acceptance baseline. The runtime loading semantics are documented in
-//! `docs/interfaces.md`.
+//! def-generated import libraries. Windows loads such graphs — initialization
+//! order inside the cycle is first-encountered and not contractual — and
+//! Xenora supports them: circular strongly connected components initialize in
+//! deterministic package-index member order, with import binding complete
+//! batch-wide before any initializer runs. The consumer proves guest-side
+//! that both modules initialize, that cross-cycle IAT calls during `DllMain`
+//! bind correct live values in both directions, and that freeing the root
+//! cascades through the circular batch — both members fully release. The
+//! runtime loading semantics are documented in `docs/interfaces.md`.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -50,13 +50,43 @@ fn stderr(result: &Output) -> String {
 }
 
 #[test]
-fn circular_import_graph_is_refused_honestly() {
+fn circular_import_graph_initializes_through_static_package_startup() {
+    // The static consumer imports both circular members directly, so the
+    // package startup path — not the runtime service — must initialize the
+    // strongly connected component before the process entry runs.
+    let fixtures = fixtures();
+    let result = Command::new(env!("CARGO_BIN_EXE_xenora"))
+        .arg("run")
+        .arg("--experimental")
+        .arg("--max-steps")
+        .arg("200000")
+        .arg("--wall-seconds")
+        .arg("10")
+        .arg("--pe")
+        .arg(fixtures.join("cycle-static-consumer.exe"))
+        .arg("--package")
+        .arg(fixtures.join("xenora_cycle_a.dll"))
+        .arg("--package")
+        .arg(fixtures.join("xenora_cycle_b.dll"))
+        .output()
+        .expect("run the static circular consumer through the Xenora CLI");
+    // 99: both circular members initialized before process entry and their
+    // cross-cycle DllMain calls bound correct live values in both
+    // directions. Distinct failure codes 50-53 are documented in
+    // fixtures/pe/cycle/static_consumer.c.
+    assert_eq!(result.status.code(), Some(99), "{}", stderr(&result));
+}
+
+#[test]
+fn circular_import_graph_loads_initializes_and_unloads() {
     let result = run(&[
         ("xenora_cycle_a.dll", "xenora_cycle_a.dll"),
         ("xenora_cycle_b.dll", "xenora_cycle_b.dll"),
     ]);
-    // 31 is the consumer's distinct step code for LoadLibrary returning
-    // null: the circular batch is refused by design, honestly — no partial
-    // registration, no corrupted module, no hang.
-    assert_eq!(result.status.code(), Some(31), "{}", stderr(&result));
+    // 99: both modules initialized, cross-cycle IAT calls during DllMain
+    // bound correct live values in both directions (A saw 13 from B, B saw
+    // 7 from A), and freeing the root cascaded through the circular batch —
+    // both members fully released. Distinct failure codes 31-44 are
+    // documented in fixtures/pe/cycle/consumer.c.
+    assert_eq!(result.status.code(), Some(99), "{}", stderr(&result));
 }

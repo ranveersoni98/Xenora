@@ -317,7 +317,7 @@ does not load or execute the image.
 already loaded — built-in service module or earlier dynamic load — only adds a
 reference and answers the same handle. Otherwise the closed-world provisioned
 store is the only source: the transitive in-store dependency closure is
-collected, circular components are refused, and the batch is mapped,
+collected, circular components initialize in deterministic package-index member order, and the batch is mapped,
 relocated, exception-registered, IAT-bound and TLS-prepared as one memory
 transaction that restores the whole `GuestMemory` snapshot on failure.
 Service imports resolve through a snapshot of the registry's resolution keys
@@ -351,14 +351,13 @@ initialization before the calling attach resumes, and a nested
 `FreeLibrary` completes the inner detach before the calling detach resumes
 — both locked by guest-observable fixture evidence. True loader-lock
 serialization is not meaningful in the cooperative single-threaded
-executor, and circular import graphs are refused before mutation as
-documented above. Detach during process teardown, delay-load imports,
+executor. Detach during process teardown, delay-load imports,
 `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES` remain
 unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects
-their in-package transitive dependencies and refuses circular components before
+their in-package transitive dependencies and initializes circular components in deterministic package-index member order before
 any memory mutation. It uses the existing layout planner with caller-supplied
 occupied ranges, then composes batch mapping, relocation, exception-directory
 registration, transactional IAT writing and TLS preparation. Service registry

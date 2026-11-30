@@ -18,7 +18,7 @@ use crate::jit::{JitError, JitMemory};
 use crate::memory::{GuestMemory, MemoryPermissions};
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment, decode};
 use crate::x86_exec;
-use crate::x86_table::{FORMS, Op};
+use crate::x86_table::{FORMS, Op, lane_binary_rule};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -397,6 +397,47 @@ impl Drop for LinkArena {
     }
 }
 
+/// Pages are 4 KiB, the smallest x86-64 page; a store can only write
+/// translated bytes on a page that holds some.
+const CODE_PAGE_SHIFT: u32 = 12;
+
+/// The guest pages that hold bytes of cached translations, as sorted,
+/// disjoint and non-adjacent half-open runs of page numbers.
+#[derive(Default)]
+struct CodePages {
+    runs: Vec<(u64, u64)>,
+}
+
+impl CodePages {
+    /// Record the pages of `len` translated bytes from `start`. A range that
+    /// would pass the end of the address space is clamped to its last page.
+    fn insert(&mut self, start: u64, len: u64) {
+        let Some(last_byte) = len.checked_sub(1) else {
+            return;
+        };
+        let first = start >> CODE_PAGE_SHIFT;
+        let end = (start.saturating_add(last_byte) >> CODE_PAGE_SHIFT) + 1;
+        // Runs that overlap or touch [first, end) merge into one.
+        let from = self.runs.partition_point(|&(_, run_end)| run_end < first);
+        let to = from + self.runs[from..].partition_point(|&(run_start, _)| run_start <= end);
+        let merged = self.runs[from..to]
+            .iter()
+            .fold((first, end), |(low, high), &(run_start, run_end)| {
+                (low.min(run_start), high.max(run_end))
+            });
+        self.runs.splice(from..to, [merged]);
+    }
+
+    /// Whether a store of `size` bytes at `address` touches any of `runs`.
+    fn touches(runs: &[(u64, u64)], address: u64, size: u64) -> bool {
+        let first = address >> CODE_PAGE_SHIFT;
+        let last = address.saturating_add(size.saturating_sub(1)) >> CODE_PAGE_SHIFT;
+        let index = runs.partition_point(|&(_, run_end)| run_end <= first);
+        runs.get(index)
+            .is_some_and(|&(run_start, _)| run_start <= last)
+    }
+}
+
 /// A translated block and the guest bytes it was translated from.
 ///
 /// A cached block is only valid while those bytes are still executable at the
@@ -470,8 +511,8 @@ impl CachedBlock {
 /// - after this block, enough of the budget is left that the dispatcher would
 ///   also select a full block: [`MAX_BLOCK_INSTRUCTIONS`] for [`Self::run`],
 ///   one instruction for a slice;
-/// - nothing in the chain recorded an exit or a fault, stored into the range
-///   of guest addresses that cached blocks were translated from, or ran an
+/// - nothing in the chain recorded an exit or a fault, stored into a guest
+///   page that holds bytes some cached block was translated from, or ran an
 ///   instruction through the shared semantics, which may write anywhere.
 ///
 /// The epoch advances at the start of every run, since the host may change
@@ -499,6 +540,10 @@ pub struct DbtEngine {
     /// `code_start..code_end`. Empty while nothing is cached.
     code_start: u64,
     code_end: u64,
+    /// The guest pages those bytes lie in. The hull above can span unrelated
+    /// data, such as a stack mapped between two code regions; a store ends a
+    /// chain only when it is inside the hull and touches one of these pages.
+    code_pages: CodePages,
     /// Caller's direct-linking preference. Optional hot-block profiling
     /// overrides it temporarily so every block reaches the dispatcher.
     linking: bool,
@@ -534,6 +579,7 @@ impl DbtEngine {
             epoch: RETIRED_EPOCH,
             code_start: u64::MAX,
             code_end: 0,
+            code_pages: CodePages::default(),
             linking: true,
             hot_profiler: HotBlockProfiler::default(),
             services: HashMap::new(),
@@ -917,6 +963,8 @@ impl DbtEngine {
                 missed_slot: 0,
                 code_start: self.code_start,
                 code_end: self.code_end,
+                code_pages: self.code_pages.runs.as_ptr(),
+                code_page_runs: self.code_pages.runs.len(),
                 exit_reason: None,
                 helper_instructions: 0,
                 guest_memory_calls: 0,
@@ -1144,6 +1192,7 @@ impl DbtEngine {
                     self.code_end = self
                         .code_end
                         .max(start_rip.wrapping_add(source.len() as u64));
+                    self.code_pages.insert(start_rip, source.len() as u64);
                     return Ok(CachedBlock {
                         code: emitted,
                         start: start_rip,
@@ -1225,6 +1274,7 @@ impl DbtEngine {
         // Stores into these bytes must end a chain from now on.
         self.code_start = self.code_start.min(start_rip);
         self.code_end = self.code_end.max(rip);
+        self.code_pages.insert(start_rip, source.len() as u64);
         if !links.is_null() {
             // SAFETY: owned by `self.links`; the emitted code is not running.
             unsafe {
@@ -1607,53 +1657,15 @@ pub fn is_native(insn: &Insn) -> bool {
 
 /// NEON base word for a packed operation with identical lane semantics, and
 /// whether its sources are swapped (BIC is `Vn & !Vm`, PANDN is `!dst & src`).
+/// Lane-wise operations use the table generated from the x86 registry; the
+/// unpack forms below remain handwritten until the registry models lane
+/// permutation as its own rule family.
 #[rustfmt::skip]
 fn neon_operation(op: Op) -> Option<(u32, bool)> {
+    if let Some(rule) = lane_binary_rule(op) {
+        return rule.neon;
+    }
     Some(match op {
-        Op::Pand => (0x4e20_1c00, false), // and.16b
-        Op::Por => (0x4ea0_1c00, false), // orr.16b
-        Op::Pxor => (0x6e20_1c00, false), // eor.16b
-        Op::Pandn => (0x4e60_1c00, true), // bic.16b
-        Op::Paddb => (0x4e20_8400, false), // add.16b
-        Op::Paddw => (0x4e60_8400, false), // add.8h
-        Op::Paddd => (0x4ea0_8400, false), // add.4s
-        Op::Paddq => (0x4ee0_8400, false), // add.2d
-        Op::Psubb => (0x6e20_8400, false), // sub.16b
-        Op::Psubw => (0x6e60_8400, false), // sub.8h
-        Op::Psubd => (0x6ea0_8400, false), // sub.4s
-        Op::Psubq => (0x6ee0_8400, false), // sub.2d
-        Op::Paddsb => (0x4e20_0c00, false), // sqadd.16b
-        Op::Paddsw => (0x4e60_0c00, false), // sqadd.8h
-        Op::Psubsb => (0x4e20_2c00, false), // sqsub.16b
-        Op::Psubsw => (0x4e60_2c00, false), // sqsub.8h
-        Op::Paddusb => (0x6e20_0c00, false), // uqadd.16b
-        Op::Paddusw => (0x6e60_0c00, false), // uqadd.8h
-        Op::Psubusb => (0x6e20_2c00, false), // uqsub.16b
-        Op::Psubusw => (0x6e60_2c00, false), // uqsub.8h
-        Op::Pcmpeqb => (0x6e20_8c00, false), // cmeq.16b
-        Op::Pcmpeqw => (0x6e60_8c00, false), // cmeq.8h
-        Op::Pcmpeqd => (0x6ea0_8c00, false), // cmeq.4s
-        Op::Pcmpgtb => (0x4e20_3400, false), // cmgt.16b
-        Op::Pcmpgtw => (0x4e60_3400, false), // cmgt.8h
-        Op::Pcmpgtd => (0x4ea0_3400, false), // cmgt.4s
-        Op::Pminub => (0x6e20_6c00, false), // umin.16b
-        Op::Pmaxub => (0x6e20_6400, false), // umax.16b
-        Op::Pminsw => (0x4e60_6c00, false), // smin.8h
-        Op::Pmaxsw => (0x4e60_6400, false), // smax.8h
-        Op::Pavgb => (0x6e20_1400, false), // urhadd.16b
-        Op::Pavgw => (0x6e60_1400, false), // urhadd.8h
-        Op::Pmullw => (0x4e60_9c00, false), // mul.8h
-        Op::Pminsb => (0x4e20_6c00, false), // smin.16b
-        Op::Pminsd => (0x4ea0_6c00, false), // smin.4s
-        Op::Pminuw => (0x6e60_6c00, false), // umin.8h
-        Op::Pminud => (0x6ea0_6c00, false), // umin.4s
-        Op::Pmaxsb => (0x4e20_6400, false), // smax.16b
-        Op::Pmaxsd => (0x4ea0_6400, false), // smax.4s
-        Op::Pmaxuw => (0x6e60_6400, false), // umax.8h
-        Op::Pmaxud => (0x6ea0_6400, false), // umax.4s
-        Op::Pmulld => (0x4ea0_9c00, false), // mul.4s
-        Op::Pcmpeqq => (0x6ee0_8c00, false), // cmeq.2d
-        Op::Pcmpgtq => (0x4ee0_3400, false), // cmgt.2d
         Op::Punpcklbw => (0x4e00_3800, false), // zip1.16b
         Op::Punpcklwd => (0x4e40_3800, false), // zip1.8h
         Op::Punpckldq => (0x4e80_3800, false), // zip1.4s
@@ -2542,6 +2554,10 @@ struct BlockContext {
     /// See [`DbtEngine::code_start`].
     code_start: u64,
     code_end: u64,
+    /// The runs of [`DbtEngine::code_pages`], unchanged while native code
+    /// runs.
+    code_pages: *const (u64, u64),
+    code_page_runs: usize,
     exit_reason: Option<ExitReason>,
     /// Instructions executed through [`execute_helper`].
     helper_instructions: u64,
@@ -2568,11 +2584,18 @@ fn check_guest_address(ctx: *mut BlockContext, address: u64, size: u8) -> bool {
 }
 
 /// End the chain before a guest store that may write bytes some cached block
-/// was translated from. The range is conservative: it also covers data
-/// between translated blocks.
+/// was translated from. The test is conservative: it also covers data that
+/// shares a page with translated code inside the hull of all cached blocks.
 fn note_store(ctx: *mut BlockContext, address: u64, size: u64) {
     unsafe {
-        if address < (*ctx).code_end && address.saturating_add(size) > (*ctx).code_start {
+        if address < (*ctx).code_end
+            && address.saturating_add(size) > (*ctx).code_start
+            && CodePages::touches(
+                std::slice::from_raw_parts((*ctx).code_pages, (*ctx).code_page_runs),
+                address,
+                size,
+            )
+        {
             (*ctx).epoch = STOPPED_EPOCH;
         }
     }
@@ -4753,6 +4776,149 @@ mod tests {
             "{:?}",
             engine.link_metrics
         );
+    }
+
+    /// A second code page above the stack, so the hull of all translated
+    /// code spans the stack once both regions are cached.
+    const UPPER_CODE: u64 = 0x4_0000;
+
+    /// [`link_memory`] plus `upper` mapped at [`UPPER_CODE`].
+    fn split_code_memory(code: &[u8], upper: &[u8], permissions: MemoryPermissions) -> GuestMemory {
+        let mut memory = link_memory(code, permissions);
+        memory
+            .map_region_with_data(UPPER_CODE, upper.len(), permissions, upper)
+            .unwrap();
+        memory
+    }
+
+    /// `rel32` from the end of an instruction at `next` to `target`.
+    fn rel32(next: u64, target: u64) -> [u8; 4] {
+        let offset = i32::try_from(target.wrapping_sub(next) as i64).unwrap();
+        offset.to_le_bytes()
+    }
+
+    /// Run `code` and `upper` on the interpreter and twice on one DBT engine,
+    /// each time in fresh guest memory, and return the engine's link counters
+    /// for the cold and the warm run.
+    fn cold_and_warm(
+        code: &[u8],
+        upper: &[u8],
+        permissions: MemoryPermissions,
+    ) -> (Outcome, LinkMetrics, LinkMetrics) {
+        let mut memory = split_code_memory(code, upper, permissions);
+        let result = crate::cpu::Interpreter::new(link_cpu(), &mut memory, 10_000).run();
+        let expected = outcome(result, &memory);
+        let mut engine = DbtEngine::new(256 * 1024).unwrap();
+        let mut runs = Vec::new();
+        for run in ["cold", "warm"] {
+            let before = engine.link_metrics;
+            let mut memory = split_code_memory(code, upper, permissions);
+            let result = engine.run(&mut link_cpu(), &mut memory, 10_000);
+            assert_eq!(outcome(result, &memory), expected, "{run} DBT run");
+            let after = engine.link_metrics;
+            runs.push(LinkMetrics {
+                links_installed: after.links_installed - before.links_installed,
+                links_followed: after.links_followed - before.links_followed,
+                link_fallbacks: after.link_fallbacks - before.link_fallbacks,
+                epochs: after.epochs - before.epochs,
+                targets_retired: after.targets_retired - before.targets_retired,
+                bytes_verified: after.bytes_verified - before.bytes_verified,
+            });
+        }
+        (expected, runs[0], runs[1])
+    }
+
+    #[test]
+    fn a_warm_engine_keeps_links_when_code_lies_on_both_sides_of_the_stack() {
+        // mov ecx, 10; L: push rcx; pop rbx; add rax, rbx; sub rcx, 1; jnz L
+        // jmp UPPER; UPPER: hlt. Once UPPER is cached, the hull of all
+        // translated code covers the stack between the two regions (#1666).
+        let mut code = vec![0xB9, 10, 0, 0, 0];
+        let head = ENTRY + code.len() as u64;
+        code.extend_from_slice(&[0x51, 0x5B, 0x48, 0x01, 0xD8, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(next, head));
+        code.push(0xE9);
+        let next = ENTRY + code.len() as u64 + 4;
+        code.extend_from_slice(&rel32(next, UPPER_CODE));
+
+        let (expected, cold, warm) = cold_and_warm(&code, &[0xF4], MemoryPermissions::READ_EXECUTE);
+        assert_eq!(expected.final_state.get(Register::Rax), 55);
+        assert_eq!(expected.exit_reason, ExitReason::Halt);
+        assert!(cold.links_followed >= 7, "cold {cold:?}");
+        // Stack stores do not touch a translated page, so the warm run
+        // follows at least the links the cold run followed.
+        assert!(
+            warm.links_followed >= cold.links_followed,
+            "cold {cold:?}, warm {warm:?}"
+        );
+        assert!(warm.epochs <= cold.epochs, "cold {cold:?}, warm {warm:?}");
+    }
+
+    #[test]
+    fn a_warm_engine_retranslates_code_stored_on_a_page_above_the_stack() {
+        // mov ecx, 4; mov edi, UPPER + 3; xor eax, eax
+        // L: call UPPER; mov [rdi], cl; sub rcx, 1; jnz L; hlt
+        // UPPER: add rax, imm8; ret
+        // Each pass rewrites the immediate the next call adds.
+        let mut code = vec![0xB9, 4, 0, 0, 0, 0xBF];
+        code.extend_from_slice(&((UPPER_CODE + 3) as u32).to_le_bytes());
+        code.extend_from_slice(&[0x31, 0xC0]);
+        let head = ENTRY + code.len() as u64;
+        code.push(0xE8);
+        let next = ENTRY + code.len() as u64 + 4;
+        code.extend_from_slice(&rel32(next, UPPER_CODE));
+        code.extend_from_slice(&[0x88, 0x0F, 0x48, 0x83, 0xE9, 0x01, 0x75]);
+        let next = ENTRY + code.len() as u64 + 1;
+        code.push(rel8(next, head));
+        code.push(0xF4);
+        let upper = [0x48, 0x83, 0xC0, 0x01, 0xC3];
+
+        let (expected, cold, warm) =
+            cold_and_warm(&code, &upper, MemoryPermissions::READ_WRITE_EXECUTE);
+        // 1 + 4 + 3 + 2: every call used the immediate the previous pass wrote.
+        assert_eq!(expected.final_state.get(Register::Rax), 10);
+        assert!(cold.targets_retired >= 2, "cold {cold:?}");
+        assert!(warm.targets_retired >= 2, "warm {warm:?}");
+    }
+
+    #[test]
+    fn code_pages_merge_and_answer_page_granular_stores() {
+        let mut pages = CodePages::default();
+        pages.insert(0x1ffe, 4); // pages 1 and 2
+        pages.insert(0x5000, 1); // page 5
+        assert_eq!(pages.runs, [(1, 3), (5, 6)]);
+        pages.insert(0x3000, 0); // empty: nothing recorded
+        assert_eq!(pages.runs, [(1, 3), (5, 6)]);
+        pages.insert(0x3fff, 1); // page 3 touches the first run
+        assert_eq!(pages.runs, [(1, 4), (5, 6)]);
+        pages.insert(0x4000, 0x1000); // page 4 joins both runs
+        assert_eq!(pages.runs, [(1, 6)]);
+        pages.insert(0x9000, 0x10);
+        pages.insert(0x7000, 0x10);
+        assert_eq!(pages.runs, [(1, 6), (7, 8), (9, 10)]);
+
+        let runs = &pages.runs;
+        assert!(!CodePages::touches(runs, 0x0fff, 1));
+        // A store that straddles into a code page touches it.
+        assert!(CodePages::touches(runs, 0x0fff, 2));
+        assert!(CodePages::touches(runs, 0x5fff, 1));
+        assert!(!CodePages::touches(runs, 0x6000, 8));
+        assert!(CodePages::touches(runs, 0x6ffc, 8));
+        assert!(!CodePages::touches(runs, 0x8000, 16));
+        assert!(CodePages::touches(runs, 0x9800, 1));
+        assert!(!CodePages::touches(runs, 0xa000, 1));
+        assert!(!CodePages::touches(runs, u64::MAX, 8));
+
+        // The last page of the address space is representable.
+        pages.insert(u64::MAX, 1);
+        pages.insert(u64::MAX - 1, 16);
+        assert_eq!(
+            pages.runs.last(),
+            Some(&(u64::MAX >> 12, (u64::MAX >> 12) + 1))
+        );
+        assert!(CodePages::touches(&pages.runs, u64::MAX, 8));
+        assert!(CodePages::touches(&pages.runs, u64::MAX - 0xfff, 1));
     }
 
     #[test]

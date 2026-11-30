@@ -26,13 +26,14 @@
 //! memory; none mutates CPU state, so volatile registers keep the values the
 //! guest placed there.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::msvc_ios_storage::Storage;
 use super::msvc_locale::{Shared as LocaleShared, delete_locale, new_default_locale};
+use crate::Win64Args;
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
-use crate::memory::{GuestMemory, MemoryError};
+use crate::memory::{GuestMemory, MemoryError, MemoryPermissions, PROCESS_HEAP};
 
 const MODULE: &str = "msvcp140.dll";
 const BASIC_IOS_CTOR: &str = "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ";
@@ -51,6 +52,27 @@ const IOS_BASE_DTOR: &str = "??1ios_base@std@@UEAA@XZ";
 const RDBUF_GET: &str = "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ";
 const RDBUF_SET: &str = "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z";
 const SET_RDBUF: &str = "?set_rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@@Z";
+
+// Virtual-table data imports of the `basic_ios` family. These are the symbols
+// the public Microsoft runtime exports as data and that any compiled guest
+// needs bound before its first instruction runs. They were the first symbols
+// named as unresolved by the session compatibility startup diagnostics.
+const NARROW_VFTABLE: &str = "??_7?$basic_ios@DU?$char_traits@D@std@@@std@@6B@";
+const WIDE_VFTABLE: &str = "??_7?$basic_ios@_WU?$char_traits@_W@std@@@std@@6B@";
+const IOS_BASE_VFTABLE: &str = "??_7ios_base@std@@6B@";
+/// Xenora-private module for virtual dispatch slots. A deleting destructor is
+/// reached only through its virtual table, not as a runtime DLL export, so it
+/// is deliberately not published under `msvcp140.dll`.
+const VTABLE_MODULE: &str = "xenora_msvcp140_vtables.dll";
+/// Public deleting-destructor slot names, mirroring the already-supported
+/// `basic_ostream` deleting destructor in `msvc_ostream_lifecycle`.
+const NARROW_DELETING_DTOR: &str = "??_G?$basic_ios@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z";
+const WIDE_DELETING_DTOR: &str = "??_G?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAAPEAXI@Z";
+const BASE_DELETING_DTOR: &str = "??_Gios_base@std@@UEAAPEAXI@Z";
+/// One committed page holds one synthetic virtual table. The page is mapped
+/// writable only while its cells are initialized, then made read-only so the
+/// guest cannot mutate dispatch or reintroduce a type-information word.
+const VTABLE_PAGE: usize = 0x1000;
 
 /// Public x64 field offsets. The virtual-table word at offset 0 is guest
 /// owned; Xenora never writes it. A u64 write at 16 covers state and exception
@@ -338,6 +360,132 @@ fn rdbuf_replace(memory: &mut GuestMemory, ios: u64, buffer: u64) -> Result<u64,
     Ok(old)
 }
 
+/// Per-registry synthetic virtual-table cell. One cell per exported vftable
+/// name; the lazy slot answers the same address for the lifetime of the
+/// registry, which is the guest session's identity for that table.
+type VtableSlot = Mutex<Option<u64>>;
+
+/// Synthesize one read-only virtual table in guest memory and answer the
+/// address of its first dispatch slot.
+///
+/// # Data-import contract
+/// The guest receives `base + 8`, the address of virtual-function slot 0. The
+/// preceding word is the type-information locator and is always zero: the
+/// public runtime's `typeid` and `dynamic_cast` require a complete RTTI graph
+/// that Xenora does not reproduce, so those operations are explicitly
+/// unsupported rather than answered with a fabricated type.
+///
+/// # Storage contract
+/// The page is mapped read-write while the cells are written, then protected
+/// read-only with the same committed-range protection the CRT callback pages
+/// use. Guest writes to the table therefore fault with a write-permission
+/// violation; dispatch remains callable.
+fn synthesize_vtable(
+    slot: &VtableSlot,
+    memory: &mut GuestMemory,
+    entry: u64,
+) -> Result<u64, MemoryError> {
+    let mut guard = slot.lock().expect("Microsoft virtual table");
+    if let Some(address) = *guard {
+        return Ok(address);
+    }
+    let base = memory.map_virtual_allocation(0, VTABLE_PAGE, MemoryPermissions::READ_WRITE)?;
+    memory.write_u64(base, 0)?;
+    memory.write_u64(base + 8, entry)?;
+    memory
+        .protect_committed_range(
+            base,
+            base + VTABLE_PAGE as u64,
+            MemoryPermissions::READ_ONLY,
+        )
+        .map_err(|_| MemoryError::AllocationFailed)?;
+    let address = base + 8;
+    *guard = Some(address);
+    Ok(address)
+}
+
+/// Scalar deleting destructor reached through slot 0 of a `basic_ios` table.
+/// Flag bit 0 releases the guest heap block after the documented base
+/// destruction; any other bit is refused before any mutation.
+fn dispatch_ios_delete(
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+    storage: &Storage,
+) -> Result<u64, ExitReason> {
+    if args.rdx & !1 != 0 {
+        return Err(ExitReason::IllegalInstruction(0xFE));
+    }
+    destroy_basic_ios(memory, storage, args.rcx)?;
+    if args.rdx & 1 != 0 && !memory.release_heap_allocation(PROCESS_HEAP, args.rcx) {
+        return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+            args.rcx,
+        )));
+    }
+    Ok(args.rcx)
+}
+
+/// Scalar deleting destructor reached through slot 0 of the `ios_base` table.
+fn dispatch_base_delete(
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+    storage: &Storage,
+) -> Result<u64, ExitReason> {
+    if args.rdx & !1 != 0 {
+        return Err(ExitReason::IllegalInstruction(0xFE));
+    }
+    destroy_base(memory, storage, args.rcx)?;
+    if args.rdx & 1 != 0 && !memory.release_heap_allocation(PROCESS_HEAP, args.rcx) {
+        return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+            args.rcx,
+        )));
+    }
+    Ok(args.rcx)
+}
+
+/// Register the three `basic_ios` family virtual-table data imports together
+/// with the private dispatch slots their first entry points at. Kept beside
+/// the lifecycle services so the destructors are the same functions the
+/// named exports call; no separate table mechanism is introduced.
+pub(super) fn register_vftables(registry: &mut ImportRegistry, storage: &Arc<Storage>) {
+    // Private dispatch slots. The guest only reaches them through the tables.
+    let shared = Arc::clone(storage);
+    registry.register_with_status(
+        VTABLE_MODULE,
+        NARROW_DELETING_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| dispatch_ios_delete(args, memory, &shared),
+    );
+    let shared = Arc::clone(storage);
+    registry.register_with_status(
+        VTABLE_MODULE,
+        WIDE_DELETING_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| dispatch_ios_delete(args, memory, &shared),
+    );
+    let shared = Arc::clone(storage);
+    registry.register_with_status(
+        VTABLE_MODULE,
+        BASE_DELETING_DTOR,
+        ServiceStatus::Partial,
+        move |args, _, memory| dispatch_base_delete(args, memory, &shared),
+    );
+
+    for (vftable, dispatch) in [
+        (NARROW_VFTABLE, NARROW_DELETING_DTOR),
+        (WIDE_VFTABLE, WIDE_DELETING_DTOR),
+        (IOS_BASE_VFTABLE, BASE_DELETING_DTOR),
+    ] {
+        let index = registry
+            .service_index(VTABLE_MODULE, dispatch)
+            .expect("the virtual deleting destructor");
+        let entry = registry.dynamic_trampolines().expose(index);
+        let slot = VtableSlot::default();
+        registry.register_data(MODULE, vftable, ServiceStatus::Partial, move |memory| {
+            synthesize_vtable(&slot, memory, entry)
+        });
+    }
+}
+
 pub(super) fn register(
     registry: &mut ImportRegistry,
     locale_state: LocaleShared,
@@ -476,4 +624,142 @@ pub(super) fn register(
             Ok(0)
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+
+    fn args(rcx: u64, rdx: u64) -> Win64Args {
+        let mut cpu = CpuState::new(0, 0);
+        cpu.set(Register::Rcx, rcx);
+        cpu.set(Register::Rdx, rdx);
+        Win64Args::new(&cpu)
+    }
+
+    #[test]
+    fn vftable_is_stable_read_only_and_reports_no_rtti() {
+        let slot = VtableSlot::default();
+        let mut memory = GuestMemory::new();
+        let address = synthesize_vtable(&slot, &mut memory, 0x1234).unwrap();
+        // Type-information locator is zero: typeid/dynamic_cast are refused.
+        assert_eq!(memory.read_u64(address - 8).unwrap(), 0);
+        assert_eq!(memory.read_u64(address).unwrap(), 0x1234);
+        // A second synthesis answers the same cell without reallocating.
+        assert_eq!(
+            synthesize_vtable(&slot, &mut memory, 0x9999).unwrap(),
+            address
+        );
+        // The page is read-only to the guest after initialization.
+        assert!(matches!(
+            memory.write_u64(address, 0),
+            Err(MemoryError::PermissionViolation {
+                required: "write",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn vftable_state_is_isolated_per_registry() {
+        // Distinct exported tables within one session never alias one another.
+        let mut registry = ImportRegistry::new();
+        register_vftables(&mut registry, &Storage::new());
+        let mut memory = GuestMemory::new();
+        let mut bound = Vec::new();
+        for symbol in [NARROW_VFTABLE, WIDE_VFTABLE, IOS_BASE_VFTABLE] {
+            let slot = memory.map_heap_allocation(PROCESS_HEAP, 8).unwrap();
+            registry
+                .bind_slot(
+                    MODULE,
+                    &ImportName::Name(symbol.to_owned()),
+                    slot,
+                    &mut memory,
+                )
+                .unwrap();
+            bound.push(memory.read_u64(slot).unwrap());
+        }
+        assert_eq!(bound.len(), 3);
+        for (i, first) in bound.iter().enumerate() {
+            for second in bound.iter().skip(i + 1) {
+                assert_ne!(first, second);
+            }
+        }
+
+        // A fresh registry and guest memory keep their own slot: synthesizing
+        // with a different dispatch entry in the second session does not
+        // overwrite the first session's table, even when the deterministic
+        // allocator chooses the same guest address for both.
+        let first_slot = VtableSlot::default();
+        let second_slot = VtableSlot::default();
+        let mut first_mem = GuestMemory::new();
+        let mut second_mem = GuestMemory::new();
+        let first = synthesize_vtable(&first_slot, &mut first_mem, 0x1111).unwrap();
+        let second = synthesize_vtable(&second_slot, &mut second_mem, 0x2222).unwrap();
+        assert_eq!(first_mem.read_u64(first).unwrap(), 0x1111);
+        assert_eq!(second_mem.read_u64(second).unwrap(), 0x2222);
+        assert_eq!(
+            synthesize_vtable(&first_slot, &mut first_mem, 0x3333).unwrap(),
+            first
+        );
+        assert_eq!(
+            synthesize_vtable(&second_slot, &mut second_mem, 0x4444).unwrap(),
+            second
+        );
+        assert_eq!(first_mem.read_u64(first).unwrap(), 0x1111);
+        assert_eq!(second_mem.read_u64(second).unwrap(), 0x2222);
+    }
+
+    #[test]
+    fn all_three_vftable_data_imports_resolve() {
+        let mut registry = ImportRegistry::new();
+        register_vftables(&mut registry, &Storage::new());
+        for symbol in [NARROW_VFTABLE, WIDE_VFTABLE, IOS_BASE_VFTABLE] {
+            assert!(
+                registry.has_binding(MODULE, symbol),
+                "{symbol} must resolve"
+            );
+            assert!(
+                registry.binding(MODULE, symbol).unwrap().data_import,
+                "{symbol} must bind as data"
+            );
+        }
+    }
+
+    #[test]
+    fn slot_zero_dispatches_to_the_ios_destructor() {
+        let storage = Storage::new();
+        let locale = super::super::msvc_locale::shared_state();
+        let mut memory = GuestMemory::new();
+        let object = memory.map_heap_allocation(PROCESS_HEAP, 96).unwrap();
+        initialize(&mut memory, object, 0, false, false, &locale).unwrap();
+        let wrapper = memory.read_u64(field(object, 64).unwrap()).unwrap();
+        assert!(memory.heap_allocation_size(PROCESS_HEAP, wrapper).is_some());
+
+        // flags = 0: destroy the base but keep the caller's heap block.
+        dispatch_ios_delete(&args(object, 0), &mut memory, &storage).unwrap();
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, wrapper), None);
+        assert!(memory.heap_allocation_size(PROCESS_HEAP, object).is_some());
+
+        // flags = 1: destroy and release the object's own heap block.
+        initialize(&mut memory, object, 0, false, false, &locale).unwrap();
+        dispatch_ios_delete(&args(object, 1), &mut memory, &storage).unwrap();
+        assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, object), None);
+    }
+
+    #[test]
+    fn unsupported_delete_flags_are_refused_before_mutation() {
+        let storage = Storage::new();
+        let locale = super::super::msvc_locale::shared_state();
+        let mut memory = GuestMemory::new();
+        let object = memory.map_heap_allocation(PROCESS_HEAP, 96).unwrap();
+        initialize(&mut memory, object, 0, false, false, &locale).unwrap();
+        assert_eq!(
+            dispatch_ios_delete(&args(object, 2), &mut memory, &storage),
+            Err(ExitReason::IllegalInstruction(0xFE))
+        );
+        assert!(memory.heap_allocation_size(PROCESS_HEAP, object).is_some());
+    }
 }

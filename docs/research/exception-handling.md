@@ -206,4 +206,6 @@ To be filed as separate issues after review of this page:
 4. **`RaiseException` and `RtlUnwindEx`** (pieces 6–7). It makes the static mingw-w64 C++ fixture pass, together with the unrelated unresolved imports that fixture needs (`FormatMessageA`, `LocalFree`, the CRT functions and the `libwinpthread-1.dll` functions).
 5. **Unhandled-exception policy** (piece 8). Filter call, default action and the recorded exit status.
 
-Deferred: running GCC's runtime DLLs (`libgcc_s_seh-1.dll`, `libstdc++-6.dll`) as guest modules, which needs multi-module loading (#412) and a licence review of redistributing them; MSVC C++ exceptions (`__CxxFrameHandler*`), which need MSVC's runtime; and vectored exception handlers.
+For Microsoft x64 EH3, original Clang 23 fixtures establish the image-relative `FuncInfo` layout, forward try-handler order, scalar catch-object offsets (zero for an unused scalar parameter) and funclet parent-frame argument in RDX. Xenora implements scalar catches and reference binding itself; unsupported object shapes are explicit boundaries.
+
+Deferred: running GCC's runtime DLLs (`libgcc_s_seh-1.dll`, `libstdc++-6.dll`) as guest modules, which needs multi-module loading (#412) and a licence review of redistributing them; MSVC non-scalar or nested C++ exceptions and consolidation unwinds; and vectored exception handlers.

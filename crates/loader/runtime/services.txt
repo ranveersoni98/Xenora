@@ -2667,3 +2667,50 @@ service xaudio2_9.dll XAudio2CreateWithVersionInfo(ppv: ptr, flags: u32, process
     fails E_POINTER for a null or an unwritable out pointer; E_NOTIMPL for a nonzero flag; the version argument is accepted and recorded; the out pointer is set to null before a call that fails
     ref the export list of xaudio2_9.dll in the Wine xaudio2_9 module specification, dlls/xaudio2_9/xaudio2_9.spec
     test xaudio2_create_with_version_info_records_the_version_argument
+
+# Legacy CRT variables imported as data: the IAT slot binds the variable
+# cell's guest address, as it does on Windows (#643). Each provider prepares
+# the cell the modern accessors maintain, so the data view and the function
+# view cannot disagree.
+
+data msvcrt.dll __argc
+    provider argc_data
+    status partial
+    ref stdlib.h __argc
+    test legacy_data_imports_bind_the_crt_variable_cells
+
+data msvcrt.dll __argv
+    provider argv_data
+    status partial
+    ref stdlib.h __argv
+    test legacy_data_imports_bind_the_crt_variable_cells
+
+data msvcrt.dll _environ
+    provider environ_data
+    status partial
+    ref stdlib.h _environ
+    test legacy_data_imports_bind_the_crt_variable_cells
+
+data msvcrt.dll __initenv
+    provider environ_data
+    status partial
+    ref stdlib.h __initenv
+    test legacy_data_imports_bind_the_crt_variable_cells
+
+data msvcrt.dll _fmode
+    provider fmode_data
+    status partial
+    ref stdlib.h _fmode
+    test legacy_data_imports_bind_the_crt_variable_cells
+
+data msvcrt.dll _commode
+    provider commode_data
+    status partial
+    ref stdlib.h _commode
+    test legacy_data_imports_bind_the_crt_variable_cells
+
+data msvcrt.dll _timezone
+    provider timezone_data
+    status partial
+    ref stdlib.h _timezone
+    test legacy_data_imports_bind_the_crt_variable_cells

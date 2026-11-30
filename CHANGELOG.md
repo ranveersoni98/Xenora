@@ -18,6 +18,14 @@ exact revision and known limitations.
 
 
 ### Added
+- A flat `DrawInstanced` draws a triangle list: it starts at the start
+  vertex, reads one `float4` position per vertex at the bound vertex buffer
+  view's stride, and draws every complete triangle in order, discarding a
+  trailing partial triangle. A flat draw with fewer than three vertices still
+  draws nothing and is not counted, and a flat draw with other than one
+  instance is still refused. The textured draw, the indexed draw and the
+  backends are unchanged (#2101).
+
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

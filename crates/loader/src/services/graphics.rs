@@ -38,10 +38,10 @@ const MODULE: &str = "xenora_graphics.dll";
 const ERROR_TIMEOUT: u32 = 1460;
 
 /// The smallest vertex stride the runtime accepts: one `float4` position.
-/// A flat draw reads three consecutive `float4` positions and ignores the
-/// stride, so a flat guest may bind 16-byte records. A textured draw reads the
-/// texture coordinate that follows each position and needs a stride of at
-/// least 32 bytes.
+/// A flat draw reads one `float4` position per vertex at the bound stride, so
+/// a flat guest may bind 16-byte records. A textured draw reads the texture
+/// coordinate that follows each position and needs a stride of at least 32
+/// bytes.
 const MIN_VERTEX_STRIDE: usize = 16;
 /// The largest viewport the guest may ask for.
 const MAX_VIEWPORT_DIMENSION: u32 = 4096;

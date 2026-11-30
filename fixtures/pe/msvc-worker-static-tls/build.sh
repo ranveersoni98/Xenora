@@ -6,7 +6,7 @@ out=${1:?usage: build.sh OUTPUT_DIRECTORY}
 mkdir -p "$out"
 out=$(CDPATH= cd -- "$out" && pwd)
 clang=${CLANG:-$(xcrun --find clang++)}
-linker=${LLD_LINK:-$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld}
+linker=$(sh "$here/../../../scripts/find-win64-linker.sh")
 test "$(uname -m)" = arm64
 for tool in "$clang" "$linker"; do
     file -L "$tool"

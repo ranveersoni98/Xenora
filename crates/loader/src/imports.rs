@@ -559,6 +559,34 @@ impl ImportRegistry {
         self.index(module, name).map(|index| &self.handlers[index])
     }
 
+    /// Service index of one resolution key, for runtime callers that bind
+    /// through the shared dynamic-trampoline table instead of the registry.
+    pub(crate) fn resolution_index(&self, module: &str, name: &ImportName) -> Option<usize> {
+        self.index(module, name)
+    }
+
+    /// Test support: invoke the start closure of a callback-task service
+    /// directly. Production dispatch goes through the frame machinery in
+    /// [`ImportRegistry::dispatch`], which needs a guest stack; unit tests of
+    /// service semantics only need the closure itself.
+    #[cfg(test)]
+    pub(crate) fn start_callback_task(
+        &self,
+        module: &str,
+        name: &ImportName,
+        args: &Win64Args,
+        teb: u64,
+        memory: &mut GuestMemory,
+        scratch: u64,
+    ) -> Result<CallbackStart, ExitReason> {
+        let index = self.index(module, name).expect("callback task service");
+        let start = self
+            .callback_tasks
+            .get(&index)
+            .expect("registered callback task");
+        start(args, teb, memory, scratch)
+    }
+
     /// Iterate all canonical registered (module, symbol, status) tuples.
     ///
     /// Each entry is returned exactly once regardless of how many API-set alias

@@ -313,8 +313,30 @@ runner exposes this admission as `--module <name>=<path>`: each value must name
 an existing regular file and is read as a bounded snapshot. Admission alone
 does not load or execute the image.
 
-`prepare_runtime_load` is a crate-internal preparation seam rather than a
-guest-visible `LoadLibrary` implementation. It takes logical roots, collects
+`LoadLibraryA`/`LoadLibraryW` load provisioned modules at runtime. A name
+already loaded — built-in service module or earlier dynamic load — only adds a
+reference and answers the same handle. Otherwise the closed-world provisioned
+store is the only source: the transitive in-store dependency closure is
+collected, circular components are refused, and the batch is mapped,
+relocated, exception-registered, IAT-bound and TLS-prepared as one memory
+transaction that restores the whole `GuestMemory` snapshot on failure.
+Service imports resolve through a snapshot of the registry's resolution keys
+captured before the registry moved into the engine, and bind through the
+shared dynamic-trampoline table; explicit stubs and service data imports are
+refused before mutation. After preparation, each image registers in the
+kernel32 dynamic-module catalog — process-resident and pinned, since
+unloading does not exist — and then the initializers run as a bounded
+callback-task sequence on the calling thread: TLS callbacks first, then
+`DllMain(DLL_PROCESS_ATTACH)`, in dependency order. A zero `DllMain` result
+fails the load with `ERROR_DLL_INIT_FAILED`; the mapped images stay resident,
+which is the documented deviation from Windows' failed-attach unwind.
+`GetProcAddress` answers direct guest addresses for dynamic-module exports.
+Delay-load imports, `LOAD_LIBRARY_AS_DATAFILE`,
+`DONT_RESOLVE_DLL_REFERENCES`, loader-lock reentrancy, detach notifications
+and unloading remain unsupported. Sharing one already-resident dependency
+across two independent roots is refused before mutation rather than
+double-mapped. `prepare_runtime_load` remains the crate-internal
+non-executing preparation seam the service builds on. It takes logical roots, collects
 their in-package transitive dependencies and refuses circular components before
 any memory mutation. It uses the existing layout planner with caller-supplied
 occupied ranges, then composes batch mapping, relocation, exception-directory
@@ -330,8 +352,7 @@ Preparation does not itself admit the images to the kernel32 dynamic-module
 catalog; that metadata registration is a separate crate-internal hook for the
 later guest-visible load integration.
 
-The original fixture in `fixtures/pe/loadlib` is static evidence for the later
-guest-visible integration, not a working `LoadLibrary` path. Its no-CRT consumer
+The original fixture in `fixtures/pe/loadlib` verifies this path end to end. Its no-CRT consumer
 imports only `LoadLibraryA`, `GetProcAddress`, `FreeLibrary` and `ExitProcess`,
 loads logical module `xenora_loadlib.dll`, resolves one function and three
 initialization-evidence exports by name, calls the function indirectly and exits

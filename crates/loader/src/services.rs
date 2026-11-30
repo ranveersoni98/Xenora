@@ -4781,6 +4781,24 @@ pub(crate) mod handlers {
             .file_mode_address(context.memory, 0)
     }
 
+    /// `_set_fmode` answers zero after writing the shared process `_fmode`
+    /// cell. An unsupported mode keeps that cell untouched, sets `errno` to
+    /// `EINVAL` and returns `EINVAL`; the invalid-parameter callback path is
+    /// deliberately not modelled.
+    pub fn set_file_mode(context: &mut ServiceContext<'_>, mode: i32) -> Outcome<i32> {
+        match context
+            .state
+            .crt_startup()
+            .set_file_mode(context.memory, mode)?
+        {
+            Some(()) => Ok(0),
+            None => {
+                crt::set_errno(context.memory, context.teb, crt::EINVAL)?;
+                Ok(crt::EINVAL as i32)
+            }
+        }
+    }
+
     pub fn commit_mode_pointer(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         context
             .state

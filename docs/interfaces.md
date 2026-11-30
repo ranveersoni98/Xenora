@@ -2132,7 +2132,7 @@ initialization use `api-ms-win-core-synch-l1-2-0`; SLists use
 
 ### C runtime startup configuration
 
-A C program's startup code configures the C runtime before `main`. Nine
+A C program's startup code configures the C runtime before `main`. Ten
 services record what it sets and return what their public documentation says.
 The startup settings are declared in the typed registry
 (`docs/runtime/services.md`). Each has the scope shown below.
@@ -2144,6 +2144,7 @@ The startup settings are declared in the typed registry
 | `_configthreadlocale(request)` | the setting before the call (1 enabled, 2 disabled; a program starts disabled); -1 and `errno` `EINVAL` unless the request is 0, 1 or 2 | There is no locale |
 | `__setusermatherr(handler)` | nothing | The handler is never called |
 | `_set_invalid_parameter_handler(handler)` | the previous global handler, null at first | The two explicit invalid-parameter entry points use the global handler. Thread-local overrides are unavailable |
+| `_set_fmode(mode)` | zero after writing the guest `_fmode` cell for `_O_TEXT`, `_O_BINARY` or `_O_WTEXT`; `EINVAL` with `errno` `EINVAL` for any other mode | The invalid-parameter callback and Unicode translation behavior are not modelled |
 | `__p__fmode()`, `__p__commode()` | the address of the guest `int` `_fmode` (initially `_O_TEXT`, `0x4000`, as documented) or `_commode` (initially 0; its documentation gives no initial value) | Nothing reads either until stdio exists |
 | `signal(sig, handler)` | the previous handler, `SIG_DFL` at first. Unsupported signal numbers return `SIG_ERR` and set `errno` to `EINVAL` | One table serves the process. The executable SEH filter delivers the two signals below |
 | `SetUnhandledExceptionFilter(filter)` | the previous filter, null at first | Called at the end of an unhandled search (see "Structured exceptions and CPU faults"); no debugger or error-mode handling |

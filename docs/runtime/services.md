@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 364 |
+| Services with a declared ABI | 365 |
 | Data exports (variables, not functions) | 10 |
-| Generated adapters | 354 |
-| Unique handler implementations | 332 |
+| Generated adapters | 355 |
+| Unique handler implementations | 333 |
 | Implemented | 122 |
-| Partial | 242 |
+| Partial | 243 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 364 |
-| API-set aliases (not services) | 390 |
+| Conformance-tested through guest dispatch | 365 |
+| API-set aliases (not services) | 391 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -289,6 +289,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_configthreadlocale` | `(request: i32) -> i32` | partial | -1 with errno EINVAL for a request other than 0, 1 or 2 |
 | `ucrtbase.dll!__setusermatherr` | `(handler: ptr) -> void` | partial | never |
 | `ucrtbase.dll!_set_invalid_parameter_handler` | `(handler: ptr) -> ptr` | partial | never |
+| `ucrtbase.dll!_set_fmode` | `(mode: i32) -> i32` | partial | sets errno to EINVAL for an unsupported mode; the invalid-parameter callback contract is not modelled |
 | `ucrtbase.dll!__p__fmode` | `() -> ptr` | partial | stops the guest when the variable cannot be allocated |
 | `ucrtbase.dll!__p__commode` | `() -> ptr` | partial | stops the guest when the variable cannot be allocated |
 | `ucrtbase.dll!signal` | `(signal: i32, handler: ptr) -> ptr` | partial | SIG_ERR with errno EINVAL for a signal the documentation does not list |

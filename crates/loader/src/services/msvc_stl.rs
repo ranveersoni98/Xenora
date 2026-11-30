@@ -84,6 +84,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     );
     register_ostream_flush(registry, state, Arc::clone(&standard_ostreams));
     register_ostream_write(registry, state, Arc::clone(&standard_ostreams));
+    register_ostream_put(registry);
+    register_istream_input(registry);
     register_stream_state(registry);
     // x64 ios_base stores its iostate after the vptr and _Stdstr. These
     // accessors inspect only that field; construction remains unsupported.
@@ -746,6 +748,410 @@ impl CallbackTask for WriteTask {
         }
     }
 }
+
+// ----- Narrow basic_istream input characters (#1500) -----
+//
+// Standalone narrow basic_istream layout: vbtable at 0, `_Chcount` at 8, the
+// virtual basic_ios subobject at 16. The extraction services lock the buffer,
+// zero `_Chcount`, peek through `sgetc` semantics before consuming, merge the
+// documented state bits and unlock. Tied-stream flushing and throwing
+// exception masks are explicit boundaries, matching the output path.
+const ISTREAM_GCOUNTER: u64 = 8;
+const EOFBIT: u32 = 1;
+const FAILBIT: u32 = 2;
+
+#[derive(PartialEq, Clone, Copy)]
+enum InputMode {
+    Peek,
+    GetInt,
+    GetRef,
+}
+
+#[derive(PartialEq)]
+enum InputPhase {
+    Locked,
+    Peeked,
+    Consumed,
+    Unlocked,
+}
+
+struct InputCharTask {
+    stream: u64,
+    ios: u64,
+    buffer: u64,
+    mode: InputMode,
+    target: u64,
+    meta: u32,
+    phase: InputPhase,
+}
+
+impl InputCharTask {
+    fn unlock(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        self.phase = InputPhase::Unlocked;
+        Ok(CallbackStep::Call {
+            entry: stream_virtual(memory, self.buffer, 2)?,
+            args: [self.buffer, 0, 0, 0],
+        })
+    }
+
+    fn finish(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        if self.mode == InputMode::GetRef && self.meta != u32::MAX {
+            memory
+                .write_bytes(self.target, &[self.meta as u8])
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        let value = if self.mode == InputMode::GetRef {
+            self.stream
+        } else {
+            u64::from(self.meta)
+        };
+        Ok(CallbackStep::Return(value))
+    }
+
+    fn after_lock(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        let state = memory
+            .read_u32(field(self.ios, 16)?)
+            .map_err(ExitReason::MemoryFault)?;
+        // The sentry writes `_Chcount = 0` before any extraction attempt.
+        memory
+            .write_u64(field(self.stream, ISTREAM_GCOUNTER)?, 0)
+            .map_err(ExitReason::MemoryFault)?;
+        if state != 0 {
+            // Sentry false: nothing is extracted, no state is merged.
+            self.meta = u32::MAX;
+            return self.unlock(memory);
+        }
+        let (cursor, count) = super::msvc_streambuf::get_area(memory, self.buffer)?;
+        if cursor != 0 && count > 0 {
+            let byte = memory.read_u8(cursor).map_err(ExitReason::MemoryFault)?;
+            return self.after_peek(memory, u64::from(byte));
+        }
+        self.phase = InputPhase::Peeked;
+        Ok(CallbackStep::Call {
+            entry: stream_virtual(memory, self.buffer, 6)?,
+            args: [self.buffer, 0, 0, 0],
+        })
+    }
+
+    fn after_peek(
+        &mut self,
+        memory: &mut GuestMemory,
+        meta: u64,
+    ) -> Result<CallbackStep, ExitReason> {
+        self.meta = meta as u32;
+        if self.meta == u32::MAX {
+            // EOF: peek merges eofbit only; get merges eofbit|failbit.
+            let bits = if self.mode == InputMode::Peek {
+                EOFBIT
+            } else {
+                EOFBIT | FAILBIT
+            };
+            merge_state(memory, self.ios, bits)?;
+            return self.unlock(memory);
+        }
+        if self.mode == InputMode::Peek {
+            // peek never consumes.
+            return self.unlock(memory);
+        }
+        // get consumes what it peeked: sbumpc semantics, answer unchecked.
+        let (cursor, count) = super::msvc_streambuf::get_area(memory, self.buffer)?;
+        memory
+            .write_u64(field(self.stream, ISTREAM_GCOUNTER)?, 1)
+            .map_err(ExitReason::MemoryFault)?;
+        if cursor != 0 && count > 0 {
+            super::msvc_streambuf::get_area_commit(memory, self.buffer)?;
+            return self.unlock(memory);
+        }
+        self.phase = InputPhase::Consumed;
+        Ok(CallbackStep::Call {
+            entry: stream_virtual(memory, self.buffer, 7)?,
+            args: [self.buffer, 0, 0, 0],
+        })
+    }
+}
+
+impl CallbackTask for InputCharTask {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        match self.phase {
+            InputPhase::Locked => self.after_lock(memory),
+            InputPhase::Peeked => self.after_peek(memory, result),
+            InputPhase::Consumed => self.unlock(memory),
+            InputPhase::Unlocked => self.finish(memory),
+        }
+    }
+}
+
+const ISTREAM_PEEK: &str = "?peek@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ";
+const ISTREAM_GET_INT: &str = "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ";
+const ISTREAM_GET_REF: &str = "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEAD@Z";
+
+fn register_istream_input(registry: &mut ImportRegistry) {
+    for (sym, mode) in [
+        (ISTREAM_PEEK, InputMode::Peek),
+        (ISTREAM_GET_INT, InputMode::GetInt),
+        (ISTREAM_GET_REF, InputMode::GetRef),
+    ] {
+        registry.register_callback_task(
+            MODULE,
+            sym,
+            ServiceStatus::Partial,
+            move |args, _, memory, _| {
+                let stream = args.rcx;
+                let vbtable = memory.read_u64(stream).map_err(ExitReason::MemoryFault)?;
+                let displacement = memory
+                    .read_u32(field(vbtable, 4)?)
+                    .map_err(ExitReason::MemoryFault)? as i32;
+                let ios = stream
+                    .checked_add_signed(i64::from(displacement))
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                let buffer = memory
+                    .read_u64(field(ios, 72)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let tie = memory
+                    .read_u64(field(ios, 80)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let exceptions = memory
+                    .read_u32(field(ios, 20)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                if tie != 0 || exceptions != 0 {
+                    return Err(LIMIT);
+                }
+                if buffer == 0 {
+                    // No buffer to read: the documented end-of-file state.
+                    memory
+                        .write_u64(field(stream, ISTREAM_GCOUNTER)?, 0)
+                        .map_err(ExitReason::MemoryFault)?;
+                    merge_state(memory, ios, EOFBIT | FAILBIT)?;
+                    let value = if mode == InputMode::GetRef {
+                        stream
+                    } else {
+                        u64::from(u32::MAX)
+                    };
+                    return Ok(CallbackStart::Return(value));
+                }
+                let mut task = InputCharTask {
+                    stream,
+                    ios,
+                    buffer,
+                    mode,
+                    target: args.rdx,
+                    meta: 0,
+                    phase: InputPhase::Locked,
+                };
+                task.phase = InputPhase::Locked;
+                Ok(CallbackStart::Call {
+                    task: Box::new(task),
+                    entry: stream_virtual(memory, buffer, 1)?,
+                    args: [buffer, 0, 0, 0],
+                })
+            },
+        );
+    }
+}
+
+// Offsets inside the narrow ios_base object used by the put path. Width and
+// the fill character live in the basic_ios-derived portion.
+const IOS_WIDTH: u64 = 40;
+const IOS_FILL: u64 = 88;
+// Widths beyond this bound are a documented explicit boundary: they would
+// expand into megabytes of fill characters no conforming stream produces in
+// the tested corpus.
+const PUT_WIDTH_CAP: i64 = 4096;
+
+#[derive(PartialEq)]
+enum PutPhase {
+    Locked,
+    Writing,
+    Unlocked,
+    Synced,
+}
+
+/// The documented narrow `basic_ostream::put`: construct the sentry by
+/// locking the stream buffer, write the character with the documented width
+/// padding through the put area or the virtual `overflow`, reset the width,
+/// unlock, and run the `unitbuf` flush through `sync`. Overflow answering EOF
+/// merges `badbit`. Tied streams and exception masks are explicit boundaries.
+struct PutTask {
+    stream: u64,
+    ios: u64,
+    buffer: u64,
+    plan: Vec<u8>,
+    pos: usize,
+    phase: PutPhase,
+}
+
+impl PutTask {
+    fn after_lock(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        let state = memory
+            .read_u32(field(self.ios, 16)?)
+            .map_err(ExitReason::MemoryFault)?;
+        if state != 0 {
+            // The sentry evaluates false: nothing is written and failbit is merged.
+            merge_state(memory, self.ios, 2)?;
+            self.phase = PutPhase::Unlocked;
+            return Ok(CallbackStep::Call {
+                entry: stream_virtual(memory, self.buffer, 2)?,
+                args: [self.buffer, 0, 0, 0],
+            });
+        }
+        self.phase = PutPhase::Writing;
+        self.pos = 0;
+        self.write_next(memory)
+    }
+
+    /// Write the next planned character directly into the put area, or hand
+    /// control to the guest overflow override when the area is full.
+    fn write_next(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        while self.pos < self.plan.len() {
+            let ch = self.plan[self.pos];
+            let (cursor, count) = super::msvc_streambuf::put_area(memory, self.buffer)?;
+            if cursor != 0 && count > 0 {
+                super::msvc_streambuf::put_area_commit(memory, self.buffer, ch)?;
+                self.pos += 1;
+                continue;
+            }
+            return Ok(CallbackStep::Call {
+                entry: stream_virtual(memory, self.buffer, 3)?,
+                args: [self.buffer, u64::from(ch), 0, 0],
+            });
+        }
+        self.finish_write(memory)
+    }
+
+    fn finish_write(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        // Formatted output resets the width after the insertion.
+        memory
+            .write_u64(field(self.ios, IOS_WIDTH)?, 0)
+            .map_err(ExitReason::MemoryFault)?;
+        self.phase = PutPhase::Unlocked;
+        Ok(CallbackStep::Call {
+            entry: stream_virtual(memory, self.buffer, 2)?,
+            args: [self.buffer, 0, 0, 0],
+        })
+    }
+
+    fn after_unlock(&mut self, memory: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        let flags = memory
+            .read_u32(field(self.ios, 24)?)
+            .map_err(ExitReason::MemoryFault)?;
+        let state = memory
+            .read_u32(field(self.ios, 16)?)
+            .map_err(ExitReason::MemoryFault)?;
+        if state == 0 && flags & 2 != 0 {
+            // osfx: unitbuf flushes through the virtual sync after every insertion.
+            self.phase = PutPhase::Synced;
+            return Ok(CallbackStep::Call {
+                entry: stream_virtual(memory, self.buffer, 13)?,
+                args: [self.buffer, 0, 0, 0],
+            });
+        }
+        Ok(CallbackStep::Return(self.stream))
+    }
+}
+
+impl CallbackTask for PutTask {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        match self.phase {
+            PutPhase::Locked => self.after_lock(memory),
+            PutPhase::Writing => {
+                if result as u32 as i32 == -1 {
+                    // overflow answered EOF: the insertion fails with badbit.
+                    merge_state(memory, self.ios, 4)?;
+                    return self.finish_write(memory);
+                }
+                self.pos += 1;
+                self.write_next(memory)
+            }
+            PutPhase::Unlocked => self.after_unlock(memory),
+            PutPhase::Synced => Ok(CallbackStep::Return(self.stream)),
+        }
+    }
+}
+
+const OSTREAM_PUT: &str = "?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z";
+
+fn register_ostream_put(registry: &mut ImportRegistry) {
+    registry.register_callback_task(
+        MODULE,
+        OSTREAM_PUT,
+        ServiceStatus::Partial,
+        move |args, _, memory, _| {
+            let stream = args.rcx;
+            let vbtable = memory.read_u64(stream).map_err(ExitReason::MemoryFault)?;
+            let displacement = memory
+                .read_u32(field(vbtable, 4)?)
+                .map_err(ExitReason::MemoryFault)? as i32;
+            let ios = stream
+                .checked_add_signed(i64::from(displacement))
+                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+            let buffer = memory
+                .read_u64(field(ios, 72)?)
+                .map_err(ExitReason::MemoryFault)?;
+            if buffer == 0 {
+                // No buffer: the sentry fails immediately, failbit is merged.
+                merge_state(memory, ios, 2)?;
+                return Ok(CallbackStart::Return(stream));
+            }
+            let tie = memory
+                .read_u64(field(ios, 80)?)
+                .map_err(ExitReason::MemoryFault)?;
+            let exceptions = memory
+                .read_u32(field(ios, 20)?)
+                .map_err(ExitReason::MemoryFault)?;
+            if tie != 0 || exceptions != 0 {
+                return Err(LIMIT);
+            }
+            let width = memory
+                .read_u64(field(ios, IOS_WIDTH)?)
+                .map_err(ExitReason::MemoryFault)? as i64;
+            if width > PUT_WIDTH_CAP {
+                return Err(LIMIT);
+            }
+            let flags = memory
+                .read_u32(field(ios, 24)?)
+                .map_err(ExitReason::MemoryFault)?;
+            let fill = memory
+                .read_u16(field(ios, IOS_FILL)?)
+                .map_err(ExitReason::MemoryFault)? as u8;
+            let ch = args.rdx as u8;
+            let pads = if width > 1 { (width - 1) as usize } else { 0 };
+            let mut plan = Vec::with_capacity(pads + 1);
+            if flags & 0x40 != 0 {
+                // left-adjusted: the character precedes the fill padding.
+                plan.push(ch);
+                plan.extend(std::iter::repeat_n(fill, pads));
+            } else {
+                plan.extend(std::iter::repeat_n(fill, pads));
+                plan.push(ch);
+            }
+            let mut task = PutTask {
+                stream,
+                ios,
+                buffer,
+                plan,
+                pos: 0,
+                phase: PutPhase::Locked,
+            };
+            task.phase = PutPhase::Locked;
+            Ok(CallbackStart::Call {
+                task: Box::new(task),
+                entry: stream_virtual(memory, buffer, 1)?,
+                args: [buffer, 0, 0, 0],
+            })
+        },
+    );
+}
+
 fn register_ostream_write(
     registry: &mut ImportRegistry,
     state: &Arc<ServicesState>,

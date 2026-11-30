@@ -1488,6 +1488,10 @@ f3 90 | pause
 0f ae f0 | mfence
 0f ae f8 | sfence
 db e3 | fninit
+0f 18 44 be 10 | prefetchnta byte ptr [rsi + 4*rdi + 16]
+0f 18 4c be 10 | prefetcht0 byte ptr [rsi + 4*rdi + 16]
+0f 18 54 be 10 | prefetcht1 byte ptr [rsi + 4*rdi + 16]
+0f 18 5c be 10 | prefetcht2 byte ptr [rsi + 4*rdi + 16]
 0f c3 5c be 10 | movnti dword ptr [rsi + 4*rdi + 16], ebx
 48 0f c3 5c be 10 | movnti qword ptr [rsi + 4*rdi + 16], rbx
 44 0f c3 4c be 10 | movnti dword ptr [rsi + 4*rdi + 16], r9d

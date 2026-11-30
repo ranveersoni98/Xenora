@@ -1029,8 +1029,11 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             m.flags.sf = bit(value, 7);
             Outcome::Done(none)
         }
-        // The fences order memory accesses and compute nothing.
-        "nop" | "pause" | "lfence" | "mfence" | "sfence" => Outcome::Done(none),
+        // The fences order memory accesses and compute nothing. PREFETCHh is a
+        // cache hint: an implementation may ignore it, and Xenora accesses no
+        // memory for it, so its architectural result is no change at all.
+        "nop" | "pause" | "lfence" | "mfence" | "sfence" | "prefetchnta" | "prefetcht0"
+        | "prefetcht1" | "prefetcht2" => Outcome::Done(none),
         "fninit" => {
             // Intel SDM Vol. 2A, "FINIT/FNINIT", Operation: FPUControlWord :=
             // 037FH, FPUStatusWord := 0, FPUTagWord := FFFFH. Nothing else here
@@ -1550,8 +1553,12 @@ fn faulting_read_modify_write_changes_nothing() {
             && !case.text.contains(&format!("{name} word ptr"))
             && !case.text.contains(&format!("{name} dword ptr"))
             && !case.text.contains(&format!("{name} qword ptr"))
+            // PREFETCHh names an address but accesses no memory. Its no-fault
+            // control is `prefetch_hints_are_dual_engine_no_ops` in
+            // `tests/cpu_features.rs`.
             || [
                 "cmp", "test", "bt", "mul", "imul", "div", "idiv", "push", "nop", "mulx",
+                "prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2",
             ]
             .contains(&name)
         {

@@ -55,6 +55,22 @@ A blocker names its issue, the failure class and text the failure must contain,
 such as the bytes of the missing instruction. Any other failure of the same
 case is reported as `fail`.
 
+### Promoting a blocked case
+
+The author of a fix may remove the blocker marker in the fix's own pull request
+if expected values, oracles, guest fixtures, tolerances and gate logic stay
+unchanged and the case keeps running and now passes. Update the matching
+expected-blocked list in the test, the row in the milestone's blocked table and
+the changelog, show the passing run (a native run for Metal cases) and tag the
+acceptance owner, who re-checks it. A case that still fails, or fails
+differently, keeps its marker.
+
+For a V1 instruction form, replace its `Form::blocked(..)` entry in
+`FORMS` ([`cpu_faults.rs`](../../tests/acceptance/src/cpu_faults.rs)) with
+`Form::executes(id, name)`. Never delete the entry: it is the test. The V1
+counts follow the table, and a promoted form runs on all four input sets
+instead of one.
+
 ## V1: dual-engine CPU execution
 
 [`fixtures/pe/acceptance-cpu`](../../fixtures/pe/acceptance-cpu) is an original
@@ -95,6 +111,8 @@ The fixture is rebuilt and compared byte for byte with
 and lld-link.
 
 ### Blocked V1 cases
+
+Each blocked form runs on one input set.
 
 | Cases | Issue |
 | --- | --- |

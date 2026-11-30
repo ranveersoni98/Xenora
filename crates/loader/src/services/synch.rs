@@ -357,7 +357,7 @@ fn check_word(memory: &mut GuestMemory, address: u64) -> Result<u64, ExitReason>
 }
 
 /// Acquire without blocking. Returns false when the lock is unavailable.
-fn try_acquire_srw(
+pub(super) fn try_acquire_srw(
     state: &ServicesState,
     memory: &mut GuestMemory,
     address: u64,
@@ -391,7 +391,7 @@ fn try_acquire_srw(
     Ok(acquired)
 }
 
-fn release_srw(
+pub(super) fn release_srw(
     state: &ServicesState,
     memory: &mut GuestMemory,
     address: u64,
@@ -425,7 +425,7 @@ fn release_srw(
 /// Acquire a slim lock, or block the calling guest thread until it is available.
 /// A reader waits behind a writer that was waiting first, so a stream of
 /// overlapping readers cannot keep a writer out.
-fn acquire_srw(
+pub(super) fn acquire_srw(
     state: &ServicesState,
     memory: &mut GuestMemory,
     address: u64,
@@ -455,10 +455,65 @@ fn acquire_srw(
             lock: address,
             mode,
             ticket: table.ticket(),
+            deadline: None,
         };
         table.waits.insert(teb, pending);
     }
     Err(ExitReason::GuestBlocked)
+}
+
+/// Acquire a slim lock with a wake deadline, or block the calling guest thread
+/// until it is available or the deadline passes. The retry reports whether the
+/// deadline expired so the service can convert the wake into its timed-out
+/// result instead of blocking again.
+pub(super) fn acquire_srw_timed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    teb: u64,
+    mode: SrwMode,
+    deadline: u64,
+) -> Result<LockOutcome, ExitReason> {
+    let ticket = {
+        let table = state.threads.lock().expect("guest thread table");
+        match table.waits.get(&teb) {
+            Some(Pending::Srw { ticket, .. }) => Some(*ticket),
+            _ => None,
+        }
+    };
+    if take_srw(state, memory, address, teb, mode, ticket)? {
+        if ticket.is_some() {
+            let mut table = state.threads.lock().expect("guest thread table");
+            table.waits.remove(&teb);
+        }
+        return Ok(LockOutcome::Acquired);
+    }
+    if state.clock.performance_count() >= deadline {
+        if ticket.is_some() {
+            let mut table = state.threads.lock().expect("guest thread table");
+            table.waits.remove(&teb);
+        }
+        return Ok(LockOutcome::TimedOut);
+    }
+    if !state.hooks.is_attached() {
+        return unsupported();
+    }
+    if ticket.is_none() {
+        let mut table = state.threads.lock().expect("guest thread table");
+        let pending = Pending::Srw {
+            lock: address,
+            mode,
+            ticket: table.ticket(),
+            deadline: Some(deadline),
+        };
+        table.waits.insert(teb, pending);
+    }
+    Err(ExitReason::GuestBlocked)
+}
+
+pub(super) enum LockOutcome {
+    Acquired,
+    TimedOut,
 }
 
 /// Acquire without blocking, behind any writer that has waited longer. No ticket

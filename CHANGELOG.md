@@ -17,6 +17,12 @@ exact revision and known limitations.
 
 ### Added
 
+- Exact static imports for the five existing bounded Universal CRT string
+  handlers now resolve through `api-ms-win-crt-string-l1-1-0.dll`, and
+  `lstrcmpW` also resolves through the obsolete core-string API-set spelling
+  used by the inspected candidate. This adds aliases only; handler semantics
+  and evidence scope are unchanged (#2037).
+
 - Circular-import fixture evidence: `fixtures/pe/cycle` links two modules
   into a true import cycle and locks the designed honest refusal — the
   consumer's `LoadLibrary` returns null (`cycle_runtime_fixture` CLI test);

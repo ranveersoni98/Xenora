@@ -3053,6 +3053,59 @@ service msvcp140.dll ??1Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
+# The MSVCP ios format-state surface: the ios_base flags and field
+# replacements and the basic_ios fill character, each answering the previous
+# value exactly as the STL documents.
+
+service msvcp140.dll ?flags@ios_base@std@@QEAAHH@Z(object: ptr, new: u64) -> u64
+    handler ios_flags
+    status partial
+    fails never of its own: the masked replacement is the whole documented contract
+    ref iostream ios format state
+    test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
+service msvcp140.dll ?setf@ios_base@std@@QEAAHH@Z(object: ptr, new: u64) -> u64
+    handler ios_setf
+    status partial
+    fails never of its own: the masked bit setting is the whole documented contract
+    ref iostream ios format state
+    test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
+service msvcp140.dll ?setf@ios_base@std@@QEAAHHH@Z(object: ptr, new: u64, mask: u64) -> u64
+    handler ios_setf_masked
+    status partial
+    fails never of its own: the mask-clear-then-apply arithmetic is the whole documented contract
+    ref iostream ios format state
+    test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
+service msvcp140.dll ?unsetf@ios_base@std@@QEAAXH@Z(object: ptr, mask: u64) -> u64
+    handler ios_unsetf
+    status partial
+    fails never of its own: the mask clearing is the whole documented contract
+    ref iostream ios format state
+    test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
+service msvcp140.dll ?precision@ios_base@std@@QEAA_J_J@Z(object: ptr, new: u64) -> u64
+    handler ios_precision
+    status partial
+    fails never of its own: the previous-value replacement is the whole documented contract
+    ref iostream ios format state
+    test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
+service msvcp140.dll ?width@ios_base@std@@QEAA_J_J@Z(object: ptr, new: u64) -> u64
+    handler ios_width
+    status partial
+    fails never of its own: the previous-value replacement is the whole documented contract
+    ref iostream ios format state
+    test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
+service msvcp140.dll ?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z(object: ptr, new: u64) -> u64
+    handler ios_fill
+    status partial
+    fails never of its own: the previous-character replacement is the whole documented contract
+    ref iostream ios format state
+    test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
 # The MSVCP istream integer extraction operators: the integer forms in
 # their signed and unsigned widths, sharing the documented extraction
 # arithmetic — whitespace skipping, base detection, saturation and failbit.

@@ -515,6 +515,25 @@ impl CallbackTask for InvalidParameter {
     }
 }
 
+/// Invalid-parameter continuation for pointer-valued CRT functions such as
+/// `_expand`: when the handler returns, the CRT sets errno to EINVAL and
+/// answers a null pointer.
+struct InvalidParameterNull {
+    error: u32,
+}
+
+impl CallbackTask for InvalidParameterNull {
+    fn resume(
+        &mut self,
+        _: u64,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        set_errno(memory, teb, self.error)?;
+        Ok(CallbackStep::Return(0))
+    }
+}
+
 /// Invalid-parameter continuation for errno-valued secure CRT functions. The
 /// handler's own return value is irrelevant; when it returns, the CRT sets
 /// errno and returns the same error number.
@@ -572,6 +591,25 @@ pub(super) fn start_invalid_parameter_errno(
     memory.write_u64(scratch, 0).map_err(fault)?;
     Ok(CallbackStart::Call {
         task: Box::new(InvalidParameterErrno { error }),
+        entry,
+        args: [0; 4],
+    })
+}
+
+/// The same global invalid-parameter dispatch, for a pointer-valued CRT
+/// service whose documented continuation is errno EINVAL plus a null answer.
+pub(super) fn start_invalid_parameter_null(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    scratch: u64,
+) -> Result<CallbackStart, ExitReason> {
+    let entry = state.crt_startup().invalid_parameter_handler();
+    if entry == 0 {
+        return Err(InvalidParameter::terminate(state));
+    }
+    memory.write_u64(scratch, 0).map_err(fault)?;
+    Ok(CallbackStart::Call {
+        task: Box::new(InvalidParameterNull { error: EINVAL }),
         entry,
         args: [0; 4],
     })

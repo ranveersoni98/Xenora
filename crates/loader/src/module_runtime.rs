@@ -517,3 +517,57 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    use crate::services::{ServicesState, register_standard_services};
+    use std::sync::Arc;
+
+    fn fixture_bytes(name: &str) -> Arc<[u8]> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("fixtures/pe/loadlib")
+            .join(name);
+        std::fs::read(path).expect("loadlib fixture bytes").into()
+    }
+
+    /// Two modules prepared into one address space while both stay loaded:
+    /// the second layout must plan around the first module's retained span
+    /// even though its committed headers and sections lie inside it.
+    #[test]
+    fn two_concurrent_runtime_loads_both_prepare() {
+        let mut registry = ImportRegistry::new();
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let mut store = ProvisionedModuleStore::new();
+        store
+            .insert("aaa.dll", fixture_bytes("xenora_loadlib.dll"), &registry)
+            .expect("first provisioned module");
+        store
+            .insert(
+                "bbb.dll",
+                fixture_bytes("xenora_loadlib_missing.dll"),
+                &registry,
+            )
+            .expect("second provisioned module");
+        let keys = RuntimeServiceKeys::capture(&registry);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let first = prepare_runtime_module_load(&store, "aaa.dll", &keys, 0x30000, &mut memory)
+            .expect("first runtime load prepares");
+        let second = prepare_runtime_module_load(&store, "bbb.dll", &keys, 0x30000, &mut memory)
+            .expect("second concurrent runtime load prepares");
+        assert_ne!(first.root_handle, second.root_handle);
+        let intervals = memory.occupied_intervals();
+        for pair in intervals.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "overlapping emission: {pair:?}");
+        }
+    }
+}

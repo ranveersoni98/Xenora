@@ -180,6 +180,8 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sha2",
+ "xenora-texture",
+ "xenora-xaudio2",
 ]
 
 [[package]]
@@ -192,3 +194,11 @@ version = "0.1.0"
 dependencies = [
  "xenora-decoder",
 ]
+
+[[package]]
+name = "xenora-texture"
+version = "0.1.0"
+
+[[package]]
+name = "xenora-xaudio2"
+version = "0.1.0"

@@ -18,6 +18,15 @@ exact revision and known limitations.
 
 
 ### Added
+- Command lists can copy a whole resource with `cmd_copy_resource`. The copy
+  runs in command order when the list executes, so the draws recorded around
+  it observe the copied contents, and a copy into the bound render target
+  replaces that target's contents. A copy between resources that differ in
+  type, size or format is refused with `GraphicsError::CopyResourceMismatch`,
+  and a copy within one resource or into a guest-backed resource is refused
+  with `GraphicsError::Unsupported`. The command is not exposed to guests yet
+  (#2076).
+
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

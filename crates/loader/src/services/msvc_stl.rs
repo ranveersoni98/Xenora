@@ -14,12 +14,6 @@ use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::{Arc, Mutex};
 
 const MODULE: &str = "msvcp140.dll";
-const COUNT_DATA: &str = "?_Init_cnt@Init@ios_base@std@@0HA";
-const COUNT: &str = "?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ";
-const CTOR: &str = "?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z";
-const DTOR: &str = "?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z";
-const PUBLIC_CTOR: &str = "??0Init@ios_base@std@@QEAA@XZ";
-const PUBLIC_DTOR: &str = "??1Init@ios_base@std@@QEAA@XZ";
 const COUT: &str = "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A";
 const CLOG: &str = "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A";
 const STANDARD_OSTREAMS: [(u32, &str); 2] = [(1, COUT), (2, CLOG)];

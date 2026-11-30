@@ -14,6 +14,12 @@ exact revision and known limitations.
 - Narrow Microsoft x64 formatted ostream insertion exports now report their actual partial status: direct put-area formatting is available, while sentry, virtual-overflow, tied-stream and unit-buffer synchronization semantics remain unsupported.
 
 ### Added
+- `msvcp140_2.dll` provides bounded single- and double-precision Hermite,
+  Laguerre, associated Laguerre, Legendre and associated Legendre imports.
+  The typed Win64 calls accept degrees and orders through 64 with family
+  limits on finite real arguments. An original compiled guest covers all ten
+  exports, quiet NaN payloads, signed zeros for associated Legendre and
+  explicit refusals outside the supported range (#1406).
 - The MSVCP condition-variable surface (`_Cnd_init` and its in-situ forms, `_Cnd_destroy`, the wait pair and the wake operations) moved into the typed runtime-service catalog as implemented-status entries, the cooperative parking and the deadline conversion moving verbatim.
 - The eight thread-local and fiber-local storage services (the TLS core five including `TlsGetValue2`, plus `FlsAlloc`, `FlsGetValue` and `FlsSetValue`) moved from hand-written registration into the typed runtime-service catalog as canonical kernel32 entries with generated processthreads and fibers api-set aliases; `FlsFree` stays hand-written because invoking its guest cleanup callback is beyond the catalog’s current typed dispatch.
 - `FreeLibrary` now runs a dynamically loaded module's detach notifications before teardown: TLS callbacks then `DllMain`, each with the detach reason and ignored return values as on Windows, with catalog removal and memory release only after the sequence completes; the original loadlib fixtures prove the ordering from the guest side through an armed probe that survives the image release, and the positive control still exits exactly 70 (#1978).

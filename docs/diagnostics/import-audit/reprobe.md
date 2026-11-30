@@ -17,6 +17,12 @@ python3 scripts/audit/import_reprobe.py \
   --format markdown
 ```
 
+The `--snapshot` input may be either the raw example output above or a generated
+`docs/runtime/inventory.json` report from the same revision. For a report, the
+tool rebuilds the canonical and alias key rows from its published services and
+aliases; the typed detail is not needed for exact binding status. The snapshot
+digest always covers the file as supplied, not the rebuilt intermediate.
+
 The wanted CSV may be the probe's `imports.csv`, its `missing_imports.csv`, or
 the documented simple `library,symbol,kind` form. When the probe's
 `startup_cluster` column is present, rows are grouped by that cluster;
@@ -38,8 +44,9 @@ does not prove that a service behaves correctly, that a real guest calls it, or
 that anything was compared with Windows, Xbox hardware or a commercial title.
 Use original guests and the normal verification commands for behavior claims.
 
-The tests build their own small snapshots and cover exact aliases, cluster
-grouping, conflicting metadata and malformed snapshots:
+The tests build their own small snapshots and published report shapes, and
+cover exact aliases, cluster grouping, conflicting metadata and malformed
+inputs:
 
 ```sh
 python3 -m unittest tests.audit.test_import_reprobe

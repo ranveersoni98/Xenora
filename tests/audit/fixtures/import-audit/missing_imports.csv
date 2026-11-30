@@ -1,0 +1,2 @@
+module,symbol_or_ordinal,iat_rva,import_kind
+"kernel32.dll","GetTickCount64",0x00001008,name

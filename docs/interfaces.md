@@ -2370,22 +2370,35 @@ must be closed before it is destroyed. A refusal is an explicit error.
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
 
-### Command list buffer copies
+### Command list resource copies
 
-A command list can copy bytes between two buffers. The copy runs in command
-order when the list executes, so the draws recorded around it observe the
-copied bytes: a draw recorded before the copy reads the old bytes and a draw
-recorded after it reads the new ones.
+A command list can copy bytes between two buffers, or copy a whole resource
+into another one. Every copy runs in command order when the list executes, so
+the draws recorded around it observe the copied contents: a draw recorded
+before the copy reads the old contents and a draw recorded after it reads the
+new ones.
 
 | Command | Effect |
 | --- | --- |
-| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Texture copies, copies into guest memory and a guest export are not provided. |
+| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Copies into guest memory and a guest export are not provided. |
+| `cmd_copy_resource` | Copies the whole contents of `src` into `dst`. Both handles must name resources that match in type, size and format, they must differ, and the destination must not be a guest-backed resource. The copy runs in command order when the list executes, so the destination holds the source's contents as they are when the copy is reached: a draw recorded before the copy reads the old contents and a draw recorded after it reads the new ones. A copy between resources that differ in type, size or format is refused with `GraphicsError::CopyResourceMismatch`; a copy within one resource and a copy into a guest-backed resource are refused with `GraphicsError::Unsupported`. A refused copy records nothing. While a recording list names a resource as a copy source or destination, the resource cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. A copy into the bound render target replaces that target's contents, so the reported frame shows the copied texels and a later draw composes over them. `CopyTextureRegion`, formats other than RGBA8 and resources with more than one mip level or array slice are out of scope, and the command has no guest export. |
 
 The handles are checked again when the list executes, so a resource destroyed
 after the recording fails the copy with `GraphicsError::InvalidResourceHandle`.
-Only buffer-to-buffer copies exist: there are no texture copies and no copy
-into guest memory, and the command has no guest export yet, so it is not
-reachable from `xenora_graphics.dll`.
+`cmd_copy_buffer_region` copies between buffers only: there is no copy into
+guest memory, and the command has no guest export yet, so it is not reachable
+from `xenora_graphics.dll`.
+
+`cmd_copy_resource` copies a whole resource into another one. The
+destination takes the source's contents as they are when the copy is reached
+in the list, so a draw recorded before the copy reads the old contents and a
+draw recorded after it reads the new ones. A copy into the bound render target
+replaces that target's contents: the reported frame then shows the copied
+texels, and a later draw composes over them. `CopyTextureRegion`, formats
+other than RGBA8 and resources with more than one mip level or array slice are
+out of scope: the command copies the whole resource as it is, with no
+partial-region copy, no format conversion and no per-slice addressing. It has
+no guest export yet either, so it is not reachable from `xenora_graphics.dll`.
 
 ### Guest texture binding (descriptor tables)
 

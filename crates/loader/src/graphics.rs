@@ -1464,9 +1464,9 @@ impl GraphicsContext {
     /// Each vertex is a `float4` position read from the bound vertex buffer
     /// view at the view's stride, and every complete triangle of the list is
     /// drawn in order; a trailing partial triangle is discarded. A draw with
-    /// fewer than three vertices or with no instance draws nothing. At
-    /// execution the instance count must be one and the start instance zero;
-    /// anything else is refused with `GraphicsError::Unsupported`.
+    /// fewer than three vertices or with no instance draws nothing. The flat
+    /// path has no per-instance data, so every instance draws the same
+    /// triangles and any instance count above zero gives the image of one.
     pub fn cmd_draw_instanced(
         &mut self,
         list: GraphicsHandle,
@@ -2450,11 +2450,11 @@ impl GraphicsContext {
                     if *vertex_count_per_instance < 3 || *instance_count == 0 {
                         continue;
                     }
-                    if *instance_count != 1 || *start_instance_location != 0 {
-                        return Err(GraphicsError::Unsupported(
-                            "flat draw other than one instance",
-                        ));
-                    }
+                    // The flat path has no vertex shader and no per-instance
+                    // data, so every instance draws the same triangles and
+                    // composing them again changes no pixel. The list is
+                    // drawn once for any instance count and start instance.
+                    let _ = start_instance_location;
                     draw_count += 1;
                     let v_res_handle =
                         vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;

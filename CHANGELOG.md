@@ -18,6 +18,12 @@ exact revision and known limitations.
 
 
 ### Added
+- A flat (untextured) `DrawInstanced` accepts any instance count and start
+  instance. It has no vertex shader or per-instance data, so every instance
+  draws the same triangles and the image is that of one instance; zero
+  instances still draws nothing. Textured and indexed draws stay one instance
+  (#2106).
+
 - A flat `DrawInstanced` draws a triangle list: it starts at the start
   vertex, reads one `float4` position per vertex at the bound vertex buffer
   view's stride, and draws every complete triangle in order, discarding a

@@ -3589,3 +3589,16 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The CRT fullpath service of ucrtbase: GetFullPathName of the narrow form
+# with the CRT contract — errno and a null return instead of GetLastError
+# and zero. A null buffer means the caller wants a heap copy it frees, and
+# the display form is lowercase because the drive's names are case-folded.
+
+service ucrtbase.dll _fullpath(buffer: ptr, input: ptr, size: u64) -> u64
+    handler crt_fullpath
+    status partial
+    fails null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated, exactly as documented
+    ref stdlib.h _fullpath
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    test runtime_crtfullpath::the_crt_fullpath_resolves_with_the_errno_contract

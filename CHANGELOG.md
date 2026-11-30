@@ -18,6 +18,8 @@ exact revision and known limitations.
 
 
 ### Added
+- The MSVCP istream float and pointer extraction operators moved into the typed runtime-service catalog as four implemented-status entries — the float, double and long-double forms plus the void-pointer hexadecimal form — with new integration conformance covering decimal parsing, hexadecimal address reading and the failbit-on-empty contract.
+
 - The MSVCP classic ctype surface moved into the typed runtime-service catalog as three partial-status entries: the _Getctype structure answer with its freshly allocated table and canonical fallback, plus the _Tolower/_Toupper ASCII conversions with the locale-vector rejection quirk — with new integration conformance covering the table classification, conversion semantics and vector rejection.
 
 - The ucrtbase `_get_stream_buffer_pointers` service moved into the typed runtime-service catalog as a partial-status entry with its stdio API-set alias — the documented out-pointer triple for standard streams with the null-file EINVAL answer — with new integration conformance covering the field triple, null out-pointer skipping and the errno rejection.

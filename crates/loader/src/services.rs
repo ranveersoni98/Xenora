@@ -1163,7 +1163,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     let ios_storage = msvc_ios_storage::Storage::new();
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
-    msvc_istream_float_ptr::register(registry);
     msvc_istream_extract::register(registry);
     msvc_basic_ios::register(registry);
     msvc_locale::register(registry, Arc::clone(&locale_state));
@@ -2010,6 +2009,48 @@ pub(crate) mod handlers {
     /// _Mtx_getconcrtcs: the critical-section storage address inside the object.
     pub fn mtx_getconcrtcs(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
         super::msvc_mutex::mtx_getconcrtcs_typed(context.memory, mtx)
+    }
+
+    /// istream extraction operator, Ptr output form.
+    pub fn istream_extract_ptr_fp(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_float_ptr::extract_ptr_typed(
+            context.state,
+            context.memory,
+            istream,
+            out,
+        )
+    }
+
+    /// istream extraction operator, F32 output form.
+    pub fn istream_extract_f32_fp(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_float_ptr::extract_f32_typed(
+            context.state,
+            context.memory,
+            istream,
+            out,
+        )
+    }
+
+    /// istream extraction operator, F64 output form.
+    pub fn istream_extract_f64_fp(
+        context: &mut ServiceContext<'_>,
+        istream: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::msvc_istream_float_ptr::extract_f64_typed(
+            context.state,
+            context.memory,
+            istream,
+            out,
+        )
     }
 
     /// _Getctype: the documented ctype structure with a classic table.

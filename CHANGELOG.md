@@ -18,6 +18,16 @@ exact revision and known limitations.
 
 
 ### Added
+
+- Native ARM64 macOS now has an original bounded presentation contract backed
+  by `CAMetalLayer`/`CAMetalDrawable` or a CI-safe headless RGBA8 texture ring.
+  Frame pacing uses one `MTLSharedEvent` with at most three frames in flight,
+  positive and zero-sized layer resize are explicit, drawable acquisition loss
+  is surfaced rather than hidden, and deterministic shutdown can flush all
+  submitted frame numbers. `xenora present` provides headless exact-readback
+  and native AppKit window smoke examples using authored synthetic frames only;
+  this is not guest presentation or a display-compositor claim (#2181).
+
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

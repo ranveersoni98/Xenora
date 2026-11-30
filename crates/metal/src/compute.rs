@@ -2185,7 +2185,7 @@ fn is_terminal(status: MTLCommandBufferStatus) -> bool {
     )
 }
 
-fn check_command_status(
+pub(crate) fn check_command_status(
     command: &ProtocolObject<dyn MTLCommandBuffer>,
     status: MTLCommandBufferStatus,
 ) -> Result<(), MetalError> {

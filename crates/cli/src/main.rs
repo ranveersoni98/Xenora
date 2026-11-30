@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod demo;
+mod present;
 mod runner;
 mod shaders;
 
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("present") => present::command(std::env::args().skip(2).collect()),
         Some("run") => runner::command(std::env::args_os().skip(2)),
         Some("imports") => imports_command(std::env::args().skip(2).collect()),
         Some("shaders") => shaders::command(&std::env::args().skip(2).collect::<Vec<_>>()),
@@ -125,7 +127,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: xenora <info|demo|inspect|probe|run|imports|shaders>");
+            eprintln!("usage: xenora <info|demo|inspect|present|probe|run|imports|shaders>");
             ExitCode::from(2)
         }
     }

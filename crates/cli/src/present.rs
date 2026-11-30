@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::process::ExitCode;
+use std::thread::sleep;
+use std::time::Duration;
+
+use xenora_metal::{MetalPresenter, NativeCompute};
+
+const DEFAULT_WIDTH: usize = 320;
+const DEFAULT_HEIGHT: usize = 240;
+const DEFAULT_FRAMES: usize = 120;
+const MAX_DEMO_FRAMES: usize = 60 * 60;
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+struct Options {
+    mode: String,
+    width: usize,
+    height: usize,
+    frames: usize,
+}
+
+pub fn command(args: Vec<String>) -> ExitCode {
+    let options = match parse(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            eprintln!(
+                "usage: xenora present [--mode headless|window] [--width N] [--height N] [--frames N]"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let result = match options.mode.as_str() {
+        "headless" => run_headless(&options),
+        "window" => run_window(&options),
+        _ => unreachable!("parse accepts only headless and window"),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("present: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse(args: Vec<String>) -> Result<Options, String> {
+    let mut options = Options {
+        mode: "headless".to_string(),
+        width: DEFAULT_WIDTH,
+        height: DEFAULT_HEIGHT,
+        frames: DEFAULT_FRAMES,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let value = |index: usize, name: &str| -> Result<&String, String> {
+            args.get(index + 1)
+                .ok_or_else(|| format!("missing argument for {name}"))
+        };
+        match args[index].as_str() {
+            "--mode" => {
+                options.mode = value(index, "--mode")?.clone();
+                index += 2;
+            }
+            "--width" => {
+                options.width = parse_usize(value(index, "--width")?, "--width")?;
+                index += 2;
+            }
+            "--height" => {
+                options.height = parse_usize(value(index, "--height")?, "--height")?;
+                index += 2;
+            }
+            "--frames" => {
+                options.frames = parse_usize(value(index, "--frames")?, "--frames")?;
+                index += 2;
+            }
+            other => return Err(format!("unknown present argument: {other}")),
+        }
+    }
+    if !matches!(options.mode.as_str(), "headless" | "window") {
+        return Err(format!("unsupported presentation mode {}", options.mode));
+    }
+    if !(1..=4096).contains(&options.width) || !(1..=4096).contains(&options.height) {
+        return Err("expected --width and --height in 1..=4096".to_string());
+    }
+    if !(1..=MAX_DEMO_FRAMES).contains(&options.frames) {
+        return Err(format!("expected --frames in 1..={MAX_DEMO_FRAMES}"));
+    }
+    Ok(options)
+}
+
+fn parse_usize(value: &str, name: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .map_err(|_| format!("expected a positive integer for {name}"))
+}
+
+fn color(sequence: u64) -> [u8; 4] {
+    [
+        (sequence.wrapping_mul(3) % 256) as u8,
+        (64 + sequence.wrapping_mul(5) % 160) as u8,
+        (255 - sequence.wrapping_mul(2) % 220) as u8,
+        255,
+    ]
+}
+
+fn metal() -> Result<NativeCompute, String> {
+    NativeCompute::new().map_err(|error| error.to_string())
+}
+
+fn run_headless(options: &Options) -> Result<(), String> {
+    let metal = metal()?;
+    let mut presenter = metal
+        .new_headless_presenter(options.width, options.height)
+        .map_err(|error| error.to_string())?;
+    let mut checked = 0usize;
+    for sequence in 1..=options.frames as u64 {
+        let expected = color(sequence);
+        let frame = presenter
+            .acquire_frame()
+            .map_err(|error| error.to_string())?;
+        frame
+            .encode_clear(expected)
+            .map_err(|error| error.to_string())?;
+        let presented = frame.finish_and_wait().map_err(|error| error.to_string())?;
+        let pixels =
+            MetalPresenter::read_texture_rgba8(&presented.texture, options.width, options.height)
+                .map_err(|error| error.to_string())?;
+        if !pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == expected)
+        {
+            return Err(format!("headless readback mismatch in frame {sequence}"));
+        }
+        checked += pixels.len() / 4;
+    }
+    println!(
+        "headless presentation: {} frames, {} exact RGBA8 pixels checked at {}x{}",
+        options.frames, checked, options.width, options.height
+    );
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn run_window(options: &Options) -> Result<(), String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSView, NSWindow,
+        NSWindowStyleMask,
+    };
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_foundation::NSString;
+
+    let mtm = MainThreadMarker::new().ok_or("window mode must run on the main thread")?;
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+        return Err("could not activate a regular AppKit application policy".to_string());
+    }
+    app.finishLaunching();
+
+    let metal = metal()?;
+    let mut presenter = metal
+        .new_layer_presenter(options.width, options.height)
+        .map_err(|error| error.to_string())?;
+    let layer = presenter
+        .layer()
+        .ok_or("layer presenter did not expose its CAMetalLayer")?;
+
+    let rect = CGRect::new(
+        CGPoint::ZERO,
+        CGSize::new(options.width as f64, options.height as f64),
+    );
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+    // SAFETY: The allocated window is initialized once on the main thread with
+    // a bounded content rectangle and a buffered backing store.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(),
+            rect,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    window.setTitle(&NSString::from_str("Xenora native Metal presentation"));
+    let view = NSView::initWithFrame(mtm.alloc(), rect);
+    view.setWantsLayer(true);
+    view.setLayer(Some(&layer));
+    window.setContentView(Some(&view));
+    window.center();
+    window.makeKeyAndOrderFront(None);
+    let initial_scale = window.backingScaleFactor();
+    presenter
+        .resize(
+            (options.width as f64 * initial_scale).round() as usize,
+            (options.height as f64 * initial_scale).round() as usize,
+        )
+        .map_err(|error| error.to_string())?;
+
+    for sequence in 1..=options.frames as u64 {
+        pump_events(&app);
+        let bounds = view.bounds();
+        let scale = window.backingScaleFactor();
+        let width = (bounds.size.width * scale).round().max(0.0) as usize;
+        let height = (bounds.size.height * scale).round().max(0.0) as usize;
+        if (width, height) != presenter.extent() {
+            presenter
+                .resize(width, height)
+                .map_err(|error| error.to_string())?;
+        }
+        let frame = match presenter.acquire_frame() {
+            Ok(frame) => frame,
+            Err(error) if width == 0 || height == 0 => {
+                println!("presentation drawable unavailable while minimized: {error}");
+                sleep(FRAME_INTERVAL);
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        frame
+            .encode_clear(color(sequence))
+            .map_err(|error| error.to_string())?;
+        frame.finish().map_err(|error| error.to_string())?;
+        sleep(FRAME_INTERVAL);
+    }
+    pump_events(&app);
+    presenter.flush().map_err(|error| error.to_string())?;
+    window.close();
+    println!(
+        "window presentation: submitted {} CAMetalLayer frames at an initial {}x{} content rectangle",
+        options.frames, options.width, options.height
+    );
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn pump_events(app: &objc2_app_kit::NSApplication) {
+    use objc2_app_kit::NSEventMask;
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
+
+    // SAFETY: NSDefaultRunLoopMode is an immutable, process-wide run-loop mode
+    // constant published by Foundation. It is only read to pump events.
+    let default_mode = unsafe { NSDefaultRunLoopMode };
+    while let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+        NSEventMask::Any,
+        Some(&NSDate::distantPast()),
+        default_mode,
+        true,
+    ) {
+        app.sendEvent(&event);
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+fn run_window(_options: &Options) -> Result<(), String> {
+    Err("window presentation requires native ARM64 macOS".to_string())
+}

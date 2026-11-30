@@ -456,6 +456,13 @@ pub struct ServicesState {
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
+    /// The MSVC ios_base::Init machinery: the initialization count cell and
+    /// the two standard ostream object slots, lazily allocated in guest
+    /// memory exactly as the handwritten providers allocated them. The
+    /// ostream slots are shared Arc-wise with the still-handwritten flush
+    /// and write registrations until those migrate in turn.
+    pub(crate) ios_init_count: Mutex<Option<u64>>,
+    pub(crate) msvc_standard_ostreams: Arc<Mutex<[Option<u64>; 2]>>,
     crt_clock: Mutex<crt_clock::ClockServices>,
     pub(crate) threads: Mutex<threads::ThreadTable>,
     pub(crate) hooks: Arc<threads::SchedulerHooks>,
@@ -621,6 +628,8 @@ impl ServicesState {
             startup: Mutex::default(),
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
+            ios_init_count: Mutex::new(None),
+            msvc_standard_ostreams: Arc::new(Mutex::new([None; 2])),
             crt_clock: Mutex::default(),
             exit_notifications: Mutex::new(Vec::new()),
             console: Mutex::default(),
@@ -1898,6 +1907,50 @@ pub(crate) mod handlers {
         value: u64,
     ) -> Outcome<u64> {
         super::msvc_ostream_insert::insert_ptr_typed(context.memory, ostream, value)
+    }
+
+    /// _Init_cnt data provider: the initialization count cell.
+    pub fn init_cnt_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        super::msvc_stl::init_cnt_data(state, memory)
+    }
+
+    /// cout data provider: the standard output stream object cell.
+    pub fn cout_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        super::msvc_stl::cout_data(state, memory)
+    }
+
+    /// clog data provider: the standard log stream object cell.
+    pub fn clog_data(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+    ) -> Result<u64, MemoryError> {
+        super::msvc_stl::clog_data(state, memory)
+    }
+
+    /// _Init_cnt_func: the initialization count cell's address.
+    pub fn init_cnt_func(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_stl::init_cnt_func_typed(context.state, context.memory)
+    }
+
+    /// Init constructor, static form: increment the initialization count.
+    pub fn init_static_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_stl::init_static_ctor_typed(context.state, context.memory, object)
+    }
+
+    /// Init constructor, public form: increment, answering the object.
+    pub fn init_public_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_stl::init_public_ctor_typed(context.state, context.memory, object)
+    }
+
+    /// Init destructor, both forms: decrement, flushing the standards at zero.
+    pub fn init_dtor(context: &mut ServiceContext<'_>, _object: u64) -> Outcome<u64> {
+        super::msvc_stl::init_dtor_typed(context.state, context.memory)
     }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.

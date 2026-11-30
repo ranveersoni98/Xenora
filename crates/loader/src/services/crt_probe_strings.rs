@@ -43,6 +43,49 @@ fn read_wcstr(memory: &GuestMemory, ptr: u64) -> Result<Vec<u16>, ExitReason> {
     }
 }
 
+/// Read at most `limit` bytes, stopping early at a terminator.  The bounded
+/// copy APIs are allowed to operate on a source range that does not contain a
+/// terminator when their count ends before that range does.
+fn read_cstr_prefix(memory: &GuestMemory, ptr: u64, limit: usize) -> Result<Vec<u8>, ExitReason> {
+    // `count` is guest-controlled and may be `_TRUNCATE` (`SIZE_MAX`), so it
+    // must never become a host allocation request.
+    let mut out = Vec::new();
+    for offset in 0..limit {
+        let address = ptr
+            .checked_add(offset as u64)
+            .ok_or(ExitReason::MemoryFault(
+                crate::memory::MemoryError::Overflow,
+            ))?;
+        let byte = memory.read_u8(address).map_err(ExitReason::MemoryFault)?;
+        if byte == 0 {
+            break;
+        }
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Read at most `limit` UTF-16 code units, stopping early at a terminator.
+fn read_wcstr_prefix(memory: &GuestMemory, ptr: u64, limit: usize) -> Result<Vec<u16>, ExitReason> {
+    let mut out = Vec::new();
+    for offset in 0..limit {
+        let byte_offset = (offset as u64)
+            .checked_mul(2)
+            .ok_or(ExitReason::MemoryFault(
+                crate::memory::MemoryError::Overflow,
+            ))?;
+        let address = ptr.checked_add(byte_offset).ok_or(ExitReason::MemoryFault(
+            crate::memory::MemoryError::Overflow,
+        ))?;
+        let unit = memory.read_u16(address).map_err(ExitReason::MemoryFault)?;
+        if unit == 0 {
+            break;
+        }
+        out.push(unit);
+    }
+    Ok(out)
+}
+
 fn atoll(memory: &GuestMemory, ptr: u64) -> Result<u64, ExitReason> {
     let bytes = read_cstr(memory, ptr)?;
     let s = String::from_utf8_lossy(&bytes);
@@ -166,8 +209,8 @@ fn strncpy_s(
     if dst == 0 || dstsz == 0 || src == 0 {
         return Ok(EINVAL);
     }
-    let s = read_cstr(memory, src)?;
-    let copy_len = s.len().min(count);
+    let s = read_cstr_prefix(memory, src, count)?;
+    let copy_len = s.len();
     if copy_len + 1 > dstsz {
         memory.write_u8(dst, 0).map_err(ExitReason::MemoryFault)?;
         return Ok(ERANGE);
@@ -260,11 +303,17 @@ fn wcscat_s(memory: &mut GuestMemory, dst: u64, dstsz: usize, src: u64) -> Resul
 }
 
 fn wcsncpy(memory: &mut GuestMemory, dst: u64, src: u64, count: usize) -> Result<u64, ExitReason> {
-    let s = read_wcstr(memory, src)?;
+    let s = read_wcstr_prefix(memory, src, count)?;
     for i in 0..count {
         let w = s.get(i).copied().unwrap_or(0);
+        let byte_offset = (i as u64).checked_mul(2).ok_or(ExitReason::MemoryFault(
+            crate::memory::MemoryError::Overflow,
+        ))?;
+        let address = dst.checked_add(byte_offset).ok_or(ExitReason::MemoryFault(
+            crate::memory::MemoryError::Overflow,
+        ))?;
         memory
-            .write_u16(dst.wrapping_add((i * 2) as u64), w)
+            .write_u16(address, w)
             .map_err(ExitReason::MemoryFault)?;
     }
     Ok(dst)
@@ -373,5 +422,60 @@ mod tests {
         let mut out = [0u8; 10];
         mem.read_bytes(base + 0x200, &mut out).unwrap();
         assert_eq!(&out, b"helloHELLO");
+    }
+
+    #[test]
+    fn bounded_narrow_copy_does_not_scan_past_guest_page() {
+        let mut mem = GuestMemory::new();
+        let source_page = 0x10_0000u64;
+        let destination_page = 0x20_0000u64;
+        mem.map_region(
+            source_page,
+            0x1000,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
+        mem.map_region(
+            destination_page,
+            0x1000,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
+        let source = source_page + 0xffe;
+        mem.write_bytes(source, b"ab").unwrap();
+
+        assert_eq!(strncpy_s(&mut mem, destination_page, 3, source, 2), Ok(0));
+        let mut result = [0u8; 3];
+        mem.read_bytes(destination_page, &mut result).unwrap();
+        assert_eq!(result, *b"ab\0");
+    }
+
+    #[test]
+    fn bounded_utf16_copy_does_not_scan_past_guest_page() {
+        let mut mem = GuestMemory::new();
+        let source_page = 0x10_0000u64;
+        let destination_page = 0x20_0000u64;
+        mem.map_region(
+            source_page,
+            0x1000,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
+        mem.map_region(
+            destination_page,
+            0x1000,
+            crate::memory::MemoryPermissions::READ_WRITE,
+        )
+        .unwrap();
+        let source = source_page + 0xffc;
+        mem.write_u16(source, u16::from(b'A')).unwrap();
+        mem.write_u16(source + 2, u16::from(b'B')).unwrap();
+
+        assert_eq!(
+            wcsncpy(&mut mem, destination_page, source, 2),
+            Ok(destination_page)
+        );
+        assert_eq!(mem.read_u16(destination_page).unwrap(), u16::from(b'A'));
+        assert_eq!(mem.read_u16(destination_page + 2).unwrap(), u16::from(b'B'));
     }
 }

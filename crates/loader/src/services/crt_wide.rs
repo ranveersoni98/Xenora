@@ -12,10 +12,10 @@
 //!
 //! `wchar_t` is the 16-bit Windows one, little-endian in memory.
 
-use super::crt::set_errno;
+use super::crt::{EINVAL, set_errno};
 use super::crt_streams::{c_string, fault};
 use crate::cpu::ExitReason;
-use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
+use crate::memory::{GuestMemory, PROCESS_HEAP};
 
 /// `EILSEQ`: a wide character that has no multibyte form in the encoding.
 const EILSEQ: u32 = 42;
@@ -136,11 +136,18 @@ pub(super) fn multibyte_length(
 /// query form.
 pub(super) fn multibyte_string_to_wide(
     memory: &mut GuestMemory,
-    _teb: u64,
+    teb: u64,
     wide: u64,
     text: u64,
     count: u64,
 ) -> Result<u64, ExitReason> {
+    // Microsoft documents the invalid-parameter continuation for a null
+    // source or a count above INT_MAX: errno EINVAL and (size_t)-1, before
+    // the destination is touched.
+    if text == 0 || count > u64::from(i32::MAX as u32) {
+        let _ = set_errno(memory, teb, EINVAL);
+        return Ok(u64::MAX);
+    }
     let limit = if wide == 0 {
         65_536
     } else {
@@ -175,8 +182,10 @@ pub(super) fn wide_string_to_multibyte(
     wide: u64,
     count: u64,
 ) -> Result<u64, ExitReason> {
-    if wide == 0 {
-        return Err(fault(MemoryError::UnmappedAddress(0)));
+    // The same documented invalid-parameter continuation as the inverse.
+    if wide == 0 || count > u64::from(i32::MAX as u32) {
+        let _ = set_errno(memory, teb, EINVAL);
+        return Ok(u64::MAX);
     }
     // Each representable unit occupies one byte in this locale. A full
     // destination stops conversion before the next source unit is read.

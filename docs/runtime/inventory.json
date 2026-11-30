@@ -12373,7 +12373,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateConsoleScreenBuffer"
@@ -12843,7 +12843,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FillConsoleOutputAttribute"
@@ -12853,7 +12853,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FillConsoleOutputCharacterA"
@@ -12863,7 +12863,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FillConsoleOutputCharacterW"
@@ -13233,7 +13233,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetConsoleScreenBufferInfo"
@@ -15073,7 +15073,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleActiveScreenBuffer"
@@ -15103,7 +15103,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleCursorPosition"
@@ -15133,7 +15133,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleScreenBufferSize"
@@ -15143,7 +15143,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleTextAttribute"
@@ -25658,13 +25658,13 @@
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 35,
-    "manual_services": 968,
+    "manual_services": 959,
     "ordinal_aliases": 35,
     "partial": 1070,
     "structural_consistency_findings": 12,
     "stub": 0,
-    "typed_registry_entries": 424,
-    "typed_services": 424,
+    "typed_registry_entries": 433,
+    "typed_services": 433,
     "wanted_imports": null,
     "wanted_missing": null
   },

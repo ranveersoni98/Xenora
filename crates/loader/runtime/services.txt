@@ -3589,3 +3589,80 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The console screen-buffer services of kernel32. The grid is honest cell
+# memory: creations hand out fresh buffers, the info pack reports the grid
+# exactly, cursor and attribute writes land, resizes reshape, and the fills
+# walk the grid staying inside it.
+
+service kernel32.dll CreateConsoleScreenBuffer(access: u64, share: u64, security: ptr, flags: u64, reserved: ptr) -> u64
+    handler create_console_screen_buffer
+    status partial
+    fails with the invalid handle value: ERROR_INVALID_PARAMETER for security attributes, a type other than CONSOLE_TEXTMODE_BUFFER or a nonzero reserved parameter, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented
+    ref consoleapi.h CreateConsoleScreenBuffer
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
+
+service kernel32.dll GetConsoleScreenBufferInfo(handle: ptr, output: ptr) -> u64
+    handler get_console_screen_buffer_info
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented
+    ref consoleapi.h GetConsoleScreenBufferInfo
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
+
+service kernel32.dll SetConsoleCursorPosition(handle: ptr, position: u64) -> u64
+    handler set_console_cursor_position
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented
+    ref consoleapi.h SetConsoleCursorPosition
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
+
+service kernel32.dll SetConsoleTextAttribute(handle: ptr, attribute: u64) -> u64
+    handler set_console_text_attribute
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented
+    ref consoleapi.h SetConsoleTextAttribute
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
+
+service kernel32.dll SetConsoleScreenBufferSize(handle: ptr, size: u64) -> u64
+    handler set_console_screen_buffer_size
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a zero dimension, exactly as documented
+    ref consoleapi.h SetConsoleScreenBufferSize
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
+
+service kernel32.dll SetConsoleActiveScreenBuffer(handle: ptr) -> u64
+    handler set_console_active_screen_buffer
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer, exactly as documented
+    ref consoleapi.h SetConsoleActiveScreenBuffer
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
+
+service kernel32.dll FillConsoleOutputCharacterA(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64
+    handler fill_console_output_character
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented
+    ref consoleapi.h FillConsoleOutputCharacterA
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid
+
+service kernel32.dll FillConsoleOutputCharacterW(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64
+    handler fill_console_output_character
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented
+    ref consoleapi.h FillConsoleOutputCharacterW
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid
+
+service kernel32.dll FillConsoleOutputAttribute(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64
+    handler fill_console_output_attribute
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented
+    ref consoleapi.h FillConsoleOutputAttribute
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid

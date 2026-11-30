@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The kernel32 console screen-buffer services `CreateConsoleScreenBuffer`, `GetConsoleScreenBufferInfo`, `SetConsoleCursorPosition`, `SetConsoleTextAttribute`, `SetConsoleScreenBufferSize`, `SetConsoleActiveScreenBuffer`, `FillConsoleOutputCharacterA/W` and `FillConsoleOutputAttribute` now generate from the runtime catalog alongside the other console services, preserving the documented contracts exactly: fresh grids of the default shape, the exact info pack, cursor and attribute writes inside the grid, zero-dimension rejection on resize, and fills that walk the grid staying inside it while answering the cells filled. The `api-ms-win-core-console-l2-1-0` aliases move with them, and the API set joins the validated list. Verified locally against the synthetic fixtures of `runtime_console_buffer` and `guest_console_ansi_cell`.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

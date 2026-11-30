@@ -2445,6 +2445,130 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// CreateConsoleScreenBuffer answers a fresh grid.
+    pub fn create_console_screen_buffer(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        share: u64,
+        security: u64,
+        flags: u64,
+        reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (access, share);
+        super::console::create_console_screen_buffer_typed(
+            context.state,
+            context.memory,
+            teb,
+            security,
+            flags,
+            reserved,
+        )
+    }
+
+    /// GetConsoleScreenBufferInfo packs the grid facts.
+    pub fn get_console_screen_buffer_info(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::get_console_screen_buffer_info_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    /// SetConsoleCursorPosition moves the cursor inside the grid.
+    pub fn set_console_cursor_position(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        position: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cursor_position_typed(context.state, teb, handle, position)
+    }
+
+    /// SetConsoleTextAttribute stores the attribute.
+    pub fn set_console_text_attribute(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        attribute: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_text_attribute_typed(context.state, teb, handle, attribute)
+    }
+
+    /// SetConsoleScreenBufferSize reshapes the grid.
+    pub fn set_console_screen_buffer_size(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_screen_buffer_size_typed(context.state, teb, handle, size)
+    }
+
+    /// SetConsoleActiveScreenBuffer remembers the active grid.
+    pub fn set_console_active_screen_buffer(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_active_screen_buffer_typed(context.state, teb, handle)
+    }
+
+    /// FillConsoleOutputCharacterA and W fill cells with one character.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_console_output_character(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        value: u64,
+        count: u64,
+        position: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::fill_console_output_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            value,
+            count,
+            position,
+            output,
+            false,
+        )
+    }
+
+    /// FillConsoleOutputAttribute fills cells with one attribute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_console_output_attribute(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        value: u64,
+        count: u64,
+        position: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::fill_console_output_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            value,
+            count,
+            position,
+            output,
+            true,
+        )
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

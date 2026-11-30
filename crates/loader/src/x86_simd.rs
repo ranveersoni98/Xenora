@@ -161,6 +161,15 @@ fn widen(value: u128, from: u32, to: u32, sign: bool) -> u128 {
     })
 }
 
+/// Widen the two 64-bit blocks of a 256-bit PMOVSX or PMOVZX source into the
+/// low and high destination halves.
+pub(crate) fn widen_pair(value: u128, from: u32, to: u32, sign: bool) -> [u128; 2] {
+    [
+        widen(value, from, to, sign),
+        widen(value >> 64, from, to, sign),
+    ]
+}
+
 /// Eight sums of four byte differences. A block of `b` chosen by the two low bits
 /// of `imm` is compared with `a` from byte 0 or, by bit 2, byte 4 onwards.
 fn sums_of_differences(a: u128, b: u128, imm: u64) -> u128 {

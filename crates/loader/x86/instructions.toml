@@ -4372,7 +4372,7 @@ map = "0f"
 prefix = "66"
 opcode = 0xDB
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "v"
 nds = true
 
@@ -4382,7 +4382,7 @@ map = "0f"
 prefix = "66"
 opcode = 0xDF
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "v"
 nds = true
 
@@ -4392,7 +4392,7 @@ map = "0f"
 prefix = "66"
 opcode = 0xEB
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "v"
 nds = true
 
@@ -4402,7 +4402,7 @@ map = "0f"
 prefix = "66"
 opcode = 0xEF
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "v"
 nds = true
 
@@ -4664,7 +4664,7 @@ map = "0f3a"
 prefix = "66"
 opcode = 0x0F
 enc = "xmm_rm_imm"
-length = "128"
+length = "any"
 src = "x"
 nds = true
 
@@ -4913,7 +4913,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x20
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "q"
 
 [[vex]]
@@ -4922,7 +4922,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x30
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "q"
 
 [[vex]]
@@ -4931,7 +4931,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x21
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "d"
 
 [[vex]]
@@ -4940,7 +4940,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x31
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "d"
 
 [[vex]]
@@ -4949,7 +4949,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x22
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "w"
 
 [[vex]]
@@ -4958,7 +4958,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x32
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "w"
 
 [[vex]]
@@ -4967,7 +4967,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x23
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "q"
 
 [[vex]]
@@ -4976,7 +4976,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x33
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "q"
 
 [[vex]]
@@ -4985,7 +4985,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x24
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "d"
 
 [[vex]]
@@ -4994,7 +4994,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x34
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "d"
 
 [[vex]]
@@ -5003,7 +5003,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x25
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "q"
 
 [[vex]]
@@ -5012,7 +5012,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x35
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "q"
 
 [[vex]]
@@ -5021,7 +5021,7 @@ map = "0f3a"
 prefix = "66"
 opcode = 0x0E
 enc = "xmm_rm_imm"
-length = "128"
+length = "any"
 src = "x"
 nds = true
 
@@ -5031,7 +5031,7 @@ map = "0f3a"
 prefix = "66"
 opcode = 0x42
 enc = "xmm_rm_imm"
-length = "128"
+length = "any"
 src = "x"
 nds = true
 

@@ -18,6 +18,8 @@ exact revision and known limitations.
 
 
 ### Added
+- The MSVCP classic ctype surface moved into the typed runtime-service catalog as three partial-status entries: the _Getctype structure answer with its freshly allocated table and canonical fallback, plus the _Tolower/_Toupper ASCII conversions with the locale-vector rejection quirk — with new integration conformance covering the table classification, conversion semantics and vector rejection.
+
 - The ucrtbase `_get_stream_buffer_pointers` service moved into the typed runtime-service catalog as a partial-status entry with its stdio API-set alias — the documented out-pointer triple for standard streams with the null-file EINVAL answer — with new integration conformance covering the field triple, null out-pointer skipping and the errno rejection.
 
 - Command lists can copy bytes between two buffers with `cmd_copy_buffer_region`.
@@ -84,6 +86,8 @@ exact revision and known limitations.
 - The four SSE prefetch hints (`PREFETCHNTA`, `PREFETCHT0`, `PREFETCHT1` and `PREFETCHT2`) now execute in the interpreter and ARM64 dynamic binary translator as explicit no-fault no-ops. Their ModRM address is decoded but never read. Register operands and LOCK are #UD as documented; Xenora's decoder also continues to refuse operand-size and repeat prefixes on forms that do not declare them. LLVM-assembled fixtures cover every digit, and deterministic dual-engine controls check an unmapped address, complete state preservation and the refused encodings. The SSE CPUID witness is now an unsupported MMX-state conversion rather than a prefetch hint, and the feature bit remains clear. Local Apple Silicon verification only; no hardware, Windows, Xbox, game-execution or independent-acceptance claim is made.
 
 ### Fixed
+
+- Strict Clippy passes the stream-buffer pointer service documentation after its catalog migration.
 - The shared hosted Metal adapter used by the CLI and XTRE now installs the translated textured renderer alongside the flat renderer, sampling RGBA8 and BC1 guest textures with their bound point-sampler address modes. Acceptance's `frame/textured` and `frame/textured-indexed32` cases on the hosted adapter are no longer expected to fail with `NativeMetalRequired` (#1613).
 - The static loadlib fixture test now expects the `XenoraLibArm` export that the committed provider and negative-control DLLs already carry. The earlier expectation predated the detach-sequence fixture change and made `cargo test --locked --workspace` fail on current `main`; no runtime behavior, tolerance or gate changed.
 - Strict workspace Clippy is unblocked on current `main`: now-unused module-name constants in the synchronization, condition-variable and thread-exit notification services and the MSVCP insertion/`ios_base::Init` symbol-name tables were removed, fiber-slot allocation no longer borrows an already-borrowed index, and the two typed date/time catalog entry points document and narrowly allow their eight-argument Win64 signature. The runtime inventory was regenerated after the merged condition-variable catalog change. No test, tolerance, gate or runtime behavior changes.

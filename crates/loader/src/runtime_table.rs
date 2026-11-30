@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 366] = [
+pub static SERVICES: [ServiceMetadata; 369] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4029,6 +4029,39 @@ pub static SERVICES: [ServiceMetadata; 366] = [
         tests: &["guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract"],
     },
     ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Getctype",
+        parameters: &[Parameter { name: "result", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a null result pointer meets, exactly as the handwritten body did",
+        reference: "iostream ctype",
+        tests: &["msvc_ctype::getctype_answers_the_documented_structure_with_a_classic_table"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Tolower",
+        parameters: &[Parameter { name: "c", kind: "u64" }, Parameter { name: "locale", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a named locale vector meets, exactly as the documented quirk requires",
+        reference: "iostream ctype",
+        tests: &["msvc_ctype::case_conversion_converts_ascii_and_passes_other_values_through"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "_Toupper",
+        parameters: &[Parameter { name: "c", kind: "u64" }, Parameter { name: "locale", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the limit answer a named locale vector meets, exactly as the documented quirk requires",
+        reference: "iostream ctype",
+        tests: &["msvc_ctype::case_conversion_rejects_a_named_locale_vector"],
+    },
+    ServiceMetadata {
         library: "ucrtbase.dll",
         symbol: "_get_stream_buffer_pointers",
         parameters: &[Parameter { name: "file", kind: "ptr" }, Parameter { name: "out_a", kind: "ptr" }, Parameter { name: "out_b", kind: "ptr" }, Parameter { name: "out_c", kind: "ptr" }],
@@ -7185,6 +7218,32 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_getconcrtcs(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Getctype", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ctype_getctype(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Tolower", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ctype_tolower(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "_Toupper", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ctype_toupper(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

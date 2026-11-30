@@ -23,6 +23,17 @@ XENORA_TRIPLE_EXPORT u32 XenoraTriple(u32 value) {
     return value * 3;
 }
 
+/* The consumer arms this pointer before FreeLibrary so detach ordering is
+   observable after the image memory releases. */
+static u32 *xenora_detach_probe;
+
+__declspec(dllexport) void XenoraLibArm(u32 *target) {
+    xenora_detach_probe = target;
+    if (target != (u32 *)0) {
+        *target = 0;
+    }
+}
+
 /* One thread's TLS template. The loader copies it into thread-owned storage. */
 __declspec(allocate(".data")) static unsigned char xenora_tls_template[8] = {
     1, 2, 3, 4, 5, 6, 7, 8,
@@ -34,6 +45,12 @@ static void xenora_tls_callback(void *module, u32 reason, void *reserved) {
     (void)reserved;
     if (reason == 1) {
         XenoraLibTls = 7;
+    } else if (reason == 0) {
+        /* TLS detach runs before DllMain detach: write the first half of
+           the ordering proof only if nothing wrote it yet. */
+        if (xenora_detach_probe != (u32 *)0 && *xenora_detach_probe == 0) {
+            *xenora_detach_probe = 5;
+        }
     }
 }
 
@@ -72,6 +89,13 @@ int DllMain(void *module, u32 reason, void *reserved) {
 #endif
     } else if (reason == 0) {
         XenoraLibDetach = 1;
+        /* The ordering proof completes only when the TLS detach callback
+           already wrote its half: 11 means correct ordering, 0xBAD means
+           DllMain ran first or the TLS callback never ran. */
+        if (xenora_detach_probe != (u32 *)0) {
+            *xenora_detach_probe = *xenora_detach_probe == 5 ? 11 : 0xBAD;
+            xenora_detach_probe = (u32 *)0;
+        }
     }
     return 1;
 }

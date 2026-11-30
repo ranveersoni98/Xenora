@@ -50,6 +50,17 @@ exact revision and known limitations.
   return `EINVAL`; the invalid-parameter callback path remains unmodelled.
   Local translated-service evidence only; no Windows, Xbox hardware, game
   execution or independent-acceptance claim is made (#2041).
+- Dependency-chain cascade fixture evidence: `fixtures/pe/depchain` now
+  carries the guest-observable unload proof alongside the load proof. The
+  consumer arms both modules against a shared detach-ordering counter in
+  its own memory (through `GetModuleHandle`, which counts no reference),
+  then frees the root: exit 99 requires the root's detach to complete
+  before the dependency's — reverse initialization order, each exactly
+  once — while the cascade drops the batch reference. A second consumer
+  entry counts the dependency above the batch reference and exits 98 only
+  if it survives the root cascade with callable exports and fully releases
+  at its own zero count. The 125 checksum failure paths keep their
+  distinct exit codes.
 
 - Exact static imports for the five existing bounded Universal CRT string
   handlers now resolve through `api-ms-win-crt-string-l1-1-0.dll`, and

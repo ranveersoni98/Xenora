@@ -6,6 +6,15 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Changed
+
+- `docs/interfaces.md` now documents the verified loader-reentrancy
+  behavior: nested `LoadLibrary`/`FreeLibrary` from inside TLS callbacks
+  and `DllMain` complete in correct Windows nesting order — the earlier
+  blanket "loader-lock reentrancy unsupported" claim was wrong about
+  merged behavior.
+
+
 ### Added
 - The MSVCP ios_base::Init machinery moved into the typed runtime-service catalog as partial-status entries: the initialization count cell and its function form, the cout/clog standard stream data exports, and the constructor/destructor pairs including the final-destruction flush of clog before cout — with the count and stream-slot state moving into the shared services state.
 - The MSVCP ostream insertion surface (the thirteen `operator<<` overloads for integral, floating-point and pointer values on narrow streams) moved into the typed runtime-service catalog as partial-status entries, the flags-and-precision formatting machinery moving verbatim.

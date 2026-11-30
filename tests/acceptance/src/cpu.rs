@@ -15,7 +15,9 @@ use xenora_loader::dbt::{DbtEngine, DbtMetrics};
 use xenora_loader::memory::{GuestMemory, MemoryError, MemoryPermissions};
 use xenora_loader::pe::ParsedPe;
 
-pub use crate::cpu_faults::{BLOCKED, BlockedForm, FAULTS, Fault, check_blocked, check_fault};
+pub use crate::cpu_faults::{
+    AVX2_ISSUE, FAULTS, FORMS, Fault, Form, PUSHF_ISSUE, check_fault, check_form,
+};
 use crate::cpu_oracle::{self, Inputs, OUTPUTS, Outputs, UNWRITTEN};
 use crate::record::{Failure, FailureClass, Record, digest};
 
@@ -465,7 +467,7 @@ pub(crate) fn check_case(id: u64, case: &str, input: &Inputs, expected: &Outputs
 }
 
 /// The whole V1 suite: every workload over every input set, then the faults
-/// and the blocked forms.
+/// and the tracked forms.
 pub fn run_v1() -> Vec<Record> {
     let sets = input_sets();
     let mut records = Vec::new();
@@ -482,9 +484,10 @@ pub fn run_v1() -> Vec<Record> {
     for fault in &FAULTS {
         records.extend(check_fault(fault));
     }
-    let (set, input) = sets[1];
-    for form in &BLOCKED {
-        records.extend(check_blocked(form, set, &input));
+    for form in &FORMS {
+        for (set, input) in form.input_sets() {
+            records.extend(check_form(form, set, &input));
+        }
     }
     records
 }

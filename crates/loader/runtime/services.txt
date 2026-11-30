@@ -269,6 +269,7 @@ service ucrtbase.dll setbuf(stream: ptr, buffer: ptr) -> void
 
 service ucrtbase.dll fread(buffer: ptr, size: u64, count: u64, stream: ptr) -> u64
     handler fread
+    before run_pending_writer_for_stream(stream)
     status partial
     alias api-ms-win-crt-stdio-l1-1-0.dll
     alias msvcrt.dll
@@ -685,6 +686,10 @@ service ucrtbase.dll _fdopen(fd: i32, mode: ptr) -> ptr
     status partial
     alias api-ms-win-crt-stdio-l1-1-0.dll
     alias msvcrt.dll
+    alias api-ms-win-crt-math-l1-1-0.dll
+    note The mingw-w64 import library attributes `_fdopen` to the math
+    note api-set contract, and the binaries it makes load on Windows: the
+    note alias is the resolution the real loader's api-set schema gives.
     fails null with errno EINVAL for a descriptor of a standard stream or a mode string that does not parse; the mode is not matched against the descriptor's access
     ref stdio.h _fdopen
     test legacy_fdopen_wraps_a_descriptor

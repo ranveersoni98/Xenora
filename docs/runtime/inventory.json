@@ -3984,16 +3984,6 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
-      "canonical_symbol": "lstrcmpW",
-      "kind": "name",
-      "library": "api-ms-win-core-string-obsolete-l1-1-0.dll",
-      "status": "partial",
-      "symbol": "lstrcmpW"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
       "canonical_symbol": "CreateSemaphoreExA",
       "kind": "name",
       "library": "api-ms-win-core-synch-ansi-l1-1-0.dll",
@@ -18311,7 +18301,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_current_owns"
@@ -18321,7 +18311,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_destroy"
@@ -18331,7 +18321,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_destroy_in_situ"
@@ -18341,7 +18331,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_getconcrtcs"
@@ -18351,7 +18341,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_init"
@@ -18361,7 +18351,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_init_in_situ"
@@ -18371,7 +18361,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_lock"
@@ -18381,7 +18371,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_timedlock"
@@ -18391,7 +18381,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_trylock"
@@ -18401,7 +18391,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_unlock"
@@ -25518,21 +25508,21 @@
     }
   ],
   "summary": {
-    "aliases": 1104,
-    "api_set_aliases": 889,
+    "aliases": 1103,
+    "api_set_aliases": 888,
     "canonical_services": 1380,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 38,
-    "manual_services": 1026,
+    "manual_services": 1016,
     "ordinal_aliases": 35,
     "partial": 1058,
     "structural_consistency_findings": 16,
     "stub": 0,
-    "typed_registry_entries": 354,
-    "typed_services": 354,
+    "typed_registry_entries": 364,
+    "typed_services": 364,
     "wanted_imports": null,
     "wanted_missing": null
   },

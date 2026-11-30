@@ -1954,6 +1954,62 @@ pub(crate) mod handlers {
         super::msvc_stl::init_dtor_typed(context.state, context.memory)
     }
 
+    /// _Mtx_init_in_situ: initialize the caller-owned storage.
+    pub fn mtx_init_in_situ(context: &mut ServiceContext<'_>, mtx: u64, kind: u32) -> Outcome<u64> {
+        super::msvc_mutex::mtx_init_in_situ_typed(context.memory, mtx, kind)
+    }
+
+    /// _Mtx_destroy_in_situ: release semantics — destruction is a no-op.
+    pub fn mtx_destroy_in_situ(_context: &mut ServiceContext<'_>, _mtx: u64) -> Outcome<u64> {
+        super::msvc_mutex::mtx_destroy_in_situ_typed()
+    }
+
+    /// _Mtx_init: allocate and initialize the object.
+    pub fn mtx_init(context: &mut ServiceContext<'_>, out: u64, kind: u32) -> Outcome<u64> {
+        super::msvc_mutex::mtx_init_typed(context.memory, out, kind)
+    }
+
+    /// _Mtx_destroy: release the object.
+    pub fn mtx_destroy(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
+        super::msvc_mutex::mtx_destroy_typed(context.memory, mtx)
+    }
+
+    /// _Mtx_lock: exclusive admission, parking when contended.
+    pub fn mtx_lock(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
+        super::msvc_mutex::mtx_lock_typed(context.state, context.memory, context.teb, mtx)
+    }
+
+    /// _Mtx_trylock: admission without parking.
+    pub fn mtx_trylock(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
+        super::msvc_mutex::mtx_trylock_typed(context.state, context.memory, context.teb, mtx)
+    }
+
+    /// _Mtx_timedlock: admission with the caller's deadline.
+    pub fn mtx_timedlock(context: &mut ServiceContext<'_>, mtx: u64, target: u64) -> Outcome<u64> {
+        super::msvc_mutex::mtx_timedlock_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            mtx,
+            target,
+        )
+    }
+
+    /// _Mtx_unlock: release one recursion level.
+    pub fn mtx_unlock(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
+        super::msvc_mutex::mtx_unlock_typed(context.state, context.memory, context.teb, mtx)
+    }
+
+    /// _Mtx_current_owns: the documented ownership query.
+    pub fn mtx_current_owns(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
+        super::msvc_mutex::mtx_current_owns_typed(context.state, context.memory, context.teb, mtx)
+    }
+
+    /// _Mtx_getconcrtcs: the critical-section storage address inside the object.
+    pub fn mtx_getconcrtcs(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
+        super::msvc_mutex::mtx_getconcrtcs_typed(context.memory, mtx)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

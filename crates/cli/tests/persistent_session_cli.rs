@@ -499,6 +499,7 @@ fn existing_export_destinations_are_not_modified() {
 
 #[test]
 fn a_closed_stdout_rolls_back_exports_and_allows_retry() {
+    use std::net::Shutdown;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::process::Stdio;
@@ -507,6 +508,11 @@ fn a_closed_stdout_rolls_back_exports_and_allows_retry() {
     let frame_dir = scratch.0.join("retry frames");
     let sequence = ["right", "left"];
     let (reader, writer) = UnixStream::pair().expect("open a stream pair");
+    // Model a read descriptor retained by a concurrent spawn.
+    let inherited_reader = reader.try_clone().expect("duplicate the read end");
+    writer
+        .shutdown(Shutdown::Write)
+        .expect("disable stdout writes");
     drop(reader);
     let failed = Command::new(EXECUTABLE)
         .args(["--backend", "reference", "--frame-dir"])
@@ -515,6 +521,7 @@ fn a_closed_stdout_rolls_back_exports_and_allows_retry() {
         .stdout(Stdio::from(OwnedFd::from(writer)))
         .output()
         .expect("run the CLI with a closed output stream");
+    drop(inherited_reader);
 
     status(&failed, 125);
     assert!(String::from_utf8_lossy(&failed.stderr).contains("could not write result"));

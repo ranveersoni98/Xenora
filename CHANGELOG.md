@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The CRT search services `_findfirst64i32`, `_findnext64i32` and `_findclose` now generate from the runtime catalog alongside the kernel32 find-files services they share the snapshot with, preserving the documented contracts exactly: the same enumeration in sorted order beginning with the dot entries, but in the mingw `_finddata64i32_t` record layout — times as seconds — and through the CRT error channel of errno and -1 instead of GetLastError and the invalid handle value. Verified locally against the new synthetic fixtures of `runtime_crtfind`, written before the move.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

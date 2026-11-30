@@ -82,7 +82,8 @@ fn hresult(error: &GraphicsError) -> u64 {
         | GraphicsError::InvalidCommandListHandle
         | GraphicsError::InvalidFenceHandle
         | GraphicsError::InvalidResourceHandle
-        | GraphicsError::InvalidScissorRect => invalid_arg(),
+        | GraphicsError::InvalidScissorRect
+        | GraphicsError::CopyOutOfRange => invalid_arg(),
         GraphicsError::ResourceLifetimeViolation => access_denied(),
         GraphicsError::FenceTimeout { .. } => HResult::from_win32(ERROR_TIMEOUT).guest_return(),
         _ => HResult::FAIL.guest_return(),

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 424 |
+| Services with a declared ABI | 429 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 409 |
-| Unique handler implementations | 382 |
+| Generated adapters | 414 |
+| Unique handler implementations | 387 |
 | Implemented | 141 |
-| Partial | 283 |
+| Partial | 288 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 424 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 429 |
+| API-set aliases (not services) | 401 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,3 +443,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!CreateMutexA` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateMutexW` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateMutexExA` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!CreateMutexExW` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!ReleaseMutex` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-mutex handle and ERROR_NOT_OWNER for a thread that does not own the recursion, exactly as documented |

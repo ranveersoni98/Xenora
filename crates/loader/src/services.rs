@@ -2445,6 +2445,58 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// CreateMutexA creates an unnamed mutex with the narrow form.
+    pub fn create_mutex_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        initial_owner: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_typed(context.state, teb, attributes, initial_owner, name)
+    }
+
+    /// CreateMutexW creates an unnamed mutex with the wide form.
+    pub fn create_mutex_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        initial_owner: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_typed(context.state, teb, attributes, initial_owner, name)
+    }
+
+    /// CreateMutexExA creates an unnamed mutex with the narrow flags form.
+    pub fn create_mutex_ex_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_ex_typed(context.state, teb, attributes, name, flags, access)
+    }
+
+    /// CreateMutexExW creates an unnamed mutex with the wide flags form.
+    pub fn create_mutex_ex_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_ex_typed(context.state, teb, attributes, name, flags, access)
+    }
+
+    /// ReleaseMutex releases one recursion of the caller's ownership.
+    pub fn release_mutex(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::release_mutex_typed(context.state, teb, handle)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

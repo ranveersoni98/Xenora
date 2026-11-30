@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
+
 - `docs/interfaces.md` now documents the verified loader-reentrancy
   behavior: nested `LoadLibrary`/`FreeLibrary` from inside TLS callbacks
   and `DllMain` complete in correct Windows nesting order — the earlier

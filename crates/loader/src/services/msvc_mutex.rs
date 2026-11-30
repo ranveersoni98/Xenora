@@ -17,8 +17,6 @@ use crate::imports::ImportRegistry;
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::Arc;
 
-const MODULE: &str = "msvcp140.dll";
-
 const MTX_TYPE: u64 = 0;
 const MTX_CRITICAL_SECTION: u64 = 8;
 pub(crate) const MTX_SRW_LOCK: u64 = 16;

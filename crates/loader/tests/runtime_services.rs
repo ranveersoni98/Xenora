@@ -4195,6 +4195,101 @@ fn virtual_memory_services_cover_static_committed_regions() {
     guest.memory.write_u8(STATIC + 0x1000, 1).unwrap();
 }
 
+fn call_rounding_service(
+    registry: &ImportRegistry,
+    symbol: &str,
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    argument: u64,
+) -> u64 {
+    cpu.set(Register::Rcx, argument);
+    let service = registry
+        .resolve(
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            &ImportName::Name(symbol.into()),
+        )
+        .unwrap_or_else(|| panic!("api-ms-win-crt-runtime-l1-1-0.dll!{symbol}"));
+    let args = Win64Args::new(cpu);
+    (service.handler)(&args, cpu, memory).unwrap()
+}
+
+#[test]
+fn crt_rounding_services_resolve_as_the_direct_ucrt_imports() {
+    let (registry, _) = standard(0);
+    for symbol in ["fegetround", "fesetround"] {
+        let name = ImportName::Name(symbol.into());
+        let service = registry
+            .resolve("api-ms-win-crt-runtime-l1-1-0.dll", &name)
+            .unwrap_or_else(|| panic!("api-ms-win-crt-runtime-l1-1-0.dll!{symbol}"));
+        let canonical = registry.resolve("ucrtbase.dll", &name).unwrap();
+        assert!(std::ptr::eq(service, canonical), "{symbol}");
+        assert_eq!(service.status, ServiceStatus::Partial, "{symbol}");
+    }
+}
+
+#[test]
+fn crt_rounding_services_translate_modes_to_the_real_guest_mxcsr() {
+    const ROUNDING_CONTROL: u32 = 0x6000;
+    let (registry, _) = standard(0);
+    let mut memory = GuestMemory::new();
+    let mut cpu = CpuState::default();
+    let mut call = |symbol, cpu: &mut CpuState, argument| {
+        call_rounding_service(&registry, symbol, cpu, &mut memory, argument)
+    };
+
+    assert_eq!(call("fegetround", &mut cpu, 0), 0);
+    // Every exception mask, flag, DAZ and FTZ bit is outside the two-bit
+    // rounding control and must survive a mode change.
+    let environment = 0x1f80 | 0x7f | 0x8000;
+    for (mode, control) in [
+        (0x000_u32, 0),
+        (0x100, 1 << 13),
+        (0x200, 2 << 13),
+        (0x300, 3 << 13),
+    ] {
+        cpu.mxcsr.0 = environment;
+        // Bits above a Win64 int argument are not part of it.
+        assert_eq!(call("fesetround", &mut cpu, u64::from(mode) | JUNK_HIGH), 0);
+        assert_eq!(cpu.mxcsr.0 & ROUNDING_CONTROL, control);
+        assert_eq!(cpu.mxcsr.0 & !ROUNDING_CONTROL, environment);
+        assert_eq!(call("fegetround", &mut cpu, 0), u64::from(mode));
+    }
+
+    // A direct architectural write, not a service-private shadow copy,
+    // determines what the query answers.
+    cpu.mxcsr.0 = environment | (2 << 13);
+    assert_eq!(call("fegetround", &mut cpu, 0), 0x200);
+
+    cpu.mxcsr.0 = environment | (1 << 13);
+    let before = cpu.mxcsr.0;
+    for invalid in [
+        -1_i32 as u32,
+        1,
+        0x0ff,
+        0x101,
+        0x201,
+        0x301,
+        0x400,
+        0x1000,
+        0x10000,
+        0x7fff_ffff,
+    ] {
+        assert_ne!(
+            call("fesetround", &mut cpu, u64::from(invalid) | JUNK_HIGH),
+            0,
+            "{invalid:#x}"
+        );
+        assert_eq!(cpu.mxcsr.0, before, "{invalid:#x}");
+        assert_eq!(call("fegetround", &mut cpu, 0), 0x100, "{invalid:#x}");
+    }
+
+    // The environment lives in the thread's CPU state. Changing one state
+    // does not make a fresh state start anywhere but the architectural reset.
+    assert_eq!(call("fegetround", &mut cpu, 0), 0x100);
+    let mut fresh = CpuState::default();
+    assert_eq!(call("fegetround", &mut fresh, 0), 0);
+}
+
 /// `__C_specific_handler` (a partial service) resolves by the module and
 /// symbol pairs a program built with mingw-w64 14.0.0 (UCRT) imports it by.
 #[test]

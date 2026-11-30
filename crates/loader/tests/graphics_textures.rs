@@ -351,6 +351,39 @@ fn run(rig: &mut Rig, binding: Binding) -> Result<ExecutionOutcome, GraphicsErro
     ctx.execute_command_list(rig.queue, rig.list, &rig.memory)
 }
 
+/// A scissor rectangle limits a textured draw too (#2050): inside
+/// `[1, 3) × [1, 4)` the 4×4 draw shows texture A, and everywhere else the
+/// default clear colour, which no texel of texture A matches.
+#[test]
+fn a_textured_draw_writes_only_inside_the_scissor_rectangle() {
+    let mut rig = rig();
+    record_binding(&mut rig, SLOT_0).unwrap();
+    rig.ctx.cmd_set_scissor_rect(rig.list, 1, 1, 3, 4).unwrap();
+    rig.ctx.cmd_draw_instanced(rig.list, 3, 1, 0, 0).unwrap();
+    rig.ctx.close_command_list(rig.list).unwrap();
+    let outcome = rig
+        .ctx
+        .execute_command_list(rig.queue, rig.list, &rig.memory)
+        .expect("scissored textured draw");
+    let texels = texture_a();
+    let expected: Vec<u8> = (0..16usize)
+        .flat_map(|i| {
+            let (x, y) = (i % 4, i / 4);
+            if (1..3).contains(&x) && (1..4).contains(&y) {
+                [
+                    texels[i * 4],
+                    texels[i * 4 + 1],
+                    texels[i * 4 + 2],
+                    texels[i * 4 + 3],
+                ]
+            } else {
+                [0, 0, 0, 255]
+            }
+        })
+        .collect();
+    assert_eq!(outcome.pixels, expected);
+}
+
 #[test]
 fn software_textured_draw_reproduces_rgba8_texels() {
     let mut rig = rig();

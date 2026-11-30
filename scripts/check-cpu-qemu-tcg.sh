@@ -20,7 +20,7 @@ objcopy=$(command -v "${LLVM_OBJCOPY:-llvm-objcopy}") || {
     printf 'Set LLVM_OBJCOPY to a native llvm-objcopy executable.\n' >&2
     exit 1
 }
-linker=${RUST_LLD:-"$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"}
+linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/find-win64-linker.sh")
 tools=scripts/check-native-tool.sh
 fixtures=tests/qa/qemu-tcg
 

@@ -27,14 +27,7 @@ if [ -z "$clang" ]; then
     clang=/opt/homebrew/opt/llvm/bin/clang++
     [ -x "$clang" ] || clang=$(command -v clang++)
 fi
-linker=${LLD_LINK:-}
-if [ -z "$linker" ]; then
-    linker=/opt/homebrew/opt/lld/bin/lld-link
-    if [ ! -x "$linker" ]; then
-        host=$(rustc -vV | sed -n 's/^host: //p')
-        linker="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
-    fi
-fi
+linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../../scripts/find-win64-linker.sh")
 for tool in "$clang" "$linker"; do
     [ -x "$tool" ] || { echo "missing tool: $tool" >&2; exit 1; }
 done

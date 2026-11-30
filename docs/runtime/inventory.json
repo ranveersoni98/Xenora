@@ -504,6 +504,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetDateFormatEx",
+      "kind": "name",
+      "library": "api-ms-win-core-datetime-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "GetDateFormatEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetTimeFormatEx",
+      "kind": "name",
+      "library": "api-ms-win-core-datetime-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "GetTimeFormatEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "IsDebuggerPresent",
       "kind": "name",
       "library": "api-ms-win-core-debug-l1-1-0.dll",
@@ -10966,20 +10986,6 @@
     "api_set_canonical_services": [
       {
         "kind": "name",
-        "library": "api-ms-win-core-datetime-l1-1-1.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "GetDateFormatEx"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-datetime-l1-1-1.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "GetTimeFormatEx"
-      },
-      {
-        "kind": "name",
         "library": "api-ms-win-core-localization-l1-2-0.dll",
         "source": "manual",
         "status": "partial",
@@ -11924,26 +11930,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "SystemFunction036"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-datetime-l1-1-1.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "GetDateFormatEx"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-datetime-l1-1-1.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "GetTimeFormatEx"
     },
     {
       "data_import": false,
@@ -13350,6 +13336,16 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetDateFormatEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
@@ -13984,6 +13980,16 @@
       "status": "implemented",
       "status_explicit": false,
       "symbol": "GetTickCount64"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetTimeFormatEx"
     },
     {
       "data_import": false,
@@ -25327,21 +25333,21 @@
     }
   ],
   "summary": {
-    "aliases": 1096,
-    "api_set_aliases": 881,
+    "aliases": 1098,
+    "api_set_aliases": 883,
     "canonical_services": 1364,
     "data_import_services": 17,
     "duplicate_registrations": 0,
     "implemented": 340,
     "implicit_status_services": 83,
-    "libraries": 39,
-    "manual_services": 1052,
+    "libraries": 38,
+    "manual_services": 1050,
     "ordinal_aliases": 35,
     "partial": 1024,
-    "structural_consistency_findings": 18,
+    "structural_consistency_findings": 16,
     "stub": 0,
-    "typed_registry_entries": 312,
-    "typed_services": 312,
+    "typed_registry_entries": 314,
+    "typed_services": 314,
     "wanted_imports": null,
     "wanted_missing": null
   },

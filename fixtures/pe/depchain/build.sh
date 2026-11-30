@@ -40,6 +40,7 @@ EXPORTS
     XenoraDepBase
     XenoraDepInit DATA
     XenoraDepTls DATA
+    XenoraDepArm
 DEF
 cat > xenora_root.def <<'DEF'
 LIBRARY xenora_root.dll
@@ -47,12 +48,15 @@ EXPORTS
     XenoraRootCompute
     XenoraRootInit DATA
     XenoraRootDepInitSeen DATA
+    XenoraRootArm
 DEF
 cat > kernel32.def <<'DEF'
 LIBRARY kernel32.dll
 EXPORTS
     LoadLibraryA
     GetProcAddress
+    GetModuleHandleA
+    FreeLibrary
     ExitProcess
 DEF
 link /lib /machine:x64 "/def:kernel32.def" "/out:kernel32.lib"
@@ -69,5 +73,7 @@ link /dll /entry:DllMain /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
     "/def:xenora_root.def" "/implib:root.lib" "/out:$outdir/xenora_root.dll" root.obj dep.lib
 link /entry:entry /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
     "/out:$outdir/depchain-consumer.exe" consumer.obj kernel32.lib
+link /entry:entry_survive /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /machine:x64 \
+    "/out:$outdir/depchain-survive.exe" consumer.obj kernel32.lib
 
-chmod 644 "$outdir/xenora_dep.dll" "$outdir/xenora_root.dll" "$outdir/depchain-consumer.exe"
+chmod 644 "$outdir/xenora_dep.dll" "$outdir/xenora_root.dll" "$outdir/depchain-consumer.exe" "$outdir/depchain-survive.exe"

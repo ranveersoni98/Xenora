@@ -12,26 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1257 |
-| Typed registry services | 311 |
-| Manual code registrations | 946 |
-| Canonical libraries | 38 |
-| Implemented | 278 |
-| Partial | 979 |
+| Canonical services | 1305 |
+| Typed registry services | 312 |
+| Manual code registrations | 993 |
+| Canonical libraries | 39 |
+| Implemented | 287 |
+| Partial | 1018 |
 | Stub | 0 |
 | Data-import services | 17 |
-| Aliases of every kind | 1079 |
-| API-set aliases | 865 |
-| Canonical services | 1283 |
-| Typed registry services | 311 |
-| Manual code registrations | 972 |
-| Canonical libraries | 38 |
-| Implemented | 278 |
-| Partial | 1005 |
-| Stub | 0 |
-| Data-import services | 17 |
-| Aliases of every kind | 1081 |
-| API-set aliases | 866 |
+| Aliases of every kind | 1082 |
+| API-set aliases | 867 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 83 |
 | Duplicate canonical registrations | 0 |
@@ -42,6 +32,7 @@ independent acceptance or compatibility claims.
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
+| <code>api-ms-win-core-datetime-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-localization-l1-2-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-core-localization-l1-2-3.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
@@ -53,12 +44,11 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 360 | 59 | 301 | 0 | 46 | 314 | 0 | 32 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 361 | 60 | 301 | 0 | 46 | 315 | 0 | 32 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 156 | 0 | 156 | 6 | 16 | 140 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 181 | 0 | 181 | 6 | 16 | 165 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 200 | 0 | 200 | 6 | 25 | 175 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 0 | 4 | 4 | 0 | 4 | 0 | 0 |
@@ -88,7 +78,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 866 |
+| API-set | 867 |
 | Ordinal | 35 |
 | Other module | 180 |
 

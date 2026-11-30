@@ -3589,3 +3589,37 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The byte-range lock services of kernel32. The machine tracks the ranges
+# honestly: overlapping locks answer the documented violation, and the
+# overlapped structure carries the offset exactly as Windows reads it.
+
+service kernel32.dll LockFile(handle: ptr, offset_low: u64, offset_high: u64, length_low: u64, length_high: u64) -> u64
+    handler lock_file
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented
+    ref fileapi.h LockFile
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::move_file_ex_and_the_byte_range_locks
+
+service kernel32.dll UnlockFile(handle: ptr, offset_low: u64, offset_high: u64, length_low: u64, length_high: u64) -> u64
+    handler unlock_file
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented
+    ref fileapi.h UnlockFile
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::move_file_ex_and_the_byte_range_locks
+
+service kernel32.dll LockFileEx(handle: ptr, flags: u64, reserved: u64, length_low: u64, length_high: u64, overlapped: ptr) -> u64
+    handler lock_file_ex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented
+    ref fileapi.h LockFileEx
+    test runtime_file_types::move_file_ex_and_the_byte_range_locks
+
+service kernel32.dll UnlockFileEx(handle: ptr, reserved: u64, length_low: u64, length_high: u64, overlapped: ptr) -> u64
+    handler unlock_file_ex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented
+    ref fileapi.h UnlockFileEx
+    test runtime_file_types::move_file_ex_and_the_byte_range_locks

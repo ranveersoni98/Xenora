@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 424] = [
+pub static SERVICES: [ServiceMetadata; 428] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4679,6 +4679,50 @@ pub static SERVICES: [ServiceMetadata; 424] = [
         reference: "crt stdio streams",
         tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "LockFile",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
+        reference: "fileapi.h LockFile",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "UnlockFile",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
+        reference: "fileapi.h UnlockFile",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "LockFileEx",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
+        reference: "fileapi.h LockFileEx",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "UnlockFileEx",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
+        reference: "fileapi.h UnlockFileEx",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -8295,6 +8339,55 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_stream_buffer_pointers(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "LockFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lock_file(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "UnlockFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unlock_file(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "LockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lock_file_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "UnlockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unlock_file_ex(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

@@ -2445,6 +2445,98 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// LockFile locks the byte range, always exclusive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_file(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        offset_low: u64,
+        offset_high: u64,
+        length_low: u64,
+        length_high: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::lock_file_plain_typed(
+            context.state,
+            teb,
+            handle,
+            offset_low,
+            offset_high,
+            length_low,
+            length_high,
+            false,
+        )
+    }
+
+    /// UnlockFile releases the byte range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unlock_file(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        offset_low: u64,
+        offset_high: u64,
+        length_low: u64,
+        length_high: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::lock_file_plain_typed(
+            context.state,
+            teb,
+            handle,
+            offset_low,
+            offset_high,
+            length_low,
+            length_high,
+            true,
+        )
+    }
+
+    /// LockFileEx locks with the overlapped offset and the exclusive flag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_file_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        _reserved: u64,
+        length_low: u64,
+        length_high: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::lock_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            flags,
+            length_low,
+            length_high,
+            overlapped,
+        )
+    }
+
+    /// UnlockFileEx releases with the overlapped offset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unlock_file_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        _reserved: u64,
+        length_low: u64,
+        length_high: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::unlock_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            length_low,
+            length_high,
+            overlapped,
+        )
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

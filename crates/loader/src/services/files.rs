@@ -820,6 +820,106 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed byte-range lock services, one per catalog handler ----
+
+/// The shared validation of the byte-range lock family: the handle must be
+/// a file opened for reading or writing, and the range update answers the
+/// documented errors.
+fn range_lock_validate(objects: &super::ObjectState, handle: u64) -> Result<String, u32> {
+    match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) if file.access & (READ | WRITE) != 0 => Ok(file.path.clone()),
+        Some(GuestObject::File(_)) => Err(ERROR_ACCESS_DENIED),
+        _ => Err(ERROR_INVALID_HANDLE),
+    }
+}
+
+/// LockFile and UnlockFile take the offset and length in their register
+/// halves exactly as documented, always exclusive.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lock_file_plain_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    offset_low: u64,
+    offset_high: u64,
+    length_low: u64,
+    length_high: u64,
+    unlock: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offset = (offset_high as u32 as u64) << 32 | offset_low as u32 as u64;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, true, unlock) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+/// LockFileEx reads the offset from the overlapped structure and honors the
+/// exclusive-lock flag exactly as documented.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lock_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    flags: u64,
+    length_low: u64,
+    length_high: u64,
+    overlapped: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offsets = overlapped
+        .checked_add(16)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let exclusive = flags & 2 != 0;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, exclusive, false) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+/// UnlockFileEx reads the offset from the overlapped structure exactly as
+/// documented.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn unlock_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    length_low: u64,
+    length_high: u64,
+    overlapped: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offsets = overlapped
+        .checked_add(16)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, false, true) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -2431,69 +2531,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // The Ex forms take their 64-bit offset from the two DWORDs after
     // the Internal fields of the x64 OVERLAPPED. UnlockFileEx has no flags,
     // so its length and pointer arguments appear one place earlier.
-    for (symbol, unlock, length_arg) in [("LockFileEx", false, 3), ("UnlockFileEx", true, 2)] {
-        let lock_state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let handle = args.rcx;
-            let mut objects = lock_state.objects.lock().expect("guest object state");
-            let path = match objects.handles.get(&handle) {
-                Some(GuestObject::File(file)) if file.access & (READ | WRITE) != 0 => {
-                    file.path.clone()
-                }
-                Some(GuestObject::File(_)) => {
-                    return lock_state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-                }
-                _ => return lock_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-            };
-            let overlapped = args
-                .get(length_arg + 2, memory)
-                .map_err(ExitReason::MemoryFault)?;
-            let offsets = overlapped
-                .checked_add(16)
-                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-            let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
-            let length = u64::from(
-                args.get(length_arg + 1, memory)
-                    .map_err(ExitReason::MemoryFault)? as u32,
-            ) << 32
-                | u64::from(
-                    args.get(length_arg, memory)
-                        .map_err(ExitReason::MemoryFault)? as u32,
-                );
-            let exclusive = !unlock && args.rdx & 2 != 0;
-            let ranges = objects.locks.entry(path).or_default();
-            match update_range_lock(ranges, handle, offset, length, exclusive, unlock) {
-                Ok(()) => Ok(1),
-                Err(error) => lock_state.fail(cpu.gs_base, error, 0),
-            }
-        });
-    }
-
-    for (symbol, unlock) in [("LockFile", false), ("UnlockFile", true)] {
-        let lock_state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let handle = args.rcx;
-            let mut objects = lock_state.objects.lock().expect("guest object state");
-            let path = match objects.handles.get(&handle) {
-                Some(GuestObject::File(file)) if file.access & (READ | WRITE) != 0 => {
-                    file.path.clone()
-                }
-                Some(GuestObject::File(_)) => {
-                    return lock_state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-                }
-                _ => return lock_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-            };
-            let offset = (args.r8 as u32 as u64) << 32 | args.rdx as u32 as u64;
-            let length = (args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32 as u64)
-                << 32
-                | args.r9 as u32 as u64;
-            let ranges = objects.locks.entry(path).or_default();
-            match update_range_lock(ranges, handle, offset, length, true, unlock) {
-                Ok(()) => Ok(1),
-                Err(error) => lock_state.fail(cpu.gs_base, error, 0),
-            }
-        });
-    }
 
     // The CRT file-system services the runtime library links against
     // `ucrtbase.dll`. `_fullpath` is GetFullPathName of the narrow form with

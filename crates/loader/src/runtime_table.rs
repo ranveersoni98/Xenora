@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 424] = [
+pub static SERVICES: [ServiceMetadata; 433] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4679,6 +4679,105 @@ pub static SERVICES: [ServiceMetadata; 424] = [
         reference: "crt stdio streams",
         tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetNumberOfConsoleInputEvents",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for a null count output, exactly as documented",
+        reference: "consoleapi.h GetNumberOfConsoleInputEvents",
+        tests: &["runtime_console_input::the_input_buffer_is_empty_and_countable"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "PeekConsoleInputA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing",
+        reference: "consoleapi.h PeekConsoleInputA",
+        tests: &["runtime_console_input::peek_zeroes_only_the_fourth_argument_count_for_an_empty_queue"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "PeekConsoleInputW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing",
+        reference: "consoleapi.h PeekConsoleInputW",
+        tests: &["runtime_console_input::peek_zeroes_only_the_fourth_argument_count_for_an_empty_queue"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleInputA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang",
+        reference: "consoleapi.h ReadConsoleInputA",
+        tests: &["runtime_console_input::the_input_buffer_is_empty_and_countable"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleInputW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang",
+        reference: "consoleapi.h ReadConsoleInputW",
+        tests: &["runtime_console_input::the_input_buffer_is_empty_and_countable"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleCP",
+        parameters: &[Parameter { name: "codepage", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented",
+        reference: "consoleapi.h SetConsoleCP",
+        tests: &["runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleOutputCP",
+        parameters: &[Parameter { name: "codepage", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented",
+        reference: "consoleapi.h SetConsoleOutputCP",
+        tests: &["runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleCtrlHandler",
+        parameters: &[Parameter { name: "handler", kind: "ptr" }, Parameter { name: "add", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null handler being added, exactly as documented; handlers never fire because the machine generates no control events, which is correct rather than a missing feature",
+        reference: "consoleapi.h SetConsoleCtrlHandler",
+        tests: &["runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GenerateConsoleCtrlEvent",
+        parameters: &[Parameter { name: "event", kind: "u64" }, Parameter { name: "process_group", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED always: generating a control event would need asynchronous delivery to the one process, machinery the machine does not have",
+        reference: "consoleapi.h GenerateConsoleCtrlEvent",
+        tests: &["runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -8295,6 +8394,93 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_stream_buffer_pointers(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetNumberOfConsoleInputEvents", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_number_of_console_input_events(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "PeekConsoleInputA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::peek_console_input(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "PeekConsoleInputW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::peek_console_input(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadConsoleInputA", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_console_input(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadConsoleInputW", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_console_input(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleCP", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_cp(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleOutputCP", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_output_cp(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleCtrlHandler", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_ctrl_handler(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GenerateConsoleCtrlEvent", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::generate_console_ctrl_event(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

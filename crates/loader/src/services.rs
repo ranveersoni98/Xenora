@@ -2445,6 +2445,87 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// GetNumberOfConsoleInputEvents counts the empty input buffer.
+    pub fn get_number_of_console_input_events(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::get_number_of_console_input_events_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    /// PeekConsoleInputA and W succeed on the empty buffer reading nothing.
+    pub fn peek_console_input(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        buffer: u64,
+        length: u64,
+        count_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (buffer, length);
+        super::console::peek_console_input_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            count_out,
+        )
+    }
+
+    /// ReadConsoleInputA and W are honestly unsupported on a machine with no keyboard.
+    pub fn read_console_input(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        buffer: u64,
+        length: u64,
+        count_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (handle, buffer, length, count_out);
+        super::console::read_console_input_typed(context.state, teb)
+    }
+
+    /// SetConsoleCP accepts UTF-8 exactly.
+    pub fn set_console_cp(context: &mut ServiceContext<'_>, codepage: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cp_typed(context.state, teb, codepage)
+    }
+
+    /// SetConsoleOutputCP accepts UTF-8 exactly.
+    pub fn set_console_output_cp(context: &mut ServiceContext<'_>, codepage: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cp_typed(context.state, teb, codepage)
+    }
+
+    /// SetConsoleCtrlHandler validates without storing.
+    pub fn set_console_ctrl_handler(
+        context: &mut ServiceContext<'_>,
+        handler: u64,
+        add: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_ctrl_handler_typed(context.state, teb, handler, add)
+    }
+
+    /// GenerateConsoleCtrlEvent is honestly unsupported.
+    pub fn generate_console_ctrl_event(
+        context: &mut ServiceContext<'_>,
+        event: u64,
+        process_group: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (event, process_group);
+        super::console::generate_console_ctrl_event_typed(context.state, teb)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

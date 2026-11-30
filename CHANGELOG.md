@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Changed
 
+- The kernel32 console input and codepage services `GetNumberOfConsoleInputEvents`, `PeekConsoleInputA/W`, `ReadConsoleInputA/W`, `SetConsoleCP`, `SetConsoleOutputCP`, `SetConsoleCtrlHandler` and `GenerateConsoleCtrlEvent` now generate from the runtime catalog, preserving the honest contracts of a machine with no keyboard: the input buffer stays empty so counting and peeking it are exact, reading it fails with `ERROR_NOT_SUPPORTED` rather than deadlocking the one executor, the code pages accept only UTF-8 coherently with the capture, control handlers validate without ever firing, and generating a control event is honestly unsupported. The always-failing reads classify as stubs in the coverage inventory, the honest label for a service that never succeeds. Verified locally against the synthetic fixtures of `runtime_console_input`.
+
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

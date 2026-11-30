@@ -100,6 +100,105 @@ impl ScreenBuffer {
 pub(super) const DEFAULT_WIDTH: u16 = 80;
 pub(super) const DEFAULT_HEIGHT: u16 = 25;
 
+// ---- typed console input and codepage services, one per catalog handler ----
+
+/// GetNumberOfConsoleInputEvents counts the input buffer exactly as
+/// documented: the machine has no keyboard, so the count is zero.
+pub(super) fn get_number_of_console_input_events_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    output: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_NOACCESS};
+    if !is_input(handle) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if output == 0 {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    memory
+        .write_u32(output, 0)
+        .map_err(crate::cpu::ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// PeekConsoleInput succeeds on an empty buffer and reads nothing, exactly
+/// as documented for an empty buffer.
+pub(super) fn peek_console_input_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    count_out: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_NOACCESS};
+    if !is_input(handle) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if count_out == 0 || !memory.can_write(count_out, 4) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    memory
+        .write_u32(count_out, 0)
+        .map_err(crate::cpu::ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// ReadConsoleInput is honestly unsupported: reading would block forever on
+/// a machine with no keyboard, and blocking the only executor deadlocks it.
+pub(super) fn read_console_input_typed(
+    state: &ServicesState,
+    teb: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_NOT_SUPPORTED;
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+/// The console code-page setters accept UTF-8 exactly: the capture is UTF-8,
+/// so setting UTF-8 is a correct no-op and anything else would contradict
+/// the capture.
+pub(super) fn set_console_cp_typed(
+    state: &ServicesState,
+    teb: u64,
+    codepage: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_NOT_SUPPORTED;
+    if codepage == 65001 {
+        Ok(1)
+    } else {
+        state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+    }
+}
+
+/// SetConsoleCtrlHandler validates and stores nothing exactly as documented
+/// here: the machine generates no control events, so never firing is the
+/// correct behavior rather than a missing feature.
+pub(super) fn set_console_ctrl_handler_typed(
+    state: &ServicesState,
+    teb: u64,
+    handler: u64,
+    add: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_INVALID_PARAMETER;
+    if handler == 0 && add != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    Ok(1)
+}
+
+/// GenerateConsoleCtrlEvent is honestly unsupported: generating a control
+/// event would need asynchronous delivery to the one process, machinery the
+/// machine does not have.
+pub(super) fn generate_console_ctrl_event_typed(
+    state: &ServicesState,
+    teb: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_NOT_SUPPORTED;
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
 pub(super) fn register(registry: &mut crate::imports::ImportRegistry, state: &Arc<ServicesState>) {
     use super::{
         ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
@@ -295,100 +394,6 @@ pub(super) fn register(registry: &mut crate::imports::ImportRegistry, state: &Ar
         },
     );
 
-    // The console input buffer is empty and stays empty: the machine has no
-    // keyboard. Counting its events is exact.
-    let count_events = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetNumberOfConsoleInputEvents",
-        move |args, cpu, memory| {
-            if !is_input(args.rcx) {
-                return count_events.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            if args.rdx == 0 {
-                return count_events.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            memory
-                .write_u32(args.rdx, 0)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
-
-    // Peeking an empty input buffer succeeds and reads nothing, as
-    // documented for an empty buffer.
-    for name in ["PeekConsoleInputA", "PeekConsoleInputW"] {
-        let peek = Arc::clone(state);
-        registry.register(KERNEL32, name, move |args, cpu, memory| {
-            if !is_input(args.rcx) {
-                return peek.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            if args.r9 == 0 || !memory.can_write(args.r9, 4) {
-                return peek.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            memory
-                .write_u32(args.r9, 0)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        });
-    }
-
-    // Reading console input would block forever on a machine with no
-    // keyboard, and blocking the only executor deadlocks it: the read is
-    // honestly unsupported rather than a silent hang.
-    let read_input = Arc::clone(state);
-    for (name, _) in [("ReadConsoleInputA", ()), ("ReadConsoleInputW", ())] {
-        let read_input = Arc::clone(&read_input);
-        registry.register(KERNEL32, name, move |_args, cpu, memory| {
-            let _ = memory;
-            read_input.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
-        });
-    }
-
-    // The console code pages are UTF-8. Setting UTF-8 is a correct no-op;
-    // anything else would contradict the capture, which stays UTF-8.
-    let set_cp = Arc::clone(state);
-    for (name, _) in [("SetConsoleCP", ()), ("SetConsoleOutputCP", ())] {
-        let set_cp = Arc::clone(&set_cp);
-        registry.register(KERNEL32, name, move |args, cpu, memory| {
-            let _ = memory;
-            if args.rcx == 65001 {
-                Ok(1)
-            } else {
-                set_cp.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
-            }
-        });
-    }
-
-    // Control handlers are stored and never fire: the machine generates no
-    // control events, so never firing is the correct behavior rather than a
-    // missing feature. The machine keeps no list beyond the count, since
-    // nothing reads the list back.
-    let ctrl = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SetConsoleCtrlHandler",
-        move |args, cpu, memory| {
-            let _ = memory;
-            if args.rcx == 0 && args.rdx != 0 {
-                return ctrl.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            Ok(1)
-        },
-    );
-
-    // Generating a control event would need asynchronous delivery to the
-    // one process, machinery the machine does not have: honestly unsupported.
-    let generate = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GenerateConsoleCtrlEvent",
-        move |_args, cpu, memory| {
-            let _ = memory;
-            generate.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
-        },
-    );
-
     // The A/W variants share a four-byte CHAR_INFO layout, with a one-byte
     // character for ANSI writes. Intersect the screen and caller-buffer
     // rectangles, keeping the requested rectangle's origin for indexing.
@@ -489,15 +494,6 @@ pub(super) fn register(registry: &mut crate::imports::ImportRegistry, state: &Ar
         "WriteConsoleOutputW",
         "ReadConsoleOutputA",
         "ReadConsoleOutputW",
-        "GetNumberOfConsoleInputEvents",
-        "PeekConsoleInputA",
-        "PeekConsoleInputW",
-        "ReadConsoleInputA",
-        "ReadConsoleInputW",
-        "SetConsoleCP",
-        "SetConsoleOutputCP",
-        "SetConsoleCtrlHandler",
-        "GenerateConsoleCtrlEvent",
     ] {
         registry.alias(CONSOLE_API, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, crate::imports::ServiceStatus::Partial);

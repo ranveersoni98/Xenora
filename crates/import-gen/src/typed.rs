@@ -24,6 +24,11 @@ pub struct Service {
     pub parameters: Vec<Parameter>,
     pub result: String,
     pub handler: String,
+    /// Data export provider: the entry is a documented variable, not a
+    /// function, when this is `Some`. The named Rust function takes the
+    /// services state and guest memory and returns the variable cell's guest
+    /// address, as `ImportRegistry::register_data` expects.
+    pub provider: Option<String>,
     pub before: Option<String>,
     pub status: String,
     pub aliases: Vec<String>,
@@ -120,6 +125,11 @@ pub fn parse_with_test_suites(
             seen_fields.clear();
             continue;
         }
+        if keyword == "data" {
+            services.push(parse_data_signature(rest).map_err(|message| at(&message))?);
+            seen_fields.clear();
+            continue;
+        }
         let service = services
             .last_mut()
             .ok_or_else(|| at("field outside a service"))?;
@@ -129,6 +139,7 @@ pub fn parse_with_test_suites(
         }
         match keyword {
             "handler" => service.handler = rest.to_owned(),
+            "provider" => service.provider = Some(rest.to_owned()),
             "before" => service.before = Some(rest.to_owned()),
             "status" => service.status = rest.to_owned(),
             "alias" => service.aliases.push(rest.to_owned()),
@@ -175,13 +186,39 @@ fn parse_signature(text: &str) -> Result<Service, String> {
         parameters,
         result: result.trim().to_owned(),
         handler: String::new(),
+        provider: None,
+        notes: Vec::new(),
         before: None,
         status: String::new(),
         aliases: Vec::new(),
         failure: String::new(),
         reference: String::new(),
         tests: Vec::new(),
+    })
+}
+
+/// Parse `library symbol` for a data export: no parameters or result,
+/// because the entry documents a variable.
+fn parse_data_signature(text: &str) -> Result<Service, String> {
+    let (library, symbol) = text.split_once(' ').ok_or("missing symbol")?;
+    if symbol.contains(' ') || symbol.contains('(') {
+        return Err("a data export is a bare symbol".into());
+    }
+    Ok(Service {
+        library: library.to_owned(),
+        symbol: symbol.trim().to_owned(),
+        ordinal: None,
+        parameters: Vec::new(),
+        result: "data".to_owned(),
+        handler: String::new(),
+        provider: None,
         notes: Vec::new(),
+        before: None,
+        status: String::new(),
+        aliases: Vec::new(),
+        failure: String::new(),
+        reference: String::new(),
+        tests: Vec::new(),
     })
 }
 
@@ -213,7 +250,18 @@ fn validate(
                 return fail(format!("ordinal {ordinal} already resolves in this module"));
             }
         }
-        if !is_identifier(&service.handler) {
+        let is_data = service.result == "data";
+        if is_data {
+            match &service.provider {
+                Some(provider) if is_identifier(provider) => {}
+                _ => return fail("a data export needs a valid provider".into()),
+            }
+            if !service.handler.is_empty() {
+                return fail("a data export has no handler".into());
+            }
+        } else if service.provider.is_some() {
+            return fail("only a data export may declare a provider".into());
+        } else if !is_identifier(&service.handler) {
             return fail("missing or invalid handler".into());
         }
         if let Some(before) = &service.before
@@ -233,13 +281,15 @@ fn validate(
                 return fail(format!("unsupported parameter type {:?}", parameter.kind));
             }
         }
-        if !RESULTS.contains(&service.result.as_str()) {
+        if service.result != "data" && !RESULTS.contains(&service.result.as_str()) {
             return fail(format!("unsupported result type {:?}", service.result));
         }
         if !matches!(service.status.as_str(), "implemented" | "partial" | "stub") {
             return fail("status must be implemented, partial or stub".into());
         }
-        if service.failure.is_empty() || service.reference.is_empty() {
+        // A data export is never called, so it has no failure contract; the
+        // binding fault of reaching its slot is a runtime-limit invariant.
+        if service.reference.is_empty() || (!is_data && service.failure.is_empty()) {
             return fail("needs a failure contract and a reference".into());
         }
         if service.tests.is_empty() && service.status != "stub" {
@@ -351,6 +401,18 @@ pub fn generate_rust(services: &[Service]) -> String {
          pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {\n",
     );
     for service in services {
+        if let Some(provider) = &service.provider {
+            // A data import binds the variable cell the provider prepares in
+            // guest memory; the slot never carries a dispatch trampoline.
+            let _ = writeln!(
+                out,
+                "    let s = state.clone();\n    registry.register_data({:?}, {:?}, ServiceStatus::{}, move |memory| handlers::{provider}(&s, memory));",
+                service.library,
+                service.symbol,
+                status_variant(&service.status),
+            );
+            continue;
+        }
         let count = service.parameters.len();
         let names: String = (0..count).map(|index| format!(", a{index}")).collect();
         let _ = writeln!(
@@ -433,7 +495,12 @@ pub fn generate_rust(services: &[Service]) -> String {
 /// Coverage report. Each count is distinct; aliases are never services.
 pub fn generate_report(services: &[Service]) -> String {
     let count = |status: &str| services.iter().filter(|s| s.status == status).count();
-    let handlers: BTreeSet<&str> = services.iter().map(|s| s.handler.as_str()).collect();
+    let handlers: BTreeSet<&str> = services
+        .iter()
+        .map(|s| s.handler.as_str())
+        .filter(|handler| !handler.is_empty())
+        .collect();
+    let data = services.iter().filter(|s| s.result == "data").count();
     let aliases: usize = services.iter().map(|s| s.aliases.len()).sum();
     let tested = services.iter().filter(|s| !s.tests.is_empty()).count();
     let mut out = String::from(
@@ -443,7 +510,8 @@ pub fn generate_report(services: &[Service]) -> String {
     );
     for (label, value) in [
         ("Services with a declared ABI", services.len()),
-        ("Generated adapters", services.len()),
+        ("Data exports (variables, not functions)", data),
+        ("Generated adapters", services.len() - data),
         ("Unique handler implementations", handlers.len()),
         ("Implemented", count("implemented")),
         ("Partial", count("partial")),
@@ -461,15 +529,20 @@ pub fn generate_report(services: &[Service]) -> String {
             .iter()
             .map(|p| format!("{}: {}", p.name, p.kind))
             .collect();
+        let signature = if service.result == "data" {
+            "variable".to_owned()
+        } else {
+            format!("({}) -> {}", parameters.join(", "), service.result)
+        };
+        let failure = if service.result == "data" {
+            "never called"
+        } else {
+            service.failure.as_str()
+        };
         let _ = writeln!(
             out,
-            "| `{}!{}` | `({}) -> {}` | {} | {} |",
-            service.library,
-            service.symbol,
-            parameters.join(", "),
-            service.result,
-            service.status,
-            service.failure
+            "| `{}!{}` | `{signature}` | {} | {} |",
+            service.library, service.symbol, service.status, failure
         );
     }
     for service in services {
@@ -640,6 +713,61 @@ mod tests {
             "needs a failure contract",
         );
         rejects("handler h\n", "outside a service");
+    }
+
+    fn data_entry(extra: &str) -> String {
+        format!(
+            "data msvcrt.dll _value\nprovider value_data\nstatus partial\nref x.h\ntest works\n{extra}\n"
+        )
+    }
+
+    #[test]
+    fn data_exports_parse_and_generate_variable_bindings() {
+        let services = parse(&data_entry(""), TESTS).unwrap();
+        let service = &services[0];
+        assert_eq!(service.result, "data");
+        assert_eq!(service.provider.as_deref(), Some("value_data"));
+        assert!(service.parameters.is_empty());
+
+        let generated = generate_rust(&services);
+        assert!(
+            generated.contains(
+                "registry.register_data(\"msvcrt.dll\", \"_value\", ServiceStatus::Partial"
+            ),
+            "generated binding missing: {}",
+            &generated[generated.len().saturating_sub(1500)..]
+        );
+        assert!(generated.contains("handlers::value_data(&s, memory)"));
+        assert!(!generated.contains("register_with_status(\"msvcrt.dll\", \"_value\""));
+    }
+
+    #[test]
+    fn data_exports_reject_function_shapes() {
+        // A data export without a provider cannot bind a cell.
+        let missing = data_entry("").replace("provider value_data\n", "");
+        rejects(&missing, "needs a valid provider");
+        // A data export never carries a dispatch handler.
+        rejects(&data_entry("handler h"), "no handler");
+        // Only a data export may declare a provider.
+        rejects(
+            &entry("kernel32.dll F() -> void", "provider p"),
+            "only a data export",
+        );
+        // A data export is a bare symbol, never a signature.
+        rejects(
+            "data msvcrt.dll _value(a: u32)\nprovider p\nstatus partial\nref x.h\ntest works\n",
+            "bare symbol",
+        );
+    }
+
+    #[test]
+    fn data_exports_collide_with_functions_on_the_same_key() {
+        let text = format!(
+            "{}{}",
+            data_entry(""),
+            entry("msvcrt.dll _value() -> void", "")
+        );
+        rejects(&text, "already resolves");
     }
 
     #[test]

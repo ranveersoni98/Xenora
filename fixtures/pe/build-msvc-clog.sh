@@ -5,10 +5,7 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=${1:-"$here/../../artifacts/msvc-clog"}
 clang=${CLANG:-$(xcrun --find clang++)}
-linker=${LLD_LINK:-/opt/homebrew/opt/lld/bin/lld-link}
-if [ ! -x "$linker" ] && [ -z "${LLD_LINK:-}" ]; then
-    linker="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
-fi
+linker=$(sh "$here/../../scripts/find-win64-linker.sh")
 mkdir -p "$out"
 cd "$out"
 

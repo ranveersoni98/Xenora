@@ -9,7 +9,7 @@ out=$(cd "$out" && pwd)
 clang=${CLANG:-$(xcrun --find clang)}
 rust_lib=$(rustc --print sysroot)/lib
 if [ -n "${LLD_LINK:-}" ]; then
-    linker=$LLD_LINK
+linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../../scripts/find-win64-linker.sh")
     set --
 else
     linker=$rust_lib/rustlib/aarch64-apple-darwin/bin/rust-lld

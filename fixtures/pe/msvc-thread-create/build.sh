@@ -29,8 +29,8 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/xenora-condition.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 
-printf 'LIBRARY msvcp140.dll\nEXPORTS\n _Thrd_create\n _Mtx_init\n _Mtx_lock\n _Mtx_destroy\n _Cnd_init\n _Cnd_destroy\n _Cnd_register_at_thread_exit\n' > msvcp.def
-printf 'LIBRARY kernel32.dll\nEXPORTS\n ExitProcess\n WaitForSingleObject\n GetExitCodeThread\n CloseHandle\n Sleep\n GetCurrentThreadId\n' > kernel.def
+printf 'LIBRARY msvcp140.dll\nEXPORTS\n _Thrd_create\n _Thrd_join\n _Mtx_init\n _Mtx_lock\n _Mtx_destroy\n _Cnd_init\n _Cnd_destroy\n _Cnd_register_at_thread_exit\n' > msvcp.def
+printf 'LIBRARY kernel32.dll\nEXPORTS\n ExitProcess\n CloseHandle\n Sleep\n GetCurrentThreadId\n GetLastError\n VirtualAlloc\n VirtualProtect\n VirtualFree\n' > kernel.def
 for lib in msvcp kernel; do
     link /lib /def:"$lib.def" /machine:x64 /out:"$lib.lib"
 done

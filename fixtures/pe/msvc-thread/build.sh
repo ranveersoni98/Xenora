@@ -30,7 +30,7 @@ trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 
 printf 'LIBRARY msvcp140.dll\nEXPORTS\n _Thrd_start\n _Thrd_join\n _Thrd_detach\n _Thrd_exit\n _Thrd_equal\n _Thrd_current\n _Thrd_id\n _Thrd_yield\n _Thrd_sleep\n _Xtime_get_ticks\n' > msvcp.def
-printf 'LIBRARY kernel32.dll\nEXPORTS\n ExitProcess\n GetCurrentThreadId\n Sleep\n' > kernel.def
+printf 'LIBRARY kernel32.dll\nEXPORTS\n ExitProcess\n GetCurrentThreadId\n OpenThread\n Sleep\n' > kernel.def
 for lib in msvcp kernel; do
     link /lib /def:"$lib.def" /machine:x64 /out:"$lib.lib"
 done

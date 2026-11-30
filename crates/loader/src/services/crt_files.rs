@@ -593,6 +593,9 @@ impl FileStreams {
             return Ok(None);
         }
         if !stream.readable {
+            // Reading a stream opened without read access is an I/O error the
+            // caller observes through the error indicator, not end of file.
+            stream.error = true;
             return Err(EBADF);
         }
         let data = drive.drive_file(&stream.path).ok_or(EBADF)?;
@@ -1870,6 +1873,9 @@ impl FileStreams {
     ) -> Result<Option<Vec<u8>>, u32> {
         let stream = self.open.get_mut(&file).ok_or(EBADF)?;
         if !stream.readable {
+            // Reading a stream opened without read access is an I/O error the
+            // caller observes through the error indicator, not end of file.
+            stream.error = true;
             return Err(EBADF);
         }
         if !orient(stream, false) {

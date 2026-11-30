@@ -1042,6 +1042,13 @@ impl StandardStreams {
         Ok(self.input.take_stdio(count))
     }
 
+    /// Raw bytes of the captured standard input for the Win32 handle layer:
+    /// `ReadFile` on the console input handle reads exactly what the CRT
+    /// streams would, since both name the same device.
+    pub(super) fn stdin_bytes(&mut self, count: usize) -> Vec<u8> {
+        self.input.take_stdio(count)
+    }
+
     pub(super) fn read_items(
         &mut self,
         memory: &mut GuestMemory,

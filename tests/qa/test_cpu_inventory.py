@@ -5,6 +5,7 @@ from pathlib import Path
 from qa.cpu_inventory import (
     build_inventory,
     compact_inventory,
+    discover_fixture_paths,
     expand_forms,
     mnemonic_covers_op,
     parse_fixture_mnemonics,
@@ -58,6 +59,44 @@ class CpuInventory(unittest.TestCase):
         self.assertEqual(mnems, {"add"})
         self.assertTrue(mnemonic_covers_op("je", "jcc"))
         self.assertTrue(mnemonic_covers_op("imul", "imul2"))
+
+    def test_vex_fma_gather_spelling_aliases(self):
+        # The AVX encoding spells a registry operation with a leading v.
+        self.assertTrue(mnemonic_covers_op("vaddps", "addps"))
+        self.assertTrue(mnemonic_covers_op("vmovaps", "movaps"))
+        # Gather forms spell the integer-index shapes with a vp prefix.
+        self.assertTrue(mnemonic_covers_op("vpgatherdd", "gatherdd"))
+        self.assertTrue(mnemonic_covers_op("vgatherdps", "gatherdps"))
+        # FMA forms keep the element-width letter the registry op drops.
+        self.assertTrue(mnemonic_covers_op("vfmadd132pd", "fmadd132p"))
+        self.assertTrue(mnemonic_covers_op("vfmadd132sd", "fmadd132s"))
+        self.assertTrue(mnemonic_covers_op("vfnmadd231ps", "fnmadd231p"))
+        # Masked moves and variable shifts drop prefix and width letter.
+        self.assertTrue(mnemonic_covers_op("vpmaskmovq", "pmaskmov"))
+        self.assertTrue(mnemonic_covers_op("vmaskmovps", "pmaskmov"))
+        self.assertTrue(mnemonic_covers_op("vpsllvd", "vpsllv"))
+        self.assertTrue(mnemonic_covers_op("vpsrlvq", "vpsrlv"))
+        # No inflation: unrelated or absent operations stay uncovered.
+        self.assertFalse(mnemonic_covers_op("vaddps", "addpd"))
+        self.assertFalse(mnemonic_covers_op("vfmadd132pd", "fmadd132s"))
+        self.assertFalse(mnemonic_covers_op("vpxor", "xor"))
+
+    def test_fixture_discovery_picks_up_every_assembly_list(self):
+        paths = discover_fixture_paths(ROOT)
+        names = {path.name for path in paths}
+        # The discovery is not the historic hardcoded trio.
+        self.assertIn("avx.txt", names)
+        self.assertIn("avx2.txt", names)
+        self.assertIn("fma.txt", names)
+        self.assertIn("f16c.txt", names)
+        self.assertIn("avx_forms.txt", names)
+        # AVX fixture mnemonics count as evidence in the built inventory.
+        self.assertIn("vfmadd132pd", self.inv.fixture_mnemonics)
+        self.assertNotIn("fmadd132p", self.inv.ops_missing_fixture_evidence)
+        self.assertNotIn("gatherdd", self.inv.ops_missing_fixture_evidence)
+        self.assertNotIn("pmaskmov", self.inv.ops_missing_fixture_evidence)
+        # Intentionally unsupported operations remain listed as missing.
+        self.assertIn("rcpps", self.inv.ops_missing_fixture_evidence)
 
     def test_compact_and_no_coverage_inflation(self):
         text = compact_inventory(self.inv)

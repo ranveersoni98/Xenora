@@ -805,9 +805,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                         }
                     };
+                // The closure order is unspecified, so exclude the root by
+                // name rather than by position: a dependency already resident
+                // means the unsupported sharing is refused before mutation.
                 let overlaps_resident = closure
                     .iter()
-                    .skip(1)
+                    .filter(|dependency| dependency.as_str() != canonical.as_str())
                     .any(|dependency| modules.handle_for_normalized(dependency).is_some());
                 if overlaps_resident {
                     return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));

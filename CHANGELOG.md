@@ -18,6 +18,9 @@ exact revision and known limitations.
 
 
 ### Added
+
+- `kernel32.dll` now generates the file-time conversion pair `FileTimeToSystemTime` and `SystemTimeToFileTime` and the `QueryUnbiasedInterruptTime` query from the typed runtime-service catalog. The documented range failures with `ERROR_INVALID_PARAMETER`, the sixteen-byte system-time layout and the unbiased elapsed count in 100-nanosecond units are unchanged. The compiled round-trip conversion guest and the clock coherence and monotonicity guests pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

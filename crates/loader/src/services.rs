@@ -2445,6 +2445,46 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// FileTimeToSystemTime decomposes the file time.
+    pub fn filetime_to_system_time(
+        context: &mut ServiceContext<'_>,
+        filetime: u64,
+        system_time: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::filetime_to_system_time_typed(
+            context.state,
+            context.memory,
+            teb,
+            filetime,
+            system_time,
+        )
+    }
+
+    /// SystemTimeToFileTime composes the file time.
+    pub fn system_time_to_filetime(
+        context: &mut ServiceContext<'_>,
+        system_time: u64,
+        filetime: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::system_time_to_filetime_typed(
+            context.state,
+            context.memory,
+            teb,
+            system_time,
+            filetime,
+        )
+    }
+
+    /// QueryUnbiasedInterruptTime answers the elapsed unbiased time.
+    pub fn query_unbiased_interrupt_time(
+        context: &mut ServiceContext<'_>,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::sysinfo::query_unbiased_interrupt_time_typed(context.state, context.memory, out)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

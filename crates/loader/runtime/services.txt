@@ -3589,3 +3589,27 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+# The file-time conversion pair and the unbiased interrupt-time query.
+
+service kernel32.dll FileTimeToSystemTime(filetime: ptr, system_time: ptr) -> u64
+    handler filetime_to_system_time
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented
+    ref timezoneapi.h FileTimeToSystemTime
+    test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
+
+service kernel32.dll SystemTimeToFileTime(system_time: ptr, filetime: ptr) -> u64
+    handler system_time_to_filetime
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented
+    ref timezoneapi.h SystemTimeToFileTime
+    test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
+
+service kernel32.dll QueryUnbiasedInterruptTime(out: ptr) -> u64
+    handler query_unbiased_interrupt_time
+    status partial
+    fails never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented
+    ref realtimeapiset.h QueryUnbiasedInterruptTime
+    test runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit
+    test runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock

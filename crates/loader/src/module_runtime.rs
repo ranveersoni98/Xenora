@@ -559,6 +559,45 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
     }
 }
 
+/// Callback task driving the detach sequence of one dynamic module unload.
+/// TLS callbacks run first, then `DllMain`, each with the detach reason; the
+/// return values are ignored, matching Windows. When the sequence completes
+/// the teardown runs — catalog removal, then image memory and reservation
+/// release — and `FreeLibrary` answers success.
+pub(crate) struct RuntimeUnloadTask {
+    pub calls: VecDeque<InitializerCall>,
+    /// Image base of the module being unloaded.
+    pub base: u64,
+    /// Module catalog the teardown removes the entry from.
+    pub catalog: crate::services::modules::ModuleCatalog,
+}
+
+impl crate::imports::CallbackTask for RuntimeUnloadTask {
+    fn resume(
+        &mut self,
+        _result: u64,
+        _teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        // Detach return values are ignored on Windows; only the sequence
+        // matters. The first detach call was entered by the service start;
+        // each resume either enters the next one or runs the teardown.
+        match self.calls.pop_front() {
+            Some(call) => Ok(CallbackStep::Call {
+                entry: call.entry,
+                args: call.args,
+            }),
+            None => {
+                if let Some(modules) = self.catalog.get() {
+                    let _name = modules.remove_dynamic(self.base);
+                }
+                memory.release_module_image(self.base);
+                Ok(CallbackStep::Return(1))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

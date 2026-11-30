@@ -2010,6 +2010,328 @@ pub(crate) mod handlers {
         super::msvc_mutex::mtx_getconcrtcs_typed(context.memory, mtx)
     }
 
+    /// basic_streambuf the base lock answer exactly as documented.
+    pub fn sb_lock(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_lock_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the base unlock answer exactly as documented.
+    pub fn sb_unlock(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_unlock_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the base overflow answer exactly as documented.
+    pub fn sb_overflow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_overflow_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the base pbackfail answer exactly as documented.
+    pub fn sb_pbackfail(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pbackfail_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the base showmanyc answer exactly as documented.
+    pub fn sb_showmanyc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_showmanyc_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the base underflow answer exactly as documented.
+    pub fn sb_underflow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_underflow_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the base sync answer exactly as documented.
+    pub fn sb_sync(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_sync_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the base imbue answer exactly as documented.
+    pub fn sb_imbue(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_imbue_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the base answers the object itself exactly as documented.
+    pub fn sb_setbuf(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_setbuf_typed(context.state, context.memory, object, buffer, count)
+    }
+
+    /// basic_streambuf the base seeks fail with the zeroed position answer exactly as documented.
+    pub fn sb_seekoff(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        result: u64,
+        a: u64,
+        b: u64,
+        c: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_seekoff_typed(
+            context.state,
+            context.memory,
+            object,
+            result,
+            a,
+            b,
+            c,
+        )
+    }
+
+    /// basic_streambuf the base seeks fail with the zeroed position answer exactly as documented.
+    pub fn sb_seekpos(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        result: u64,
+        a: u64,
+        b: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_seekpos_typed(context.state, context.memory, object, result, a, b)
+    }
+
+    /// basic_streambuf the eback accessor reads the indirect pointer field.
+    pub fn sb_eback(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_eback_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the gptr accessor reads the indirect pointer field.
+    pub fn sb_gptr(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gptr_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the pbase accessor reads the indirect pointer field.
+    pub fn sb_pbase(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pbase_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the pptr accessor reads the indirect pointer field.
+    pub fn sb_pptr(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pptr_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the egptr accessor.
+    pub fn sb_egptr(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_egptr_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the epptr accessor.
+    pub fn sb_epptr(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_epptr_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the gbump adjustment.
+    pub fn sb_gbump(context: &mut ServiceContext<'_>, object: u64, offset: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gbump_typed(context.state, context.memory, object, offset)
+    }
+
+    /// basic_streambuf the pbump adjustment.
+    pub fn sb_pbump(context: &mut ServiceContext<'_>, object: u64, offset: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pbump_typed(context.state, context.memory, object, offset)
+    }
+
+    /// basic_streambuf the setg range setter.
+    pub fn sb_setg(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        first: u64,
+        next: u64,
+        last: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_setg_typed(
+            context.state,
+            context.memory,
+            object,
+            first,
+            next,
+            last,
+        )
+    }
+
+    /// basic_streambuf the two-pointer setp setter.
+    pub fn sb_setp2(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        first: u64,
+        last: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_setp2_typed(context.state, context.memory, object, first, last)
+    }
+
+    /// basic_streambuf the three-pointer setp setter.
+    pub fn sb_setp3(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        first: u64,
+        next: u64,
+        last: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_setp3_typed(
+            context.state,
+            context.memory,
+            object,
+            first,
+            next,
+            last,
+        )
+    }
+
+    /// basic_streambuf the GNDEC internal pointer operation.
+    pub fn sb_gndec(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gndec_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the GNINC internal pointer operation.
+    pub fn sb_gninc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gninc_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the GNPREINC internal pointer operation.
+    pub fn sb_gnpreinc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gnpreinc_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the PNINC internal pointer operation.
+    pub fn sb_pninc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pninc_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the GNAVAIL availability query.
+    pub fn sb_gnavail(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gnavail_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the PNAVAIL availability query.
+    pub fn sb_pnavail(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pnavail_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the no-argument _Init range initialization.
+    pub fn sb_init(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_init_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the six-field _Init form writes the documented ranges.
+    pub fn sb_init_fields(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        gf: u64,
+        gn: u64,
+        gc: u64,
+        pf: u64,
+        pn: u64,
+        pc: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_init_fields_typed(
+            context.state,
+            context.memory,
+            object,
+            gf,
+            gn,
+            gc,
+            pf,
+            pn,
+            pc,
+        )
+    }
+
+    /// basic_streambuf the wide compatibility constructor.
+    pub fn sb_wide_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_ctor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide compatibility destructor.
+    pub fn sb_wide_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide base answer exactly as documented.
+    pub fn sb_wide_lock(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_lock_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide base answer exactly as documented.
+    pub fn sb_wide_unlock(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_unlock_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide base answer exactly as documented.
+    pub fn sb_wide_imbue(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_imbue_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide base answer exactly as documented.
+    pub fn sb_wide_showmanyc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_showmanyc_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide base answer exactly as documented.
+    pub fn sb_wide_sync(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_sync_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide base answer exactly as documented.
+    pub fn sb_wide_uflow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_uflow_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide base answer exactly as documented.
+    pub fn sb_wide_xsgetn(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_xsgetn_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide base answer exactly as documented.
+    pub fn sb_wide_sputc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_sputc_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the wide base answers the object itself.
+    pub fn sb_wide_setbuf(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_setbuf_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+            count,
+        )
+    }
+
+    /// basic_streambuf the wide xsputn compatibility answer.
+    pub fn sb_wide_xsputn(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_xsputn_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+            count,
+        )
+    }
+
+    /// basic_streambuf the wide _Pninc internal operation.
+    pub fn sb_wide_pninc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_pninc_typed(context.state, context.memory, object)
+    }
+
+    /// basic_streambuf the getloc locale query.
+    pub fn sb_narrow_getloc(
+        context: &mut ServiceContext<'_>,
+        result: u64,
+        object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_narrow_getloc_typed(context.state, context.memory, result, object)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

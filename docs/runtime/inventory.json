@@ -17191,7 +17191,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z"
@@ -17261,7 +17261,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Index@ios_base@std@@0HA"
@@ -17871,7 +17871,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?iword@ios_base@std@@QEAAAEAJH@Z"
@@ -17961,7 +17961,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?pword@ios_base@std@@QEAAAEAPEAXH@Z"
@@ -18271,7 +18271,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?xalloc@ios_base@std@@SAHXZ"
@@ -25666,13 +25666,13 @@
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 38,
-    "manual_services": 1005,
+    "manual_services": 1000,
     "ordinal_aliases": 35,
     "partial": 1072,
     "structural_consistency_findings": 16,
     "stub": 0,
-    "typed_registry_entries": 389,
-    "typed_services": 389,
+    "typed_registry_entries": 394,
+    "typed_services": 394,
     "wanted_imports": null,
     "wanted_missing": null
   },

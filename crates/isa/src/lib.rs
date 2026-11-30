@@ -66,6 +66,170 @@ impl Opcode {
     }
 }
 
+/// A `DPP_CTRL [48:40]` value decoded into the operation it selects.
+///
+/// The eight entries are the controls AMD RDNA 2 ISA guide Table 91 defines
+/// for gfx1030; every other 9-bit value is refused when the control dword is
+/// decoded. That includes the wave controls `WAVE_SHL1` at `130`, `WAVE_ROL1`
+/// at `134`, `WAVE_SHR1` at `138` and `WAVE_ROR1` at `13C`, and the row
+/// broadcasts `BCAST15` at `142` and `BCAST31` at `143`, which belong to
+/// earlier targets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Dpp16Control {
+    /// `DPP_QUAD_PERM`, `000-0FF`: lane `n` of a four-lane group reads the lane
+    /// its two-bit selector names, so each entry is `0..=3`.
+    QuadPerm([u8; 4]),
+    /// `DPP_ROW_SL`, `101-10F`: the row shifts left by 1-15 lanes, so lane `n`
+    /// reads lane `n + amount`.
+    RowShiftLeft(u8),
+    /// `DPP_ROW_SR`, `111-11F`: the row shifts right by 1-15 lanes, so lane `n`
+    /// reads lane `n - amount`.
+    RowShiftRight(u8),
+    /// `DPP_ROW_RR`, `121-12F`: the row rotates right by 1-15 lanes, reading
+    /// across the row boundary rather than stopping at it.
+    RowRotateRight(u8),
+    /// `DPP_ROW_MIRROR`, `140`: lane `n` reads lane `15 - (n & 0xf)`.
+    RowMirror,
+    /// `DPP_ROW_HALF_MIRROR`, `141`: lane `n` reads lane `7 - (n & 7)`.
+    RowHalfMirror,
+    /// `DPP_ROW_SHARE`, `150-15F`: every lane of the row reads the named lane.
+    RowShare(u8),
+    /// `DPP_ROW_XMASK`, `160-16F`: lane `n` reads lane `n ^ amount`.
+    RowXMask(u8),
+}
+
+impl Dpp16Control {
+    /// Decodes a 9-bit `DPP_CTRL` field, returning `None` for the values
+    /// gfx1030 does not define: `100`, `110`, `120`, `130-13F`, `142-14F` and
+    /// `170-1FF`.
+    pub fn decode(control: u16) -> Option<Self> {
+        match control {
+            0x000..=0x0ff => Some(Self::QuadPerm([
+                (control & 0x3) as u8,
+                ((control >> 2) & 0x3) as u8,
+                ((control >> 4) & 0x3) as u8,
+                ((control >> 6) & 0x3) as u8,
+            ])),
+            0x101..=0x10f => Some(Self::RowShiftLeft((control & 0xf) as u8)),
+            0x111..=0x11f => Some(Self::RowShiftRight((control - 0x110) as u8)),
+            0x121..=0x12f => Some(Self::RowRotateRight((control - 0x120) as u8)),
+            0x140 => Some(Self::RowMirror),
+            0x141 => Some(Self::RowHalfMirror),
+            0x150..=0x15f => Some(Self::RowShare((control - 0x150) as u8)),
+            0x160..=0x16f => Some(Self::RowXMask((control - 0x160) as u8)),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Dpp16Control {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QuadPerm(selectors) => write!(
+                formatter,
+                "quad_perm:[{},{},{},{}]",
+                selectors[0], selectors[1], selectors[2], selectors[3]
+            ),
+            Self::RowShiftLeft(amount) => write!(formatter, "row_shl:{amount}"),
+            Self::RowShiftRight(amount) => write!(formatter, "row_shr:{amount}"),
+            Self::RowRotateRight(amount) => write!(formatter, "row_rrc:{amount}"),
+            Self::RowMirror => formatter.write_str("row_mirror"),
+            Self::RowHalfMirror => formatter.write_str("row_half_mirror"),
+            Self::RowShare(amount) => write!(formatter, "row_share:{amount}"),
+            Self::RowXMask(amount) => write!(formatter, "row_xmask:{amount}"),
+        }
+    }
+}
+
+/// The DPP form that selected the control dword, and the fields that form
+/// carries. Field positions are AMD RDNA 2 ISA guide Tables 90 and 92, which
+/// the pinned `rdna2.jsonl` records as the `VOP1_VOP_DPP16`, `VOP1_VOP_DPP8`,
+/// `VOP2_VOP_DPP16` and `VOP2_VOP_DPP8` encodings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DppKind {
+    /// Data parallel primitives over 16 lanes, guide 13.3.9.
+    Dpp16 {
+        /// `DPP_CTRL [48:40]`, already checked against Table 91.
+        control: Dpp16Control,
+        /// `FI [50]`: read VGPRs for inactive lanes instead of reading zero.
+        fetch_inactive: bool,
+        /// `BC [51]`: write a destination whose source lane is out of range.
+        bound_control: bool,
+        /// `ROW_MASK [63:60]`, one bit per 16-lane row of the destination.
+        row_mask: u8,
+        /// `BANK_MASK [59:56]`, one bit per four-lane bank of the destination.
+        bank_mask: u8,
+    },
+    /// Data parallel primitives over groups of 8 lanes, guide 13.3.10.
+    Dpp8 {
+        /// `LANE_SEL0` to `LANE_SEL7`, each `0..=7` and indexed by destination
+        /// lane within the eight-lane group.
+        lane_select: [u8; 8],
+        /// Selector 234 fetches inactive lanes; selector 233 reads zero for them.
+        fetch_inactive: bool,
+    },
+}
+
+/// A VGPR source read from another lane instead of the instruction's own.
+///
+/// The instruction still reads `register`; `kind` says which lane supplies it
+/// and which destination lanes are written back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DppSource {
+    /// The VGPR every source lane reads, `SRC0 [39:32]` of the control dword.
+    pub register: u8,
+    /// The DPP form and its control fields.
+    pub kind: DppKind,
+}
+
+impl fmt::Display for DppSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "v{}", self.register)?;
+        match self.kind {
+            DppKind::Dpp16 {
+                control,
+                fetch_inactive,
+                bound_control,
+                row_mask,
+                bank_mask,
+            } => {
+                write!(
+                    formatter,
+                    " {control} row_mask:{row_mask:#x} bank_mask:{bank_mask:#x}"
+                )?;
+                if fetch_inactive {
+                    formatter.write_str(" fi:1")?;
+                }
+                if bound_control {
+                    formatter.write_str(" bound_ctrl:1")?;
+                }
+                Ok(())
+            }
+            DppKind::Dpp8 {
+                lane_select,
+                fetch_inactive,
+            } => {
+                write!(
+                    formatter,
+                    " dpp8:[{},{},{},{},{},{},{},{}]",
+                    lane_select[0],
+                    lane_select[1],
+                    lane_select[2],
+                    lane_select[3],
+                    lane_select[4],
+                    lane_select[5],
+                    lane_select[6],
+                    lane_select[7]
+                )?;
+                if fetch_inactive {
+                    formatter.write_str(" fi:1")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// A 32-bit source for an unmodified vector move.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorSource {
@@ -75,6 +239,8 @@ pub enum VectorSource {
     Scalar(u8),
     /// Inline integer or literal word, represented by its bits.
     Immediate(u32),
+    /// VGPR read through a DPP control dword that follows the instruction.
+    Dpp(DppSource),
 }
 
 impl fmt::Display for VectorSource {
@@ -84,6 +250,7 @@ impl fmt::Display for VectorSource {
             Self::Scalar(VCC_LO) => formatter.write_str("vcc_lo"),
             Self::Scalar(register) => write!(formatter, "s{register}"),
             Self::Immediate(value) => write!(formatter, "0x{value:x}"),
+            Self::Dpp(source) => write!(formatter, "{source}"),
         }
     }
 }
@@ -493,6 +660,9 @@ impl fmt::Display for Instruction {
                         write!(formatter, "s[{base}:{}]", u16::from(base) + 1)?;
                     }
                     VectorSource::Immediate(bits) => write!(formatter, "{}", bits as i32)?,
+                    // Unreachable: AMD RDNA 2 ISA guide 6.9 restricts DPP to
+                    // VOP1 and VOP2, so `vector_compare` refuses it first.
+                    VectorSource::Dpp(source) => write!(formatter, "{source}")?,
                 }
                 write!(formatter, ", v[{src1}:{}]", u16::from(src1) + 1)
             }

@@ -88,6 +88,8 @@ exact revision and known limitations.
 - `CreateHardLinkA`/`CreateHardLinkW` create hard links in the virtual drive: several names share the one file's content, times, attributes and locks exactly as the directory entries of Windows do, writes through any name are visible through all of them, deleting one name keeps the file alive through the others with a surviving alias taking over the canonical entry, and `GetFileInformationByHandle` reports the true link count. busybox `ln` now creates working hard links, measured with the public mingw64 binary on Apple Silicon.
 
 ### Fixed
+
+- The persistent session test forces a stdout write failure even if another process holds the read end. The Metal footprint test measures its 50 session lifetimes in a fresh process so other frame tests cannot leave allocations in the measurement process (#1793).
 - A reused ARM64 DBT engine no longer stops following block links at every stack store when translated code lies on both sides of the stack (#1666). Stores now end a link chain only when they touch a 4 KiB guest page holding translated bytes, inside the existing hull; stores into translated code still end the chain and retranslate. On the V1 `calls` guest the warm engine follows 224 links instead of 21, and its median run time fell from about 78 µs to about 49 µs in a local release measurement on a loaded Apple M1 Max; cold runs and the `branches` and `addressing` workloads are unchanged.
 - The x86 vector test suite passes again on main (#1790). Its REX.W sweep now aims MASKMOVDQU's implicit RDI store at mapped data, so both forms store and their bytes are compared, and the rejected-encoding list uses the reserved 256-bit VEX `vaesenc` now that the 128-bit form executes. No engine behavior changed.
 

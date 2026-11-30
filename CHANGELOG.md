@@ -6,6 +6,15 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Changed
+
+- `docs/interfaces.md` now documents the verified loader-reentrancy
+  behavior: nested `LoadLibrary`/`FreeLibrary` from inside TLS callbacks
+  and `DllMain` complete in correct Windows nesting order — the earlier
+  blanket "loader-lock reentrancy unsupported" claim was wrong about
+  merged behavior.
+
+
 ### Added
 
 - Circular-import fixture evidence: `fixtures/pe/cycle` links two modules

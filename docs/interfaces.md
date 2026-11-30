@@ -340,9 +340,16 @@ removed and the image memory releases together with the retained reservation
 span and the image's function table. Exactly the root handle the guest
 received is unpinned at load time; dependency modules of a batch keep their
 process-resident pin until inter-module reference tracking exists and never
-detach. Detach during process teardown, delay-load imports,
-`LOAD_LIBRARY_AS_DATAFILE`, `DONT_RESOLVE_DLL_REFERENCES` and loader-lock
-reentrancy remain unsupported. Sharing one already-resident dependency
+detach. Nested service calls from inside TLS callbacks and `DllMain` execute
+with correct Windows nesting order: a nested `LoadLibrary` completes the
+inner module's full initialization before the calling attach resumes,
+and a nested `FreeLibrary` completes the inner detach before the calling
+detach resumes — both locked by guest-observable fixture evidence.
+True loader-lock serialization is not meaningful in the cooperative
+single-threaded executor, and circular import graphs are refused before
+mutation as documented above. Detach during process teardown, delay-load
+imports, `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES`
+remain unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects

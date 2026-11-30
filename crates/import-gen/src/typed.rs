@@ -30,6 +30,7 @@ pub struct Service {
     pub failure: String,
     pub reference: String,
     pub tests: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -53,6 +54,7 @@ fn validate_before(spec: &str, parameters: &[Parameter]) -> Result<(), String> {
     };
     match (name.as_str(), parameters[index].kind.as_str()) {
         ("run_pending_writer_for_fd", "i32") => Ok(()),
+        ("run_pending_writer_for_stream", "ptr") => Ok(()),
         _ => Err(format!("unknown before hook {spec:?}")),
     }
 }
@@ -121,7 +123,7 @@ pub fn parse_with_test_suites(
         let service = services
             .last_mut()
             .ok_or_else(|| at("field outside a service"))?;
-        let repeatable = matches!(keyword, "alias" | "test");
+        let repeatable = matches!(keyword, "alias" | "test" | "note");
         if !repeatable && !seen_fields.insert(keyword.to_owned()) {
             return Err(at(&format!("repeated field {keyword}")));
         }
@@ -144,6 +146,7 @@ pub fn parse_with_test_suites(
             "fails" => service.failure = rest.to_owned(),
             "ref" => service.reference = rest.to_owned(),
             "test" => service.tests.push(rest.to_owned()),
+            "note" => service.notes.push(rest.to_owned()),
             other => return Err(at(&format!("unknown field {other}"))),
         }
     }
@@ -178,6 +181,7 @@ fn parse_signature(text: &str) -> Result<Service, String> {
         failure: String::new(),
         reference: String::new(),
         tests: Vec::new(),
+        notes: Vec::new(),
     })
 }
 
@@ -320,16 +324,22 @@ pub fn generate_rust(services: &[Service]) -> String {
             .iter()
             .map(|p| format!("Parameter {{ name: {:?}, kind: {:?} }}", p.name, p.kind))
             .collect();
+        let notes: String = service
+            .notes
+            .iter()
+            .map(|note| format!("        // {note}\n"))
+            .collect();
         let _ = writeln!(
             out,
             "    ServiceMetadata {{\n        library: {:?},\n        symbol: {:?},\n        \
-             parameters: &[{}],\n        result: {:?},\n        status: ServiceStatus::{},\n        \
+             parameters: &[{}],\n        result: {:?},\n        status: ServiceStatus::{},\n{}        \
              aliases: {},\n        failure: {:?},\n        reference: {:?},\n        tests: {},\n    }},",
             service.library,
             service.symbol,
             parameters.join(", "),
             service.result,
             status_variant(&service.status),
+            notes,
             string_list(&service.aliases),
             service.failure,
             service.reference,
@@ -372,6 +382,18 @@ pub fn generate_rust(services: &[Service]) -> String {
                         out,
                         "        if a{index} >= 0 {{\n            \
                          crate::services::crt::run_pending_writer_for_fd(&s, a{index} as u32, memory);\n        }}"
+                    );
+                }
+                "run_pending_writer_for_stream" => {
+                    out.push_str(
+                        "        // A pipe the deferred CreateProcess child feeds cannot answer until\n\
+                         \x20       // the child has run: stream reads pull straight from the descriptor\n\
+                         \x20       // layer, so the stream half of the pipe trigger fires here as the\n\
+                         \x20       // `_read` wiring does.\n",
+                    );
+                    let _ = writeln!(
+                        out,
+                        "        crate::services::crt::run_pending_writer_for_stream(&s, a{index}, memory);"
                     );
                 }
                 _ => unreachable!("before hook was validated during parsing"),

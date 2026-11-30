@@ -371,6 +371,9 @@ impl SymbolDb {
             "UCRT internal stream buffer query",
         );
         self.win32_stub(m, "_wfopen", false, "Wide-char fopen — stub returning null");
+        for module in [m, "ucrtbase.dll"] {
+            self.ins(module, "_set_fmode", Classification::StandardService);
+        }
     }
 
     // ---- api-ms-win-crt-runtime --------------------------------------------
@@ -395,7 +398,6 @@ impl SymbolDb {
             }
         }
         self.win32_stub(m, "_set_app_type", false, "CRT app-type hint — no-op");
-        self.win32_stub(m, "_set_fmode", false, "CRT file mode hint — no-op");
         self.win32_stub(m, "_set_new_mode", false, "CRT new-mode hint — no-op");
         self.win32_stub(
             m,

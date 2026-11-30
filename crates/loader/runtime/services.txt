@@ -2363,6 +2363,15 @@ service ucrtbase.dll _set_invalid_parameter_handler(handler: ptr) -> ptr
     ref stdlib.h _set_invalid_parameter_handler
     test crt_startup_handlers_return_the_previous_handler
 
+service ucrtbase.dll _set_fmode(mode: i32) -> i32
+    handler set_file_mode
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    note writes the shared _fmode cell for _O_TEXT, _O_BINARY or _O_WTEXT and answers zero; another value answers EINVAL without changing the cell
+    fails sets errno to EINVAL for an unsupported mode; the invalid-parameter callback contract is not modelled
+    ref Microsoft Learn, C runtime library reference, _set_fmode
+    test set_fmode_updates_the_guest_file_mode_cell
+
 service ucrtbase.dll __p__fmode() -> ptr
     handler file_mode_pointer
     status partial

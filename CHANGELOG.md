@@ -19,6 +19,13 @@ exact revision and known limitations.
 
 ### Added
 
+- `_set_fmode` now binds from `ucrtbase.dll` and
+  `api-ms-win-crt-stdio-l1-1-0.dll` and writes the guest `_fmode` cell exposed
+  by `__p__fmode` for the documented `_O_TEXT`, `_O_BINARY` and `_O_WTEXT`
+  modes. Other values leave the cell unchanged, set `errno` to `EINVAL` and
+  return `EINVAL`; the invalid-parameter callback path remains unmodelled.
+  Local translated-service evidence only; no Windows, Xbox hardware, game
+  execution or independent-acceptance claim is made (#2041).
 - Exact static imports for the five existing bounded Universal CRT string
   handlers now resolve through `api-ms-win-crt-string-l1-1-0.dll`, and
   `lstrcmpW` also resolves through the obsolete core-string API-set spelling

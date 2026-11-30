@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Runtime loading of provisioned closed-world modules.
+//!
+//! This layer adapts the non-executing preparation pipeline of
+//! `module_store.rs` to the constraints of a running guest: the import
+//! registry lives inside the engine, so service resolution uses a snapshot of
+//! resolution keys captured at registration time and dynamic service
+//! trampolines instead of `ImportRegistry` access. Initialization execution
+//! is deliberately not performed here either; the returned initializer
+//! sequence is consumed by the callback-task layer in the module services.
+//!
+//! Data imports from services are honestly refused rather than bound: their
+//! providers are host closures inside the registry that this layer cannot
+//! reach. Runtime-loaded modules importing service data cells fail before
+//! mutation with an explicit error.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt;
+
+use crate::cpu::ExitReason;
+use crate::import_table::ImportName;
+use crate::imports::{CallbackStep, DynamicTrampolines, ImportRegistry, ServiceStatus};
+use crate::memory::GuestMemory;
+use crate::module_binding::{ModuleBindingError, ModuleBindingPlan};
+use crate::module_exceptions::{ModuleExceptionError, register_module_exception_directories};
+use crate::module_graph::{DependencyComponent, ModuleGraph, ModuleGraphError, PackageModule};
+use crate::module_iat::{ModuleIatError, bind_module_iat};
+use crate::module_init::{
+    ModuleInitializationComponent, ModuleInitializationEntry, ModuleInitializationError,
+    plan_module_initialization,
+};
+use crate::module_layout::{
+    AddressInterval, ImageLayoutFailure, ImageLayoutOutcome, ModuleImageDescriptor,
+    ModuleLayoutArena, ModuleLayoutError, ModuleLayoutPlan,
+};
+use crate::module_memory::{
+    ExplicitModuleImage, ModuleMemoryError, ModuleRelocationError, map_module_batch,
+    relocate_module_batch,
+};
+use crate::module_store::ProvisionedModuleStore;
+use crate::module_tls::{ModuleTlsError, prepare_module_tls};
+use crate::pe::{ParsedPe, PeError};
+
+/// Runtime placement arena for dynamically loaded modules. The startup arena
+/// holds the main image and startup companions; runtime loads use a disjoint
+/// high range so the two policies never compete for the same slots. This is a
+/// Xenora policy choice, not a Windows compatibility claim.
+/// `ERROR_DLL_INIT_FAILED`: a `DllMain` answered FALSE for process attach.
+const ERROR_DLL_INIT_FAILED: u32 = 1114;
+
+pub(crate) const RUNTIME_MODULE_ARENA: ModuleLayoutArena = ModuleLayoutArena {
+    base: 0x0000_0180_0000_0000,
+    size: 0x4_0000_0000,
+};
+
+/// Service resolution keys captured while the registry is still outside the
+/// engine. Binding at runtime writes dynamic trampolines through the shared
+/// `Arc` handle; exposure of one service index is idempotent, so repeated
+/// loads importing the same service never consume extra trampoline state.
+pub(crate) struct RuntimeServiceKeys {
+    keys: HashMap<(String, ImportName), (usize, ServiceStatus, bool)>,
+    trampolines: DynamicTrampolines,
+}
+
+impl RuntimeServiceKeys {
+    pub(crate) fn capture(registry: &ImportRegistry) -> Self {
+        let mut keys = HashMap::new();
+        for (module, name, descriptor) in registry.iter_resolution_keys() {
+            if let Some(index) = registry.resolution_index(module, name) {
+                keys.insert(
+                    (module.to_ascii_lowercase(), name.clone()),
+                    (index, descriptor.status, descriptor.data_import),
+                );
+            }
+        }
+        Self {
+            keys,
+            trampolines: registry.dynamic_trampolines(),
+        }
+    }
+
+    fn lookup(&self, module: &str, name: &ImportName) -> Option<(usize, ServiceStatus, bool)> {
+        self.keys
+            .get(&(module.to_ascii_lowercase(), name.clone()))
+            .copied()
+    }
+}
+
+/// Why a runtime load could not be prepared.
+#[derive(Debug)]
+pub(crate) enum RuntimeLoadError {
+    UnknownModule {
+        name: String,
+    },
+    Graph(ModuleGraphError),
+    CircularDependency {
+        modules: Vec<String>,
+    },
+    Pe(PeError),
+    Layout(ModuleLayoutError),
+    ImageNotPlaced {
+        image_index: usize,
+        reason: ImageLayoutFailure,
+    },
+    BindingPlan(ModuleBindingError),
+    Map(ModuleMemoryError),
+    Relocate(ModuleRelocationError),
+    Exceptions(ModuleExceptionError),
+    Bind(ModuleIatError),
+    Tls(ModuleTlsError),
+    InitializationPlan(ModuleInitializationError),
+    ArithmeticOverflow,
+    StubService {
+        module: String,
+        symbol: String,
+    },
+    UnsupportedDataImport {
+        module: String,
+        symbol: String,
+    },
+    UnwrittenSlots {
+        written: usize,
+        total: usize,
+    },
+    Memory(crate::memory::MemoryError),
+}
+
+impl fmt::Display for RuntimeLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownModule { name } => {
+                write!(f, "no provisioned module is named {name:?}")
+            }
+            Self::Graph(error) => write!(f, "module graph rejected: {error}"),
+            Self::CircularDependency { modules } => {
+                write!(f, "circular module dependency: {}", modules.join(", "))
+            }
+            Self::Pe(error) => write!(f, "image parse failed: {error}"),
+            Self::Layout(error) => write!(f, "module layout rejected: {error}"),
+            Self::ImageNotPlaced {
+                image_index,
+                reason,
+            } => write!(f, "image {image_index} was not placed: {reason}"),
+            Self::BindingPlan(error) => write!(f, "binding plan rejected: {error}"),
+            Self::Map(error) => write!(f, "module mapping failed: {error}"),
+            Self::Relocate(error) => write!(f, "module relocation failed: {error}"),
+            Self::Exceptions(error) => write!(f, "exception registration failed: {error}"),
+            Self::Bind(error) => write!(f, "import binding failed: {error}"),
+            Self::Tls(error) => write!(f, "TLS preparation failed: {error}"),
+            Self::InitializationPlan(error) => {
+                write!(f, "initialization planning failed: {error}")
+            }
+            Self::ArithmeticOverflow => f.write_str("address arithmetic overflow"),
+            Self::StubService { module, symbol } => {
+                write!(f, "import {module}!{symbol} is a stub service")
+            }
+            Self::UnsupportedDataImport { module, symbol } => write!(
+                f,
+                "import {module}!{symbol} is a service data cell, unsupported at runtime"
+            ),
+            Self::UnwrittenSlots { written, total } => {
+                write!(f, "{written} of {total} import slots were written")
+            }
+            Self::Memory(error) => write!(f, "memory error: {error}"),
+        }
+    }
+}
+
+/// One initializer call in dependency order: TLS callbacks then the module's
+/// potential `DllMain`, both with `DLL_PROCESS_ATTACH` and a null reserved
+/// argument for the dynamic load.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InitializerCall {
+    pub entry: u64,
+    pub args: [u64; 4],
+    /// True when this call is a `DllMain` whose zero result fails the load.
+    pub dll_main: bool,
+}
+
+/// A fully prepared runtime load. Memory preparation is complete; nothing has
+/// executed. The initialization sequence must run before the reference count
+/// is published.
+pub(crate) struct RuntimeLoadPreparation {
+    /// Handle of the requested root module: its image base.
+    pub root_handle: u64,
+    /// `(file name, base, size_of_image, parsed export table)` for every
+    /// newly mapped module, in graph order.
+    pub registrations: Vec<(String, u64, u32, Option<crate::export_table::ExportTable>)>,
+    /// Canonical file names of every newly mapped module, for the already
+    /// loaded-overlap check the caller performs before preparation.
+    pub initializers: Vec<InitializerCall>,
+}
+
+/// Canonical names of the transitive in-store dependency closure of one root,
+/// including the root itself. The module services use this to refuse a load
+/// whose dependency is already resident: re-loading a resident dependency is
+/// not yet supported, and the honest failure happens before any mutation.
+pub(crate) fn runtime_dependency_names(
+    store: &ProvisionedModuleStore,
+    root: &str,
+) -> Result<Vec<String>, RuntimeLoadError> {
+    let all_modules: Vec<_> = store.modules().collect();
+    let all_package: Vec<PackageModule<'_>> = all_modules
+        .iter()
+        .map(|module| PackageModule {
+            file_name: module.name(),
+            bytes: module.bytes(),
+        })
+        .collect();
+    let all_graph = ModuleGraph::build(&all_package).map_err(RuntimeLoadError::Graph)?;
+    let canonical = root.to_ascii_lowercase();
+    let root_index = store
+        .get(&canonical)
+        .and_then(|module| {
+            all_graph
+                .modules()
+                .iter()
+                .position(|node| node.canonical_file_name == module.canonical_name())
+        })
+        .ok_or_else(|| RuntimeLoadError::UnknownModule {
+            name: root.to_owned(),
+        })?;
+    let mut selected = BTreeSet::from([root_index]);
+    let mut queue = VecDeque::from([root_index]);
+    while let Some(consumer) = queue.pop_front() {
+        for edge in all_graph
+            .dependency_edges()
+            .iter()
+            .filter(|edge| edge.consumer == consumer)
+        {
+            if selected.insert(edge.provider) {
+                queue.push_back(edge.provider);
+            }
+        }
+    }
+    Ok(selected
+        .iter()
+        .map(|&index| all_modules[index].canonical_name().to_owned())
+        .collect())
+}
+
+/// Prepare one provisioned module and its transitive in-store dependencies as
+/// one memory transaction. On any error the address space is unchanged.
+///
+/// The caller must have already rejected modules that are already loaded;
+/// this function always maps the full transitive closure freshly.
+pub(crate) fn prepare_runtime_module_load(
+    store: &ProvisionedModuleStore,
+    root: &str,
+    services: &RuntimeServiceKeys,
+    thread_tls_base: u64,
+    memory: &mut GuestMemory,
+) -> Result<RuntimeLoadPreparation, RuntimeLoadError> {
+    let all_modules: Vec<_> = store.modules().collect();
+    let all_package: Vec<PackageModule<'_>> = all_modules
+        .iter()
+        .map(|module| PackageModule {
+            file_name: module.name(),
+            bytes: module.bytes(),
+        })
+        .collect();
+    let all_graph = ModuleGraph::build(&all_package).map_err(RuntimeLoadError::Graph)?;
+
+    let canonical = root.to_ascii_lowercase();
+    let root_index = store
+        .get(&canonical)
+        .and_then(|module| {
+            all_graph
+                .modules()
+                .iter()
+                .position(|node| node.canonical_file_name == module.canonical_name())
+        })
+        .ok_or_else(|| RuntimeLoadError::UnknownModule {
+            name: root.to_owned(),
+        })?;
+    let mut selected = BTreeSet::from([root_index]);
+    let mut queue = VecDeque::from([root_index]);
+    while let Some(consumer) = queue.pop_front() {
+        for edge in all_graph
+            .dependency_edges()
+            .iter()
+            .filter(|edge| edge.consumer == consumer)
+        {
+            if selected.insert(edge.provider) {
+                queue.push_back(edge.provider);
+            }
+        }
+    }
+
+    let selected_package: Vec<PackageModule<'_>> = selected
+        .iter()
+        .map(|&index| PackageModule {
+            file_name: all_modules[index].name(),
+            bytes: all_modules[index].bytes(),
+        })
+        .collect();
+    let graph = ModuleGraph::build(&selected_package).map_err(RuntimeLoadError::Graph)?;
+    for component in graph.dependency_order() {
+        if let DependencyComponent::Circular(indexes) = component {
+            return Err(RuntimeLoadError::CircularDependency {
+                modules: indexes
+                    .iter()
+                    .map(|&index| graph.modules()[index].file_name.clone())
+                    .collect(),
+            });
+        }
+    }
+
+    let parsed: Vec<ParsedPe> = selected_package
+        .iter()
+        .map(|module| ParsedPe::parse(module.bytes))
+        .collect::<Result<_, _>>()
+        .map_err(RuntimeLoadError::Pe)?;
+    let images: Vec<ExplicitModuleImage<'_>> = parsed
+        .iter()
+        .zip(selected_package.iter())
+        .map(|(pe, module)| ExplicitModuleImage {
+            pe,
+            bytes: module.bytes,
+        })
+        .collect();
+    let descriptors: Vec<ModuleImageDescriptor> = parsed
+        .iter()
+        .map(ModuleImageDescriptor::from_parsed_pe)
+        .collect();
+    let occupied: Vec<AddressInterval> = memory
+        .occupied_intervals()
+        .into_iter()
+        .map(|(start, end)| AddressInterval::new(start, end))
+        .collect();
+    let plan = ModuleLayoutPlan::build(RUNTIME_MODULE_ARENA, &occupied, &descriptors)
+        .map_err(RuntimeLoadError::Layout)?;
+    for image in plan.images() {
+        if let ImageLayoutOutcome::Failed(reason) = image.outcome {
+            return Err(RuntimeLoadError::ImageNotPlaced {
+                image_index: image.index,
+                reason,
+            });
+        }
+    }
+    let bases = plan
+        .base_addresses()
+        .ok_or(RuntimeLoadError::ArithmeticOverflow)?;
+    let binding_plan =
+        ModuleBindingPlan::build(&graph, &bases).map_err(RuntimeLoadError::BindingPlan)?;
+
+    // Resolve every import before mutation: services first, then package
+    // exports. Service data imports are unsupported at runtime because their
+    // providers are unreachable host closures.
+    let mut service_slots = Vec::new();
+    for resolution in binding_plan.slots() {
+        let slot_address = bases[resolution.consumer.index]
+            .checked_add(u64::from(resolution.slot_rva))
+            .ok_or(RuntimeLoadError::ArithmeticOverflow)?;
+        if let Some((index, status, data)) =
+            services.lookup(&resolution.requested_module, &resolution.requested_symbol)
+        {
+            if status == ServiceStatus::Stub {
+                return Err(RuntimeLoadError::StubService {
+                    module: resolution.requested_module.clone(),
+                    symbol: resolution.requested_symbol.to_string(),
+                });
+            }
+            if data {
+                return Err(RuntimeLoadError::UnsupportedDataImport {
+                    module: resolution.requested_module.clone(),
+                    symbol: resolution.requested_symbol.to_string(),
+                });
+            }
+            service_slots.push((index, slot_address));
+        }
+    }
+
+    let before = memory.clone();
+    let prepared = (|| {
+        let reservations =
+            map_module_batch(&images, &plan, memory).map_err(RuntimeLoadError::Map)?;
+        relocate_module_batch(&images, &reservations, memory)
+            .map_err(RuntimeLoadError::Relocate)?;
+        register_module_exception_directories(&images, &reservations, memory)
+            .map_err(RuntimeLoadError::Exceptions)?;
+        let iat_report = bind_module_iat(&images, &reservations, &graph, &binding_plan, memory)
+            .map_err(RuntimeLoadError::Bind)?;
+        let tls = prepare_module_tls(&images, &reservations, memory, thread_tls_base)
+            .map_err(RuntimeLoadError::Tls)?;
+        for &(index, slot_address) in &service_slots {
+            let trampoline = services.trampolines.expose(index);
+            memory
+                .write_u64_bypass(slot_address, trampoline)
+                .map_err(RuntimeLoadError::Memory)?;
+        }
+        let written = iat_report.written_slot_count() + service_slots.len();
+        if written != binding_plan.slots().len() {
+            return Err(RuntimeLoadError::UnwrittenSlots {
+                written,
+                total: binding_plan.slots().len(),
+            });
+        }
+        Ok((reservations, tls))
+    })();
+    let (reservations, tls) = match prepared {
+        Ok(done) => done,
+        Err(error) => {
+            *memory = before;
+            return Err(error);
+        }
+    };
+
+    let init_plan = plan_module_initialization(
+        &selected_package,
+        &images,
+        &graph,
+        &reservations,
+        Some(&tls),
+    )
+    .map_err(RuntimeLoadError::InitializationPlan)?;
+
+    let mut initializers = Vec::new();
+    for component in &init_plan.components {
+        let ModuleInitializationComponent::Acyclic(metadata) = component else {
+            // The graph-level circular check above rejects these first, so a
+            // circular component here means the plan disagrees with the graph.
+            return Err(RuntimeLoadError::CircularDependency { modules: vec![] });
+        };
+        let base = bases[metadata.image_index];
+        for &callback in &metadata.tls_callbacks {
+            initializers.push(InitializerCall {
+                entry: callback,
+                args: [base, 1, 0, 0],
+                dll_main: false,
+            });
+        }
+        if let ModuleInitializationEntry::DllMain { address } = metadata.entry {
+            initializers.push(InitializerCall {
+                entry: address,
+                args: [base, 1, 0, 0],
+                dll_main: true,
+            });
+        }
+    }
+
+    let registrations = graph
+        .modules()
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            (
+                node.file_name.clone(),
+                bases[index],
+                parsed[index].size_of_image,
+                node.exports.clone(),
+            )
+        })
+        .collect();
+    let root_position = graph
+        .modules()
+        .iter()
+        .position(|node| node.canonical_file_name == canonical)
+        .expect("root is in the selected graph");
+    Ok(RuntimeLoadPreparation {
+        root_handle: bases[root_position],
+        registrations,
+        initializers,
+    })
+}
+
+/// Callback task driving the initializer sequence of one runtime load. Each
+/// step runs one TLS callback or `DllMain`; the first zero `DllMain` result
+/// fails the load with the documented process-resident deviation: the images
+/// stay mapped and registered, no reference is published, and `LoadLibrary`
+/// returns null.
+pub(crate) struct RuntimeLoadTask {
+    pub calls: VecDeque<InitializerCall>,
+    pub handle: u64,
+    pub pending_dll_main: bool,
+    /// Host service state, for the `ERROR_DLL_INIT_FAILED` last-error of a
+    /// zero `DllMain` result.
+    pub state: std::sync::Arc<crate::services::ServicesState>,
+}
+
+impl crate::imports::CallbackTask for RuntimeLoadTask {
+    fn resume(
+        &mut self,
+        result: u64,
+        _teb: u64,
+        _memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        if self.pending_dll_main {
+            self.pending_dll_main = false;
+            if result == 0 {
+                self.calls.clear();
+                self.state.set_last_error(_teb, ERROR_DLL_INIT_FAILED);
+                return Ok(CallbackStep::Return(0));
+            }
+        }
+        match self.calls.pop_front() {
+            Some(call) => {
+                self.pending_dll_main = call.dll_main;
+                Ok(CallbackStep::Call {
+                    entry: call.entry,
+                    args: call.args,
+                })
+            }
+            None => Ok(CallbackStep::Return(self.handle)),
+        }
+    }
+}

@@ -3,17 +3,38 @@
 
 __declspec(dllimport) handle LoadLibraryA(const char *);
 __declspec(dllimport) handle GetModuleHandleA(const char *);
+__declspec(dllimport) void *GetProcAddress(handle, const char *);
 __declspec(dllimport) dword GetLastError(void);
 __declspec(dllimport) void SetLastError(dword);
 
+typedef unsigned int (*boundary_value_fn)(void);
+
 void entry(void) {
     static const char module[] = "xenora_runtime_boundary.dll";
-    // Seed separately so a stale last error cannot satisfy either check.
+    static const char export_name[] = "BoundaryValue";
+    // A name the provisioned store does not admit stays unavailable, with the
+    // module-not-found last error.
     SetLastError(0);
-    if (LoadLibraryA(module) != 0 || GetLastError() != 126)
+    if (LoadLibraryA("xenora_never_provisioned.dll") != 0 || GetLastError() != 126)
         ExitProcess(10);
     SetLastError(0);
-    if (GetModuleHandleA(module) != 0 || GetLastError() != 126)
+    if (GetModuleHandleA(module) != 0)
         ExitProcess(11);
-    ExitProcess(MARKER("consumer: provisioned DLL unavailable\n") ? 0 : 12);
+    handle loaded = LoadLibraryA(module);
+    if (loaded == 0)
+        ExitProcess(12);
+    // The runtime-loaded module answers GetModuleHandleA with the same handle.
+    if (GetModuleHandleA(module) != loaded)
+        ExitProcess(13);
+    boundary_value_fn boundary_value =
+        (boundary_value_fn)GetProcAddress(loaded, export_name);
+    if (boundary_value == 0)
+        ExitProcess(14);
+    if (boundary_value() != 42)
+        ExitProcess(15);
+    // A second load of the same module adds a reference and answers the same
+    // handle rather than mapping a copy.
+    if (LoadLibraryA(module) != loaded)
+        ExitProcess(16);
+    ExitProcess(MARKER("consumer: provisioned export returned 42\n") ? 0 : 17);
 }

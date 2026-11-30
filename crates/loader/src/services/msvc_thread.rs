@@ -18,7 +18,7 @@
 use super::events::{INFINITE, WAIT_FAILED, Waitable, wait_for_objects};
 use super::msvc_xtime::{Timespec64, diff_to_millis2, timespec64_get_sys};
 use super::threads::{RunState, ThreadRequest};
-use super::{ServicesState, process::ABORT_STATUS};
+use super::{ServicesState, THREAD_QUERY_RIGHTS, process::ABORT_STATUS};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::GuestMemory;
@@ -27,7 +27,7 @@ use std::sync::Arc;
 const MODULE: &str = "msvcp140.dll";
 
 const THRD_SUCCESS: u64 = 0;
-const THRD_ERROR: u64 = 2;
+const THRD_ERROR: u64 = 4;
 
 /// `_Thrd_t` offsets inside the sixteen-byte aggregate: the handle in the
 /// first word, the identifier at offset eight.
@@ -89,20 +89,24 @@ fn thrd_join(
         return Ok(THRD_ERROR);
     }
     if code_out != 0 {
-        let (object, _) = match state.thread_handle(teb, handle) {
+        let (object, access) = match state.thread_handle(teb, handle) {
             Ok(found) => found,
             Err(_) => return Ok(THRD_ERROR),
         };
+        if access & THREAD_QUERY_RIGHTS == 0 {
+            return Ok(THRD_ERROR);
+        }
         let code = match &*object.lock().expect("guest waitable state") {
-            Waitable::Thread { exit_code, .. } => exit_code.unwrap_or(0x103),
+            Waitable::Thread { exit_code, .. } => exit_code.unwrap_or(259),
             _ => return Ok(THRD_ERROR),
         };
         memory.write_u32(code_out, code).map_err(fault)?;
     }
-    if !state.close_thread_waitable(handle) {
-        return Ok(THRD_ERROR);
+    if state.close_thread_waitable(handle) {
+        Ok(THRD_SUCCESS)
+    } else {
+        Ok(THRD_ERROR)
     }
-    Ok(THRD_SUCCESS)
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
@@ -212,30 +216,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "_Thrd_sleep",
         ServiceStatus::Implemented,
         move |args, cpu, memory| {
-            // The documented contract suspends the thread until the target
-            // time: sleep the converted difference, re-read the clock and
-            // repeat while the target is still ahead. The service is retried
-            // whole after each wake, so one pass per wake is the documented
-            // loop. The legacy first unconditional sleep is unobservable for
-            // future targets and pathological for expired ones — the
-            // negative millisecond count wraps to a near-infinite wait —
-            // so an already-reached target returns at once.
             let target = Timespec64::read(memory, args.rcx)?;
             let now = timespec64_get_sys(s.clock.as_ref());
-            let reached =
-                now.sec > target.sec || (now.sec == target.sec && now.nsec >= target.nsec);
-            if reached {
-                return Ok(0);
-            }
-            let millis = diff_to_millis2(target, now);
-            if millis <= 0 {
-                // Sub-millisecond remainder rounds down to a zero yield.
-                return s.sleep_thread(cpu.gs_base, 0).map(|_| 0);
-            }
-            match s.sleep_thread(cpu.gs_base, millis as u32) {
-                Ok(_) => Ok(0),
-                Err(blocked) => Err(blocked),
-            }
+            let millis = diff_to_millis2(target, now).max(0) as u32;
+            // Complete the sleep even when a retried call has reached its
+            // target, so the pending wait cannot consume the next call.
+            s.sleep_thread(cpu.gs_base, millis).map(|_| 0)
         },
     );
 

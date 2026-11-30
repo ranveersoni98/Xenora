@@ -2722,3 +2722,24 @@ data msvcrt.dll _timezone
     status partial
     ref stdlib.h _timezone
     test legacy_data_imports_bind_the_crt_variable_cells
+
+# Date and time pictures documented in winnls.h: the locale is a wide-string
+# name, the capacity a signed int whose upper register bits the ABI ignores.
+
+service kernel32.dll GetDateFormatEx(locale: ptr, flags: u32, time: ptr, picture: ptr, buffer: ptr, capacity: u32) -> u32
+    handler get_date_format_ex
+    status partial
+    alias api-ms-win-core-datetime-l1-1-1.dll
+    fails 0 with ERROR_INVALID_PARAMETER for unsupported flags, a longdate or alt-calendar request, an unsupported locale or an invalid date; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small
+    ref winnls.h GetDateFormatEx
+    test runtime_datetime::date_uses_the_numeric_short_picture_and_reports_its_size
+    test runtime_datetime::explicit_pictures_are_formatted_with_quotes_and_escapes
+    test runtime_datetime::unsupported_pictures_locales_and_dates_fail_explicitly
+
+service kernel32.dll GetTimeFormatEx(locale: ptr, flags: u32, time: ptr, picture: ptr, buffer: ptr, capacity: u32) -> u32
+    handler get_time_format_ex
+    status partial
+    alias api-ms-win-core-datetime-l1-1-1.dll
+    fails 0 with ERROR_INVALID_PARAMETER for unsupported flags, an unsupported locale or an invalid time; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small
+    ref winnls.h GetTimeFormatEx
+    test runtime_datetime::time_honours_seconds_marker_and_24_hour_flags

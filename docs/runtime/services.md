@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 312 |
+| Services with a declared ABI | 314 |
 | Data exports (variables, not functions) | 7 |
-| Generated adapters | 305 |
-| Unique handler implementations | 287 |
+| Generated adapters | 307 |
+| Unique handler implementations | 289 |
 | Implemented | 101 |
-| Partial | 211 |
+| Partial | 213 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 312 |
-| API-set aliases (not services) | 380 |
+| Conformance-tested through guest dispatch | 314 |
+| API-set aliases (not services) | 382 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -331,3 +331,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcrt.dll!_fmode` | `variable` | partial | never called |
 | `msvcrt.dll!_commode` | `variable` | partial | never called |
 | `msvcrt.dll!_timezone` | `variable` | partial | never called |
+| `kernel32.dll!GetDateFormatEx` | `(locale: ptr, flags: u32, time: ptr, picture: ptr, buffer: ptr, capacity: u32) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unsupported flags, a longdate or alt-calendar request, an unsupported locale or an invalid date; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small |
+| `kernel32.dll!GetTimeFormatEx` | `(locale: ptr, flags: u32, time: ptr, picture: ptr, buffer: ptr, capacity: u32) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unsupported flags, an unsupported locale or an invalid time; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small |

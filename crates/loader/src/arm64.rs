@@ -633,15 +633,25 @@ impl Arm64Assembler {
         self.emit(0x92800000 | (hw << 21) | ((imm16 as u32) << 5) | (xd as u32 & 0x1f));
     }
 
-    /// Load a full 64-bit constant into register Xd with the fewest MOVZ or
-    /// MOVN plus MOVK instructions: one for each halfword that differs from
-    /// the background the first instruction leaves, and always at least one.
-    /// MOVZ leaves zero halfwords and MOVN leaves 0xFFFF ones, so MOVN is used
-    /// when more halfwords are 0xFFFF than zero.
+    /// Load a 64-bit constant into Xd. Keep a one-word wide move when possible.
+    /// Otherwise try ORR with a logical immediate before using a wide sequence.
     pub fn load_imm_64(&mut self, xd: u8, val: u64) {
+        if val <= u64::from(u16::MAX) {
+            self.movz_64(xd, val as u16, 0);
+            return;
+        }
         let halves: [u16; 4] = std::array::from_fn(|i| (val >> (16 * i)) as u16);
         let zeros = halves.iter().filter(|&&h| h == 0).count();
         let ones = halves.iter().filter(|&&h| h == 0xffff).count();
+        let destination = xd & 31;
+        // ORR (immediate) treats destination 31 as SP. Wide moves discard it.
+        if zeros.max(ones) < 3
+            && destination != XZR
+            && let Some(fields) = Self::logical_immediate_64(val)
+        {
+            self.emit(0xb2000000 | fields | (31 << 5) | u32::from(destination));
+            return;
+        }
         let background = if ones > zeros { 0xffff } else { 0 };
         // The first halfword that differs from the background, or halfword 0
         // when none does (val is 0 or all ones).
@@ -656,6 +666,34 @@ impl Arm64Assembler {
                 self.movk_64(xd, half, index as u8);
             }
         }
+    }
+
+    /// Encode a repeated element with one cyclic run of set bits.
+    fn logical_immediate_64(value: u64) -> Option<u32> {
+        let starts = value & !value.rotate_left(1);
+        if starts == 0 {
+            return None;
+        }
+
+        // With one run per element, adjacent starts give the element width.
+        // Confirm the proposed period before encoding it.
+        let first = starts.trailing_zeros();
+        let rest = starts & (starts - 1);
+        let width = if rest == 0 {
+            64
+        } else {
+            rest.trailing_zeros() - first
+        };
+        if !width.is_power_of_two() || value.rotate_right(width) != value {
+            return None;
+        }
+
+        let element = value & (u64::MAX >> (64 - width));
+        let rotate = width.wrapping_sub(first) & (width - 1);
+        let length = element.count_ones() - 1;
+        let n = u32::from(width == 64);
+        let imms = (!(2 * width - 1) & 0x3f) | length;
+        Some((n << 22) | (rotate << 16) | (imms << 10))
     }
 
     /// LDR (64-bit, unsigned offset): LDR Xt, [Xn, #imm]
@@ -912,6 +950,11 @@ mod tests {
             (0x1234_0000_0000_0000, &[0xd2e24680]),             // movz x0, #0x1234, lsl #48
             (0xffff_0000_ffff_ffff, &[0x92dfffe0]),             // movn x0, #0xffff, lsl #32
             (0x0000_0001_0000_0005, &[0xd28000a0, 0xf2c00020]), // movz #5; movk #1, lsl #32
+            (0xaaaa_aaaa_aaaa_aaaa, &[0xb201f3e0]),             // orr x0, xzr, #0xaaaa...
+            (0x00ff_00ff_00ff_00ff, &[0xb2009fe0]),             // orr x0, xzr, #0x00ff...
+            (0xffff_ffff_0000_0000, &[0xb2607fe0]),             // orr x0, xzr, #0xffffffff00000000
+            (0xc001_c001_c001_c001, &[0xb2028be0]),             // wrapped 16-bit run
+            (0xc000_0000_0000_0003, &[0xb2420fe0]),             // wrapped 64-bit run
             // movn x0, #0xa987; movk x0, #0xedcc, lsl #16
             (0xffff_ffff_edcc_5678, &[0x929530e0, 0xf2bdb980]),
         ];
@@ -928,6 +971,31 @@ mod tests {
             asm.instructions(),
             &[0xd29bde09, 0xf2b35789, 0xf2cacf09, 0xf2e24689]
         );
+
+        let mut asm = Arm64Assembler::new();
+        asm.load_imm_64(XZR, 0xaaaa_aaaa_aaaa_aaaa);
+        assert_eq!(
+            asm.instructions(),
+            &[0xd295555f, 0xf2b5555f, 0xf2d5555f, 0xf2f5555f]
+        );
+    }
+
+    #[test]
+    fn logical_immediate_preserves_all_nzcv_inputs() {
+        let mut asm = Arm64Assembler::new();
+        asm.msr_nzcv(X0);
+        asm.load_imm_64(X9, 0x00ff_00ff_00ff_00ff);
+        asm.mrs_nzcv(X0);
+        asm.ret();
+        let mut jit = crate::jit::JitMemory::new(4096).unwrap();
+        let entry = jit.emit_block(asm.instructions()).unwrap();
+        // SAFETY: the block takes NZCV bits in X0, uses caller-saved X9 and
+        // returns the observed NZCV bits in X0 as an AAPCS64 leaf function.
+        let materialize: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        for flags in 0..16 {
+            let nzcv = flags << 28;
+            assert_eq!(materialize(nzcv), nzcv);
+        }
     }
 
     /// Fewest MOVZ/MOVN/MOVK instructions for `value`: every halfword that is
@@ -940,8 +1008,21 @@ mod tests {
     }
 
     #[test]
-    fn immediates_run_on_the_host_and_use_the_fewest_wide_moves() {
+    fn immediates_run_on_the_host_and_use_the_shortest_supported_sequence() {
+        let mut masks = std::collections::BTreeSet::new();
+        for width in [2, 4, 8, 16, 32, 64] {
+            for ones in 1..width {
+                let run = (1u64 << ones) - 1;
+                let repeated = (0..64)
+                    .step_by(width)
+                    .fold(0, |mask, shift| mask | (run << shift));
+                masks.extend((0..width).map(|rotate| repeated.rotate_right(rotate as u32)));
+            }
+        }
+        assert_eq!(masks.len(), 5334);
+
         let mut values = IMMEDIATE_EDGES.to_vec();
+        values.extend(masks.iter().copied());
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..512 {
             state ^= state >> 12;
@@ -960,16 +1041,17 @@ mod tests {
             }
             values.push(value);
         }
-        let mut jit = crate::jit::JitMemory::new(64 * 1024).unwrap();
+        let mut jit = crate::jit::JitMemory::new(256 * 1024).unwrap();
         for value in values {
             for register in [X0, X9] {
                 let mut asm = Arm64Assembler::new();
                 asm.load_imm_64(register, value);
-                assert_eq!(
-                    asm.instructions().len(),
-                    shortest_wide_move(value),
-                    "{value:#x}"
-                );
+                let expected_words = if masks.contains(&value) {
+                    1
+                } else {
+                    shortest_wide_move(value)
+                };
+                assert_eq!(asm.instructions().len(), expected_words, "{value:#x}");
                 if register != X0 {
                     asm.mov_reg_64(X0, register);
                 }

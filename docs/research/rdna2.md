@@ -84,3 +84,23 @@ Identification is not execution. `xenora shaders coverage` reports forms
 discovered in metadata against forms the semantic decoder accepts
 (`xenora_decoder::SEMANTIC_FORMS`); reference, Metal and native GPU evidence
 per form remains in `docs/status.toml`.
+
+The decoder reads the two DPP controls that section 6.9 of the guide allows.
+"Data parallel primitives are compatible only with: VOP1 and VOP2", so
+`xenora_decoder::decode` reads a DPP16 control dword (`SRC0` 250) and a DPP8
+control dword (`SRC0` 233 and 234) on those two encodings, and refuses a DPP
+selector on a VOPC source, which llvm-mc also refuses. The 9-bit `DPP_CTRL`
+field of the DPP16 control dword is decoded into the operation it selects: a
+quad permutation (`000-0FF`), a row shift left (`101-10F`) or right
+(`111-11F`), a row rotate right (`121-12F`), a row mirror (`140`), a row half
+mirror (`141`), a row share (`150-15F`) and a row exclusive mask (`160-16F`),
+the last of which reads lane `n ^ amount`. The values gfx1030 does not define
+are refused: `100`, `110`, `120`, the wave controls at `130-13F` and the row
+broadcasts at `142-143`, which belong to earlier targets, the unused
+`144-14F`, and everything above `16F`. The four DPP16 source-modifier bits
+have no home on a VOP1 or VOP2 source and are refused rather than dropped.
+
+The decoder records that control and nothing more. The MSL translator refuses
+a DPP source instead of reading the source lane's own value, and the reference
+interpreter implements neither the DPP control dword nor the lane
+permutations, so a DPP instruction decodes but does not execute.

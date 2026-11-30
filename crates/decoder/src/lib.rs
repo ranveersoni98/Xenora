@@ -3,18 +3,18 @@
 use std::fmt;
 
 pub use xenora_isa::{
-    Architecture, CompareRelation, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase,
-    ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource,
-    ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
-    VectorUnaryOp,
+    Architecture, CompareRelation, Dpp16Control, DppKind, DppSource, ExportTarget, ImageSampleOp,
+    Instruction, InterpolationPhase, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp,
+    ScalarImmediateOp, ScalarSource, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op,
+    VectorCompareOp, VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorSwapOp,
+    VectorTernaryVop3Op, VectorUnaryOp,
 };
 use xenora_isa::{
     BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
     V_MOV_B32, VCC_LO,
 };
 
-use xenora_isa::meta::EncodingFamily;
+use xenora_isa::meta::{EncodingFamily, SRC_DPP8, SRC_DPP8_FI, SRC_DPP16};
 use xenora_isa::semantics::{FORM_IDS, OperandRule};
 pub use xenora_isa::semantics::{
     Signedness, VectorBinary, VectorLowering, VectorTernary, VectorUnary, VectorVcc,
@@ -816,12 +816,22 @@ fn vector_compare(
             "expected a VGPR, normal SGPR, vcc_lo or literal binary32 source",
         ));
     }
+    // AMD RDNA 2 ISA guide 6.9: "DPP is compatible only with: VOP1 and VOP2."
+    // The pinned XML has no VOPC DPP form and llvm-mc refuses one, so a DPP
+    // selector here is refused before it can reach `vector_src0`.
+    if matches!(first & 0x1ff, SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16) {
+        return Err(unsupported(
+            mnemonic,
+            "DPP is not available on a VOPC source",
+        ));
+    }
     let (src0, len) = vector_src0(first, bytes, mnemonic)?;
     Ok((Instruction::VectorCompare { op, src0, src1 }, len))
 }
 
-/// The 9-bit SRC0 of a VOP1, VOP2 or VOPC word: a VGPR, `s0-s105`, `vcc_lo`, an
-/// inline integer -16..64 or a literal word; everything else is unsupported.
+/// The 9-bit SRC0 of a VOP1 or VOP2 word: a VGPR, `s0-s105`, `vcc_lo`, an
+/// inline integer -16..64, a literal word or a DPP control dword; everything
+/// else is unsupported.
 fn vector_src0(
     first: u32,
     bytes: &[u8],
@@ -840,6 +850,7 @@ fn vector_src0(
             let len = base_len + 4;
             (VectorSource::Immediate(word(bytes, len)?), len)
         }
+        SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16 => dpp_source(bytes, source, mnemonic)?,
         256..=511 => (VectorSource::Register(source as u8), base_len),
         _ => {
             return Err(unsupported(
@@ -848,6 +859,66 @@ fn vector_src0(
             ));
         }
     })
+}
+
+/// A DPP-modified SRC0. Selectors 233, 234 and 250 replace SRC0 and add a
+/// second dword in its place (AMD RDNA 2 ISA guide Table 77), whose layout is
+/// Table 90 for DPP16 and Table 92 for DPP8.
+///
+/// The DPP16 dword also carries four source-modifier bits, which have no home
+/// on a VOP1 or VOP2 source; they are refused rather than dropped.
+fn dpp_source(
+    bytes: &[u8],
+    selector: u32,
+    mnemonic: &'static str,
+) -> Result<(VectorSource, u8), DecodeErrorKind> {
+    // The base word plus the control dword.
+    let len = 8;
+    let control = word(bytes, len)?;
+    let kind = if selector == SRC_DPP16 {
+        // Table 90: SRC0_NEG [52], SRC0_ABS [53], SRC1_NEG [54], SRC1_ABS [55]
+        // are control-dword bits 20-23.
+        if control & 0x00f0_0000 != 0 {
+            return Err(unsupported(
+                mnemonic,
+                "DPP16 source modifiers are unsupported",
+            ));
+        }
+        // Table 91 names the controls gfx1030 defines; the rest of the 9-bit
+        // DPP_CTRL is reserved or belongs to another target.
+        let Some(control_value) = Dpp16Control::decode(((control >> 8) & 0x1ff) as u16) else {
+            return Err(unsupported(mnemonic, "reserved DPP16 control value"));
+        };
+        DppKind::Dpp16 {
+            control: control_value,
+            // Table 90: FI [50] and BC [51] are control-dword bits 18 and 19.
+            fetch_inactive: control & (1 << 18) != 0,
+            bound_control: control & (1 << 19) != 0,
+            // Table 90: BANK_MASK [59:56] and ROW_MASK [63:60].
+            bank_mask: ((control >> 24) & 0xf) as u8,
+            row_mask: ((control >> 28) & 0xf) as u8,
+        }
+    } else {
+        // Table 92: LANE_SEL0 at bits 42:40 and one every three bits after it,
+        // covering control-dword bits 8-31 with nothing left for a mask.
+        let mut lane_select = [0u8; 8];
+        for (index, lane) in lane_select.iter_mut().enumerate() {
+            *lane = ((control >> (8 + index * 3)) & 0x7) as u8;
+        }
+        DppKind::Dpp8 {
+            lane_select,
+            // Table 92 has no FI bit; the selector itself carries it.
+            fetch_inactive: selector == SRC_DPP8_FI,
+        }
+    };
+    // Table 90/92: SRC0 [39:32] is the VGPR the source lanes read.
+    Ok((
+        VectorSource::Dpp(DppSource {
+            register: (control & 0xff) as u8,
+            kind,
+        }),
+        len,
+    ))
 }
 
 fn move_b32(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), DecodeErrorKind> {
@@ -865,6 +936,7 @@ fn move_b32(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), DecodeErrorKi
         ),
         // AMD RDNA 2 ISA Table 77: VOP1 source selector 242 supplies +1.0f.
         242 => (VectorSource::Immediate(0x3f80_0000), base_len),
+        SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16 => dpp_source(bytes, source, "v_mov_b32_e32")?,
         255 => {
             let len = base_len + 4;
             (VectorSource::Immediate(word(bytes, len)?), len)

@@ -1424,6 +1424,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 }
                 VectorSource::Scalar(register) => read_uniform(register, operations, facts)?,
                 VectorSource::Immediate(bits) => constant(operations, facts, offset, bits),
+                VectorSource::Dpp(_) => {
+                    return Err(error("DPP-modified source is unsupported in MSL"));
+                }
             })
         };
         // Scalar instructions and waits still execute when all lanes are inactive.
@@ -1662,6 +1665,13 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 Some(dst),
                 Op::Constant(read_scalar(ScalarSource::Register(register))?),
             ),
+            // Guide 6.9 permits DPP on a VOP1 move, but MSL lowering has no
+            // lane-permute for it; refuse rather than read `src` as if it were
+            // the destination lane's own value.
+            Instruction::MoveB32 {
+                src: VectorSource::Dpp(_),
+                ..
+            } => return Err(error("DPP-modified source is unsupported in MSL")),
             Instruction::VectorAluVop3 {
                 op,
                 dst,
@@ -1984,6 +1994,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             let high = ((bits as i32) >> 31) as u32;
                             constant(&mut operations, &mut facts, high)
                         }
+                        // The decoder refuses DPP on a VOPC source (guide 6.9).
+                        VectorSource::Dpp(_) => {
+                            return Err(error("DPP-modified source is unsupported in MSL"));
+                        }
                     };
                     Some((left, read(src1 + 1)?))
                 } else {
@@ -2006,6 +2020,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         read_uniform(register, &mut operations, &mut facts)?
                     }
                     VectorSource::Immediate(bits) => constant(&mut operations, &mut facts, bits),
+                    // The decoder refuses DPP on a VOPC source (guide 6.9).
+                    VectorSource::Dpp(_) => {
+                        return Err(error("DPP-modified source is unsupported in MSL"));
+                    }
                 };
                 let src1 = read(src1)?;
                 let mask = Value(operations.len());

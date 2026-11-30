@@ -52,3 +52,9 @@ name = "runtime_services"
 path = "fuzz_targets/runtime_services.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "cpu_engines"
+path = "fuzz_targets/cpu_engines.rs"
+test = false
+doc = false

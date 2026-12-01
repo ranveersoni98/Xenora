@@ -3,7 +3,7 @@
 use std::error::Error;
 
 use xenora_metal::NativeCompute;
-use xenora_shader::{Architecture, ENTRY_POINT, compile};
+use xenora_shader::{Architecture, ComputeOutputMemory, ENTRY_POINT, compile};
 
 const INPUT: [u32; 4] = [0, 1, u32::MAX, 3_989_547_400];
 
@@ -58,7 +58,18 @@ fn run_fixture(metal: &NativeCompute, fixture: Fixture) -> Result<(), Box<dyn Er
         return Err(format!("reference mismatch: {reference:?} != {expected:?}").into());
     }
 
-    let actual = metal.run_words(&compiled.msl, ENTRY_POINT, &INPUT)?;
+    let actual = match compiled.compute_output {
+        Some(ComputeOutputMemory::LaneLocal) => {
+            metal.run_words(&compiled.msl, ENTRY_POINT, &INPUT)?
+        }
+        Some(ComputeOutputMemory::SharedIndexed) => {
+            metal.run_words_zeroed(&compiled.msl, ENTRY_POINT, &INPUT)?
+        }
+        Some(ComputeOutputMemory::FlatAperture) => {
+            metal.run_words_flat(&compiled.msl, ENTRY_POINT, &INPUT)?
+        }
+        None => return Err("graphics pipeline returned for a compute fixture".into()),
+    };
     if actual != reference || actual != expected {
         return Err(format!("Metal mismatch: {actual:?} != {expected:?}").into());
     }

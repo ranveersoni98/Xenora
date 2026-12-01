@@ -38,6 +38,16 @@ fn vop1(op: u32, dst: u32, source: u32) -> Vec<u32> {
     vec![0x7e00_0000 | dst << 17 | op << 9 | (source & 0x1ff)]
 }
 
+/// VOP3 unary encoding: encoding 0b110101 in bits 31-26, VDST 7:0 and OP
+/// 25:16 in the first word; the VGPR source and inline-zero unused fields in
+/// the second.
+fn vop3_unary(op: u32, dst: u32, source: u32) -> [u32; 2] {
+    [
+        0xd400_0000 | (op << 16) | dst,
+        source | (128 << 9) | (128 << 18),
+    ]
+}
+
 /// VOP1 with one literal source word.
 fn vop1_literal(op: u32, dst: u32, literal: u32) -> Vec<u32> {
     vec![0x7e00_0000 | dst << 17 | op << 9 | 255, literal]
@@ -327,6 +337,57 @@ fn all_cases() -> Vec<Case> {
         }
     }
 
+    // The VOP3 encodings of the same two conversions. The VOP3 rule in this
+    // batch accepts a VGPR source only.
+    for (vop1_op, vop3_op, name) in [
+        (10u32, 394u32, "v_cvt_f16_f32_vop3"),
+        (11, 395, "v_cvt_f32_f16_vop3"),
+        (80, 464, "v_cvt_f16_u16_vop3"),
+        (81, 465, "v_cvt_f16_i16_vop3"),
+        (82, 466, "v_cvt_u16_f16_vop3"),
+        (83, 467, "v_cvt_i16_f16_vop3"),
+    ] {
+        for block in 0..16u32 {
+            let raw_input: Vec<u32> = (0..4096u32).map(|lane| block * 4096 + lane).collect();
+            let input: Vec<u32> = if matches!(vop1_op, 11 | 82 | 83) {
+                raw_input
+                    .iter()
+                    .map(|&raw| {
+                        let half = (raw & 0xffff) as u16;
+                        if half & 0x7c00 == 0x7c00 && half & 0x03ff != 0 {
+                            0x7c00
+                        } else {
+                            raw
+                        }
+                    })
+                    .collect()
+            } else {
+                raw_input
+            };
+            let expected: Vec<u32> = match vop1_op {
+                11 => input
+                    .iter()
+                    .map(|&raw| f16_to_f32_bits((raw & 0xffff) as u16).unwrap())
+                    .collect(),
+                10 => input
+                    .iter()
+                    .map(|&raw| match f32_to_f16_bits(raw) {
+                        Some(value) => u32::from(value),
+                        None => 0,
+                    })
+                    .collect(),
+                _ => input.iter().map(|&raw| expected(vop1_op, raw)).collect(),
+            };
+            cases.push(case(
+                name,
+                format!("{name} sweep block {block}"),
+                &[],
+                &vop3_unary(vop3_op, 2, vgpr(1)),
+                input,
+                expected,
+            ));
+        }
+    }
     // Directed boundaries: the overflow threshold, subnormal boundary, signed
     // zeros and infinities for the binary32 source.
     let directed = [
@@ -436,7 +497,7 @@ fn check_cpu_interpreters(cases: &[Case]) {
 #[test]
 fn half_conversions_match_the_exact_model_on_both_cpu_interpreters() {
     let cases = all_cases();
-    assert_eq!(cases.len(), 6 * 16 + 1 + 1 + 8 + 2);
+    assert_eq!(cases.len(), 6 * 16 + 1 + 1 + 8 + 2 + 6 * 16);
     check_cpu_interpreters(&cases);
     eprintln!(
         "vop1_f16_conversions: {} CPU cases per interpreter",
@@ -454,8 +515,8 @@ fn compiler_accepts_the_half_conversion_domain() {
 
 fn assert_rejected(code: &[u8], offset: usize, label: &str) {
     let compiler = compile(Architecture::Gfx1030, code).expect_err(label);
-    let compiler_offset = match compiler {
-        xenora_shader::CompileError::Verify { offset: at, .. } => at,
+    let compiler_offset = match &compiler {
+        xenora_shader::CompileError::Verify { offset: at, .. } => *at,
         xenora_shader::CompileError::Decode(error) => error.offset,
         other => panic!("{label}: unexpected compiler error {other:?}"),
     };
@@ -498,7 +559,7 @@ fn unsupported_half_conversion_encodings_are_refused() {
         }
     }
     // Unsupported VOP1 opcodes.
-    for op in [3u32, 4, 9, 12, 13, 15, 16, 21, 25] {
+    for op in [3u32, 4, 9, 15, 16, 21, 25, 26, 27] {
         reject(
             format!("unsupported VOP1 opcode {op}"),
             vop1(op, 2, vgpr(1)),

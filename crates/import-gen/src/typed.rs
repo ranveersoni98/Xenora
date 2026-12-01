@@ -8,9 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Most arguments one service may declare.
+
 const MAX_PARAMETERS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+
 pub struct Parameter {
     pub name: String,
     pub kind: String,
@@ -51,10 +53,15 @@ fn is_identifier(text: &str) -> bool {
 }
 
 /// PE export names are not Rust identifiers: the MSVC C++ mangling uses
+
 /// `?`, `@` and `$` freely, and ordinals aside any printable non-whitespace
+
 /// spelling the linker can emit is a legitimate export. The catalog line
+
 /// format only needs the name to be non-empty and free of whitespace and
+
 /// parentheses, since the parameter list opens at the first `(`.
+
 fn is_export_name(text: &str) -> bool {
     !text.is_empty()
         && text
@@ -63,7 +70,9 @@ fn is_export_name(text: &str) -> bool {
 }
 
 /// A pre-handler hook is `name(parameter)`. Only the catalogued hooks are
+
 /// accepted; their generated statements keep the typed adapter reproducible.
+
 fn before_hook(spec: &str, parameters: &[Parameter]) -> Option<(String, usize)> {
     let (name, argument) = spec.split_once('(')?;
     let argument = argument.strip_suffix(')')?;
@@ -83,6 +92,7 @@ fn validate_before(spec: &str, parameters: &[Parameter]) -> Result<(), String> {
 }
 
 /// Adapter expression reading parameter `index`, or `None` for an unknown type.
+
 fn reader(kind: &str, index: usize) -> Option<String> {
     Some(match kind {
         "u32" | "i32" | "u64" | "bool32" | "f32" | "f64" => format!("call.{kind}({index})?"),
@@ -98,6 +108,7 @@ fn reader(kind: &str, index: usize) -> Option<String> {
 }
 
 /// Rust type of a result other than void.
+
 fn result_type(kind: &str) -> &'static str {
     match kind {
         "u32" => "u32",
@@ -114,6 +125,7 @@ const RESULTS: [&str; 9] = [
 ];
 
 /// Parse and validate a registry that uses unqualified witnesses in `test_source`.
+
 pub fn parse(text: &str, test_source: &str) -> Result<Vec<Service>, String> {
     parse_with_test_suites(text, test_source, |suite| {
         Err(format!("test suite {suite} was not supplied"))
@@ -121,8 +133,11 @@ pub fn parse(text: &str, test_source: &str) -> Result<Vec<Service>, String> {
 }
 
 /// Parse and validate the registry with an optional source for each named test
+
 /// suite. `test_source` defines unqualified witnesses. `read_suite` receives
+
 /// only a validated suite identifier from a `suite::test` witness.
+
 pub fn parse_with_test_suites(
     text: &str,
     test_source: &str,
@@ -224,7 +239,9 @@ fn parse_signature(text: &str) -> Result<Service, String> {
 }
 
 /// Parse `library symbol` for a data export: no parameters or result,
+
 /// because the entry documents a variable.
+
 fn parse_data_signature(text: &str) -> Result<Service, String> {
     let (library, symbol) = text.split_once(' ').ok_or("missing symbol")?;
     if symbol.contains(' ') || symbol.contains('(') {
@@ -302,9 +319,6 @@ fn validate(
                     "a callback task has no before hook: the hook machinery is dispatch-side"
                         .into(),
                 );
-            }
-            if service.result == "void" {
-                return fail("a callback task answers a value even when it is zero".into());
             }
             for parameter in &service.parameters {
                 if matches!(parameter.kind.as_str(), "f32" | "f64")
@@ -401,6 +415,7 @@ fn string_list(items: &[String]) -> String {
 }
 
 /// Rust source of the adapters and metadata.
+
 pub fn generate_rust(services: &[Service]) -> String {
     let mut out = String::from(
         "// SPDX-License-Identifier: GPL-3.0-or-later\n\n\
@@ -469,9 +484,10 @@ pub fn generate_rust(services: &[Service]) -> String {
             // receives the pieces the task machinery works with. Parameters
             // extract straight from the argument positions, since the task
             // path carries no CPU for the XMM-reading Call adapter.
+            let args_name = if count == 0 { "_args" } else { "args" };
             let _ = writeln!(
                 out,
-                "    let s = state.clone();\n    registry.register_callback_task({:?}, {:?}, ServiceStatus::{}, move |args, teb, memory, scratch| {{",
+                "    let s = state.clone();\n    registry.register_callback_task({:?}, {:?}, ServiceStatus::{}, move |{args_name}, teb, memory, scratch| {{",
                 service.library,
                 service.symbol,
                 status_variant(&service.status),
@@ -580,6 +596,7 @@ pub fn generate_rust(services: &[Service]) -> String {
 }
 
 /// Coverage report. Each count is distinct; aliases are never services.
+
 pub fn generate_report(services: &[Service]) -> String {
     let count = |status: &str| services.iter().filter(|s| s.status == status).count();
     let handlers: BTreeSet<&str> = services
@@ -645,6 +662,7 @@ pub fn generate_report(services: &[Service]) -> String {
 }
 
 #[cfg(test)]
+
 mod tests {
     use super::*;
 
@@ -899,7 +917,6 @@ mod tests {
             &entry("before run_pending_writer_for_fd(x)\n", "i32", "u32"),
             "no before hook",
         );
-        rejects(&entry("", "u32", "void"), "answers a value");
     }
 
     #[test]

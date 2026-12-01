@@ -281,8 +281,8 @@ fn compiler_accepts_the_f32_fract_frexp_domain() {
 
 fn assert_rejected(code: &[u8], offset: usize, label: &str) {
     let compiler = compile(Architecture::Gfx1030, code).expect_err(label);
-    let compiler_offset = match compiler {
-        xenora_shader::CompileError::Verify { offset: at, .. } => at,
+    let compiler_offset = match &compiler {
+        xenora_shader::CompileError::Verify { offset: at, .. } => *at,
         xenora_shader::CompileError::Decode(error) => error.offset,
         other => panic!("{label}: unexpected compiler error {other:?}"),
     };
@@ -320,7 +320,7 @@ fn unsupported_f32_fract_frexp_encodings_are_refused() {
             );
         }
     }
-    for op in [0u32, 2, 3, 4, 9, 12, 13, 15, 16, 21, 22] {
+    for op in [0u32, 2, 3, 4, 9, 15, 16, 21, 22, 26, 27] {
         reject(
             format!("unsupported VOP1 opcode {op}"),
             vop1(op, 2, vgpr(1)),

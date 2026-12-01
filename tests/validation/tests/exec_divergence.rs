@@ -246,6 +246,97 @@ fn cases() -> Vec<Case> {
         }
     }
 
+    // A predicated write whose active and inactive values are both constants
+    // is still lane-dependent. Read the subsequent comparison's whole mask
+    // back on each lane to catch any accidental per-thread uniformity.
+    {
+        let mut code = lanes();
+        code.extend(literal(5, 0));
+        code.extend(literal(6, 1));
+        code.extend(literal(7, 1));
+        code.extend([
+            0x7d88_0d01, // v_cmp_gt_u32 vcc_lo, v1, v6
+            SAVEEXEC_AND,
+            0x7e0a_0281, // v_mov_b32 v5, 1
+            RESTORE,
+            0x7d84_0f05, // v_cmp_eq_u32 vcc_lo, v5, v7
+            0x7e0a_026a, // v_mov_b32 v5, vcc_lo
+        ]);
+        code.extend(store_v5());
+        let input: Vec<u32> = (0..39).map(|n| n % 3).collect();
+        let expected = input
+            .chunks(32)
+            .flat_map(|wave| {
+                let mask = wave.iter().enumerate().fold(0_u32, |mask, (lane, value)| {
+                    mask | (u32::from(*value > 1) << lane)
+                });
+                std::iter::repeat_n(mask, wave.len())
+            })
+            .collect();
+        cases.push(Case {
+            form: "dynamic merge",
+            family: "exec-divergence",
+            label: "comparison of predicated constants".into(),
+            code: words(&code),
+            input,
+            expected,
+        });
+    }
+
+    // Carry-out is gated by EXEC, even if the arithmetic would overflow on
+    // an inactive lane. Return the whole carry mask to every present lane.
+    {
+        let mut code = lanes();
+        code.extend(literal(5, 0));
+        code.extend(literal(6, 0));
+        code.extend([
+            0x7d88_0d01,
+            SAVEEXEC_AND,
+            0xbeea_0380, // s_mov_b32 vcc_lo, 0
+            0x500a_0501, // v_add_co_ci_u32 v5, vcc_lo, v1, v2, vcc_lo
+            RESTORE,
+            0x7e0a_026a,
+        ]);
+        code.extend(store_v5());
+        let input: Vec<u32> = (0..35)
+            .map(|lane| match lane % 4 {
+                0 => 0,
+                1 => u32::MAX,
+                2 => u32::MAX - 1,
+                _ => 17,
+            })
+            .collect();
+        let expected = input
+            .chunks(32)
+            .flat_map(|wave| {
+                let mask = wave.iter().enumerate().fold(0_u32, |mask, (lane, value)| {
+                    mask | (u32::from(*value != 0 && value.checked_add(2).is_none()) << lane)
+                });
+                std::iter::repeat_n(mask, wave.len())
+            })
+            .collect();
+        cases.push(Case {
+            form: "dynamic carry",
+            family: "exec-divergence",
+            label: "carry mask under run-time EXEC".into(),
+            code: words(&code),
+            input,
+            expected,
+        });
+    }
+
+    {
+        let input = vec![0, 17, u32::MAX];
+        cases.push(Case {
+            form: "s_cbranch_execnz",
+            family: "exec-divergence",
+            label: "assembled static execnz fixture".into(),
+            code: include_bytes!("../../../fixtures/rdna2/sopp-execnz.bin").to_vec(),
+            expected: input.clone(),
+            input,
+        });
+    }
+
     // Compile-time bounded loops: a scalar countdown controls backward
     // branches unrolled statically by the lifter. s20 = trips, and each
     // iteration adds v2 to v5 before decrementing; s_cmpk_lg_u32 sets SCC
@@ -256,9 +347,20 @@ fn cases() -> Vec<Case> {
     let sop2 = |op: u32, dst: u32, src0: u32, src1: u32| {
         0x8000_0000u32 | op << 23 | dst << 16 | src1 << 8 | src0
     };
-    for trips in [1u32, 3, 5] {
+    for (trips, divergent) in [
+        (1u32, false),
+        (3, false),
+        (5, false),
+        (1, true),
+        (3, true),
+        (5, true),
+    ] {
         let mut code = lanes();
         code.extend(literal(5, 0));
+        if divergent {
+            code.extend(literal(6, 0));
+            code.extend([0x7d88_0d01, SAVEEXEC_AND]);
+        }
         code.push(sopk(0, 20, trips as u16)); // s_movk_i32 s20, trips
         // loop_start (offset of the add):
         let loop_start_words = code.len();
@@ -272,13 +374,25 @@ fn cases() -> Vec<Case> {
         let branch_words = code.len() + 1;
         let back = loop_start_words as i32 - branch_words as i32;
         code.push(0xbf80_0000 | 2 << 16 | (back as i16 as u16) as u32); // s_branch loop_start
+        if divergent {
+            code.push(RESTORE);
+        }
         code.extend(store_v5());
-        let input: Vec<u32> = (0..40u32).collect();
-        let expected = input.iter().map(|_| 2 * trips).collect();
+        let input: Vec<u32> = (0..40u32).map(|n| n % 3).collect();
+        let expected = input
+            .iter()
+            .map(|value| {
+                if divergent && *value == 0 {
+                    0
+                } else {
+                    2 * trips
+                }
+            })
+            .collect();
         cases.push(Case {
             form: "s_cbranch_scc1",
             family: "exec-divergence",
-            label: format!("bounded loop {trips} trips"),
+            label: format!("bounded loop {trips} trips, runtime EXEC {divergent}"),
             code: words(&code),
             input,
             expected,
@@ -306,6 +420,61 @@ fn divergent_exec_matches_the_guide_on_the_independent_reference() {
         failed.is_empty(),
         "independent reference disagrees: {failed:?}"
     );
+}
+
+#[test]
+fn refuses_runtime_mask_memory_and_uninitialized_destinations() {
+    use xenora_shader::{Architecture, compile};
+    let mut setup = lanes();
+    setup.extend(literal(6, 0));
+    setup.extend([0x7d88_0d01, SAVEEXEC_AND]);
+    let mut write_new_register = setup.clone();
+    write_new_register.push(0x7e0a_0281); // v5 was not initialized before EXEC became run-time.
+    write_new_register.push(RESTORE);
+    write_new_register.extend(store_v5());
+
+    let mut memory_after_mask = setup.clone();
+    memory_after_mask.extend([0xe070_2000, 0x8001_0200, RESTORE, 0xbbfd_0000, END]);
+
+    let mut unsupported_saveexec = setup.clone();
+    unsupported_saveexec.extend([0xbe8d_3f6a, RESTORE]); // s_andn2_saveexec_b32 s13, vcc_lo
+    unsupported_saveexec.extend(literal(5, 0));
+    unsupported_saveexec.extend(store_v5());
+
+    let mut backward_runtime = setup;
+    backward_runtime.extend([0xbf88_ffff, RESTORE]);
+    backward_runtime.extend(literal(5, 0));
+    backward_runtime.extend(store_v5());
+
+    for code in [
+        write_new_register,
+        memory_after_mask,
+        unsupported_saveexec,
+        backward_runtime,
+    ] {
+        let code = words(&code);
+        assert!(compile(Architecture::Gfx1030, &code).is_err());
+        for input in [vec![0; 32], vec![1; 32]] {
+            assert!(xenora_ref::execute(&code, &input).is_err());
+            assert!(independent_ref::execute(&code, &input).is_err());
+        }
+    }
+}
+
+#[test]
+fn mask_recomputation_refuses_returned_output_atomic() {
+    use xenora_shader::{Architecture, CompileError, compile};
+    let fixture = include_bytes!("../../../fixtures/rdna2/mubuf-atomic.bin");
+    let mut code = fixture[..68].to_vec(); // both atomics issued, returning atomic waited
+    code.extend(0x7d84_0f06_u32.to_le_bytes()); // compare v6 (old output) with v7
+    code.extend(&fixture[68..]);
+    assert!(matches!(
+        compile(Architecture::Gfx1030, &code),
+        Err(CompileError::Verify {
+            reason: "wave-mask recomputation cannot replay a mutable memory operation",
+            ..
+        })
+    ));
 }
 
 #[test]

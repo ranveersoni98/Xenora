@@ -382,6 +382,8 @@ exact revision and known limitations.
 
 - Both widths of `CreateFile` now generate from the typed runtime catalog and share their existing bounded drive-open logic, including sharing, link resolution, dispositions and the immediate IOCP-compatible overlapped flag (#2175).
 
+- Five synthetic manual task fixture entry points now generate from the typed runtime catalog, preserving queue submission, cancellation, work dispatch and completion-record semantics (#2192). The all-service PE test now groups consecutive imports of each library into one descriptor, retaining import order and the production descriptor limit as the catalog grows.
+
 - `ReadFile` and `WriteFile` now generate from the typed runtime catalog using their existing shared transfer implementation. Synchronous file, pipe, standard-input and NUL behavior and bounded offset-based immediate IOCP completions are preserved (#2166).
 
 - The CRT `_fullpath` service now generates from the typed runtime catalog. The existing bounded synthetic path resolution, heap-copy and errno behavior is covered by a focused guest fixture (#2161).

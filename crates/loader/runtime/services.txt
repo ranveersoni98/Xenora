@@ -8255,3 +8255,38 @@ service libwinpthread-1.dll pthread_mutex_destroy(mutex: ptr) -> u32
     fails 16 (EBUSY) while the mutex is locked
     ref winpthreads pthread_mutex_destroy
     test pthread_services::default_mutex_follows_the_ownership_contract
+
+service xenora_fixture.dll SubmitFixtureTask(input: u64, deadline_ms: u64) -> u64
+    handler submit_fixture_task
+    status implemented
+    fails zero with ERROR_NOT_ENOUGH_MEMORY when the queue is full
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll CancelFixtureTask(id: u64) -> u64
+    handler cancel_fixture_task
+    status implemented
+    fails never: cancelling an unknown task answers false
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureWork() -> u64
+    handler dispatch_fixture_work
+    status implemented
+    fails never: dispatching answers how many ran, zero when none are due
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureBackground() -> u64
+    handler dispatch_fixture_background
+    status implemented
+    fails zero with ERROR_NOT_ENOUGH_MEMORY when the workers cannot start
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureCompletion(output: ptr) -> u64
+    handler dispatch_fixture_completion
+    status implemented
+    fails zero with ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports

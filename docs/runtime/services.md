@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 885 |
+| Services with a declared ABI | 890 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 870 |
-| Unique handler implementations | 797 |
-| Implemented | 196 |
-| Partial | 685 |
+| Generated adapters | 875 |
+| Unique handler implementations | 802 |
+| Implemented | 200 |
+| Partial | 686 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 885 |
-| API-set aliases (not services) | 738 |
+| Conformance-tested through guest dispatch | 890 |
+| API-set aliases (not services) | 740 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -904,3 +904,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_chdir` | `(path: ptr) -> u64` | partial | -1 with errno ENOENT for a directory the synthetic drive does not contain, exactly as documented |
 | `msvcrt.dll!_getch` | `() -> u64` | partial | never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever |
 | `msvcrt.dll!_getche` | `() -> u64` | partial | never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever |
+| `msvcrt.dll!rand` | `() -> u64` | implemented | never: the legacy CRT's recurrence always advances |
+| `msvcrt.dll!srand` | `(seed: u64) -> u64` | implemented | never: seeding cannot fail |
+| `ucrtbase.dll!rand` | `() -> u64` | implemented | never: the recurrence always advances; each thread starts at seed 1 |
+| `ucrtbase.dll!srand` | `(seed: u64) -> u64` | implemented | never: seeding cannot fail |
+| `msvcrt.dll!_umask` | `(mask: u64) -> u64` | partial | never: the mask is state without effect today, which is what makes this partial |

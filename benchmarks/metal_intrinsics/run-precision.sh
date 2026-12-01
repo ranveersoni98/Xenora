@@ -34,33 +34,32 @@ export MTL_SHADER_VALIDATION=1
 export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
 export MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 
-# Two python3 invocations of sibling make_arithmetic_inputs.py MODE COUNT INPUT_BIN EXPECTED_TXT for divide and pow
 python3 "$script_dir/make_arithmetic_inputs.py" divide "$COUNT" "$output_dir/divide_inputs.bin" "$output_dir/divide_expected.txt"
 python3 "$script_dir/make_arithmetic_inputs.py" pow "$COUNT" "$output_dir/pow_inputs.bin" "$output_dir/pow_expected.txt"
+python3 "$script_dir/make_arithmetic_inputs.py" reciprocal "$COUNT" "$output_dir/reciprocal_inputs.bin" "$output_dir/reciprocal_expected.txt"
 
-# run_probe shell function args KERNEL MODE
-# runs binary SOURCE INPUT_BIN ACTUAL_BIN 1; stdout/stderr per kernel in output dir
-# Analyze via sibling measure_ulp.py EXPECTED_TXT ACTUAL_BIN, output per-kernel JSON
 run_probe() {
     kernel="$1"
     mode="$2"
+    result_name="${3:-$kernel}"
     input_bin="$output_dir/${mode}_inputs.bin"
     expected_txt="$output_dir/${mode}_expected.txt"
-    actual_bin="$output_dir/${kernel}_actual.bin"
+    actual_bin="$output_dir/${result_name}_actual.bin"
 
     "$output_dir/probe" "$script_dir/$kernel.metal" "$input_bin" "$actual_bin" 1 \
-        >"$output_dir/${kernel}.stdout" \
-        2>"$output_dir/${kernel}.stderr"
+        >"$output_dir/${result_name}.stdout" \
+        2>"$output_dir/${result_name}.stderr"
 
     python3 "$script_dir/measure_ulp.py" "$expected_txt" "$actual_bin" \
-        >"$output_dir/${kernel}.json"
+        >"$output_dir/${result_name}.json"
 }
 
-# Call for safe-divide and fast-divide with divide, precise-pow and expanded-pow with pow
 run_probe "safe-divide" "divide"
 run_probe "fast-divide" "divide"
 run_probe "precise-pow" "pow"
 run_probe "expanded-pow" "pow"
+run_probe "safe-divide" "reciprocal" "safe-divide-reciprocal"
+run_probe "fast-divide" "reciprocal" "fast-divide-reciprocal"
 
 # Print the output path
 echo "$output_dir"

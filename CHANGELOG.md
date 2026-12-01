@@ -13,8 +13,8 @@ exact revision and known limitations.
 ### Added
 
 - Added reproducible ARM64 Metal precision probes for safe and fast binary32
-  division and direct and expanded power, with deterministic synthetic inputs
-  and error reports in units in the last place (#660).
+  division and reciprocals, plus direct and expanded power, with deterministic
+  synthetic inputs and error reports in units in the last place (#660).
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 

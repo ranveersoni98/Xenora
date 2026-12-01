@@ -26,6 +26,9 @@ pub const E_OUTOFMEMORY: u32 = 0x8007_000E;
 /// XAUDIO2_E_INVALID_CALL: the call does not apply to the object.
 pub const XAUDIO2_E_INVALID_CALL: u32 = 0x8896_0001;
 
+/// XAUDIO2_E_DEVICE_INVALIDATED: the audio device is unusable.
+pub const XAUDIO2_E_DEVICE_INVALIDATED: u32 = 0x8896_0004;
+
 /// The failure a bounded XAudio2 call reports.
 ///
 /// Each variant carries a short static explanation of the refused call. The
@@ -46,6 +49,8 @@ pub enum Error {
     OutOfMemory(&'static str),
     /// A required pointer was null (E_POINTER).
     Pointer(&'static str),
+    /// The requested audio device could not be used.
+    DeviceInvalidated(&'static str),
 }
 
 impl Error {
@@ -57,6 +62,7 @@ impl Error {
             Error::NotImplemented(_) => E_NOTIMPL,
             Error::OutOfMemory(_) => E_OUTOFMEMORY,
             Error::Pointer(_) => E_POINTER,
+            Error::DeviceInvalidated(_) => XAUDIO2_E_DEVICE_INVALIDATED,
         }
     }
 }
@@ -69,6 +75,7 @@ impl fmt::Display for Error {
             Error::NotImplemented(message) => (E_NOTIMPL, message),
             Error::OutOfMemory(message) => (E_OUTOFMEMORY, message),
             Error::Pointer(message) => (E_POINTER, message),
+            Error::DeviceInvalidated(message) => (XAUDIO2_E_DEVICE_INVALIDATED, message),
         };
         write!(f, "{code:#010x}: {message}")
     }

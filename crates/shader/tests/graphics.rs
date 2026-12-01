@@ -39,6 +39,7 @@ fn compiles_image_sample_lz_in_pixel_shader_and_emits_msl_texture_sampling() {
     let compiled = compile_graphics(Gfx1030, vs_bytes, &ps_bytes)
         .expect("compile graphics with texture sampling");
 
+    assert_eq!(compiled.compute_output, None);
     assert!(compiled.ir.contains("sample_lz.2d.f32 tex0, samp0"));
     assert!(
         compiled

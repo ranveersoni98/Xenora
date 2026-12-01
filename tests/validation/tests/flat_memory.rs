@@ -24,7 +24,7 @@ mod independent_ref;
 use std::collections::{BTreeMap, HashMap};
 
 use harness::{Case, Failures, Rejection, assert_counts, check_reference, check_rejected, words};
-use xenora_shader::{Architecture, ENTRY_POINT, compile};
+use xenora_shader::{Architecture, ComputeOutputMemory, ENTRY_POINT, compile};
 
 const LANES: usize = 64;
 
@@ -292,6 +292,11 @@ fn flat_memory_cases_match_on_both_cpu_interpreters() {
     check_reference(&cases).assert_none("xenora_ref");
     let mut failures = Failures::default();
     for case in &cases {
+        let compiled = compile(Architecture::Gfx1030, &case.code).unwrap();
+        assert_eq!(
+            compiled.compute_output,
+            Some(ComputeOutputMemory::FlatAperture)
+        );
         match independent_ref::execute(&case.code, &case.input) {
             Ok(output) if output == case.expected => {}
             other => failures.record(
@@ -325,6 +330,10 @@ fn flat_memory_cases_match_on_metal() {
     for case in &cases {
         let compiled = compile(Architecture::Gfx1030, &case.code)
             .unwrap_or_else(|error| panic!("{}: {error:?}", case.label));
+        assert_eq!(
+            compiled.compute_output,
+            Some(ComputeOutputMemory::FlatAperture)
+        );
         programs.insert(case.label.clone(), (compiled.msl, case.input.clone()));
     }
     let metal = xenora_metal::NativeCompute::new().unwrap();

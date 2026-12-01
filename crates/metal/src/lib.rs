@@ -13,7 +13,7 @@ pub mod sampler;
 
 pub mod texture_pipeline;
 
-pub mod uma;
+pub mod timeline;
 
 pub use compute::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
@@ -24,10 +24,17 @@ pub use compute::{
 
 pub use sampler::MetalSampler;
 
+pub use timeline::{
+    MAX_TIMELINE_DEPENDENCIES, MAX_TIMELINE_IN_FLIGHT, MetalTimeline, MetalTimelineCompletion,
+    MetalTimelineDependency, MetalTimelineQueue, MetalTimelineSubmission,
+};
+
 pub use texture_pipeline::{
     BindingSlot, BoundSampledTexture, MetalRgba8Texture, Rgba8MipLevel,
     Rgba8TextureDesc as MetalRgba8TextureDesc,
 };
+
+pub mod uma;
 
 pub use uma::{APPLE_VM_PAGE_SIZE, MAX_UMA_BUFFER_BYTES, UmaRunTiming, UmaSharedBuffer};
 

@@ -97,10 +97,12 @@ fn fxsave_layout_and_fxrstor_tags_with_nonzero_top() {
         assert_eq!(&output[464..512], &[0xa5; 48]);
         assert_eq!(state, sample());
 
-        let mut restored = ExtendedState::default();
-        restored.ymm_high = [u128::MAX; 16];
-        restored.fcs = 0xffff;
-        restored.fds = 0xffff;
+        let mut restored = ExtendedState {
+            ymm_high: [u128::MAX; 16],
+            fcs: 0xffff,
+            fds: 0xffff,
+            ..ExtendedState::default()
+        };
         restored.fxrstor(0x1000, &reference, format).unwrap();
         assert_eq!(restored.x87.control, 0x077f);
         assert_eq!(restored.x87.status, 0x5a00);

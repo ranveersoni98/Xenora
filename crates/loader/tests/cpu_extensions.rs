@@ -30,7 +30,7 @@ const AVX: &[u8] = include_bytes!("../../../fixtures/pe/cpu-extensions/avx.exe")
 const AVX2: &[u8] = include_bytes!("../../../fixtures/pe/cpu-extensions/avx2.exe");
 
 fn put_words(page: &mut [u8], words: &[u32]) {
-    for (word, slot) in words.iter().zip(page.chunks_exact_mut(4)) {
+    for (word, slot) in words.iter().zip(page.as_chunks_mut::<4>().0.iter_mut()) {
         slot.copy_from_slice(&word.to_le_bytes());
     }
 }
@@ -63,7 +63,7 @@ fn check_guest(bytes: &[u8], input: &[u32], expected: &[u32]) {
         )
         .unwrap();
     let mut initial_output = [0; PAGE];
-    for word in initial_output.chunks_exact_mut(4) {
+    for word in initial_output.as_chunks_mut::<4>().0 {
         word.copy_from_slice(&UNWRITTEN.to_le_bytes());
     }
     memory

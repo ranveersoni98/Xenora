@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 913 |
+| Services with a declared ABI | 928 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 898 |
-| Unique handler implementations | 825 |
+| Generated adapters | 913 |
+| Unique handler implementations | 839 |
 | Implemented | 208 |
-| Partial | 701 |
-| Stub | 4 |
-| Conformance-tested through guest dispatch | 913 |
-| API-set aliases (not services) | 767 |
+| Partial | 712 |
+| Stub | 8 |
+| Conformance-tested through guest dispatch | 928 |
+| API-set aliases (not services) | 782 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -932,3 +932,18 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!Process32NextW` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented |
 | `kernel32.dll!Process32First` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented |
 | `kernel32.dll!Process32Next` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented |
+| `kernel32.dll!ExpandEnvironmentStringsW` | `(source: ptr, target: ptr, capacity: u64) -> u64` | partial | 0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented |
+| `kernel32.dll!ExpandEnvironmentStringsA` | `(source: ptr, target: ptr, capacity: u64) -> u64` | partial | 0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented |
+| `kernel32.dll!GetEnvironmentStringsW` | `() -> u64` | partial | 0 when the process heap cannot hold the copy or the copy cannot be written, exactly as documented |
+| `kernel32.dll!GetEnvironmentStrings` | `() -> u64` | partial | 0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented |
+| `kernel32.dll!GetEnvironmentStringsA` | `() -> u64` | partial | 0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented |
+| `kernel32.dll!FreeEnvironmentStringsW` | `(block: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a block the process heap does not own, exactly as documented |
+| `kernel32.dll!FreeEnvironmentStringsA` | `(block: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a block the narrow copies owner does not own, exactly as documented |
+| `kernel32.dll!SetEnvironmentVariableW` | `(name: ptr, value: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented |
+| `kernel32.dll!SetEnvironmentVariableA` | `(name: ptr, value: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented |
+| `kernel32.dll!FormatMessageW` | `(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented |
+| `kernel32.dll!FormatMessageA` | `(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented |
+| `kernel32.dll!CreateRemoteThread` | `(process: ptr, security: ptr, stack: u64, start: ptr, parameter: ptr, flags: u64, id_out: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process |
+| `kernel32.dll!ReadDirectoryChangesW` | `(directory: ptr, buffer: ptr, length: u64, subtree: u64, filter: u64, returned: ptr, overlapped: ptr, completion: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine |
+| `kernel32.dll!CreateNamedPipeA` | `(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process |
+| `kernel32.dll!UnhandledExceptionFilter` | `(exception_pointers: ptr) -> u64` | stub | never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act |

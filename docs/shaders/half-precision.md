@@ -217,9 +217,14 @@ source and default modifier fields. They reuse the exact VOP1 conversion
 kernels. Seven binary16 rounding, fract and frexp forms (473–479) use the same
 bounded unary rule. SGPR and literal sources remain unsupported in these VOP3
 encodings. The conversion and rounding suites exercise both encodings against
-independent expectations on CPU and native Metal. The translated graphics
-fixtures check binary16 rounding and a narrow/widen round trip. Independent
-acceptance remains pending.
+independent expectations on CPU and native Metal. Local verification passed
+204 conversion cases in each CPU reference and 204 native Metal cases across
+108 programs, plus 285 rounding/fract/frexp cases in each reference and 285
+native Metal cases across 173 programs. Native readback on an Apple M1 Max
+with API and shader validation enabled is class A. The translated graphics
+fixtures also passed their binary16 rounding and narrow/widen readback checks
+on that host. The focused three-way LLVM comparison covers all 17 new unary
+forms. Independent acceptance remains pending.
 
 ## Graphics stages
 

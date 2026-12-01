@@ -490,6 +490,9 @@ pub struct ServicesState {
     /// The private backing heap behind the movable local-memory handles,
     /// shared with the public heap services so they never accept it.
     pub(crate) local_heap_backing: Arc<std::sync::atomic::AtomicU64>,
+    /// The lazy private heap owning the narrow environment-block copies, so
+    /// neither the wide release nor a process-heap free can release them.
+    pub(crate) narrow_environment_heap: Mutex<Option<u64>>,
     pub(crate) crypto_providers: Mutex<advapi::CryptoProviders>,
     /// The legacy CRT's `rand` seeds per thread, independent of the UCRT's —
     /// the two libraries are separate CRT instances on Windows.
@@ -707,6 +710,7 @@ impl ServicesState {
                 Arc::new(Mutex::new(objects))
             },
             local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            narrow_environment_heap: Mutex::new(None),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
             cng_providers: Mutex::new(std::collections::BTreeSet::new()),
             crt_rand_legacy: crt_legacy::RandState::default(),
@@ -1400,7 +1404,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt_fpenv::register(registry);
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
-    environment::register(registry, &state);
     errors::register(registry, &state);
     registry::register(registry, &state);
     file_mapping::register(registry, &state);
@@ -3017,6 +3020,225 @@ pub(crate) mod handlers {
             false,
             false,
         )
+    }
+
+    /// ExpandEnvironmentStringsW resolves the percent tokens in the wide width.
+    pub fn expand_environment_strings_w(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        super::environment::expand_environment_strings_typed(
+            context.state,
+            context.memory,
+            source,
+            target,
+            capacity,
+            true,
+        )
+    }
+
+    /// ExpandEnvironmentStringsA resolves the percent tokens in the narrow width.
+    pub fn expand_environment_strings_a(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        super::environment::expand_environment_strings_typed(
+            context.state,
+            context.memory,
+            source,
+            target,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetEnvironmentStringsW hands the caller its own copy of the block.
+    pub fn get_environment_strings_w(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::environment::get_environment_strings_w_typed(context.state, context.memory)
+    }
+
+    /// The narrow GetEnvironmentStrings hands copies from their own owner.
+    pub fn get_environment_strings_narrow(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::get_environment_strings_narrow_typed(context.state, context.memory, teb)
+    }
+
+    /// FreeEnvironmentStringsW releases the block copy.
+    pub fn free_environment_strings_w(
+        context: &mut ServiceContext<'_>,
+        block: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::free_environment_strings_w_typed(
+            context.state,
+            context.memory,
+            teb,
+            block,
+        )
+    }
+
+    /// FreeEnvironmentStringsA releases a narrow block copy.
+    pub fn free_environment_strings_a(
+        context: &mut ServiceContext<'_>,
+        block: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::free_environment_strings_a_typed(
+            context.state,
+            context.memory,
+            teb,
+            block,
+        )
+    }
+
+    /// SetEnvironmentVariableW sets and deletes variables in the wide width.
+    pub fn set_environment_variable_w(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::set_environment_variable_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            value,
+            true,
+        )
+    }
+
+    /// SetEnvironmentVariableA sets and deletes variables in the narrow width.
+    pub fn set_environment_variable_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::set_environment_variable_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            value,
+            false,
+        )
+    }
+
+    pub fn format_message_w(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        source: u64,
+        identifier: u64,
+        language: u64,
+        buffer: u64,
+        size: u64,
+        arguments: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = language;
+        super::errors::format_message(
+            context.state,
+            teb,
+            context.memory,
+            flags as u32,
+            source,
+            identifier as u32,
+            buffer,
+            size as u32,
+            arguments,
+            true,
+        )
+    }
+
+    pub fn format_message_a(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        source: u64,
+        identifier: u64,
+        language: u64,
+        buffer: u64,
+        size: u64,
+        arguments: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = language;
+        super::errors::format_message(
+            context.state,
+            teb,
+            context.memory,
+            flags as u32,
+            source,
+            identifier as u32,
+            buffer,
+            size as u32,
+            arguments,
+            false,
+        )
+    }
+
+    pub fn create_remote_thread(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        security: u64,
+        stack: u64,
+        start: u64,
+        parameter: u64,
+        flags: u64,
+        id_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (process, security, stack, start, parameter, flags, id_out);
+        super::process::cross_process_unsupported_typed(context.state, teb)
+    }
+
+    pub fn read_directory_changes_w(
+        context: &mut ServiceContext<'_>,
+        directory: u64,
+        buffer: u64,
+        length: u64,
+        subtree: u64,
+        filter: u64,
+        returned: u64,
+        overlapped: u64,
+        completion: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (
+            directory, buffer, length, subtree, filter, returned, overlapped, completion,
+        );
+        super::process::cross_process_unsupported_typed(context.state, teb)
+    }
+
+    pub fn create_named_pipe_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        open_mode: u64,
+        pipe_mode: u64,
+        instances: u64,
+        out_buffer: u64,
+        in_buffer: u64,
+        timeout: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (
+            name, open_mode, pipe_mode, instances, out_buffer, in_buffer, timeout, security,
+        );
+        super::process::cross_process_unsupported_typed(context.state, teb)
+    }
+
+    /// UnhandledExceptionFilter answers the fail-safe zero.
+    pub fn unhandled_exception_filter(
+        context: &mut ServiceContext<'_>,
+        exception_pointers: u64,
+    ) -> Outcome<u64> {
+        let _ = (context, exception_pointers);
+        super::errors::unhandled_exception_filter_typed()
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.

@@ -2444,11 +2444,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR u16 source with default ABS/NEG
 representation = "`d5d00002 02010101`"
 lowering = "per-thread exact conversion through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_f16_i16_e64"
@@ -2456,11 +2456,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR i16 source with default ABS/NEG
 representation = "`d5d10002 02010101`"
 lowering = "per-thread exact conversion through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_u16_f16_e64"
@@ -2468,11 +2468,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default AB
 representation = "`d5d20002 02010101`"
 lowering = "per-thread exact conversion through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_i16_f16_e64"
@@ -2480,11 +2480,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default AB
 representation = "`d5d30002 02010101`"
 lowering = "per-thread exact conversion through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_frexp_mant_f16_e64"
@@ -2492,11 +2492,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default AB
 representation = "`d5d90002 02010101`"
 lowering = "per-thread exact binary16 frexp mantissa through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_frexp_exp_i16_f16_e64"
@@ -2504,11 +2504,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default AB
 representation = "`d5da0002 02010101`"
 lowering = "per-thread exact binary16 frexp exponent through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_floor_f16_e64"
@@ -2516,11 +2516,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default AB
 representation = "`d5db0002 02010101`"
 lowering = "per-thread exact binary16 floor through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_ceil_f16_e64"
@@ -2528,11 +2528,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default AB
 representation = "`d5dc0002 02010101`"
 lowering = "per-thread exact binary16 ceiling through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_trunc_f16_e64"
@@ -2540,11 +2540,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default AB
 representation = "`d5dd0002 02010101`"
 lowering = "per-thread exact binary16 truncation through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_rndne_f16_e64"
@@ -2552,11 +2552,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default AB
 representation = "`d5de0002 02010101`"
 lowering = "per-thread exact binary16 round-to-nearest-even through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_fract_f16_e64"
@@ -2564,11 +2564,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default AB
 representation = "`d5df0002 02010101`"
 lowering = "per-thread exact binary16 fractional part through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_flr_i32_f32"
@@ -2576,11 +2576,11 @@ encoding = "VOP1, Wave32; VGPR VDST and one binary32 SRC0 (VGPR, normal SGPR, vc
 representation = "`7e041b01`"
 lowering = "per-thread floor rounding followed by the exact saturating integer conversion"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_rpi_i32_f32"
@@ -2588,11 +2588,11 @@ encoding = "VOP1, Wave32; VGPR VDST and one binary32 SRC0 (VGPR, normal SGPR, vc
 representation = "`7e041901`"
 lowering = "per-thread nearest-integer rounding with ties toward positive infinity, then bounded saturating integer conversion"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_flr_i32_f32_e64"
@@ -2600,11 +2600,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary32 SRC0 with default modi
 representation = "`d58d0002 02010101`"
 lowering = "per-thread floor rounding followed by the exact saturating integer conversion"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_rpi_i32_f32_e64"
@@ -2612,11 +2612,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary32 SRC0 with default modi
 representation = "`d58c0002 02010101`"
 lowering = "per-thread nearest-integer rounding with ties toward positive infinity, then bounded saturating integer conversion"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_f32_f16_e64"
@@ -2624,11 +2624,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 SRC0 with default ABS/
 representation = "`d58b0002 02010101`"
 lowering = "per-thread exact binary16-to-binary32 conversion through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_f16_f32_e64"
@@ -2636,11 +2636,11 @@ encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary32 SRC0 with default ABS/
 representation = "`d58a0002 02010101`"
 lowering = "per-thread exact binary32-to-binary16 conversion through the shared kernel"
 reference = "implemented"
-cpu = "local verification pending"
+cpu = "local known-answer test passed"
 gpu = "acceptance pending"
 recognized = true
 decoded = true
-llvm = "encoding assembled by LLVM; three-way pending"
+llvm = "three-way passed"
 
 [[instruction]]
 form = "v_cvt_f32_f16_e32"

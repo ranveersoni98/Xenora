@@ -61,6 +61,26 @@ fn flag_and_byte_operations_match_llvm() {
         ),
         ("dmb ish", |a| a.dmb_ish(), 0xd5033bbf),
         ("mvn x11, x9", |a| a.mvn_64(11, 9), 0xaa2903eb),
+        (
+            "crc32cb w9, w10, w11",
+            |a| a.crc32c(9, 10, 11, 1),
+            0x1acb5149,
+        ),
+        (
+            "crc32ch w9, w10, w11",
+            |a| a.crc32c(9, 10, 11, 2),
+            0x1acb5549,
+        ),
+        (
+            "crc32cw w9, w10, w11",
+            |a| a.crc32c(9, 10, 11, 4),
+            0x1acb5949,
+        ),
+        (
+            "crc32cx w9, w10, x11",
+            |a| a.crc32c(9, 10, 11, 8),
+            0x9acb5d49,
+        ),
         ("mvn x0, x30", |a| a.mvn_64(0, 30), 0xaa3e03e0),
         (
             "ubfx w12, w13, #4, #1",

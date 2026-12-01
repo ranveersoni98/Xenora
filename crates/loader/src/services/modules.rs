@@ -94,6 +94,41 @@ const PIN: u32 = 1;
 const UNCHANGED_REFCOUNT: u32 = 2;
 const FROM_ADDRESS: u32 = 4;
 
+// Public LoadLibraryEx flags. Other flags, including DONT_RESOLVE_DLL_REFERENCES
+// and flags that alter authorization or trust checks, are outside this model.
+const AS_DATAFILE: u32 = 0x0002;
+const AS_IMAGE_RESOURCE: u32 = 0x0020;
+const AS_DATAFILE_EXCLUSIVE: u32 = 0x0040;
+const SEARCH_APPLICATION_DIR: u32 = 0x0200;
+const SEARCH_SYSTEM32: u32 = 0x0800;
+const SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+const DATA_FLAGS: u32 = AS_DATAFILE | AS_IMAGE_RESOURCE | AS_DATAFILE_EXCLUSIVE;
+const SEARCH_FLAGS: u32 = SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32 | SEARCH_DEFAULT_DIRS;
+
+fn matches_search(location: crate::module_store::ProvisionedModuleLocation, flags: u32) -> bool {
+    use crate::module_store::ProvisionedModuleLocation::{Application, System};
+    let search = flags & SEARCH_FLAGS;
+    search == 0
+        || search & SEARCH_DEFAULT_DIRS != 0
+        || match location {
+            Application => search & SEARCH_APPLICATION_DIR != 0,
+            System => search & SEARCH_SYSTEM32 != 0,
+        }
+}
+
+// Handles are synthetic opaque identities, distinct from executable bases.
+// A released mapping's handle is never reassigned.
+const MAX_DATA_MAPPINGS: usize = 1024;
+const DATA_HANDLE_BASE: u64 = 0x0000_7ff0_0000_0000;
+const DATA_HANDLE_END: u64 = DATA_HANDLE_BASE + (u32::MAX as u64) * 4 + 3;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
+
+#[derive(Default)]
+struct DataModules {
+    serial: u32,
+    mappings: BTreeMap<u64, u64>,
+}
+
 /// Size of `MODULEINFO` on x64: a pointer, a DWORD and a pointer.
 const MODULE_INFO_SIZE: usize = 24;
 /// Maximum number of forwarder edges followed by a dynamic export lookup.
@@ -106,6 +141,7 @@ pub(crate) struct Modules {
     exports: BTreeMap<u64, HashMap<ImportName, usize>>,
     references: Mutex<References>,
     dynamic: Mutex<DynamicModules>,
+    data: Mutex<DataModules>,
     /// Service resolution keys captured at registration time, for runtime
     /// module loading after the registry has moved into the engine.
     runtime_keys: Option<crate::module_runtime::RuntimeServiceKeys>,
@@ -431,7 +467,9 @@ impl Modules {
         let Some(end) = base.checked_add(u64::from(size)) else {
             return Err(DynamicModuleRegistrationError::InvalidRange { base, size });
         };
-        if self.names.values().any(|&handle| handle == base) {
+        if (DATA_HANDLE_BASE..=DATA_HANDLE_END).contains(&base)
+            || self.names.values().any(|&handle| handle == base)
+        {
             return Err(DynamicModuleRegistrationError::BaseCollision { base });
         }
         if self.names.contains_key(&canonical_name) {
@@ -891,7 +929,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    for (symbol, wide) in [("LoadLibraryA", false), ("LoadLibraryW", true)] {
+    for (symbol, wide, extended) in [
+        ("LoadLibraryA", false, false),
+        ("LoadLibraryW", true, false),
+        ("LoadLibraryExA", false, true),
+        ("LoadLibraryExW", true, true),
+    ] {
         let state = Arc::clone(state);
         let load_state = Arc::clone(&state);
         let modules = catalog(&modules);
@@ -902,17 +945,39 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             move |args, teb, memory, _scratch| {
                 let catalog_handle = modules.clone();
                 let modules = modules.get().expect("built-in module catalog");
-                // Already-loaded built-in or dynamic module: count one more reference.
+                let flags = if extended { args.r8 as u32 } else { 0 };
+                if extended
+                    && (args.rdx != 0
+                        || flags & (AS_DATAFILE | AS_DATAFILE_EXCLUSIVE)
+                            == AS_DATAFILE | AS_DATAFILE_EXCLUSIVE)
+                {
+                    return state.fail(teb, ERROR_INVALID_PARAMETER, CallbackStart::Return(0));
+                }
+                if flags & !(DATA_FLAGS | SEARCH_FLAGS) != 0 {
+                    return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
+                }
+                let data_load = flags & DATA_FLAGS != 0;
+                // Already-loaded executable module: count one more reference.
                 let existing = match args.rcx {
                     0 => None,
                     name => modules
                         .named(memory, name, wide)
                         .map_err(ExitReason::MemoryFault)?,
                 };
+                // A transitioning dynamic module remains named even when
+                // the last counted reference has already been removed.
+                if existing.is_some_and(|handle| !modules.can_acquire_dynamic_reference(handle)) {
+                    return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
+                }
+                let existing = existing.filter(|handle| {
+                    !data_load
+                        || modules
+                            .references
+                            .lock()
+                            .expect("module references")
+                            .is_loaded(memory, *handle)
+                });
                 if let Some(handle) = existing {
-                    if !modules.can_acquire_dynamic_reference(handle) {
-                        return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
-                    }
                     let mut references = modules.references.lock().expect("module references");
                     if !references.add(handle) {
                         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
@@ -932,16 +997,60 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 let Some(store) = load_state.provisioned_modules() else {
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                 };
-                if store.get(&canonical).is_none() {
+                let Some(snapshot) = store
+                    .get(&canonical)
+                    .filter(|module| matches_search(module.location(), flags))
+                else {
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
+                };
+                if data_load {
+                    let mut data = modules.data.lock().expect("data module mappings");
+                    if data.mappings.len() >= MAX_DATA_MAPPINGS {
+                        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
+                    }
+                    let Some(serial) = data.serial.checked_add(1) else {
+                        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
+                    };
+                    let base = match crate::module_runtime::map_module_data(
+                        snapshot.bytes(),
+                        flags & AS_IMAGE_RESOURCE != 0,
+                        memory,
+                    ) {
+                        Ok(base) => base,
+                        Err(error) => {
+                            let code = match error {
+                                crate::pe::PeError::SectionMappingError(
+                                    MemoryError::AllocationFailed,
+                                ) => ERROR_NOT_ENOUGH_MEMORY,
+                                _ => ERROR_BAD_EXE_FORMAT,
+                            };
+                            return state.fail(teb, code, CallbackStart::Return(0));
+                        }
+                    };
+                    let tag = if flags & AS_IMAGE_RESOURCE != 0 { 2 } else { 1 };
+                    let handle = DATA_HANDLE_BASE + u64::from(serial) * 4 + tag;
+                    data.serial = serial;
+                    data.mappings.insert(handle, base);
+                    return Ok(CallbackStart::Return(handle));
                 }
+                let selected_store = store.selected(|module| {
+                    matches_search(module.location(), flags)
+                        || modules
+                            .handle_for_normalized(module.canonical_name())
+                            .is_some()
+                });
                 let tls_base = memory
                     .read_u64(teb + crate::startup::TEB_TLS_POINTER)
                     .map_err(ExitReason::MemoryFault)?;
                 let keys = modules.runtime_keys.as_ref().expect("runtime service keys");
                 let preparation =
                     match crate::module_runtime::prepare_runtime_module_load(
-                        &store, &canonical, keys, modules, tls_base, memory,
+                        &selected_store,
+                        &canonical,
+                        keys,
+                        modules,
+                        tls_base,
+                        memory,
                     ) {
                         Ok(preparation) => preparation,
                         Err(error) => {
@@ -1066,39 +1175,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         );
     }
 
-    // The Ex forms add flags. hFile must be null as documented, and the
-    // flags do not alter built-in resolution: the catalog is not a search
-    // path, there are no DLL references to defer, and a data-file load of a
-    // built-in module is the same module. That is documented in the module
-    // rather than hidden.
-    for (symbol, wide) in [("LoadLibraryExA", false), ("LoadLibraryExW", true)] {
-        let state = Arc::clone(state);
-        let modules = catalog(&modules);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            if args.rdx != 0 {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let modules = modules.get().expect("built-in module catalog");
-            let handle = match args.rcx {
-                0 => None,
-                name => modules
-                    .named(memory, name, wide)
-                    .map_err(ExitReason::MemoryFault)?,
-            };
-            let Some(handle) = handle else {
-                return state.fail(cpu.gs_base, MODULE_NOT_FOUND, 0);
-            };
-            if !modules.can_acquire_dynamic_reference(handle) {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            let mut references = modules.references.lock().expect("module references");
-            if !references.add(handle) {
-                return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            Ok(handle)
-        });
-    }
-
     let release = catalog(&modules);
     let release_state = Arc::clone(state);
     let release_trampolines = registry.dynamic_trampolines();
@@ -1109,6 +1185,20 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, teb, memory, _scratch| {
             let catalog_handle = release.clone();
             let modules = release.get().expect("built-in module catalog");
+            {
+                let mut data = modules.data.lock().expect("data module mappings");
+                if let Some(&base) = data.mappings.get(&args.rcx) {
+                    if !memory.release_module_data(base) {
+                        return release_state.fail(
+                            teb,
+                            ERROR_INVALID_HANDLE,
+                            CallbackStart::Return(0),
+                        );
+                    }
+                    data.mappings.remove(&args.rcx);
+                    return Ok(CallbackStart::Return(1));
+                }
+            }
             if !modules.can_acquire_dynamic_reference(args.rcx) {
                 return release_state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
             }
@@ -1973,6 +2063,309 @@ mod tests {
             0,
         );
         assert_eq!(beyond_bound, 0);
+    }
+
+    #[test]
+    fn load_library_ex_uses_independent_readonly_data_and_image_mappings() {
+        // Microsoft LoadLibraryEx: resource/data views are separate mappings,
+        // invisible to executable lookup and individually released by FreeLibrary.
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "payload.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        // Fill bytes at file offsets different from their virtual addresses.
+        bytes[0x200] = 0xc3;
+        bytes[DATA_RAW + 0x1200] = 0x5a;
+        store.insert("payload.dll", bytes, &registry).unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x10000, b"PAYLOAD\0").unwrap();
+        memory.write_bytes(0x10100, b"Example\0").unwrap();
+        for (index, unit) in "payload.dll".encode_utf16().chain([0]).enumerate() {
+            memory
+                .write_u16(0x10200 + (index as u64) * 2, unit)
+                .unwrap();
+        }
+
+        let load = |memory: &mut GuestMemory, symbol: &str, name, file, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, name);
+            cpu.set(Register::Rdx, file);
+            cpu.set(Register::R8, flags);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name(symbol.to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("data mapping must not run an initializer"),
+            }
+        };
+        let modules = registry.module_catalog.get().unwrap();
+        let handle = load(&mut memory, "LoadLibraryExA", 0x10000, 0, 0x2);
+        let exclusive = load(&mut memory, "LoadLibraryExW", 0x10200, 0, 0x40);
+        let image = load(&mut memory, "LoadLibraryExW", 0x10200, 0, 0x20 | 0x40);
+        assert_ne!(handle, exclusive);
+        assert_eq!(handle & 3, 1);
+        assert_eq!(exclusive & 3, 1);
+        assert_eq!(image & 3, 2);
+        let raw_base = modules.data.lock().unwrap().mappings[&handle];
+        let exclusive_base = modules.data.lock().unwrap().mappings[&exclusive];
+        let image_base = modules.data.lock().unwrap().mappings[&image];
+        assert_ne!(raw_base, exclusive_base);
+        assert_ne!(raw_base, image_base);
+        assert_eq!(memory.read_u8(raw_base + 0x200), Ok(0xc3));
+        assert_eq!(memory.read_u8(image_base + 0x1000), Ok(0xc3));
+        assert_eq!(
+            memory.read_u8(raw_base + DATA_RAW as u64 + 0x1200),
+            Ok(0x5a)
+        );
+        assert_eq!(
+            memory.read_u8(image_base + u64::from(DATA_RVA) + 0x1200),
+            Ok(0x5a)
+        );
+        assert!(memory.write_u8(raw_base, 0).is_err());
+        assert!(memory.fetch_instruction_byte(image_base + 0x1000).is_err());
+        assert!(
+            memory
+                .protect_committed_range(
+                    image_base,
+                    image_base + 0x1000,
+                    MemoryPermissions::READ_WRITE_EXECUTE
+                )
+                .is_err()
+        );
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0),
+            0
+        );
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetProcAddress", image, 0x10100, 0),
+            0
+        );
+        assert_eq!(
+            call_service(
+                &registry,
+                &mut memory,
+                "GetModuleHandleExA",
+                4,
+                image_base,
+                0x10300
+            ),
+            0
+        );
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 1);
+        assert!(memory.read_u8(raw_base).is_err());
+        assert_eq!(memory.read_u8(exclusive_base), Ok(b'M'));
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 0);
+        assert_eq!(free_library_service(&registry, &mut memory, image), 1);
+        assert!(memory.read_u8(image_base).is_err());
+        assert_eq!(free_library_service(&registry, &mut memory, exclusive), 1);
+        assert!(modules.data.lock().unwrap().mappings.is_empty());
+        let later = load(&mut memory, "LoadLibraryExA", 0x10000, 0, 0x2);
+        assert_ne!(handle, later);
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 0);
+        assert_eq!(free_library_service(&registry, &mut memory, later), 1);
+        for (file, flags, error) in [
+            (1, 0, 87),
+            (0, 0x42, 87),
+            (0, 0x1, 50),
+            (0, 0x10, 50),
+            (0, 0x80, 50),
+            (0, 0x8000_0000, 50),
+        ] {
+            assert_eq!(load(&mut memory, "LoadLibraryExA", 0x10000, file, flags), 0);
+            assert_eq!(state.last_error(0), error);
+        }
+    }
+
+    #[test]
+    fn load_library_ex_cannot_create_data_mapping_during_detach() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "transition.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred_base = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred_base.to_le_bytes());
+        put32(&mut bytes, OPTIONAL + 16, CODE_RVA);
+        store.insert("transition.dll", bytes, &registry).unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+            .unwrap();
+        memory.write_bytes(0x10000, b"transition.dll\0").unwrap();
+        let start = |memory: &mut GuestMemory, symbol: &str, first, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, first);
+            cpu.set(Register::R8, flags);
+            registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name(symbol.to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+        };
+        let modules = registry.module_catalog.get().unwrap();
+        let CallbackStart::Call {
+            mut task, entry, ..
+        } = start(&mut memory, "LoadLibraryExA", 0x10000, 0)
+        else {
+            panic!("fixture has an attach callback");
+        };
+        assert_eq!(entry, preferred_base + u64::from(CODE_RVA));
+        // Simulate the callback dispatcher's reentrant service call before
+        // delivering the guest's TRUE attach result.
+        assert!(matches!(
+            start(&mut memory, "LoadLibraryExA", 0x10000, 0x2),
+            CallbackStart::Return(0)
+        ));
+        assert_eq!(state.last_error(0), ERROR_NOT_SUPPORTED);
+        assert!(matches!(task.resume(1, 0, &mut memory).unwrap(),
+            crate::imports::CallbackStep::Return(handle) if handle == preferred_base));
+
+        let CallbackStart::Call {
+            mut task, entry, ..
+        } = start(&mut memory, "FreeLibrary", preferred_base, 0)
+        else {
+            panic!("fixture has a detach callback");
+        };
+        assert_eq!(entry, preferred_base + u64::from(CODE_RVA));
+        assert!(
+            !modules
+                .references
+                .lock()
+                .unwrap()
+                .is_loaded(&memory, preferred_base)
+        );
+        for flags in [0, 0x2, 0x20, 0x40] {
+            assert!(matches!(
+                start(&mut memory, "LoadLibraryExA", 0x10000, flags),
+                CallbackStart::Return(0)
+            ));
+            assert_eq!(state.last_error(0), ERROR_NOT_SUPPORTED);
+        }
+        assert!(modules.data.lock().unwrap().mappings.is_empty());
+        assert!(matches!(
+            task.resume(1, 0, &mut memory).unwrap(),
+            crate::imports::CallbackStep::Return(1)
+        ));
+        assert!(modules.handle_for_normalized("transition.dll").is_none());
+
+        // The same authorized snapshot is available once detach completes.
+        let CallbackStart::Return(handle) = start(&mut memory, "LoadLibraryExA", 0x10000, 0x2)
+        else {
+            panic!("data view must not start an initializer");
+        };
+        assert_eq!(handle & 3, 1);
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 1);
+    }
+
+    #[test]
+    fn load_library_ex_searches_only_selected_provisioned_locations() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "scope.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred_base = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred_base.to_le_bytes());
+        store
+            .insert_at(
+                crate::module_store::ProvisionedModuleLocation::System,
+                "scope.dll",
+                bytes,
+                &registry,
+            )
+            .unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+            .unwrap();
+        memory.write_bytes(0x10000, b"scope.dll\0").unwrap();
+        let load = |memory: &mut GuestMemory, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, 0x10000);
+            cpu.set(Register::R8, flags);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name("LoadLibraryExA".to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("fixture has no entry point"),
+            }
+        };
+        assert_eq!(load(&mut memory, 0x200), 0);
+        assert_eq!(state.last_error(0), 126);
+        assert_eq!(load(&mut memory, 0x200 | 0x2), 0);
+        assert_eq!(state.last_error(0), 126);
+        let data = load(&mut memory, 0x800 | 0x2);
+        assert_ne!(data, 0);
+        let executable = load(&mut memory, 0);
+        assert_eq!(executable, preferred_base);
+        // Existing executable reference takes precedence over search filters
+        // and data mappings, even if the requested search location differs.
+        assert_eq!(load(&mut memory, 0x200 | 0x40), executable);
+        assert_eq!(free_library_service(&registry, &mut memory, data), 1);
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0),
+            executable
+        );
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0),
+            0
+        );
+        assert_eq!(load(&mut memory, 0x1000), preferred_base);
+        assert_eq!(
+            free_library_service(&registry, &mut memory, preferred_base),
+            1
+        );
     }
 
     #[test]

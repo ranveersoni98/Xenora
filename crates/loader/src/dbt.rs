@@ -1602,7 +1602,9 @@ pub fn is_native(insn: &Insn) -> bool {
         || (insn.vex.is_some()
             && !matches!(
                 insn.op,
-                Op::Blsi
+                Op::Bextr
+                    | Op::Bzhi
+                    | Op::Blsi
                     | Op::Blsmsk
                     | Op::Blsr
                     | Op::Andn
@@ -1635,6 +1637,9 @@ pub fn is_native(insn: &Insn) -> bool {
         Op::Bt => scanned && insn.encoding == Encoding::RmReg,
         Op::Blsi | Op::Blsmsk | Op::Blsr => {
             wide && insn.vex.is_some() && insn.encoding == Encoding::VvvvRm
+        }
+        Op::Bextr | Op::Bzhi => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
         }
         Op::Andn => wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm,
         Op::Shlx | Op::Shrx | Op::Sarx => {
@@ -2670,6 +2675,84 @@ impl Emitter<'_> {
         );
     }
 
+    /// Lower BEXTR or BZHI with fixed branchless extraction and masking.
+    fn bit_extract(&mut self, insn: &Insn, completed: usize) {
+        let control = insn
+            .vex
+            .and_then(|vex| vex.source)
+            .expect("native bit extraction has a VEX control register");
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        self.load_reg(
+            X10,
+            RegOperand {
+                index: control,
+                high: false,
+            },
+        );
+        let bits = u64::from(8 * insn.size);
+        self.asm.load_imm_64(X15, 0xFF);
+        self.asm.and_reg_64(X13, X10, X15);
+        if insn.op == Op::Bextr {
+            self.asm.lsr_imm_64(X14, X10, 8);
+            self.asm.and_reg_64(X14, X14, X15);
+            self.asm.load_imm_64(X15, 63);
+            self.asm.cmp_reg_64(X13, X15);
+            self.asm.csel_64(X12, X13, X15, Condition::Cc);
+            self.asm.lsrv(X11, X9, X12, true);
+            self.asm.load_imm_64(X15, bits);
+            self.asm.sub_reg_64(X15, X15, X13);
+            self.asm.cmp_reg_64(X14, X15);
+            self.asm.csel_64(X15, X14, X15, Condition::Cc);
+            self.asm.load_imm_64(X12, 64);
+            self.asm.sub_reg_64(X12, X12, X15);
+            self.asm.load_imm_64(X15, u64::MAX);
+            self.asm.lsrv(X15, X15, X12, true);
+            self.asm.and_reg_64(X11, X11, X15);
+            self.asm.load_imm_64(X15, bits);
+            self.asm.cmp_reg_64(X13, X15);
+            self.asm.cset_32(X12, Condition::Cc);
+            self.asm.cmp_reg_64(X14, XZR);
+            self.asm.cset_32(X15, Condition::Ne);
+            self.asm.and_reg_64(X12, X12, X15);
+            self.asm.cmp_reg_64(X12, XZR);
+            self.asm.csel_64(X11, X11, XZR, Condition::Ne);
+            if insn.size == 4 {
+                self.asm.tst_reg_32(X11, X11);
+            } else {
+                self.asm.tst_reg_64(X11, X11);
+            }
+            self.asm.strb_uoff(XZR, X19, CF);
+            self.asm.strb_uoff(XZR, X19, OF);
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, ZF);
+        } else {
+            self.asm.load_imm_64(X14, 64);
+            self.asm.sub_reg_64(X14, X14, X13);
+            self.asm.load_imm_64(X15, u64::MAX);
+            self.asm.lsrv(X15, X15, X14, true);
+            self.asm.cmp_reg_64(X13, XZR);
+            self.asm.csel_64(X15, XZR, X15, Condition::Eq);
+            self.asm.and_reg_64(X14, X9, X15);
+            self.asm.load_imm_64(X15, bits);
+            self.asm.cmp_reg_64(X13, X15);
+            self.asm.csel_64(X11, X9, X14, Condition::Cs);
+            self.asm.cset_32(X12, Condition::Cs);
+            self.asm.strb_uoff(X12, X19, CF);
+            self.asm.strb_uoff(XZR, X19, OF);
+            if insn.size == 4 {
+                self.asm.tst_reg_32(X11, X11);
+            } else {
+                self.asm.tst_reg_64(X11, X11);
+            }
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, ZF);
+            self.asm.cset_32(X12, Condition::Mi);
+            self.asm.strb_uoff(X12, X19, SF);
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
     /// Lower RORX. AArch64 uses the same operand-width count mask as x86.
     fn rorx(&mut self, insn: &Insn, completed: usize) {
         self.load_rm(X9, insn, completed);
@@ -2818,6 +2901,7 @@ impl Emitter<'_> {
                 self.store_rm(insn, X12, completed);
             }
             Op::Shlx | Op::Shrx | Op::Sarx => self.bmi_variable_shift(insn, completed),
+            Op::Bextr | Op::Bzhi => self.bit_extract(insn, completed),
             Op::Blsi | Op::Blsmsk | Op::Blsr => self.bls(insn, completed),
             Op::Andn => self.andn(insn, completed),
             Op::Rorx => self.rorx(insn, completed),
@@ -4830,6 +4914,79 @@ mod tests {
         );
         assert_eq!(state.get(Register::R10), 0x10);
         assert!(state.flags.cf && !state.flags.zf);
+    }
+
+    #[test]
+    fn bextr_bzhi_boundaries_flags_memory_and_alias_are_native() {
+        // bextr ebx, r9d, ecx with START=4 and LENGTH=8 extracts the low
+        // byte beginning at bit 4.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xABCD_EF12);
+            cpu.set(Register::Rcx, 0x0804);
+            cpu.flags.cf = true;
+            cpu.flags.of = true;
+            cpu.flags.sf = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF1);
+        assert!(!state.flags.cf && !state.flags.of && !state.flags.zf);
+        assert!(state.flags.sf, "BEXTR does not write SF");
+
+        // LENGTH zero is an empty extraction: zero result and ZF, with CF/OF
+        // clear regardless of the source.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX);
+            cpu.set(Register::Rcx, 0x0004);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(state.flags.zf && !state.flags.cf && !state.flags.of);
+
+        // bzhi ebx, r9d, ecx with index 8 keeps exactly the low byte.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xABCD_EF12);
+            cpu.set(Register::Rcx, 8);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x12);
+        assert!(!state.flags.cf && !state.flags.zf && !state.flags.sf);
+
+        // Index zero clears every bit in range without setting CF.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX);
+            cpu.set(Register::Rcx, 0);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(!state.flags.cf && state.flags.zf);
+
+        // Index 40 is outside a 32-bit operand, so the source is unchanged
+        // and CF is set.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x8000_0001);
+            cpu.set(Register::Rcx, 40);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x8000_0001);
+        assert!(state.flags.cf && !state.flags.zf && state.flags.sf);
+
+        // bextr edx, edx, edx reads source and control before overwriting the
+        // shared destination.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x68, 0xF7, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0x0804);
+        });
+        assert_eq!(state.get(Register::Rdx), 0x80);
+
+        // bzhi r10, qword [rsi + rdi*4 + 16], r12 uses a checked memory source.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x98, 0xF5, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 16);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x0000_0000_0001_2345).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x2345);
+        assert!(!state.flags.cf && !state.flags.zf);
     }
 
     #[test]

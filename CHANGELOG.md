@@ -15,6 +15,8 @@ exact revision and known limitations.
 
 - The ARM64 dynamic binary translator now lowers BMI1 BLSI, BLSMSK and BLSR directly for 32- and 64-bit register and checked memory sources, preserving the VEX.vvvv destination, exact width behavior and each operation's distinct CF/ZF/SF/OF rules. Focused native/interpreter tests require zero fallbacks; CPUID reporting is unchanged (#2316).
 
+- The ARM64 dynamic binary translator now lowers BEXTR and BZHI directly for 32/64-bit register and checked memory sources with fixed branchless ARM64 extraction and masking. The lowering preserves control-byte boundary behavior, aliasing and each operation's distinct flags; focused native/interpreter tests require zero fallbacks and CPUID reporting is unchanged (#2318).
+
 ### Fixed
 
 - Repair the independent shader validation after the corruption merged in #2171: restore the crushed VOP3P match arms and decoder block, the SOPC bit-test/wide-compare decode arms, the VOP3A decode coverage (multiply, carry and conditional-select forms), the missing `vector_integer` multiply opcodes and the dropped enum derives, and read the compiler error by reference in the rejection harnesses. The validation suite compiles again and every CPU test passes.

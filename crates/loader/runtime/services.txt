@@ -115,7 +115,6 @@ service kernel32.dll CreatePipe(read_end: ptr, write_end: ptr, attributes: ptr, 
     ref namedpipeapi.h CreatePipe
     test osfhandle_interop_wraps_a_kernel_pipe
 
-
 service kernel32.dll GetSystemTimeAsFileTime(time: out<8>) -> void
     handler get_system_time_as_file_time
     status implemented
@@ -150,6 +149,7 @@ service ucrtbase.dll __stdio_common_vfprintf(options: u64, stream: ptr, format: 
 # The formatted input of the scan family (#605). The floating conversions
 # stop the guest rather than misread; everything else the narrow family
 # documents is implemented.
+
 service ucrtbase.dll __stdio_common_vsscanf(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
     handler vsscanf
     status partial
@@ -179,6 +179,7 @@ service ucrtbase.dll __stdio_common_vsprintf(options: u64, buffer: ptr, count: u
     test sprintf_faults_inside_the_buffer_stop_the_guest_and_nothing_leaves_it
 
 # The wide buffer forms (#459): same rules counted in wide characters.
+
 service ucrtbase.dll __stdio_common_vswprintf(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
     handler vswprintf
     status partial
@@ -276,6 +277,7 @@ service ucrtbase.dll fread(buffer: ptr, size: u64, count: u64, stream: ptr) -> u
     fails 0 with errno EINVAL for a null buffer or stream, or EBADF for a stream open for writing; stops the guest for more than this runtime transfers at once
     ref stdio.h fread
     test fread_reads_whole_items_from_files_and_stdin
+
 service ucrtbase.dll fgetc(stream: ptr) -> i32
     handler fgetc
     status partial
@@ -284,6 +286,7 @@ service ucrtbase.dll fgetc(stream: ptr) -> i32
     fails EOF with errno EINVAL for a null stream or EBADF for one open for writing
     ref stdio.h fgetc
     test fread_reads_whole_items_from_files_and_stdin
+
 service ucrtbase.dll fseek(stream: ptr, offset: i32, origin: i32) -> i32
     handler fseek
     status partial
@@ -292,6 +295,7 @@ service ucrtbase.dll fseek(stream: ptr, offset: i32, origin: i32) -> i32
     fails -1 with errno EINVAL for a null stream, a bad origin or a position before the start; stops the guest for a standard stream
     ref stdio.h fseek
     test fseek_ftell_and_rewind_move_through_file_streams
+
 service ucrtbase.dll ftell(stream: ptr) -> i32
     handler ftell
     status partial
@@ -300,6 +304,7 @@ service ucrtbase.dll ftell(stream: ptr) -> i32
     fails -1 with errno EINVAL for a null stream or a position past what long holds; stops the guest for a standard stream
     ref stdio.h ftell
     test fseek_ftell_and_rewind_move_through_file_streams
+
 service ucrtbase.dll rewind(stream: ptr) -> void
     handler rewind
     status partial
@@ -339,6 +344,7 @@ service ucrtbase.dll fgets(buffer: ptr, count: i32, stream: ptr) -> ptr
 
 # Wide stream io in the C locale: every byte is its wide character. Streams
 # carry the C orientation; the wrong kind of io on an oriented stream fails.
+
 service ucrtbase.dll fputws(text: ptr, stream: ptr) -> u32
     handler fputws
     status partial
@@ -381,6 +387,7 @@ service ucrtbase.dll getwchar() -> u32
 
 # The standard input stream (#467): bytes supplied by the host before the
 # run, read with text-mode translation.
+
 service ucrtbase.dll getchar() -> i32
     handler getchar
     status implemented
@@ -410,6 +417,7 @@ service ucrtbase.dll feof(stream: ptr) -> i32
 
 
 # The secure open and the stream indicators (#493, second part of package 4 of #459).
+
 service ucrtbase.dll fopen_s(file: ptr, name: ptr, mode: ptr) -> i32
     handler fopen_s
     status partial
@@ -428,6 +436,7 @@ service ucrtbase.dll clearerr(stream: ptr) -> void
     test secure_fopen_and_stream_indicators_follow_iso_c
 
 # File positioning and file operations (#493, package 4 of #459).
+
 service ucrtbase.dll _ftelli64(stream: ptr) -> u64
     handler _ftelli64
     status partial
@@ -478,6 +487,7 @@ service ucrtbase.dll rename(from: ptr, to: ptr) -> i32
     test file_positions_round_trip_and_files_are_removed_and_renamed
 
 # Temporary files (#493, last part of package 4 of #459).
+
 service ucrtbase.dll tmpfile() -> ptr
     handler tmpfile
     status implemented
@@ -495,6 +505,7 @@ service ucrtbase.dll tmpnam(buffer: ptr) -> ptr
     test temporary_files_are_uniquely_named_and_deleted_on_close
 
 # The descriptor layer (#493, third part of package 4 of #459).
+
 service ucrtbase.dll _open(name: ptr, flags: i32, mode: i32) -> i32
     handler _open
     status partial
@@ -576,6 +587,7 @@ service ucrtbase.dll _isatty(fd: i32) -> i32
     fails 0 always, as nothing here is a character device; errno EBADF for a descriptor that is not open
     ref io.h _isatty
     test descriptors_share_files_with_streams
+
 service ucrtbase.dll _lseeki64(fd: i32, offset: u64, origin: i32) -> u64
     handler _lseeki64
     status implemented
@@ -647,6 +659,7 @@ service ucrtbase.dll _setmode(fd: i32, mode: i32) -> i32
     fails -1 with errno EBADF for a descriptor that is not open, EINVAL for a mode other than _O_TEXT or _O_BINARY, the wide forms included: the hosted streams are byte-oriented
     ref io.h _setmode
     test legacy_descriptor_seek_and_tell_positions
+
 service ucrtbase.dll _dup(fd: i32) -> i32
     handler _dup
     status implemented
@@ -664,6 +677,7 @@ service ucrtbase.dll _dup2(fd: i32, target: i32) -> i32
     fails -1 with errno EBADF for a descriptor that is not open or a target outside the table
     ref io.h _dup2
     test legacy_descriptor_duplication_shares_the_position
+
 service ucrtbase.dll _creat(name: ptr, mode: i32) -> i32
     handler _creat
     status partial
@@ -681,6 +695,7 @@ service ucrtbase.dll _mktemp(template: ptr) -> ptr
     fails null with errno EINVAL for a template without trailing X characters, EEXIST when no candidate is free
     ref io.h _mktemp
     test legacy_create_and_temporary_names_run
+
 service ucrtbase.dll _fdopen(fd: i32, mode: ptr) -> ptr
     handler _fdopen
     status partial
@@ -693,6 +708,7 @@ service ucrtbase.dll _fdopen(fd: i32, mode: ptr) -> ptr
     fails null with errno EINVAL for a descriptor of a standard stream or a mode string that does not parse; the mode is not matched against the descriptor's access
     ref stdio.h _fdopen
     test legacy_fdopen_wraps_a_descriptor
+
 service ucrtbase.dll _fstat64(fd: i32, buffer: ptr) -> i32
     handler _fstat64
     status partial
@@ -702,6 +718,7 @@ service ucrtbase.dll _fstat64(fd: i32, buffer: ptr) -> i32
     fails -1 with errno EBADF for a descriptor that is not open, EINVAL for a null buffer; device, inode and the three times are zero — the drive carries none
     ref sys/stat.h _fstat64
     test legacy_fstat64_fills_the_legacy_structure
+
 service ucrtbase.dll _mkdir(name: ptr) -> i32
     handler _mkdir
     status implemented
@@ -719,6 +736,7 @@ service ucrtbase.dll _rmdir(name: ptr) -> i32
     fails -1 with errno ENOENT for a missing directory, EEXIST for one still holding files or directories
     ref direct.h _rmdir
     test legacy_directories_are_made_and_removed
+
 service ucrtbase.dll _pipe(fds: ptr, size: u32, mode: i32) -> i32
     handler _pipe
     status partial
@@ -732,6 +750,7 @@ service ucrtbase.dll _pipe(fds: ptr, size: u32, mode: i32) -> i32
 # The C time services of package 5 of #459. The clock is UTC throughout:
 # Xenora has no answer for what zone the machine stands in, and the docs
 # say so.
+
 service ucrtbase.dll _gmtime64(time: ptr) -> ptr
     handler _gmtime64
     status implemented
@@ -1179,6 +1198,7 @@ service ucrtbase.dll _wcsdup(text: ptr) -> ptr
     fails null when the copy cannot be allocated
     ref wchar.h _wcsdup
     test wide_characters_convert_in_the_c_locale
+
 service ucrtbase.dll _strdup(text: ptr) -> ptr
     handler _strdup
     status partial
@@ -1187,7 +1207,6 @@ service ucrtbase.dll _strdup(text: ptr) -> ptr
     fails a string longer than 65536 bytes or an allocation failure answers null; errno is not set
     ref string.h _strdup
     test legacy_strdup_and_ldexp_run
-
 
 service ucrtbase.dll _wfopen(name: ptr, mode: ptr) -> ptr
     handler _wfopen
@@ -1294,7 +1313,6 @@ service msvcrt.dll _chmod(name: ptr, mode: i32) -> i32
     ref corecrt_io.h _chmod; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
 
-
 service ucrtbase.dll _wchmod(name: ptr, mode: i32) -> i32
     handler _wchmod
     status partial
@@ -1363,6 +1381,7 @@ service ucrtbase.dll perror(message: ptr) -> void
 
 # `putc` is `fputc` exactly, as Microsoft's documentation states; the
 # handler is the same one.
+
 service ucrtbase.dll putc(character: i32, stream: ptr) -> i32
     handler fputc
     status partial
@@ -2061,6 +2080,7 @@ service ucrtbase.dll frexp(x: f64, exponent: out<4>) -> f64
     ref math.h frexp (ISO C, IEC 60559 logB and scaleB)
     test crt_math_frexp_and_modf_store_through_guest_pointers
     test crt_math_special_values_follow_annex_f
+
 service ucrtbase.dll ldexp(x: f64, exponent: i32) -> f64
     handler ldexp
     status partial
@@ -2069,7 +2089,6 @@ service ucrtbase.dll ldexp(x: f64, exponent: i32) -> f64
     fails errno is not set; the host C library computes the exact IEC 60559 scaling
     ref math.h ldexp (ISO C, IEC 60559 scalbn)
     test legacy_strdup_and_ldexp_run
-
 
 service ucrtbase.dll hypot(x: f64, y: f64) -> f64
     handler hypot
@@ -2644,6 +2663,7 @@ service combase.dll PropVariantClear(variant: ptr) -> i32
 # eight-byte guest object whose first byte is set after initialization.
 # Xenora keeps the in-progress owner in service state and refuses contention
 # instead of blocking, because its scheduler runs one guest thread at a time.
+
 service libstdc++-6.dll __cxa_guard_acquire(guard: ptr) -> i32
     handler cxx_guard_acquire
     status partial
@@ -2665,6 +2685,7 @@ service libstdc++-6.dll __cxa_guard_abort(guard: ptr) -> void
     fails stops the guest for a guard the calling thread did not acquire
     ref Itanium C++ ABI, section 3.3.3 Guard Variables (itanium-cxx-abi.github.io/cxx-abi/abi.html)
     test invalid_guard_release_and_abort_fail_closed
+
 service xaudio2_9.dll XAudio2Create(ppv: ptr, flags: u32, processor: u32) -> i32
     handler xaudio2_create
     status partial
@@ -3315,8 +3336,9 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
-# Locale and geo probes documented in winnls.h: only the en-US locale and the
-# US region are modeled, as the module documentation bounds the contract.
+# Address waits documented in synchapi.h: the comparison width is a full
+# SIZE_T register, the millisecond timeout a DWORD. The wait parks the thread
+# in the scheduler when the values still compare equal.
 
 service kernel32.dll LocaleNameToLCID(name: ptr, flags: u32) -> u32
     handler locale_name_to_lcid
@@ -3628,3 +3650,214 @@ service kernel32.dll CreateSymbolicLinkA(link: ptr, target: ptr, flags: u64) -> 
     ref winbase.h CreateSymbolicLinkA
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_links::a_symbolic_link_stores_the_target_text_as_written
+
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
+
+service xinput1_3.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+service xinput1_4.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+service xinput9_1_0.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+service xinputuap.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+service xinput1_3.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+service xinput1_4.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+service xinput9_1_0.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+service xinputuap.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+service xinput1_3.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+service xinput1_4.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+service xinput9_1_0.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+service xinputuap.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+service xinput1_3.dll XInputEnable(enable: bool32) -> void
+    handler xinput_enable
+    status partial
+    fails never; disabled input reads the documented neutral state
+    ref xinput.h XInputEnable
+    test xinput_services::disabled_input_reads_neutral_state_with_zero_packet
+
+service xinput1_4.dll XInputEnable(enable: bool32) -> void
+    handler xinput_enable
+    status partial
+    fails never; disabled input reads the documented neutral state
+    ref xinput.h XInputEnable
+    test xinput_services::disabled_input_reads_neutral_state_with_zero_packet
+
+service xinputuap.dll XInputEnable(enable: bool32) -> void
+    handler xinput_enable
+    status partial
+    fails never; disabled input reads the documented neutral state
+    ref xinput.h XInputEnable
+    test xinput_services::disabled_input_reads_neutral_state_with_zero_packet
+
+service xinput1_3.dll XInputGetKeystroke(user_index: u32, reserved: u32, keystroke: out<8>) -> u32
+    handler xinput_get_keystroke
+    status partial
+    fails 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists
+    ref xinput.h XInputGetKeystroke
+    test xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments
+
+service xinput1_4.dll XInputGetKeystroke(user_index: u32, reserved: u32, keystroke: out<8>) -> u32
+    handler xinput_get_keystroke
+    status partial
+    fails 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists
+    ref xinput.h XInputGetKeystroke
+    test xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments
+
+service xinputuap.dll XInputGetKeystroke(user_index: u32, reserved: u32, keystroke: out<8>) -> u32
+    handler xinput_get_keystroke
+    status partial
+    fails 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists
+    ref xinput.h XInputGetKeystroke
+    test xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments
+
+service xinput1_3.dll XInputGetBatteryInformation(user_index: u32, device_type: u32, battery_information: out<2>) -> u32
+    handler xinput_get_battery_information
+    status partial
+    fails 160 for a bad index, device type or output; a disconnected slot is a result, not an error
+    ref xinput.h XInputGetBatteryInformation
+    test xinput_services::battery_information_reports_host_charge_evidence
+
+service xinput1_4.dll XInputGetBatteryInformation(user_index: u32, device_type: u32, battery_information: out<2>) -> u32
+    handler xinput_get_battery_information
+    status partial
+    fails 160 for a bad index, device type or output; a disconnected slot is a result, not an error
+    ref xinput.h XInputGetBatteryInformation
+    test xinput_services::battery_information_reports_host_charge_evidence
+
+service xinputuap.dll XInputGetBatteryInformation(user_index: u32, device_type: u32, battery_information: out<2>) -> u32
+    handler xinput_get_battery_information
+    status partial
+    fails 160 for a bad index, device type or output; a disconnected slot is a result, not an error
+    ref xinput.h XInputGetBatteryInformation
+    test xinput_services::battery_information_reports_host_charge_evidence
+
+service xinput1_4.dll XInputGetAudioDeviceIds(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32
+    handler xinput_get_audio_device_ids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists
+    ref xinput.h XInputGetAudioDeviceIds
+    test xinput_services::audio_device_ids_report_the_documented_no_headset_result
+
+service xinputuap.dll XInputGetAudioDeviceIds(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32
+    handler xinput_get_audio_device_ids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists
+    ref xinput.h XInputGetAudioDeviceIds
+    test xinput_services::audio_device_ids_report_the_documented_no_headset_result
+
+service xinput1_3.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32
+    handler xinput_get_dsound_audio_device_guids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result
+    ref xinput.h XInputGetDSoundAudioDeviceGuids
+    test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
+
+service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32
+    handler xinput_get_dsound_audio_device_guids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result
+    ref xinput.h XInputGetDSoundAudioDeviceGuids
+    test xinput_services::dsound_audio_device_guids_are_null_without_a_headset

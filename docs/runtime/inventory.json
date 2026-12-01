@@ -4514,11 +4514,41 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitOnAddress",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WaitOnAddress"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "WakeAllConditionVariable",
       "kind": "name",
       "library": "api-ms-win-core-synch-l1-2-0.dll",
       "status": "partial",
       "symbol": "WakeAllConditionVariable"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WakeByAddressAll",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WakeByAddressAll"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WakeByAddressSingle",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WakeByAddressSingle"
     },
     {
       "api_set": true,
@@ -6239,6 +6269,16 @@
       "library": "api-ms-win-crt-math-l1-1-0.dll",
       "status": "partial",
       "symbol": "nextafterf"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "nexttowardf",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "nexttowardf"
     },
     {
       "api_set": true,
@@ -11154,38 +11194,10 @@
       },
       {
         "kind": "name",
-        "library": "api-ms-win-core-synch-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WaitOnAddress"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-synch-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WakeByAddressAll"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-synch-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WakeByAddressSingle"
-      },
-      {
-        "kind": "name",
         "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
         "source": "manual",
         "status": "partial",
         "symbol": "WerRegisterFile"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-math-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "nexttowardf"
       },
       {
         "kind": "name",
@@ -12024,51 +12036,11 @@
       "data_import": false,
       "family": "windows-system",
       "kind": "name",
-      "library": "api-ms-win-core-synch-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WaitOnAddress"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-synch-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WakeByAddressAll"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-synch-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WakeByAddressSingle"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
       "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WerRegisterFile"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-math-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "nexttowardf"
     },
     {
       "data_import": false,
@@ -15775,10 +15747,40 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WaitOnAddress"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WakeAllConditionVariable"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WakeByAddressAll"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WakeByAddressSingle"
     },
     {
       "data_import": false,
@@ -21998,6 +22000,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "nexttowardf"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "perror"
     },
     {
@@ -25275,7 +25287,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25285,7 +25297,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25295,7 +25307,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25305,7 +25317,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetDSoundAudioDeviceGuids"
@@ -25315,7 +25327,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25325,7 +25337,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25335,7 +25347,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25355,7 +25367,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25365,7 +25377,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetAudioDeviceIds"
@@ -25375,7 +25387,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25385,7 +25397,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25395,7 +25407,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25405,7 +25417,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25415,7 +25427,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25435,7 +25447,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25445,7 +25457,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetDSoundAudioDeviceGuids"
@@ -25455,7 +25467,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25465,7 +25477,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25475,7 +25487,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25485,7 +25497,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetAudioDeviceIds"
@@ -25495,7 +25507,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25505,7 +25517,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25515,7 +25527,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25525,7 +25537,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25535,7 +25547,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25662,21 +25674,21 @@
     }
   ],
   "summary": {
-    "aliases": 1112,
-    "api_set_aliases": 897,
+    "aliases": 1116,
+    "api_set_aliases": 901,
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 318,
     "implicit_status_services": 74,
-    "libraries": 35,
-    "manual_services": 964,
+    "libraries": 33,
+    "manual_services": 935,
     "ordinal_aliases": 35,
     "partial": 1074,
-    "structural_consistency_findings": 12,
+    "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 428,
-    "typed_services": 428,
+    "typed_registry_entries": 457,
+    "typed_services": 457,
     "wanted_imports": null,
     "wanted_missing": null
   },

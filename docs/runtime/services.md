@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 428 |
+| Services with a declared ABI | 457 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 413 |
-| Unique handler implementations | 386 |
+| Generated adapters | 442 |
+| Unique handler implementations | 398 |
 | Implemented | 141 |
-| Partial | 287 |
+| Partial | 316 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 428 |
-| API-set aliases (not services) | 400 |
+| Conformance-tested through guest dispatch | 457 |
+| API-set aliases (not services) | 404 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -447,3 +447,32 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!CreateHardLinkA` | `(link: ptr, target: ptr, security: ptr) -> u64` | partial | 0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented |
 | `kernel32.dll!CreateSymbolicLinkW` | `(link: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for flags beyond the directory bits, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires |
 | `kernel32.dll!CreateSymbolicLinkA` | `(link: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with the invalid-name error for unreadable or invalid names, ERROR_NOT_SUPPORTED for flags beyond the directory bits, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `xinput1_3.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
+| `xinput1_4.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
+| `xinput9_1_0.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
+| `xinputuap.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
+| `xinput1_3.dll!XInputSetState` | `(user_index: u32, vibration: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or input |
+| `xinput1_4.dll!XInputSetState` | `(user_index: u32, vibration: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or input |
+| `xinput9_1_0.dll!XInputSetState` | `(user_index: u32, vibration: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or input |
+| `xinputuap.dll!XInputSetState` | `(user_index: u32, vibration: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or input |
+| `xinput1_3.dll!XInputGetCapabilities` | `(user_index: u32, flags: u32, capabilities: out<20>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad flags or output |
+| `xinput1_4.dll!XInputGetCapabilities` | `(user_index: u32, flags: u32, capabilities: out<20>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad flags or output |
+| `xinput9_1_0.dll!XInputGetCapabilities` | `(user_index: u32, flags: u32, capabilities: out<20>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad flags or output |
+| `xinputuap.dll!XInputGetCapabilities` | `(user_index: u32, flags: u32, capabilities: out<20>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad flags or output |
+| `xinput1_3.dll!XInputEnable` | `(enable: bool32) -> void` | partial | never; disabled input reads the documented neutral state |
+| `xinput1_4.dll!XInputEnable` | `(enable: bool32) -> void` | partial | never; disabled input reads the documented neutral state |
+| `xinputuap.dll!XInputEnable` | `(enable: bool32) -> void` | partial | never; disabled input reads the documented neutral state |
+| `xinput1_3.dll!XInputGetKeystroke` | `(user_index: u32, reserved: u32, keystroke: out<8>) -> u32` | partial | 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists |
+| `xinput1_4.dll!XInputGetKeystroke` | `(user_index: u32, reserved: u32, keystroke: out<8>) -> u32` | partial | 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists |
+| `xinputuap.dll!XInputGetKeystroke` | `(user_index: u32, reserved: u32, keystroke: out<8>) -> u32` | partial | 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists |
+| `xinput1_3.dll!XInputGetBatteryInformation` | `(user_index: u32, device_type: u32, battery_information: out<2>) -> u32` | partial | 160 for a bad index, device type or output; a disconnected slot is a result, not an error |
+| `xinput1_4.dll!XInputGetBatteryInformation` | `(user_index: u32, device_type: u32, battery_information: out<2>) -> u32` | partial | 160 for a bad index, device type or output; a disconnected slot is a result, not an error |
+| `xinputuap.dll!XInputGetBatteryInformation` | `(user_index: u32, device_type: u32, battery_information: out<2>) -> u32` | partial | 160 for a bad index, device type or output; a disconnected slot is a result, not an error |
+| `xinput1_4.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
+| `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
+| `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
+| `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |

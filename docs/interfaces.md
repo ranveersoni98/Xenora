@@ -2316,7 +2316,9 @@ The vertex stage supports a bounded set of 32-bit floating-point add and
 multiply forms. Both stages support the VOP1 unary operations whose semantics
 the compute path implements (the bitwise complement, bit reverse, bit scans,
 binary32 rounding to an integral value, the binary32/integer and half-precision
-conversions) and the VOP2 integer and bitwise operations, all lowered through
+conversions) and the VOP2 integer and bitwise operations. Both stages also
+accept the declared default-field VOP3 `_e64` encodings of the 32-bit rounding,
+bitwise and integer-to-binary32 conversion forms. These forms lower through
 the same expression builders as the compute path with values kept in dword SSA
 slots and reinterpreted with `as_type`. Both stages also support the
 default-field packed binary16 forms `V_PK_ADD_F16`, `V_PK_MUL_F16`,

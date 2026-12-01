@@ -217,10 +217,14 @@ measure this expansion.
 
 Identification and decoding follow the generated VEX table. Interpreter and
 dynamic binary translator execution use the same software vector operations.
-All VEX forms use the DBT helper, with no direct ARM64 NEON lowering.
-Assembly-text references and explicit signed-multiply boundary values check
-architectural results separately from execution. Independent acceptance of
-the full expanded set remains pending.
+Vector VEX forms use the DBT helper, with no direct ARM64 NEON lowering. The
+scalar BMI2 SHLX, SHRX, SARX and RORX forms are the present exception: the DBT
+lowers their decoded 32- and 64-bit register and memory-source forms directly
+to ARM64 variable shifts or rotate-immediate instructions, preserving the
+operand-width count masks and zero-extension. Assembly-text references and
+explicit signed-multiply boundary values check architectural results
+separately from execution. Independent acceptance of the full expanded set
+remains pending.
 
 The remaining extension work has these implementation dependencies.
 

@@ -65,6 +65,8 @@ static type name(type x, type count) { \
 
 ASM2(bextr32, u32, "bextr %2, %1, %0")
 ASM2(bextr64, u64, "bextr %2, %1, %0")
+ASM2(bzhi32, u32, "bzhi %2, %1, %0")
+ASM2(bzhi64, u64, "bzhi %2, %1, %0")
 ASM2(shlx32, u32, "shlx %2, %1, %0")
 ASM2(shlx64, u64, "shlx %2, %1, %0")
 ASM2(shrx32, u32, "shrx %2, %1, %0")
@@ -147,6 +149,22 @@ void entry(void) {
     CHECK(shlx64(v64, shift64) == 0x3579bde000000000ull, 45);
     CHECK(shrx64(v64, shift64) == 0x91a2b3cull, 46);
     CHECK((u64)sarx64(signed64, shift64) == 0xffffffffff6e5d4cull, 47);
+
+    // BZHI clears bits at and above the low-byte index. Count bits above
+    // bit 7 are ignored, counts outside the operand width leave the source
+    // unchanged, and zero clears every bit.
+    CHECK(bzhi32(v32, 0) == 0, 50);
+    CHECK(bzhi32(v32, 4) == 8, 51);
+    CHECK(bzhi32(v32, 16) == 0x5678u, 52);
+    CHECK(bzhi32(v32, 32) == v32, 53);
+    CHECK(bzhi32(v32, 255) == v32, 54);
+    CHECK(bzhi32(v32, 0x104u) == 8, 55);
+    CHECK(bzhi64(v64, 0) == 0, 56);
+    CHECK(bzhi64(v64, 8) == 0xf0ull, 57);
+    CHECK(bzhi64(v64, 32) == 0x9abcdef0ull, 58);
+    CHECK(bzhi64(v64, 64) == v64, 59);
+    CHECK(bzhi64(v64, 255) == v64, 60);
+    CHECK(bzhi64(v64, 0x108ull) == 0xf0ull, 61);
 
     ExitProcess(0);
 }

@@ -145,6 +145,7 @@ service ucrtbase.dll __stdio_common_vfprintf(options: u64, stream: ptr, format: 
     ref corecrt_stdio_config.h __stdio_common_vfprintf; Microsoft Learn, vfprintf and format specification syntax
     test formatted_output_reaches_the_captured_standard_streams
 
+
 # The buffer forms of printf (#466). The standard and legacy rules are from
 # Microsoft's snprintf and _snprintf pages; the secure ones from sprintf_s.
 # The formatted input of the scan family (#605). The floating conversions
@@ -178,6 +179,7 @@ service ucrtbase.dll __stdio_common_vsprintf(options: u64, buffer: ptr, count: u
     test snprintf_writes_inside_the_buffer_and_returns_the_would_be_length
     test legacy_snprintf_truncates_without_a_terminator_and_returns_minus_one
     test sprintf_faults_inside_the_buffer_stop_the_guest_and_nothing_leaves_it
+
 
 # The wide buffer forms (#459): same rules counted in wide characters.
 
@@ -344,6 +346,7 @@ service ucrtbase.dll fgets(buffer: ptr, count: i32, stream: ptr) -> ptr
     test fgets_reads_lines_within_its_count
     test stdin_lines_follow_iso_c_at_the_edges
 
+
 # Wide stream io in the C locale: every byte is its wide character. Streams
 # carry the C orientation; the wrong kind of io on an oriented stream fails.
 
@@ -387,6 +390,7 @@ service ucrtbase.dll getwchar() -> u32
     ref wchar.h getwchar
     test wide_stream_io_writes_and_reads_in_the_c_locale
 
+
 # The standard input stream (#467): bytes supplied by the host before the
 # run, read with text-mode translation.
 
@@ -418,6 +422,7 @@ service ucrtbase.dll feof(stream: ptr) -> i32
     test secure_fopen_and_stream_indicators_follow_iso_c
 
 
+
 # The secure open and the stream indicators (#493, second part of package 4 of #459).
 
 service ucrtbase.dll fopen_s(file: ptr, name: ptr, mode: ptr) -> i32
@@ -436,6 +441,7 @@ service ucrtbase.dll clearerr(stream: ptr) -> void
     fails never; errno EINVAL for a null stream; stops the guest for a pointer that is no stream
     ref stdio.h clearerr
     test secure_fopen_and_stream_indicators_follow_iso_c
+
 
 # File positioning and file operations (#493, package 4 of #459).
 
@@ -488,6 +494,7 @@ service ucrtbase.dll rename(from: ptr, to: ptr) -> i32
     ref stdio.h rename
     test file_positions_round_trip_and_files_are_removed_and_renamed
 
+
 # Temporary files (#493, last part of package 4 of #459).
 
 service ucrtbase.dll tmpfile() -> ptr
@@ -505,6 +512,7 @@ service ucrtbase.dll tmpnam(buffer: ptr) -> ptr
     fails never; a null buffer uses the static one; stops the guest for a buffer it cannot write
     ref stdio.h tmpnam
     test temporary_files_are_uniquely_named_and_deleted_on_close
+
 
 # The descriptor layer (#493, third part of package 4 of #459).
 
@@ -747,6 +755,7 @@ service ucrtbase.dll _pipe(fds: ptr, size: u32, mode: i32) -> i32
     fails a read of an empty pipe whose write end is open stops the guest — blocking is not modelled; the size and mode arguments do not act
     ref io.h _pipe
     test legacy_pipes_carry_bytes_between_ends
+
 
 
 # The C time services of package 5 of #459. The clock is UTC throughout:
@@ -1376,6 +1385,7 @@ service ucrtbase.dll perror(message: ptr) -> void
     fails never
     ref stdio.h perror
     test perror_writes_the_message_and_the_error_text_to_stderr
+
 
 # The Universal C runtime services that a C++ guest's runtime imports. Only
 # the C locale is modelled: its characters are the basic character set, its
@@ -2673,6 +2683,7 @@ service combase.dll PropVariantClear(variant: ptr) -> i32
     ref propidl.h PROPVARIANT and PropVariantClear
     test prop_variant_clear_clears_values_and_frees_task_strings
 
+
 # Itanium C++ ABI thread-safe static initialization (#934). The guard is an
 # eight-byte guest object whose first byte is set after initialization.
 # Xenora keeps the in-progress owner in service state and refuses contention
@@ -3870,14 +3881,12 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The security-token surface of advapi32 on a machine with exactly one
-# identity. There is one user, one logon session, one token: every process
-# token is that token, duplication yields the same identity, and the
-# information classes answer its fixed contents. AccessCheck follows the
-# same machine truth: nothing on the machine is restricted, so the one fully
-# trusted identity is never denied. That is not security theater - it is
-# what unrestricted execution on a machine without privilege separation
-# truthfully answers.
+# The security-descriptor query of advapi32. The machine carries one
+# identity, so the owner and group of every object are honestly the
+# machine's user, heap-allocated for the caller exactly as documented.
+# Access control lists are a different matter: nothing in the machine models
+# them, so the DACL, SACL and full-descriptor shapes get the honest refusal
+# rather than an invented empty list.
 
 service kernel32.dll GetStartupInfoA(output: ptr) -> void
     handler get_startup_info_a
@@ -6018,14 +6027,12 @@ service advapi32.dll SaferCloseLevel(level: ptr) -> u64
     ref winsafer.h SaferCloseLevel
     test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
 
-
 service xgameruntime.dll XTaskQueueDuplicateHandle(handle: ptr, output: ptr) -> u32
     handler xtask_queue_duplicate_handle
     status partial
     fails HRESULT 0x80070006 for a handle no live queue owns; the duplicate shares the object and its modes
     ref Microsoft GameCore XTaskQueueDuplicateHandle
     test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
-
 
 service xgameruntime.dll XTaskQueueCloseHandle(handle: ptr) -> void
     handler xtask_queue_close_handle
@@ -6034,14 +6041,12 @@ service xgameruntime.dll XTaskQueueCloseHandle(handle: ptr) -> void
     ref Microsoft GameCore XTaskQueueCloseHandle
     test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
 
-
 service xgameruntime.dll XTaskQueueGetPort(handle: ptr, port_index: u32, output: ptr) -> u32
     handler xtask_queue_get_port
     status partial
     fails HRESULT 0x80070006 for a dead handle, 0x80070057 for a port index outside the pair or a null output
     ref Microsoft GameCore XTaskQueueGetPort
     test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
-
 
 service xgameruntime.dll XTaskQueueCreateComposite(work_port: ptr, completion_port: ptr, output: ptr) -> u32
     handler xtask_queue_create_composite
@@ -6050,14 +6055,12 @@ service xgameruntime.dll XTaskQueueCreateComposite(work_port: ptr, completion_po
     ref Microsoft GameCore XTaskQueueCreateComposite — one queue forwarding onto two existing ports
     test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
 
-
 service xgameruntime.dll XTaskQueueGetCurrentProcessTaskQueue() -> ptr
     handler xtask_queue_get_current_process
     status implemented
     fails never; zero when nothing was set, as a null pointer answers there
     ref Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — the machine-wide slot blockless XAsync operations fall back to
     test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
-
 
 service xgameruntime.dll XTaskQueueSetCurrentProcessTaskQueue(handle: ptr) -> void
     handler xtask_queue_set_current_process
@@ -6066,15 +6069,12 @@ service xgameruntime.dll XTaskQueueSetCurrentProcessTaskQueue(handle: ptr) -> vo
     ref Microsoft GameCore XTaskQueueSetCurrentProcessTaskQueue — void on Windows and validated by nothing
     test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
 
-
-
 service xgameruntime.dll XNetworkingGetConnectivityHint(output: ptr) -> u64
     handler xnetworking_get_connectivity_hint
     status implemented
     fails the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented
     ref xnetworking.h XNetworkingGetConnectivityHint
     test runtime_xnetworking::the_connectivity_hint_describes_the_bounded_loopback_machine
-
 
 service xgameruntime.dll XNetworkingQueryStatistics(statistics_type: u32, output: ptr) -> u64
     handler xnetworking_query_statistics
@@ -6083,7 +6083,6 @@ service xgameruntime.dll XNetworkingQueryStatistics(statistics_type: u32, output
     ref xnetworking.h XNetworkingQueryStatistics
     test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
 
-
 service xgameruntime.dll XNetworkingQueryConfigurationSetting(setting: u32, output: ptr) -> u64
     handler xnetworking_query_configuration_setting
     status implemented
@@ -6091,15 +6090,12 @@ service xgameruntime.dll XNetworkingQueryConfigurationSetting(setting: u32, outp
     ref xnetworking.h XNetworkingQueryConfigurationSetting
     test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
 
-
 service xgameruntime.dll XNetworkingQueryPreferredLocalUdpMultiplayerPort(output: ptr) -> u64
     handler xnetworking_query_preferred_local_udp_multiplayer_port
     status implemented
     fails the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented
     ref xnetworking.h XNetworkingQueryPreferredLocalUdpMultiplayerPort
     test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
-
-
 
 service ucrtbase.dll strrchr(text: ptr, wanted: u64) -> u64
     handler crt_strrchr
@@ -6111,7 +6107,6 @@ service ucrtbase.dll strrchr(text: ptr, wanted: u64) -> u64
     ref string.h strrchr
     test runtime_crt_utils::the_string_utilities_transform_and_find
 
-
 service ucrtbase.dll _strlwr(text: ptr) -> u64
     handler crt_strlwr
     status partial
@@ -6120,7 +6115,6 @@ service ucrtbase.dll _strlwr(text: ptr) -> u64
     fails never of its own: the ASCII fold writes in place and the answer is the input; an unmappable guest pointer stops the guest with the memory fault
     ref string.h strlwr
     test runtime_crt_utils::the_string_utilities_transform_and_find
-
 
 service ucrtbase.dll _strupr(text: ptr) -> u64
     handler crt_strupr
@@ -6131,7 +6125,6 @@ service ucrtbase.dll _strupr(text: ptr) -> u64
     ref string.h strupr
     test runtime_crt_utils::the_string_utilities_transform_and_find
 
-
 service ucrtbase.dll _strrev(text: ptr) -> u64
     handler crt_strrev
     status partial
@@ -6141,7 +6134,6 @@ service ucrtbase.dll _strrev(text: ptr) -> u64
     ref string.h strrev
     test runtime_crt_utils::the_string_utilities_transform_and_find
 
-
 service ucrtbase.dll strcoll(left: ptr, right: ptr) -> u64
     handler crt_strcoll
     status partial
@@ -6149,7 +6141,6 @@ service ucrtbase.dll strcoll(left: ptr, right: ptr) -> u64
     fails never of its own: the C locale collates byte-wise, so the answer is the strcmp ordering exactly as documented; an unmappable guest pointer stops the guest with the memory fault
     ref string.h strcoll
     test runtime_crt_utils::collation_is_byte_wise_in_the_c_locale
-
 
 service ucrtbase.dll wcscoll(left: ptr, right: ptr) -> u64
     handler crt_wcscoll
@@ -6159,7 +6150,6 @@ service ucrtbase.dll wcscoll(left: ptr, right: ptr) -> u64
     ref string.h wcscoll
     test runtime_crt_utils::collation_is_byte_wise_in_the_c_locale
 
-
 service ucrtbase.dll strxfrm(dest: ptr, source: ptr, count: u64) -> u64
     handler crt_strxfrm
     status partial
@@ -6167,7 +6157,6 @@ service ucrtbase.dll strxfrm(dest: ptr, source: ptr, count: u64) -> u64
     fails never of its own: the C locale transformation is the identity copy with the documented length answer; an unmappable guest pointer stops the guest with the memory fault
     ref string.h strxfrm
     test runtime_crt_utils::collation_is_byte_wise_in_the_c_locale
-
 
 service ucrtbase.dll wcsxfrm(dest: ptr, source: ptr, count: u64) -> u64
     handler crt_wcsxfrm
@@ -6177,7 +6166,6 @@ service ucrtbase.dll wcsxfrm(dest: ptr, source: ptr, count: u64) -> u64
     ref string.h wcsxfrm
     test runtime_crt_utils::collation_is_byte_wise_in_the_c_locale
 
-
 service ucrtbase.dll memcpy_s(dest: ptr, dest_size: u64, source: ptr, count: u64) -> u64
     handler crt_memcpy_s
     status partial
@@ -6185,7 +6173,6 @@ service ucrtbase.dll memcpy_s(dest: ptr, dest_size: u64, source: ptr, count: u64
     fails never of its own: a null pointer answers EINVAL, a count over the destination size zeroes the destination and answers ERANGE, and overlap answers EINVAL, exactly as documented; an unmappable guest pointer stops the guest with the memory fault
     ref string.h memcpy_s
     test runtime_crt_utils::the_annex_k_copies_enforce_their_constraints
-
 
 service ucrtbase.dll memmove_s(dest: ptr, dest_size: u64, source: ptr, count: u64) -> u64
     handler crt_memmove_s
@@ -6195,7 +6182,6 @@ service ucrtbase.dll memmove_s(dest: ptr, dest_size: u64, source: ptr, count: u6
     ref string.h memmove_s
     test runtime_crt_utils::the_annex_k_copies_enforce_their_constraints
 
-
 service ucrtbase.dll _itoa(value: u64, buffer: ptr, radix: u64) -> u64
     handler crt_itoa
     status partial
@@ -6203,7 +6189,6 @@ service ucrtbase.dll _itoa(value: u64, buffer: ptr, radix: u64) -> u64
     fails never of its own: radix 2 through 36, lowercase digits, the minus sign in radix ten only, exactly as documented; an unmappable guest pointer stops the guest with the memory fault
     ref string.h itoa
     test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
-
 
 service ucrtbase.dll _ltoa(value: u64, buffer: ptr, radix: u64) -> u64
     handler crt_ltoa
@@ -6213,7 +6198,6 @@ service ucrtbase.dll _ltoa(value: u64, buffer: ptr, radix: u64) -> u64
     ref string.h ltoa
     test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
 
-
 service ucrtbase.dll _i64toa(value: u64, buffer: ptr, radix: u64) -> u64
     handler crt_i64toa
     status partial
@@ -6221,7 +6205,6 @@ service ucrtbase.dll _i64toa(value: u64, buffer: ptr, radix: u64) -> u64
     fails never of its own: the 64-bit signed format; an unmappable guest pointer stops the guest with the memory fault
     ref string.h i64toa
     test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
-
 
 service ucrtbase.dll _ultoa(value: u64, buffer: ptr, radix: u64) -> u64
     handler crt_ultoa
@@ -6231,7 +6214,6 @@ service ucrtbase.dll _ultoa(value: u64, buffer: ptr, radix: u64) -> u64
     ref string.h ultoa
     test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
 
-
 service ucrtbase.dll _ui64toa(value: u64, buffer: ptr, radix: u64) -> u64
     handler crt_ui64toa
     status partial
@@ -6240,7 +6222,6 @@ service ucrtbase.dll _ui64toa(value: u64, buffer: ptr, radix: u64) -> u64
     ref string.h ui64toa
     test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
 
-
 service ucrtbase.dll _itoa_s(value: u64, buffer: ptr, size: u64, radix: u64) -> u64
     handler crt_itoa_s
     status partial
@@ -6248,7 +6229,6 @@ service ucrtbase.dll _itoa_s(value: u64, buffer: ptr, size: u64, radix: u64) -> 
     fails never of its own: the Annex K form checks the buffer size and answers EINVAL with the buffer zeroed when the text does not fit; an unmappable guest pointer stops the guest with the memory fault
     ref string.h itoa_s
     test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
-
 
 service ucrtbase.dll strcpy(dest: ptr, source: ptr) -> u64
     handler crt_strcpy
@@ -6260,7 +6240,6 @@ service ucrtbase.dll strcpy(dest: ptr, source: ptr) -> u64
     ref string.h strcpy
     test runtime_crt_utils::the_copy_and_concatenation_forms_answer_the_destination
 
-
 service ucrtbase.dll strncpy(dest: ptr, source: ptr, count: u64) -> u64
     handler crt_strncpy
     status partial
@@ -6270,7 +6249,6 @@ service ucrtbase.dll strncpy(dest: ptr, source: ptr, count: u64) -> u64
     fails never of its own: the copy zero-pads to the count and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
     ref string.h strncpy
     test runtime_crt_utils::the_copy_and_concatenation_forms_answer_the_destination
-
 
 service ucrtbase.dll strcat(dest: ptr, source: ptr) -> u64
     handler crt_strcat
@@ -6282,7 +6260,6 @@ service ucrtbase.dll strcat(dest: ptr, source: ptr) -> u64
     ref string.h strcat
     test runtime_crt_utils::the_copy_and_concatenation_forms_answer_the_destination
 
-
 service ucrtbase.dll strncat(dest: ptr, source: ptr, count: u64) -> u64
     handler crt_strncat
     status partial
@@ -6293,7 +6270,6 @@ service ucrtbase.dll strncat(dest: ptr, source: ptr, count: u64) -> u64
     ref string.h strncat
     test runtime_crt_utils::the_copy_and_concatenation_forms_answer_the_destination
 
-
 service ucrtbase.dll strstr(haystack: ptr, needle: ptr) -> u64
     handler crt_strstr
     status partial
@@ -6301,7 +6277,6 @@ service ucrtbase.dll strstr(haystack: ptr, needle: ptr) -> u64
     fails never of its own: the empty needle answers the haystack itself exactly as documented; an unmappable guest pointer stops the guest with the memory fault
     ref string.h strstr
     test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
-
 
 service ucrtbase.dll strcspn(text: ptr, reject_set: ptr) -> u64
     handler crt_strcspn
@@ -6312,7 +6287,6 @@ service ucrtbase.dll strcspn(text: ptr, reject_set: ptr) -> u64
     ref string.h strcspn
     test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
 
-
 service ucrtbase.dll strspn(text: ptr, accept_set: ptr) -> u64
     handler crt_strspn
     status partial
@@ -6320,7 +6294,6 @@ service ucrtbase.dll strspn(text: ptr, accept_set: ptr) -> u64
     fails never of its own: the answer is the leading run of bytes inside the accept set; an unmappable guest pointer stops the guest with the memory fault
     ref string.h strspn
     test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
-
 
 service ucrtbase.dll strpbrk(text: ptr, accept_set: ptr) -> u64
     handler crt_strpbrk
@@ -6331,7 +6304,6 @@ service ucrtbase.dll strpbrk(text: ptr, accept_set: ptr) -> u64
     ref string.h strpbrk
     test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
 
-
 service ucrtbase.dll strtok(text: ptr, delimiters: ptr) -> u64
     handler crt_strtok
     status partial
@@ -6340,7 +6312,6 @@ service ucrtbase.dll strtok(text: ptr, delimiters: ptr) -> u64
     fails never of its own: the scan position is the CRT-instance state shared by every thread exactly as documented, and the delimiter is overwritten with the terminator; an unmappable guest pointer stops the guest with the memory fault
     ref string.h strtok
     test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
-
 
 service ucrtbase.dll _stricmp(left: ptr, right: ptr) -> u64
     handler crt_stricmp
@@ -6351,7 +6322,6 @@ service ucrtbase.dll _stricmp(left: ptr, right: ptr) -> u64
     ref string.h stricmp
     test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
 
-
 service ucrtbase.dll _strnicmp(left: ptr, right: ptr, count: u64) -> u64
     handler crt_strnicmp
     status partial
@@ -6360,8 +6330,6 @@ service ucrtbase.dll _strnicmp(left: ptr, right: ptr, count: u64) -> u64
     fails never of its own: the ASCII case fold compares byte-wise up to the count; an unmappable guest pointer stops the guest with the memory fault
     ref string.h strnicmp
     test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
-
-
 
 service ucrtbase.dll memchr(start: ptr, byte: u32, count: u64) -> ptr
     handler memchr_impl
@@ -6373,7 +6341,6 @@ service ucrtbase.dll memchr(start: ptr, byte: u32, count: u64) -> ptr
     ref Microsoft Learn, memchr — the address of the first matching byte
     test legacy_function_imports_run_the_same_services
 
-
 service ucrtbase.dll strchr(start: ptr, character: u32) -> ptr
     handler strchr_impl
     status implemented
@@ -6384,7 +6351,6 @@ service ucrtbase.dll strchr(start: ptr, character: u32) -> ptr
     ref Microsoft Learn, strchr — the address of the first matching character including the terminator
     test legacy_function_imports_run_the_same_services
 
-
 service ucrtbase.dll getenv(name: ptr) -> ptr
     handler getenv_impl
     status partial
@@ -6393,7 +6359,6 @@ service ucrtbase.dll getenv(name: ptr) -> ptr
     fails never; undefined, empty and null names answer zero
     ref Microsoft Learn, getenv — the CRT keeps its own environment copy separate from the kernel32 block
     test guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment
-
 
 service ucrtbase.dll _putenv(text: ptr) -> u32
     handler putenv_impl
@@ -6404,7 +6369,6 @@ service ucrtbase.dll _putenv(text: ptr) -> u32
     ref Microsoft Learn, _putenv — NAME= removes; the CRT owns inserted strings
     test guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment
 
-
 service ucrtbase.dll getenv_s(size_at: ptr, buffer: ptr, buffer_size: u64, name: ptr) -> u32
     handler getenv_s_impl
     status partial
@@ -6414,7 +6378,6 @@ service ucrtbase.dll getenv_s(size_at: ptr, buffer: ptr, buffer_size: u64, name:
     ref Microsoft Learn, getenv_s — reports the needed size and copies while the buffer holds it
     test runtime_crt_utils::getenv_s_answers_the_documented_empty
 
-
 service ucrtbase.dll rand_s(output: ptr) -> u32
     handler rand_s_impl
     status partial
@@ -6422,8 +6385,6 @@ service ucrtbase.dll rand_s(output: ptr) -> u32
     fails EINVAL for a null pointer with errno set, as when the invalid-parameter handler returns; an entropy failure zeroes the output before reporting EIO
     ref Microsoft Learn, rand_s — operating-system cryptographic randomness independent of srand
     test runtime_crt_utils::rand_s_draws_os_entropy_and_refuses_null
-
-
 
 service vcruntime140.dll wcsrchr(input: ptr, wanted: u32) -> ptr
     handler wcsrchr
@@ -6433,7 +6394,6 @@ service vcruntime140.dll wcsrchr(input: ptr, wanted: u32) -> ptr
     test guest_vcruntime_search::guest_resolves_and_calls_the_exact_vcruntime_wide_search_export
     test guest_vcruntime_search::wide_search_accepts_the_last_unit_within_its_scan_budget
 
-
 service msvcrt.dll __iob_func() -> ptr
     handler iob_func
     status implemented
@@ -6441,14 +6401,12 @@ service msvcrt.dll __iob_func() -> ptr
     ref stdio.h __iob_func; mingw-w64 _iobuf layout
     test legacy_iob_array_carries_the_standard_descriptors
 
-
 service msvcrt.dll _time64(destination: ptr) -> u64
     handler time64_legacy
     status implemented
     fails never: the hosted clock is UTC and always readable
     ref time.h _time64
     test legacy_time_pid_mask_and_random_services_run
-
 
 service ucrtbase.dll _time64(destination: ptr) -> u64
     handler time64_ucrt
@@ -6458,7 +6416,6 @@ service ucrtbase.dll _time64(destination: ptr) -> u64
     ref time.h _time64
     test runtime_ucrt_utility_time::original_guest_checks_ucrt_time64_width_optional_output_and_limits
 
-
 service ucrtbase.dll _mkgmtime64(time: ptr) -> u64
     handler mkgmtime64
     status partial
@@ -6467,14 +6424,12 @@ service ucrtbase.dll _mkgmtime64(time: ptr) -> u64
     ref time.h _mkgmtime64
     test guest_crt_mkgmtime64::original_guest_composes_and_normalizes_utc_calendar_values
 
-
 service msvcrt.dll _tzset() -> u64
     handler tzset
     status implemented
     fails never: the hosted environment is UTC, so there is nothing to compute
     ref time.h _tzset
     test legacy_time_pid_mask_and_random_services_run
-
 
 service msvcrt.dll _getpid() -> u64
     handler getpid
@@ -6484,8 +6439,6 @@ service msvcrt.dll _getpid() -> u64
     test crt_getpid_matches_the_process_identity
     test legacy_time_pid_mask_and_random_services_run
 
-
-
 service kernel32.dll SetErrorMode(mode: u64) -> u64
     handler set_error_mode
     status partial
@@ -6493,7 +6446,6 @@ service kernel32.dll SetErrorMode(mode: u64) -> u64
     ref errhandlingapi.h SetErrorMode
     alias api-ms-win-core-errorhandling-l1-1-0.dll
     test runtime_errors::the_error_mode_exchanges_and_remembers
-
 
 service kernel32.dll IsDebuggerPresent() -> u64
     handler is_debugger_present
@@ -6504,7 +6456,6 @@ service kernel32.dll IsDebuggerPresent() -> u64
     alias api-ms-win-core-debug-l1-1-0.dll
     test runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width
 
-
 service kernel32.dll OutputDebugStringA(text: ptr) -> u64
     handler output_debug_string_a
     status implemented
@@ -6513,7 +6464,6 @@ service kernel32.dll OutputDebugStringA(text: ptr) -> u64
     alias api-ms-win-core-errorhandling-l1-1-0.dll
     alias api-ms-win-core-debug-l1-1-0.dll
     test runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width
-
 
 service kernel32.dll OutputDebugStringW(text: ptr) -> u64
     handler output_debug_string_w
@@ -6524,15 +6474,12 @@ service kernel32.dll OutputDebugStringW(text: ptr) -> u64
     alias api-ms-win-core-debug-l1-1-0.dll
     test runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width
 
-
-
 service advapi32.dll CryptAcquireContextA(output: ptr, container: ptr, provider: ptr, provider_type: u64, flags: u64) -> u64
     handler crypt_acquire_context_a
     status partial
     fails 0 with ERROR_INVALID_PARAMETER for a provider type other than RSA full, flags beyond the documented machine-default forms or a null output, and with ERROR_NOT_SUPPORTED beyond the process table exactly as documented
     ref wincrypt.h CryptAcquireContextA
     test runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit
-
 
 service advapi32.dll CryptReleaseContext(provider: ptr) -> u64
     handler crypt_release_context
@@ -6541,14 +6488,12 @@ service advapi32.dll CryptReleaseContext(provider: ptr) -> u64
     ref wincrypt.h CryptReleaseContext
     test runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit
 
-
 service advapi32.dll CryptGenRandom(provider: ptr, length: u64, buffer: ptr) -> u64
     handler crypt_gen_random
     status partial
     fails 0 with ERROR_INVALID_HANDLE for a foreign provider token, ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented
     ref wincrypt.h CryptGenRandom
     test runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit
-
 
 service advapi32.dll SystemFunction036(buffer: ptr, length: u64) -> u64
     handler system_function_036
@@ -6557,15 +6502,12 @@ service advapi32.dll SystemFunction036(buffer: ptr, length: u64) -> u64
     ref ntsecapi.h SystemFunction036
     test runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit
 
-
 service advapi32.dll GetUserNameA(buffer: ptr, size: ptr) -> u64
     handler get_user_name_a
     status partial
     fails 0 with ERROR_INVALID_PARAMETER for a null size pointer and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size with its terminator written first exactly as documented
     ref advapi32.h GetUserNameA
     test runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit
-
-
 
 service xenora_fixture.dll OpenFixturePlatform() -> u64
     handler open_fixture_platform
@@ -6574,14 +6516,12 @@ service xenora_fixture.dll OpenFixturePlatform() -> u64
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
 
-
 service xenora_fixture.dll CloseFixturePlatform() -> u64
     handler close_fixture_platform
     status implemented
     fails ERROR_INVALID_STATE when the platform is not open
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
-
 
 service xenora_fixture.dll GetFixtureApplicationId() -> u64
     handler get_fixture_application_id
@@ -6590,14 +6530,12 @@ service xenora_fixture.dll GetFixtureApplicationId() -> u64
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
 
-
 service xenora_fixture.dll SetFixtureSetting(key: u64, value: u64) -> u64
     handler set_fixture_setting
     status implemented
     fails ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_ENOUGH_MEMORY when the table is full
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
-
 
 service xenora_fixture.dll GetFixtureSetting(key: u64, output: ptr) -> u64
     handler get_fixture_setting
@@ -6606,7 +6544,6 @@ service xenora_fixture.dll GetFixtureSetting(key: u64, output: ptr) -> u64
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
 
-
 service xenora_fixture.dll GetFixturePlatformCapabilities() -> u64
     handler get_fixture_platform_capabilities
     status implemented
@@ -6614,14 +6551,12 @@ service xenora_fixture.dll GetFixturePlatformCapabilities() -> u64
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
 
-
 service xenora_fixture.dll GetFixtureSaveQuota(output: ptr) -> u64
     handler get_fixture_save_quota
     status implemented
     fails ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
-
 
 service xenora_fixture.dll WriteFixtureSave(slot: u64, source: ptr, size: u64) -> u64
     handler write_fixture_save
@@ -6631,7 +6566,6 @@ service xenora_fixture.dll WriteFixtureSave(slot: u64, source: ptr, size: u64) -
     test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
     test runtime_platform_saves::save_sizes_follow_replacement_and_survive_reopening_the_platform
 
-
 service xenora_fixture.dll GetFixtureSaveSize(slot: u64) -> u64
     handler get_fixture_save_size
     status implemented
@@ -6640,14 +6574,12 @@ service xenora_fixture.dll GetFixtureSaveSize(slot: u64) -> u64
     test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
     test runtime_platform_saves::save_sizes_follow_replacement_and_survive_reopening_the_platform
 
-
 service xenora_fixture.dll ReadFixtureSave(slot: u64, output: ptr, capacity: u64) -> u64
     handler read_fixture_save
     status implemented
     fails ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot, ERROR_INSUFFICIENT_BUFFER for a short buffer, ERROR_NOACCESS for an unwritable one
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
-
 
 service xenora_fixture.dll DeleteFixtureSave(slot: u64) -> u64
     handler delete_fixture_save
@@ -6656,14 +6588,12 @@ service xenora_fixture.dll DeleteFixtureSave(slot: u64) -> u64
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
 
-
 service xenora_fixture.dll CreateFixtureProfile() -> u64
     handler create_fixture_profile
     status implemented
     fails ERROR_INVALID_STATE while closed, ERROR_NOT_ENOUGH_MEMORY at the profile bound
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_profile_changes_are_delivered_in_order
-
 
 service xenora_fixture.dll SelectFixtureProfile(next: u64) -> u64
     handler select_fixture_profile
@@ -6672,14 +6602,12 @@ service xenora_fixture.dll SelectFixtureProfile(next: u64) -> u64
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_profile_changes_are_delivered_in_order
 
-
 service xenora_fixture.dll GetSelectedFixtureProfile() -> u64
     handler get_selected_fixture_profile
     status implemented
     fails ERROR_INVALID_STATE while closed
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_profile_changes_are_delivered_in_order
-
 
 service xenora_fixture.dll PollFixtureProfileChange(output: ptr) -> u64
     handler poll_fixture_profile_change
@@ -6688,15 +6616,12 @@ service xenora_fixture.dll PollFixtureProfileChange(output: ptr) -> u64
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_profile_changes_are_delivered_in_order
 
-
-
 service kernel32.dll EncodePointer(value: u64) -> u64
     handler encode_pointer
     status partial
     fails never
     ref winbase.h EncodePointer
     test runtime_services::pointer_encoding_services_round_trip_through_bound_imports
-
 
 service kernel32.dll DecodePointer(value: u64) -> u64
     handler decode_pointer
@@ -6705,15 +6630,12 @@ service kernel32.dll DecodePointer(value: u64) -> u64
     ref winbase.h DecodePointer
     test runtime_services::pointer_encoding_services_round_trip_through_bound_imports
 
-
-
 service xenora_fixture.dll SubmitFixtureTask(input: u64, deadline_ms: u64) -> u64
     handler submit_fixture_task
     status implemented
     fails ERROR_NOT_ENOUGH_MEMORY when the queue is full
     ref xenora fixture — the manual task dispatch contract
     test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
-
 
 service xenora_fixture.dll CancelFixtureTask(id: u64) -> u64
     handler cancel_fixture_task
@@ -6722,14 +6644,12 @@ service xenora_fixture.dll CancelFixtureTask(id: u64) -> u64
     ref xenora fixture — the manual task dispatch contract
     test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
 
-
 service xenora_fixture.dll DispatchFixtureWork() -> u64
     handler dispatch_fixture_work
     status implemented
     fails never: dispatching answers how many ran, zero when none are due
     ref xenora fixture — the manual task dispatch contract
     test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
-
 
 service xenora_fixture.dll DispatchFixtureBackground() -> u64
     handler dispatch_fixture_background
@@ -6738,7 +6658,6 @@ service xenora_fixture.dll DispatchFixtureBackground() -> u64
     ref xenora fixture — the manual task dispatch contract
     test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
 
-
 service xenora_fixture.dll DispatchFixtureCompletion(output: ptr) -> u64
     handler dispatch_fixture_completion
     status implemented
@@ -6746,3 +6665,160 @@ service xenora_fixture.dll DispatchFixtureCompletion(output: ptr) -> u64
     ref xenora fixture — the manual task dispatch contract
     test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
 
+service advapi32.dll GetSecurityInfo(handle: ptr, object_type: u64, requested: u64, owner_out: ptr, group_out: ptr, dacl_out: ptr, sacl_out: ptr, descriptor_out: ptr) -> u64
+    handler get_security_info
+    status partial
+    fails with the error code itself rather than zero: ERROR_INVALID_PARAMETER for a null handle, unknown information bits or a missing output, ERROR_NOT_SUPPORTED for the ACL and full-descriptor shapes, and ERROR_NOT_ENOUGH_MEMORY when the process heap cannot hold the SID copy, exactly as documented
+    ref securitybaseapi.h GetSecurityInfo
+    test advapi_security_info::the_query_answers_the_one_identity_and_refuses_acls
+
+service kernel32.dll CreateSemaphoreA(attributes: ptr, count: i32, maximum: i32, name: ptr) -> u64
+    handler create_semaphore_a
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set, and with ERROR_INVALID_PARAMETER for a negative count, a non-positive maximum or a count above the maximum, exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h CreateSemaphoreA
+    test kernel32_open_semaphore::the_narrow_creation_shares_with_both_open_forms
+
+service kernel32.dll CreateSemaphoreW(attributes: ptr, count: i32, maximum: i32, name: ptr) -> u64
+    handler create_semaphore_w
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set, and with ERROR_INVALID_PARAMETER for a negative count, a non-positive maximum or a count above the maximum, exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    alias api-ms-win-core-synch-l1-2-1.dll
+    ref synchapi.h CreateSemaphoreW
+    test runtime_named_semaphores::original_guest_shares_named_semaphore_counts_and_lifetime
+
+service kernel32.dll CreateSemaphoreExA(attributes: ptr, count: i32, maximum: i32, name: ptr, flags: u64, access: u64) -> u64
+    handler create_semaphore_ex_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for nonzero flags and ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set exactly as documented
+    alias api-ms-win-core-synch-ansi-l1-1-0.dll
+    ref synchapi.h CreateSemaphoreExA
+    test semaphore_ex::original_guest_checks_extended_semaphore_counts_and_rights
+    test semaphore_ex::documented_api_sets_share_the_canonical_partial_services
+
+service kernel32.dll CreateSemaphoreExW(attributes: ptr, count: i32, maximum: i32, name: ptr, flags: u64, access: u64) -> u64
+    handler create_semaphore_ex_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for nonzero flags and ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    alias api-ms-win-core-synch-l1-2-0.dll
+    alias api-ms-win-core-synch-l1-2-1.dll
+    ref synchapi.h CreateSemaphoreExW
+    test semaphore_ex::original_guest_checks_extended_semaphore_counts_and_rights
+    test semaphore_ex::documented_api_sets_share_the_canonical_partial_services
+
+service kernel32.dll OpenSemaphoreA(access: u64, inherit: u64, name: ptr) -> u64
+    handler open_semaphore_a
+    status partial
+    fails 0 with ERROR_FILE_NOT_FOUND for an unknown name, ERROR_INVALID_NAME for a null name and ERROR_NOT_SUPPORTED for inheritance or access bits beyond the semaphore set, exactly as documented
+    ref synchapi.h OpenSemaphoreA
+    test kernel32_open_semaphore::the_narrow_creation_shares_with_both_open_forms
+    test kernel32_open_semaphore::the_open_failures_are_the_documented_ones
+
+service kernel32.dll OpenSemaphoreW(access: u64, inherit: u64, name: ptr) -> u64
+    handler open_semaphore_w
+    status partial
+    fails 0 with ERROR_FILE_NOT_FOUND for an unknown name, ERROR_INVALID_NAME for a null name and ERROR_NOT_SUPPORTED for inheritance or access bits beyond the semaphore set, exactly as documented
+    ref synchapi.h OpenSemaphoreW
+    test kernel32_open_semaphore::the_narrow_creation_shares_with_both_open_forms
+    test kernel32_open_semaphore::the_open_failures_are_the_documented_ones
+
+service kernel32.dll ReleaseSemaphore(handle: ptr, amount: i32, output: ptr) -> u64
+    handler release_semaphore
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a non-positive amount, ERROR_INVALID_HANDLE for a foreign or non-semaphore handle, ERROR_ACCESS_DENIED without the modify-state right, ERROR_TOO_MANY_POSTS beyond the maximum and ERROR_NOACCESS for an unwritable count output, exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h ReleaseSemaphore
+    test runtime_x15::test_guest_event_signaling_through_iat
+
+service kernel32.dll GetProcessHeap() -> u64
+    handler get_process_heap
+    status partial
+    fails never of its own: the answer is the one process heap exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h GetProcessHeap
+    test runtime_heap::the_legacy_allocations_share_the_process_heap
+
+service kernel32.dll HeapAlloc(handle: ptr, flags: u64, size: u64) -> u64
+    handler heap_alloc
+    status partial
+    fails 0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapAlloc
+    test runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved
+
+service kernel32.dll HeapReAlloc(handle: ptr, flags: u64, address: ptr, size: u64) -> u64
+    handler heap_realloc
+    status partial
+    fails 0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapReAlloc
+    test runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved
+
+service kernel32.dll HeapCompact(handle: ptr, flags: u64) -> u64
+    handler heap_compact
+    status partial
+    fails never of its own: the answer is zero, no free-block list exists to compact
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapCompact
+    test kernel32_heap_compact::heap_compact_always_reports_no_compaction
+
+service kernel32.dll HeapValidate(handle: ptr, flags: u64, address: ptr) -> u64
+    handler heap_validate
+    status partial
+    fails never of its own: the answer is zero for the hidden backing heap, unknown heaps and foreign blocks exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapValidate
+    test runtime_heap::heap_validation_checks_the_exact_live_block_and_its_owner
+
+service kernel32.dll HeapSize(handle: ptr, flags: u64, address: ptr) -> u64
+    handler heap_size
+    status partial
+    fails u64::MAX for the hidden backing heap, an unknown heap, unsupported flags or a foreign block exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapSize
+    test runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved
+
+service kernel32.dll HeapCreate(flags: u64, initial: u64, maximum: u64) -> u64
+    handler heap_create
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for flags beyond no-serialize or a maximum size, and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapCreate
+    test runtime_heap::private_heaps_accept_no_serialize_at_creation_or_per_call
+
+service kernel32.dll HeapDestroy(handle: ptr) -> u64
+    handler heap_destroy
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for the hidden backing heap, the process heap or an unknown heap exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapDestroy
+    test runtime_heap::private_heaps_accept_no_serialize_at_creation_or_per_call
+
+service kernel32.dll HeapFree(handle: ptr, flags: u64, address: ptr) -> u64
+    handler heap_free
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a foreign heap, ERROR_NOT_SUPPORTED for unsupported flags and ERROR_INVALID_ADDRESS for a foreign block, exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapFree
+    test runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved
+
+service kernel32.dll GlobalAlloc(flags: u64, size: u64) -> u64
+    handler global_alloc
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for flags beyond the accepted legacy set and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented
+    alias api-ms-win-core-heap-obsolete-l1-1-0.dll
+    ref winbase.h GlobalAlloc
+    test runtime_heap::the_legacy_allocations_are_fixed_zeroed_and_freeable
+    test runtime_heap::the_legacy_failures_are_documented
+
+service kernel32.dll GlobalFree(handle: ptr) -> u64
+    handler global_free
+    status partial
+    fails the handle with ERROR_INVALID_HANDLE for a foreign block, answering zero for the null handle exactly as documented
+    alias api-ms-win-core-heap-obsolete-l1-1-0.dll
+    ref winbase.h GlobalFree
+    test runtime_heap::the_legacy_allocations_are_fixed_zeroed_and_freeable
+    test runtime_heap::the_obsolete_api_set_aliases_resolve

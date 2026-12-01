@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 807 |
+| Services with a declared ABI | 826 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 792 |
-| Unique handler implementations | 722 |
+| Generated adapters | 811 |
+| Unique handler implementations | 741 |
 | Implemented | 201 |
-| Partial | 602 |
+| Partial | 621 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 806 |
-| API-set aliases (not services) | 654 |
+| Conformance-tested through guest dispatch | 825 |
+| API-set aliases (not services) | 673 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -826,3 +826,22 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xenora_fixture.dll!DispatchFixtureWork` | `() -> u64` | implemented | never: dispatching answers how many ran, zero when none are due |
 | `xenora_fixture.dll!DispatchFixtureBackground` | `() -> u64` | implemented | ERROR_NOT_ENOUGH_MEMORY when the workers cannot start |
 | `xenora_fixture.dll!DispatchFixtureCompletion` | `(output: ptr) -> u64` | implemented | ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending |
+| `advapi32.dll!GetSecurityInfo` | `(handle: ptr, object_type: u64, requested: u64, owner_out: ptr, group_out: ptr, dacl_out: ptr, sacl_out: ptr, descriptor_out: ptr) -> u64` | partial | with the error code itself rather than zero: ERROR_INVALID_PARAMETER for a null handle, unknown information bits or a missing output, ERROR_NOT_SUPPORTED for the ACL and full-descriptor shapes, and ERROR_NOT_ENOUGH_MEMORY when the process heap cannot hold the SID copy, exactly as documented |
+| `kernel32.dll!CreateSemaphoreA` | `(attributes: ptr, count: i32, maximum: i32, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set, and with ERROR_INVALID_PARAMETER for a negative count, a non-positive maximum or a count above the maximum, exactly as documented |
+| `kernel32.dll!CreateSemaphoreW` | `(attributes: ptr, count: i32, maximum: i32, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set, and with ERROR_INVALID_PARAMETER for a negative count, a non-positive maximum or a count above the maximum, exactly as documented |
+| `kernel32.dll!CreateSemaphoreExA` | `(attributes: ptr, count: i32, maximum: i32, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for nonzero flags and ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set exactly as documented |
+| `kernel32.dll!CreateSemaphoreExW` | `(attributes: ptr, count: i32, maximum: i32, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for nonzero flags and ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set exactly as documented |
+| `kernel32.dll!OpenSemaphoreA` | `(access: u64, inherit: u64, name: ptr) -> u64` | partial | 0 with ERROR_FILE_NOT_FOUND for an unknown name, ERROR_INVALID_NAME for a null name and ERROR_NOT_SUPPORTED for inheritance or access bits beyond the semaphore set, exactly as documented |
+| `kernel32.dll!OpenSemaphoreW` | `(access: u64, inherit: u64, name: ptr) -> u64` | partial | 0 with ERROR_FILE_NOT_FOUND for an unknown name, ERROR_INVALID_NAME for a null name and ERROR_NOT_SUPPORTED for inheritance or access bits beyond the semaphore set, exactly as documented |
+| `kernel32.dll!ReleaseSemaphore` | `(handle: ptr, amount: i32, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a non-positive amount, ERROR_INVALID_HANDLE for a foreign or non-semaphore handle, ERROR_ACCESS_DENIED without the modify-state right, ERROR_TOO_MANY_POSTS beyond the maximum and ERROR_NOACCESS for an unwritable count output, exactly as documented |
+| `kernel32.dll!GetProcessHeap` | `() -> u64` | partial | never of its own: the answer is the one process heap exactly as documented |
+| `kernel32.dll!HeapAlloc` | `(handle: ptr, flags: u64, size: u64) -> u64` | partial | 0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented |
+| `kernel32.dll!HeapReAlloc` | `(handle: ptr, flags: u64, address: ptr, size: u64) -> u64` | partial | 0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented |
+| `kernel32.dll!HeapCompact` | `(handle: ptr, flags: u64) -> u64` | partial | never of its own: the answer is zero, no free-block list exists to compact |
+| `kernel32.dll!HeapValidate` | `(handle: ptr, flags: u64, address: ptr) -> u64` | partial | never of its own: the answer is zero for the hidden backing heap, unknown heaps and foreign blocks exactly as documented |
+| `kernel32.dll!HeapSize` | `(handle: ptr, flags: u64, address: ptr) -> u64` | partial | u64::MAX for the hidden backing heap, an unknown heap, unsupported flags or a foreign block exactly as documented |
+| `kernel32.dll!HeapCreate` | `(flags: u64, initial: u64, maximum: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for flags beyond no-serialize or a maximum size, and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented |
+| `kernel32.dll!HeapDestroy` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for the hidden backing heap, the process heap or an unknown heap exactly as documented |
+| `kernel32.dll!HeapFree` | `(handle: ptr, flags: u64, address: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign heap, ERROR_NOT_SUPPORTED for unsupported flags and ERROR_INVALID_ADDRESS for a foreign block, exactly as documented |
+| `kernel32.dll!GlobalAlloc` | `(flags: u64, size: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for flags beyond the accepted legacy set and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented |
+| `kernel32.dll!GlobalFree` | `(handle: ptr) -> u64` | partial | the handle with ERROR_INVALID_HANDLE for a foreign block, answering zero for the null handle exactly as documented |

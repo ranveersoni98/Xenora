@@ -119,6 +119,8 @@ enum AllocationKind {
     Heap(u64),
     /// Stack, guard or TEB of a guest thread; only the scheduler frees it.
     Thread,
+    /// Immutable non-executable LoadLibraryEx view.
+    ModuleData,
 }
 
 #[derive(Clone)]
@@ -398,6 +400,26 @@ impl GuestMemory {
         self.function_tables
             .retain(|table| table.image_base() != base);
         true
+    }
+
+    pub(crate) fn map_module_data(&mut self, bytes: &[u8]) -> Result<u64, MemoryError> {
+        let size = bytes.len();
+        if size == 0 || size > MAX_DYNAMIC_BYTES - self.dynamic_bytes(AllocationKind::ModuleData) {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let base = self.find_dynamic_base_aligned(size, ALLOCATION_GRANULARITY)?;
+        self.insert_region(
+            base,
+            size,
+            MemoryPermissions::READ_ONLY,
+            bytes,
+            AllocationKind::ModuleData,
+        )?;
+        Ok(base)
+    }
+
+    pub(crate) fn release_module_data(&mut self, base: u64) -> bool {
+        self.release_dynamic_allocation(base, AllocationKind::ModuleData)
     }
 
     pub(crate) fn map_virtual_allocation(

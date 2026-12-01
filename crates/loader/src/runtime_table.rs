@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 890] = [
+pub static SERVICES: [ServiceMetadata; 939] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -6610,7 +6610,7 @@ pub static SERVICES: [ServiceMetadata; 890] = [
         parameters: &[Parameter { name: "filetime", kind: "ptr" }, Parameter { name: "system_time", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-timezone-l1-1-0.dll"],
         failure: "0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented",
         reference: "timezoneapi.h FileTimeToSystemTime",
         tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
@@ -6621,7 +6621,7 @@ pub static SERVICES: [ServiceMetadata; 890] = [
         parameters: &[Parameter { name: "system_time", kind: "ptr" }, Parameter { name: "filetime", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-timezone-l1-1-0.dll"],
         failure: "0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented",
         reference: "timezoneapi.h SystemTimeToFileTime",
         tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
@@ -6632,7 +6632,7 @@ pub static SERVICES: [ServiceMetadata; 890] = [
         parameters: &[Parameter { name: "out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-realtime-l1-1-0.dll"],
         failure: "never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented",
         reference: "realtimeapiset.h QueryUnbiasedInterruptTime",
         tests: &["runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit", "runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock"],
@@ -8208,7 +8208,7 @@ pub static SERVICES: [ServiceMetadata; 890] = [
         aliases: &["api-ms-win-core-windowserrorreporting-l1-1-0.dll"],
         failure: "never: registration is accepted and forgotten, since no host WER integration exists",
         reference: "werapi.h WerRegisterFile",
-        tests: &["runtime_services::wer_register_file_accepts_and_forgets_the_registration"],
+        tests: &["runtime_services::wer_register_file_accepts_and_forgets_the_registration", "runtime_errors::the_error_reporting_tail_answers_its_constant_zero"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -9805,6 +9805,545 @@ pub static SERVICES: [ServiceMetadata; 890] = [
         failure: "never: the mask is state without effect today, which is what makes this partial",
         reference: "io.h _umask",
         tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_fdsign",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never: extracting a sign bit cannot fail",
+        reference: "math.h _fdsign",
+        tests: &["guest_crt_float_classify::original_guest_classifies_raw_bits_through_exact_math_api_set_imports"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_fdtest",
+        parameters: &[Parameter { name: "input", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "stops the guest for memory it cannot read",
+        reference: "math.h _fdtest",
+        tests: &["guest_crt_float_classify::original_guest_classifies_raw_bits_through_exact_math_api_set_imports", "guest_crt_float_classify::classifier_checks_the_full_width_of_its_guest_operand"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_dtest",
+        parameters: &[Parameter { name: "input", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "stops the guest for memory it cannot read",
+        reference: "math.h _dtest",
+        tests: &["guest_crt_float_classify::original_guest_classifies_raw_bits_through_exact_math_api_set_imports", "guest_crt_float_classify::classifier_checks_the_full_width_of_its_guest_operand"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "atanf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h atanf",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "cbrtf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h cbrtf",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "erff",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h erff",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "exp2f",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h exp2f",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "log10f",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h log10f",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "log2f",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h log2f",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "sinhf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h sinhf",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "acosf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input",
+        reference: "math.h acosf",
+        tests: &["crt_math_special_values_follow_annex_f"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "asinf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input",
+        reference: "math.h asinf",
+        tests: &["crt_math_special_values_follow_annex_f"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Sleep",
+        parameters: &[Parameter { name: "millis", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported",
+        reference: "synchapi.h Sleep",
+        tests: &["runtime_sysinfo::sleeping_advances_the_injected_clock"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SleepEx",
+        parameters: &[Parameter { name: "millis", kind: "u32" }, Parameter { name: "alertable", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported",
+        reference: "synchapi.h SleepEx",
+        tests: &["runtime_sysinfo::sleeping_advances_the_injected_clock"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlushProcessWriteBuffers",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll", "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll", "api-ms-win-core-processthreads-l1-1-4.dll", "api-ms-win-core-processthreads-l1-1-5.dll", "api-ms-win-core-processthreads-l1-1-6.dll", "api-ms-win-core-processthreads-l1-1-7.dll", "api-ms-win-core-processthreads-l1-1-8.dll", "kernelbase.dll"],
+        failure: "never of its own",
+        reference: "processthreadsapi.h FlushProcessWriteBuffers",
+        tests: &["runtime_process_diagnostics::canonical_services_find_the_main_image_and_record_a_barrier", "runtime_process_diagnostics::documented_api_sets_resolve_to_the_synthetic_services"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptOpenAlgorithmProvider",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "algorithm", kind: "ptr" }, Parameter { name: "implementation", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented",
+        reference: "bcrypt.h BCryptOpenAlgorithmProvider",
+        tests: &["runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes", "runtime_bcrypt::invalid_provider_arguments_leave_guest_memory_untouched"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptGenRandom",
+        parameters: &[Parameter { name: "provider", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable buffer or a system-preferred misuse, STATUS_INVALID_HANDLE for a foreign provider and STATUS_UNSUCCESSFUL when the host entropy source fails, exactly as documented",
+        reference: "bcrypt.h BCryptGenRandom",
+        tests: &["runtime_bcrypt::system_preferred_rng_and_algorithm_pseudo_handle_work_without_opening", "runtime_bcrypt::invalid_generation_leaves_buffers_and_foreign_handles_untouched"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptCloseAlgorithmProvider",
+        parameters: &[Parameter { name: "provider", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with STATUS_INVALID_PARAMETER for nonzero flags and STATUS_INVALID_HANDLE for a foreign or already-closed provider, exactly as documented",
+        reference: "bcrypt.h BCryptCloseAlgorithmProvider",
+        tests: &["runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateToolhelp32Snapshot",
+        parameters: &[Parameter { name: "flags", kind: "u64" }, Parameter { name: "pid", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOT_SUPPORTED for a snapshot kind other than the process enumeration, ERROR_INVALID_PARAMETER for a process id that is neither zero nor the one process, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented",
+        reference: "tlhelp32.h CreateToolhelp32Snapshot",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Process32FirstW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "entry", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented",
+        reference: "tlhelp32.h Process32FirstW",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Process32NextW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "entry", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented",
+        reference: "tlhelp32.h Process32NextW",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Process32First",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "entry", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented",
+        reference: "tlhelp32.h Process32First",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Process32Next",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "entry", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented",
+        reference: "tlhelp32.h Process32Next",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ExpandEnvironmentStringsW",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented",
+        reference: "processenv.h ExpandEnvironmentStringsW",
+        tests: &["guest_environment_expansion_utf8::compiled_environment_expansion_preserves_both_encodings"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ExpandEnvironmentStringsA",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented",
+        reference: "processenv.h ExpandEnvironmentStringsA",
+        tests: &["guest_environment_ansi_limit::ansi_environment_value_limit_preserves_existing_values"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetEnvironmentStringsW",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 when the process heap cannot hold the copy or the copy cannot be written, exactly as documented",
+        reference: "processenv.h GetEnvironmentStringsW",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetEnvironmentStrings",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented",
+        reference: "processenv.h GetEnvironmentStrings",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetEnvironmentStringsA",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented",
+        reference: "processenv.h GetEnvironmentStringsA",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FreeEnvironmentStringsW",
+        parameters: &[Parameter { name: "block", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a block the process heap does not own, exactly as documented",
+        reference: "processenv.h FreeEnvironmentStringsW",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FreeEnvironmentStringsA",
+        parameters: &[Parameter { name: "block", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a block the narrow copies owner does not own, exactly as documented",
+        reference: "processenv.h FreeEnvironmentStringsA",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetEnvironmentVariableW",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "value", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented",
+        reference: "processenv.h SetEnvironmentVariableW",
+        tests: &["guest_environment_expansion_utf8::compiled_environment_expansion_preserves_both_encodings"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetEnvironmentVariableA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "value", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented",
+        reference: "processenv.h SetEnvironmentVariableA",
+        tests: &["guest_environment_ansi_limit::ansi_environment_value_limit_preserves_existing_values"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FormatMessageW",
+        parameters: &[Parameter { name: "flags", kind: "u64" }, Parameter { name: "source", kind: "ptr" }, Parameter { name: "identifier", kind: "u64" }, Parameter { name: "language", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "arguments", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented",
+        reference: "errhandlingapi.h FormatMessageW",
+        tests: &["runtime_errors::format_message_answers_the_system_text_in_both_widths"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FormatMessageA",
+        parameters: &[Parameter { name: "flags", kind: "u64" }, Parameter { name: "source", kind: "ptr" }, Parameter { name: "identifier", kind: "u64" }, Parameter { name: "language", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "arguments", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll", "api-ms-win-core-localization-l1-2-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented",
+        reference: "errhandlingapi.h FormatMessageA",
+        tests: &["runtime_errors::format_message_answers_the_system_text_in_both_widths"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateRemoteThread",
+        parameters: &[Parameter { name: "process", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }, Parameter { name: "stack", kind: "u64" }, Parameter { name: "start", kind: "ptr" }, Parameter { name: "parameter", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "id_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process",
+        reference: "processthreadsapi.h CreateRemoteThread",
+        tests: &["runtime_snapshot::cross_process_machinery_is_honestly_unsupported"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadDirectoryChangesW",
+        parameters: &[Parameter { name: "directory", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "subtree", kind: "u64" }, Parameter { name: "filter", kind: "u64" }, Parameter { name: "returned", kind: "ptr" }, Parameter { name: "overlapped", kind: "ptr" }, Parameter { name: "completion", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine",
+        reference: "winbase.h ReadDirectoryChangesW",
+        tests: &["runtime_snapshot::cross_process_machinery_is_honestly_unsupported"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateNamedPipeA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "open_mode", kind: "u64" }, Parameter { name: "pipe_mode", kind: "u64" }, Parameter { name: "instances", kind: "u64" }, Parameter { name: "out_buffer", kind: "u64" }, Parameter { name: "in_buffer", kind: "u64" }, Parameter { name: "timeout", kind: "u64" }, Parameter { name: "security", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process",
+        reference: "namedpipeapi.h CreateNamedPipeA",
+        tests: &["runtime_snapshot::cross_process_machinery_is_honestly_unsupported"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "UnhandledExceptionFilter",
+        parameters: &[Parameter { name: "exception_pointers", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll"],
+        failure: "never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act",
+        reference: "errhandlingapi.h UnhandledExceptionFilter",
+        tests: &["runtime_errors::the_error_reporting_tail_answers_its_constant_zero"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateFileMappingW",
+        parameters: &[Parameter { name: "file", kind: "ptr" }, Parameter { name: "attrs", kind: "ptr" }, Parameter { name: "protect", kind: "u64" }, Parameter { name: "size_high", kind: "u64" }, Parameter { name: "size_low", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices",
+        reference: "memoryapi.h CreateFileMappingW",
+        tests: &["runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateFileMappingA",
+        parameters: &[Parameter { name: "file", kind: "ptr" }, Parameter { name: "attrs", kind: "ptr" }, Parameter { name: "protect", kind: "u64" }, Parameter { name: "size_high", kind: "u64" }, Parameter { name: "size_low", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices",
+        reference: "memoryapi.h CreateFileMappingA",
+        tests: &["runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "MapViewOfFile",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "access", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "requested", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented",
+        reference: "memoryapi.h MapViewOfFile",
+        tests: &["runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "MapViewOfFileEx",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "access", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "requested", kind: "u64" }, Parameter { name: "base_address", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset and placed views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented",
+        reference: "memoryapi.h MapViewOfFileEx",
+        tests: &["runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlushViewOfFile",
+        parameters: &[Parameter { name: "base_address", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a range no live view contains, exactly as documented; paging-file-backed views have no file to write back, but the backing store observes the flush",
+        reference: "memoryapi.h FlushViewOfFile",
+        tests: &["runtime_file_mapping::flushing_checks_the_range_of_a_live_view"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "UnmapViewOfFile",
+        parameters: &[Parameter { name: "base_address", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for an address no live view starts at, exactly as documented; the view copies out to its backing store before its memory releases",
+        reference: "memoryapi.h UnmapViewOfFile",
+        tests: &["runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "VirtualQueryEx",
+        parameters: &[Parameter { name: "process", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "information", kind: "out<48>" }, Parameter { name: "length", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is no process, and ERROR_NOT_SUPPORTED for another process whose address space is not live on a machine where one process executes at a time, exactly as documented",
+        reference: "memoryapi.h VirtualQueryEx",
+        tests: &["runtime_virtual_query_ex::original_guest_queries_regions_through_the_exact_memory_api_set"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SwitchToThread",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "never: the answer is whether another thread is ready and not suspended, with the turn yielded exactly when one exists, as documented",
+        reference: "processthreadsapi.h SwitchToThread",
+        tests: &["runtime_thread_queries::switch_to_thread_on_a_one_thread_machine_finds_no_other"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CopyFileW",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "fail_if_exists", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored",
+        reference: "winbase.h CopyFileW",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CopyFileA",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "fail_if_exists", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored",
+        reference: "winbase.h CopyFileA",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetTempFileNameA",
+        parameters: &[Parameter { name: "directory", kind: "ptr" }, Parameter { name: "prefix", kind: "ptr" }, Parameter { name: "unique", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "fileapi.h GetTempFileNameA",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
     },
 ];
 
@@ -17614,6 +18153,474 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::umask(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_fdsign", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fdsign(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_fdtest", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fdtest(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_dtest", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::dtest(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "atanf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::atanf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "cbrtf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::cbrtf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "erff", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::erff(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "exp2f", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::exp2f(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "log10f", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::log10f(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "log2f", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::log2f(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "sinhf", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::sinhf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "acosf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::acosf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "asinf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::asinf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Sleep", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sleep(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SleepEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sleep_ex(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlushProcessWriteBuffers", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::flush_process_write_buffers(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptOpenAlgorithmProvider", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_open_algorithm_provider(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptGenRandom", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_gen_random(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptCloseAlgorithmProvider", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_close_algorithm_provider(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateToolhelp32Snapshot", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_toolhelp32_snapshot(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Process32FirstW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::process32_first_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Process32NextW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::process32_next_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Process32First", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::process32_first(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Process32Next", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::process32_next(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ExpandEnvironmentStringsW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::expand_environment_strings_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ExpandEnvironmentStringsA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::expand_environment_strings_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetEnvironmentStringsW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_environment_strings_w(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetEnvironmentStrings", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_environment_strings_narrow(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetEnvironmentStringsA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_environment_strings_narrow(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FreeEnvironmentStringsW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::free_environment_strings_w(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FreeEnvironmentStringsA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::free_environment_strings_a(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetEnvironmentVariableW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_environment_variable_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetEnvironmentVariableA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_environment_variable_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FormatMessageW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::format_message_w(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FormatMessageA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::format_message_a(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateRemoteThread", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_remote_thread(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadDirectoryChangesW", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_directory_changes_w(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateNamedPipeA", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_named_pipe_a(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "UnhandledExceptionFilter", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unhandled_exception_filter(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateFileMappingW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_file_mapping_w(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateFileMappingA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_file_mapping_a(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "MapViewOfFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::map_view_of_file(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "MapViewOfFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::map_view_of_file_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlushViewOfFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::flush_view_of_file(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "UnmapViewOfFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unmap_view_of_file(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "VirtualQueryEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.out::<48>(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::virtual_query_ex(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SwitchToThread", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::switch_to_thread(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CopyFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::copy_file_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CopyFileA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::copy_file_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetTempFileNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_temp_file_name_a(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

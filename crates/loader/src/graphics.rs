@@ -139,6 +139,8 @@ pub enum GraphicsError {
     /// A buffer copy range outside the source or destination buffer, or one
     /// whose end overflows.
     CopyOutOfRange,
+    /// CopyResource between resources that differ in type, size or format.
+    CopyResourceMismatch,
     /// A descriptor heap, view, sampler, root signature, binding or draw
     /// outside the supported subset. Nothing is drawn.
     Unsupported(&'static str),
@@ -184,6 +186,10 @@ impl std::fmt::Display for GraphicsError {
             Self::CopyOutOfRange => write!(
                 f,
                 "buffer copy range outside the source or destination buffer"
+            ),
+            Self::CopyResourceMismatch => write!(
+                f,
+                "copy between resources that differ in type, size or format"
             ),
             Self::Unsupported(what) => write!(f, "unsupported graphics operation: {what}"),
         }
@@ -665,6 +671,12 @@ pub enum GraphicsCommand {
         color_target: Option<GraphicsHandle>,
         clear_color: [u8; 4],
     },
+    /// `ClearRenderTargetView` with no rectangles: fill the whole target
+    /// with one colour when the command is reached.
+    ClearRenderTarget {
+        target: GraphicsHandle,
+        color: [u8; 4],
+    },
     SetViewport {
         width: usize,
         height: usize,
@@ -688,6 +700,11 @@ pub enum GraphicsCommand {
         src: GraphicsHandle,
         src_offset: u64,
         num_bytes: u64,
+    },
+    /// `CopyResource`: copy a whole resource into another one.
+    CopyResource {
+        dst: GraphicsHandle,
+        src: GraphicsHandle,
     },
     DrawInstanced {
         vertex_count_per_instance: u32,
@@ -1306,6 +1323,66 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Record an explicit clear of a render target.
+    ///
+    /// The clear runs in command order when the list executes: it fills
+    /// every texel of `target` with `color` at the point the command is
+    /// reached. The scissor rectangle and the viewport do not limit it, and
+    /// the draws recorded after it compose over the cleared texels. A clear
+    /// of the target that is currently bound also replaces the frame the
+    /// execution reports, so a list that only clears still shows the
+    /// cleared colour.
+    ///
+    /// The target must be a nonempty, single-subresource `R8G8B8A8_UNORM`
+    /// 2D texture on the list's device. Unsupported targets record nothing.
+    /// Execution requires `RENDER_TARGET` state, including any preceding
+    /// barriers. Rectangles, depth and stencil clears and float colours are
+    /// outside this bounded command.
+    pub fn cmd_clear_render_target(
+        &mut self,
+        list: GraphicsHandle,
+        target: GraphicsHandle,
+        color: [u8; 4],
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let resource = self
+            .resources
+            .get(&target)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if resource.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported(
+                "clear target belongs to another device",
+            ));
+        }
+        let desc = &resource.desc;
+        let packed_len = usize::try_from(desc.width)
+            .ok()
+            .and_then(|width| width.checked_mul(desc.height as usize))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if desc.dimension != ResourceDimension::Texture2D
+            || resource.texture_format != Some(TextureFormat::Rgba8Unorm)
+            || desc.width == 0
+            || desc.height == 0
+            || desc.depth_or_array_size != 1
+            || desc.mip_levels != 1
+            || packed_len != Some(resource.data.len())
+        {
+            return Err(GraphicsError::Unsupported(
+                "clear requires a nonempty single-subresource R8G8B8A8_UNORM 2D texture",
+            ));
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::ClearRenderTarget { target, color });
+        Ok(())
+    }
+
     /// Record set viewport.
     pub fn cmd_set_viewport(
         &mut self,
@@ -1456,6 +1533,92 @@ impl GraphicsContext {
             src_offset,
             num_bytes,
         });
+        Ok(())
+    }
+
+    /// Record a copy of a whole resource into another resource. The copy runs
+    /// in command order, so the draws around it observe the copied contents.
+    /// Both resources must match in type, size and format, belong to the
+    /// list's device, and be distinct nonempty buffers or single-subresource
+    /// RGBA8 textures. The destination must not be backed by guest memory.
+    /// Execution checks the copy-source and copy-destination states after
+    /// preceding barriers.
+    pub fn cmd_copy_resource(
+        &mut self,
+        list: GraphicsHandle,
+        dst: GraphicsHandle,
+        src: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let dst_res = self
+            .resources
+            .get(&dst)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let src_res = self
+            .resources
+            .get(&src)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if dst_res.device != cmd_list.device || src_res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported(
+                "copy resources belong to another device",
+            ));
+        }
+        if dst_res.desc.dimension != src_res.desc.dimension
+            || dst_res.desc.width != src_res.desc.width
+            || dst_res.desc.height != src_res.desc.height
+            || dst_res.desc.depth_or_array_size != src_res.desc.depth_or_array_size
+            || dst_res.desc.mip_levels != src_res.desc.mip_levels
+            || dst_res.texture_format != src_res.texture_format
+            || dst_res.data.len() != src_res.data.len()
+        {
+            return Err(GraphicsError::CopyResourceMismatch);
+        }
+        if dst == src {
+            return Err(GraphicsError::Unsupported("copy within one resource"));
+        }
+        let valid_shape = |resource: &GraphicsResource| {
+            let desc = &resource.desc;
+            let width = usize::try_from(desc.width).ok();
+            let size = match desc.dimension {
+                ResourceDimension::Buffer
+                    if desc.height == 1 && resource.texture_format.is_none() =>
+                {
+                    width
+                }
+                ResourceDimension::Texture2D
+                    if resource.texture_format == Some(TextureFormat::Rgba8Unorm) =>
+                {
+                    width
+                        .and_then(|width| width.checked_mul(desc.height as usize))
+                        .and_then(|pixels| pixels.checked_mul(4))
+                }
+                _ => None,
+            };
+            desc.width != 0
+                && desc.height != 0
+                && desc.depth_or_array_size == 1
+                && desc.mip_levels == 1
+                && size == Some(resource.data.len())
+        };
+        if !valid_shape(dst_res) || !valid_shape(src_res) {
+            return Err(GraphicsError::Unsupported(
+                "copy requires nonempty buffers or single-subresource R8G8B8A8_UNORM 2D textures",
+            ));
+        }
+        if dst_res.guest_backing_addr.is_some() {
+            return Err(GraphicsError::Unsupported(
+                "copy into a guest-backed resource",
+            ));
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::CopyResource { dst, src });
         Ok(())
     }
 
@@ -2031,6 +2194,7 @@ impl GraphicsContext {
             GraphicsCommand::SetRenderTargets { color_target, .. } => {
                 color_target == &Some(resource)
             }
+            GraphicsCommand::ClearRenderTarget { target, .. } => *target == resource,
             GraphicsCommand::SetVertexBuffer {
                 resource: named, ..
             } => *named == resource,
@@ -2040,6 +2204,7 @@ impl GraphicsContext {
             GraphicsCommand::CopyBufferRegion { dst, src, .. } => {
                 *dst == resource || *src == resource
             }
+            GraphicsCommand::CopyResource { dst, src } => *dst == resource || *src == resource,
             _ => false,
         }
     }
@@ -2232,6 +2397,30 @@ impl GraphicsContext {
                     clear_color = *cc;
                     pending_clear = true;
                 }
+                GraphicsCommand::ClearRenderTarget { target, color } => {
+                    let resource = self
+                        .resources
+                        .get_mut(target)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    if resource.state != ResourceStates::RENDER_TARGET {
+                        return Err(GraphicsError::ResourceLifetimeViolation);
+                    }
+                    // The bounded single-subresource target has one packed RGBA8
+                    // texel per pixel, and each takes the colour.
+                    for texel in resource.data.as_chunks_mut::<4>().0 {
+                        *texel = *color;
+                    }
+                    // A clear of the bound target replaces the frame the
+                    // execution reports, and it counts as the clear of that
+                    // bind, so the bind does not clear the target again.
+                    if target_handle == Some(*target) {
+                        pending_clear = false;
+                        let width = resource.desc.width as usize;
+                        let mut frame = clear_color.repeat(viewport.0 * viewport.1);
+                        Self::copy_rgba_rows(&resource.data, width, &mut frame, viewport.0);
+                        rendered_output = Some((viewport, frame));
+                    }
+                }
                 GraphicsCommand::SetViewport { width, height } => {
                     viewport = (*width, *height);
                 }
@@ -2284,6 +2473,49 @@ impl GraphicsContext {
                         .filter(|&end| end <= dst_resource.data.len())
                         .ok_or(GraphicsError::CopyOutOfRange)?;
                     dst_resource.data[dst_offset..end].copy_from_slice(&buf);
+                }
+                GraphicsCommand::CopyResource { dst, src } => {
+                    // The handles are re-checked here: a resource may have
+                    // been destroyed after the list was recorded.
+                    let dst_resource = self
+                        .resources
+                        .get(dst)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let src_resource = self
+                        .resources
+                        .get(src)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let read_states = ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0
+                        | ResourceStates::INDEX_BUFFER.0
+                        | ResourceStates::DEPTH_READ.0
+                        | ResourceStates::NON_PIXEL_SHADER_RESOURCE.0
+                        | ResourceStates::PIXEL_SHADER_RESOURCE.0
+                        | ResourceStates::COPY_SOURCE.0;
+                    if dst_resource.state != ResourceStates::COPY_DEST
+                        || src_resource.state.0 & ResourceStates::COPY_SOURCE.0 == 0
+                        || src_resource.state.0 & !read_states != 0
+                    {
+                        return Err(GraphicsError::ResourceLifetimeViolation);
+                    }
+                    let mut buf = vec![0u8; dst_resource.data.len()];
+                    Self::read_resource(src_resource, memory, 0, &mut buf)?;
+                    let dst_resource = self
+                        .resources
+                        .get_mut(dst)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    dst_resource.data.copy_from_slice(&buf);
+                    // A copy into the bound target replaces the target's
+                    // contents, so the reported frame shows the copied
+                    // texels and a later draw composes over them.
+                    if target_handle == Some(*dst)
+                        && dst_resource.texture_format == Some(TextureFormat::Rgba8Unorm)
+                    {
+                        pending_clear = false;
+                        let width = dst_resource.desc.width as usize;
+                        let mut frame = clear_color.repeat(viewport.0 * viewport.1);
+                        Self::copy_rgba_rows(&dst_resource.data, width, &mut frame, viewport.0);
+                        rendered_output = Some((viewport, frame));
+                    }
                 }
                 GraphicsCommand::SetIndexBuffer {
                     resource,

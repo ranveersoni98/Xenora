@@ -657,7 +657,7 @@
       "canonical_symbol": "UnhandledExceptionFilter",
       "kind": "name",
       "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "UnhandledExceptionFilter"
     },
     {
@@ -2884,6 +2884,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "MapViewOfFileEx",
+      "kind": "name",
+      "library": "api-ms-win-core-memory-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "MapViewOfFileEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "UnmapViewOfFile",
       "kind": "name",
       "library": "api-ms-win-core-memory-l1-1-0.dll",
@@ -3107,7 +3117,7 @@
       "canonical_symbol": "CreateNamedPipeA",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "CreateNamedPipeA"
     },
     {
@@ -3137,7 +3147,7 @@
       "canonical_symbol": "CreateRemoteThread",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "CreateRemoteThread"
     },
     {
@@ -3317,7 +3327,7 @@
       "canonical_symbol": "ReadDirectoryChangesW",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "ReadDirectoryChangesW"
     },
     {
@@ -3799,6 +3809,16 @@
       "library": "api-ms-win-core-psapi-obsolete-l1-1-0.dll",
       "status": "partial",
       "symbol": "K32GetModuleInformation"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "QueryUnbiasedInterruptTime",
+      "kind": "name",
+      "library": "api-ms-win-core-realtime-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "QueryUnbiasedInterruptTime"
     },
     {
       "api_set": true,
@@ -5049,6 +5069,26 @@
       "library": "api-ms-win-core-threadpool-l1-2-0.dll",
       "status": "partial",
       "symbol": "WaitForThreadpoolWorkCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FileTimeToSystemTime",
+      "kind": "name",
+      "library": "api-ms-win-core-timezone-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "FileTimeToSystemTime"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SystemTimeToFileTime",
+      "kind": "name",
+      "library": "api-ms-win-core-timezone-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SystemTimeToFileTime"
     },
     {
       "api_set": true,
@@ -11288,13 +11328,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "CreateToolhelp32Snapshot"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "FindFirstFileExA"
       },
       {
@@ -11324,41 +11357,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "GetTickCount64"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "MapViewOfFileEx"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "Process32First"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "Process32FirstW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "Process32Next"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "Process32NextW"
       },
       {
         "kind": "name",
@@ -11807,7 +11805,7 @@
       "family": "other",
       "kind": "name",
       "library": "bcrypt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "BCryptCloseAlgorithmProvider"
@@ -11817,7 +11815,7 @@
       "family": "other",
       "kind": "name",
       "library": "bcrypt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "BCryptGenRandom"
@@ -11827,7 +11825,7 @@
       "family": "other",
       "kind": "name",
       "library": "bcrypt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "BCryptOpenAlgorithmProvider"
@@ -12067,7 +12065,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CopyFileA"
@@ -12077,7 +12075,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CopyFileW"
@@ -12167,7 +12165,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateFileMappingA"
@@ -12177,7 +12175,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateFileMappingW"
@@ -12267,8 +12265,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "CreateNamedPipeA"
     },
@@ -12307,8 +12305,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "CreateRemoteThread"
     },
@@ -12417,9 +12415,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateToolhelp32Snapshot"
     },
     {
@@ -12527,7 +12525,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ExpandEnvironmentStringsA"
@@ -12537,7 +12535,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ExpandEnvironmentStringsW"
@@ -12767,7 +12765,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlushProcessWriteBuffers"
@@ -12777,7 +12775,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlushViewOfFile"
@@ -12787,7 +12785,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FormatMessageA"
@@ -12797,7 +12795,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FormatMessageW"
@@ -12807,7 +12805,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FreeEnvironmentStringsA"
@@ -12817,7 +12815,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FreeEnvironmentStringsW"
@@ -13127,7 +13125,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetEnvironmentStrings"
@@ -13137,7 +13135,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetEnvironmentStringsA"
@@ -13147,7 +13145,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetEnvironmentStringsW"
@@ -13667,7 +13665,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetTempFileNameA"
@@ -14347,7 +14345,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "MapViewOfFile"
@@ -14357,9 +14355,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "MapViewOfFileEx"
     },
     {
@@ -14517,9 +14515,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "Process32First"
     },
     {
@@ -14527,9 +14525,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "Process32FirstW"
     },
     {
@@ -14537,9 +14535,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "Process32Next"
     },
     {
@@ -14547,9 +14545,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "Process32NextW"
     },
     {
@@ -14657,8 +14655,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "ReadDirectoryChangesW"
     },
@@ -14947,7 +14945,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEnvironmentVariableA"
@@ -14957,7 +14955,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEnvironmentVariableW"
@@ -15177,7 +15175,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "Sleep"
@@ -15207,7 +15205,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SleepEx"
@@ -15237,7 +15235,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SwitchToThread"
@@ -15357,8 +15355,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "UnhandledExceptionFilter"
     },
@@ -15387,7 +15385,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "UnmapViewOfFile"
@@ -15437,7 +15435,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "VirtualQueryEx"
@@ -19357,7 +19355,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_dtest"
@@ -19447,7 +19445,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_fdsign"
@@ -19457,7 +19455,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_fdtest"
@@ -20357,7 +20355,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "acosf"
@@ -20397,7 +20395,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "asinf"
@@ -20437,7 +20435,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "atanf"
@@ -20527,7 +20525,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "cbrtf"
@@ -20657,7 +20655,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "erff"
@@ -20697,7 +20695,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "exp2f"
@@ -21357,7 +21355,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "log10f"
@@ -21387,7 +21385,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "log2f"
@@ -21887,7 +21885,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "sinhf"
@@ -25294,21 +25292,21 @@
     }
   ],
   "summary": {
-    "aliases": 1121,
-    "api_set_aliases": 904,
+    "aliases": 1125,
+    "api_set_aliases": 908,
     "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 306,
-    "implicit_status_services": 38,
+    "implemented": 300,
+    "implicit_status_services": 32,
     "libraries": 31,
-    "manual_services": 487,
+    "manual_services": 438,
     "ordinal_aliases": 35,
-    "partial": 1068,
+    "partial": 1070,
     "structural_consistency_findings": 4,
-    "stub": 3,
-    "typed_registry_entries": 890,
-    "typed_services": 890,
+    "stub": 7,
+    "typed_registry_entries": 939,
+    "typed_services": 939,
     "wanted_imports": null,
     "wanted_missing": null
   },

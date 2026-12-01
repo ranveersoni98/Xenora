@@ -72,6 +72,7 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             "api-ms-win-core-kernel32-legacy-l1-1-3.dll",
             "api-ms-win-core-kernel32-legacy-l1-1-4.dll",
             "api-ms-win-core-kernel32-legacy-l1-1-5.dll",
+            "api-ms-win-core-kernel32-legacy-l1-1-6.dll",
             "api-ms-win-downlevel-kernel32-l1-1-0.dll",
             "api-ms-win-downlevel-kernel32-l2-1-0.dll",
             "api-ms-win-core-synch-l1-1-0.dll",
@@ -82,8 +83,19 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             "api-ms-win-core-sysinfo-l1-2-0.dll",
             "api-ms-win-core-version-l1-1-0.dll",
             "api-ms-win-core-profile-l1-1-0.dll",
+            // These exact module-service aliases already existed in the handwritten registry.
+            "api-ms-win-core-libraryloader-l1-1-0.dll",
+            "api-ms-win-core-libraryloader-l1-1-1.dll",
             "api-ms-win-core-libraryloader-l1-2-0.dll",
             "api-ms-win-core-libraryloader-l1-2-1.dll",
+            "api-ms-win-core-libraryloader-l1-2-2.dll",
+            "api-ms-win-core-libraryloader-l1-2-3.dll",
+            "api-ms-win-core-rtlsupport-l1-1-0.dll",
+            "api-ms-win-core-rtlsupport-l1-2-0.dll",
+            "api-ms-win-core-rtlsupport-l1-2-1.dll",
+            "api-ms-win-core-rtlsupport-l1-2-2.dll",
+            "api-ms-win-core-psapi-l1-1-0.dll",
+            "api-ms-win-core-psapi-obsolete-l1-1-0.dll",
             "api-ms-win-core-file-l1-1-0.dll",
             "api-ms-win-core-file-l2-1-0.dll",
             "api-ms-win-core-errorhandling-l1-1-0.dll",
@@ -134,6 +146,12 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             // Universal CRT ships as ucrtbase.dll plus `api-ms-win-*.dll`
             // forwarders. No document naming this set was found.
             "api-ms-win-crt-private-l1-1-0.dll",
+        ],
+        // PSAPI's unprefixed exports share these API-set module names with
+        // kernel32's K32-prefixed exports. Individual aliases remain explicit.
+        "psapi.dll" => &[
+            "api-ms-win-core-psapi-l1-1-0.dll",
+            "api-ms-win-core-psapi-obsolete-l1-1-0.dll",
         ],
         "advapi32.dll" => &[
             // On Microsoft's "Windows API sets" page: the registry set

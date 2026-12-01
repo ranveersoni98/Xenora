@@ -149,8 +149,10 @@ live allocation.
 | `shapes.dll` without `XsMake` | Two imports unresolved, named by the loader's diagnostics |
 | Import directory outside the image | Refused at module-graph inspection |
 | `plugin.dll` returns `FALSE` | No entry; the journal stops at the refusal |
-| Two DLLs importing each other | Refused as a cycle before any guest code |
 | A DLL as the root | Refused by configuration validation |
+
+The circular import fixture loads two mutually importing DLLs, calls their
+cross-imports during process attach and verifies root exit 41.
 
 After every refusal the working package runs again in the same process and must
 produce the identical journal with no open handle.

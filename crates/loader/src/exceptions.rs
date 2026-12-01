@@ -1140,7 +1140,9 @@ fn install(
         keep
     });
     for catch_frame in retired_catches {
-        memory.eh3_catches.remove(&(teb, catch_frame));
+        if let Some(catch) = memory.eh3_catches.remove(&(teb, catch_frame)) {
+            catch.release_abandoned(memory)?;
+        }
     }
     *cpu = frame;
     Ok(())

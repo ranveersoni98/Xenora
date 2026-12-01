@@ -13,7 +13,7 @@
 use super::msvc_eh3_metadata as metadata;
 use super::{
     EXCEPTION_EXIT_UNWIND, EXCEPTION_NONCONTINUABLE, EXCEPTION_UNWINDING, Target, at, fault,
-    raise_record, read_u64, scratch_below, unwind,
+    lookup, raise_record, read_u64, scratch_below, unwind,
 };
 use crate::cpu::{CpuState, ExitReason, Register};
 use crate::imports::{
@@ -43,7 +43,8 @@ const MAX_FUNCLET_DEPTH: usize = 64;
 /// in the throwing frame.
 #[derive(Clone, Debug)]
 pub(crate) struct Eh3Catch {
-    frame: u64,
+    /// Parent function frame whose object slots and EH state the funclet uses.
+    object_frame: u64,
     funclet: u64,
     target_state: i32,
     unwind_help: i32,
@@ -55,6 +56,22 @@ pub(crate) struct Eh3Catch {
     image_base: u64,
     object_size: u32,
     class_object: bool,
+}
+
+impl Eh3Catch {
+    /// Release scalar canonical storage when an exception escaping this catch
+    /// abandons its handler. A rethrown object has already been transferred
+    /// to the next catch and has `owned_object == None` here, so it is not
+    /// released. Class-object lifetime across a nested escape remains outside
+    /// the supported scalar contract.
+    pub(crate) fn release_abandoned(self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
+        if let Some(owned) = self.owned_object
+            && !memory.release_heap_allocation(PROCESS_HEAP, owned)
+        {
+            return Err(ExitReason::InvalidUnwind);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -98,7 +115,7 @@ impl Eh3Frame {
         Ok(caller)
     }
 
-    /// The establisher frame whose catch this funclet is executing, when it is one.
+    /// The invocation frame key whose catch this funclet is executing, when it is one.
     pub(crate) fn catch_frame(&self) -> Option<u64> {
         match self.kind {
             Eh3Kind::Catch { frame, .. } => Some(frame),
@@ -176,6 +193,56 @@ fn write_unwind_help(
         .map_err(fault)
 }
 
+/// Whether `control_pc` is inside the exact catch funclet whose parent frame
+/// EH3 cleanup must receive in RDX. A nested exception can start in a callee
+/// while a catch is active; that callee is an ordinary frame and must keep its
+/// own establisher. Only code executing in the catch funclet itself shares the
+/// parent frame's EH object storage.
+fn in_catch_funclet(
+    memory: &GuestMemory,
+    funclet: u64,
+    control_pc: u64,
+) -> Result<bool, ExitReason> {
+    let Some((base, entry)) = lookup(memory, funclet)? else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    let begin = at(base, u64::from(memory.read_u32(entry).map_err(fault)?))?;
+    let end = at(
+        base,
+        u64::from(memory.read_u32(at(entry, 4)?).map_err(fault)?),
+    )?;
+    Ok(control_pc >= begin && control_pc < end)
+}
+
+/// The parent object frame for EH metadata evaluated inside a catch funclet.
+/// `establisher` is the synthetic frame of the funclet invocation and remains
+/// the correct boundary for stack collapse, but Clang's funclets address catch
+/// objects and cleanup slots through the parent function frame they receive in
+/// RDX. A nested catch inside that funclet inherits the same object frame.
+fn object_frame_at(
+    memory: &GuestMemory,
+    teb: u64,
+    control_pc: u64,
+    establisher: u64,
+) -> Result<u64, ExitReason> {
+    for frame in memory
+        .eh3_frames
+        .range((teb, 0)..=(teb, u64::MAX))
+        .map(|(_, frame)| frame)
+    {
+        let (Some(catch_key), Some(funclet)) = (frame.catch_frame(), frame.catch_funclet()) else {
+            continue;
+        };
+        if in_catch_funclet(memory, funclet, control_pc)? {
+            let Some(catch) = memory.eh3_catches.get(&(teb, catch_key)) else {
+                return Err(ExitReason::InvalidUnwind);
+            };
+            return Ok(catch.object_frame);
+        }
+    }
+    Ok(establisher)
+}
+
 fn read_dispatcher(memory: &GuestMemory, dispatcher: u64) -> Result<(u64, u64, u64), ExitReason> {
     Ok((
         read_u64(memory, at(dispatcher, 0x00)?)?,
@@ -213,7 +280,7 @@ fn cxx_throw_exception(
     };
     // Validate the complete supported metadata before raising. Unsupported or
     // nontrivially copied object shapes must not become partial catches later.
-    let throw = metadata::throw_info(memory, throw_info, base)?;
+    metadata::throw_info(memory, throw_info, base)?;
     // The record carries the exception object by reference. EH3 catch
     // funclets are entered below the throwing frame so that object storage is
     // not reused before its lifetime ends.
@@ -238,21 +305,19 @@ fn rethrow_parameters(
 ) -> Result<(u64, u64, u64), ExitReason> {
     let teb = cpu.gs_base;
     let mut active = Vec::new();
-    for frame in memory
-        .eh3_frames
-        .range((teb, 0)..=(teb, u64::MAX))
-        .map(|(_, frame)| frame)
-    {
+    for (key, frame) in memory.eh3_frames.range((teb, 0)..=(teb, u64::MAX)) {
         if let Some(catch_frame) = frame.catch_frame() {
-            active.push(catch_frame);
+            active.push((*key, catch_frame));
         }
     }
-    if active.len() != 1 {
-        // No active catch is an invalid rethrow. More than one means a nested
-        // C++ exception walk, which remains an explicit boundary.
+    // Guest stack frames grow downward. Among simultaneous catch funclets the
+    // innermost one therefore has the lowest sentinel key. That is the
+    // exception `throw;` names; outer active exceptions stay dormant until
+    // the inner handler returns or is itself unwound.
+    let Some((_, active_frame)) = active.first().copied() else {
         return Err(ExitReason::InvalidUnwind);
-    }
-    let key = (teb, active[0]);
+    };
+    let key = (teb, active_frame);
     let Some(catch) = memory.eh3_catches.get(&key).cloned() else {
         return Err(ExitReason::InvalidUnwind);
     };
@@ -360,6 +425,7 @@ fn search_phase(
         None
     };
 
+    let object_frame = object_frame_at(memory, cpu.gs_base, control_pc, establisher)?;
     for try_index in 0..info.try_count {
         let try_block = metadata::try_block(memory, &info, try_index)?;
         if try_block.low < 0
@@ -399,7 +465,7 @@ fn search_phase(
                 };
                 owned_object = prepare_catch(
                     memory,
-                    establisher,
+                    object_frame,
                     handler,
                     catchable,
                     *object,
@@ -420,7 +486,7 @@ fn search_phase(
             memory.eh3_catches.insert(
                 key,
                 Eh3Catch {
-                    frame: establisher,
+                    object_frame,
                     funclet: handler.funclet,
                     target_state: try_block.low,
                     unwind_help: info.unwind_help,
@@ -534,22 +600,9 @@ fn unwind_phase(
         .get(&(cpu.gs_base, establisher))
         .map_or(-1, |catch| catch.target_state);
     // A catch funclet is a synthetic call frame in Xenora, but the objects it
-    // destroys belong to the parent establisher frame. While one catch funclet
-    // is active, run its shared FuncInfo state machine against that parent;
-    // ordinary frames and the original throwing unwind keep their own
-    // establisher unchanged.
-    let catch_parents = memory
-        .eh3_frames
-        .iter()
-        .filter_map(|(&(teb, _), frame)| {
-            (teb == cpu.gs_base).then(|| frame.catch_frame()).flatten()
-        })
-        .collect::<Vec<_>>();
-    let cleanup_establisher = if catch_parents.len() == 1 && catch_parents[0] != establisher {
-        catch_parents[0]
-    } else {
-        establisher
-    };
+    // destroys belong to the parent function frame whose slots its code uses.
+    // Ordinary frames and callees keep their own establisher unchanged.
+    let cleanup_establisher = object_frame_at(memory, cpu.gs_base, control_pc, establisher)?;
     let walk = CleanupWalk {
         info,
         image_base,
@@ -706,7 +759,7 @@ pub(crate) fn eh3_catch(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result<
             },
         },
         catch.funclet,
-        frame,
+        catch.object_frame,
         cpu,
         memory,
     )
@@ -743,7 +796,7 @@ pub(crate) fn eh3_resume(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result
             {
                 return Err(ExitReason::InvalidUnwind);
             }
-            write_unwind_help(memory, catch.frame, catch.unwind_help, -2, -1)?;
+            write_unwind_help(memory, catch.object_frame, catch.unwind_help, -2, -1)?;
             let continuation = cpu.get(Register::Rax);
             memory.fetch_instruction_byte(continuation).map_err(fault)?;
             if catch.exception_destructor != 0 {
@@ -893,6 +946,39 @@ mod tests {
         let result = run_rethrow("msvc-eh3-rethrow.exe").expect("rethrow witness startup");
         assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
         assert!(result.dbt_metrics.native_bytes_emitted > 0);
+    }
+
+    #[test]
+    fn nested_scalar_exceptions_keep_the_first_object_live() {
+        let result = run_rethrow("msvc-eh3-nested.exe").expect("nested witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+    }
+
+    #[test]
+    fn nested_scalar_exceptions_cross_a_function_boundary() {
+        let result =
+            run_rethrow("msvc-eh3-nested-function.exe").expect("nested function witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+    }
+
+    #[test]
+    fn returning_from_a_nested_handler_releases_its_scalar_object() {
+        let result = run_rethrow("msvc-eh3-nested-return-release.exe")
+            .expect("nested return release witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+    }
+
+    #[test]
+    fn operandless_rethrow_selects_the_innermost_active_scalar() {
+        let result =
+            run_rethrow("msvc-eh3-inner-rethrow.exe").expect("inner rethrow witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+    }
+
+    #[test]
+    fn escaping_a_nested_handler_releases_the_abandoned_scalar_object() {
+        let result = run_rethrow("msvc-eh3-abandoned.exe").expect("abandoned witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
     }
 
     #[test]

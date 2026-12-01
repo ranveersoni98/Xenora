@@ -1164,16 +1164,6 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
-      "canonical_symbol": "ReadFile",
-      "kind": "name",
-      "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "partial",
-      "symbol": "ReadFile"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
       "canonical_symbol": "RemoveDirectoryA",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
@@ -1289,16 +1279,6 @@
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "UnlockFileEx"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
-      "canonical_symbol": "WriteFile",
-      "kind": "name",
-      "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "partial",
-      "symbol": "WriteFile"
     },
     {
       "api_set": true,
@@ -12475,7 +12455,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexA"
@@ -12485,7 +12465,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexExA"
@@ -12495,7 +12475,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexExW"
@@ -12505,7 +12485,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexW"
@@ -13125,7 +13105,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineA"
@@ -13135,7 +13115,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineW"
@@ -13795,7 +13775,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoA"
@@ -13805,7 +13785,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoW"
@@ -14885,7 +14865,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReadFile"
@@ -14905,7 +14885,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseMutex"
@@ -15845,7 +15825,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WriteFile"
@@ -19955,7 +19935,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_narrow_winmain_command_line"
@@ -19985,7 +19965,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_wide_winmain_command_line"
@@ -25662,21 +25642,21 @@
     }
   ],
   "summary": {
-    "aliases": 1112,
-    "api_set_aliases": 897,
+    "aliases": 1110,
+    "api_set_aliases": 895,
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 33,
-    "manual_services": 934,
+    "manual_services": 931,
     "ordinal_aliases": 35,
     "partial": 1070,
     "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 458,
-    "typed_services": 458,
+    "typed_registry_entries": 461,
+    "typed_services": 461,
     "wanted_imports": null,
     "wanted_missing": null
   },

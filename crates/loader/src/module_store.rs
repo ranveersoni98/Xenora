@@ -189,6 +189,7 @@ pub struct ProvisionedModuleStore {
     modules: Vec<ProvisionedModule>,
     index: BTreeMap<String, usize>,
     total_bytes: u64,
+    system_fixtures: BTreeSet<String>,
 }
 
 impl ProvisionedModuleStore {
@@ -221,6 +222,28 @@ impl ProvisionedModuleStore {
         self.index
             .get(&canonical_name.to_ascii_lowercase())
             .map(|index| &self.modules[*index])
+    }
+
+    /// Explicit host-side admission of an independently authored system-scope
+    /// fixture. It shares the normal store's identity and aggregate budgets.
+    /// No guest path or host operating-system directory is searched.
+    pub fn insert_system_fixture(
+        &mut self,
+        name: impl Into<String>,
+        bytes: impl Into<Arc<[u8]>>,
+        services: &ImportRegistry,
+    ) -> Result<(), ModuleStoreError> {
+        let name = name.into();
+        let canonical = name.to_ascii_lowercase();
+        self.insert(name, bytes, services)?;
+        self.system_fixtures.insert(canonical);
+        Ok(())
+    }
+
+    /// A normal application admission does not confer system-scope eligibility.
+    pub fn is_system_fixture(&self, canonical_name: &str) -> bool {
+        self.system_fixtures
+            .contains(&canonical_name.to_ascii_lowercase())
     }
 
     /// Admit one immutable image snapshot under a bounded logical name.

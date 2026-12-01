@@ -623,15 +623,41 @@ fn export_target(table: &ExportTable, key: &ExportKey) -> Option<ExportTarget> {
         .map(|entry| entry.target.clone())
 }
 
-/// Only ordinary executable-module loading is modeled. The host-admitted
-/// store is a logical catalog, not Windows' System32 or a directory search
-/// path. Data-file, altered search path, and other flag modes need separate
-/// implementations; refusing them avoids accidentally executing a data DLL.
+/// Model ordinary executable loads and the explicitly admitted guest-only
+/// system fixture scope. Other search combinations and data-file loading
+/// remain unsupported; never turn a guest name into a host path.
+const WAVE61_SYSTEM_SCOPE: u32 = 0x800;
+
 fn wave60_ex_parameters(file: u64, flags: u32) -> Result<(), u32> {
     if file != 0 {
         return Err(ERROR_INVALID_PARAMETER);
     }
-    if flags != 0 {
+    if flags != 0 && flags != WAVE61_SYSTEM_SCOPE {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
+    Ok(())
+}
+
+/// Scope eligibility must precede even an existing-handle lookup. Validate
+/// every in-store dependency, not just the root. Built-in services continue
+/// to resolve through the ordinary registry during import binding.
+fn wave61_check_system_scope(
+    store: &crate::module_store::ProvisionedModuleStore,
+    name: &str,
+) -> Result<(), u32> {
+    if validate_file_name(name).is_err() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let canonical = normalize_module_reference(name);
+    if !store.is_system_fixture(&canonical) {
+        return Err(MODULE_NOT_FOUND);
+    }
+    let closure = crate::module_runtime::runtime_dependency_names(store, &canonical)
+        .map_err(|_| MODULE_NOT_FOUND)?;
+    if closure
+        .iter()
+        .any(|dependency| !store.is_system_fixture(dependency))
+    {
         return Err(ERROR_NOT_SUPPORTED);
     }
     Ok(())
@@ -836,6 +862,22 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     if let Err(error) = wave60_ex_parameters(args.rdx, args.r8 as u32) {
                         if tracing {
                             eprintln!("[loader-result] api={symbol} error={error} reason=unsupported_parameters");
+                        }
+                        return state.fail(teb, error, CallbackStart::Return(0));
+                    }
+                }
+                // The restricted scope is opt-in through the host fixture
+                // provisioning API. Do not reuse arbitrary application handles
+                // or treat a bare service module as a provisioned system DLL.
+                if extended && args.r8 as u32 == WAVE61_SYSTEM_SCOPE {
+                    let result = match (wave58_module_request(memory, args.rcx, wide)
+                        .map_err(ExitReason::MemoryFault)?, load_state.provisioned_modules()) {
+                        (Some(name), Some(store)) => wave61_check_system_scope(&store, &name),
+                        _ => Err(MODULE_NOT_FOUND),
+                    };
+                    if let Err(error) = result {
+                        if std::env::var_os("XENORA_LOADER_TRACE").is_some() {
+                            eprintln!("[loader-result] api={symbol} error={error} reason=system_fixture_scope_miss");
                         }
                         return state.fail(teb, error, CallbackStart::Return(0));
                     }
@@ -1342,7 +1384,8 @@ mod tests {
     fn wave60_ex_flags_preserve_closed_world_policy() {
         assert_eq!(wave60_ex_parameters(0, 0), Ok(()));
         assert_eq!(wave60_ex_parameters(1, 0), Err(ERROR_INVALID_PARAMETER));
-        for flags in [1, 2, 8, 0x100, 0x200, 0x400, 0x800, 0x1000, u32::MAX] {
+        assert_eq!(wave60_ex_parameters(0, WAVE61_SYSTEM_SCOPE), Ok(()));
+        for flags in [1, 2, 8, 0x100, 0x200, 0x400, 0x801, 0x1000, u32::MAX] {
             assert_eq!(wave60_ex_parameters(0, flags), Err(ERROR_NOT_SUPPORTED));
         }
     }
@@ -1418,6 +1461,116 @@ mod tests {
             cpu.set(Register::Rcx, NAME);
             cpu.set(Register::Rdx, 0);
             cpu.set(Register::R8, 0);
+            let start = registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name(api.to_owned()),
+                    &Win64Args::new(&cpu),
+                    TEB,
+                    &mut memory,
+                    0x10F00,
+                )
+                .unwrap();
+            match start {
+                CallbackStart::Call { entry, args, .. } => {
+                    assert_ne!(entry, 0);
+                    assert_ne!(args[0], 0);
+                    assert_eq!(args[1], 1); // DLL_PROCESS_ATTACH
+                }
+                CallbackStart::Return(value) => {
+                    panic!("expected fixture initializer, got {value:#x}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave61_system_scope_checks_transitive_fixture_admission() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pe/multidll");
+        let chain: Arc<[u8]> = std::fs::read(root.join("xenora_chain.dll")).unwrap().into();
+        let math: Arc<[u8]> = std::fs::read(root.join("xenora_math.dll")).unwrap().into();
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        store
+            .insert_system_fixture("xenora_chain.dll", Arc::clone(&chain), &registry)
+            .unwrap();
+        store
+            .insert("xenora_math.dll", Arc::clone(&math), &registry)
+            .unwrap();
+        assert!(store.is_system_fixture("XENORA_CHAIN.DLL"));
+        assert!(!store.is_system_fixture("xenora_math.dll"));
+        assert_eq!(
+            wave61_check_system_scope(&store, "xenora_math.dll"),
+            Err(MODULE_NOT_FOUND)
+        );
+        assert_eq!(
+            wave61_check_system_scope(&store, "xenora_chain.dll"),
+            Err(ERROR_NOT_SUPPORTED)
+        );
+        assert!(
+            store
+                .insert_system_fixture("xenora_math.dll", Arc::clone(&math), &registry)
+                .is_err()
+        );
+        assert!(!store.is_system_fixture("xenora_math.dll"));
+        let mut both = crate::module_store::ProvisionedModuleStore::new();
+        both.insert_system_fixture("xenora_chain.dll", chain, &registry)
+            .unwrap();
+        both.insert_system_fixture("xenora_math.dll", math, &registry)
+            .unwrap();
+        assert_eq!(wave61_check_system_scope(&both, "XENORA_CHAIN.DLL"), Ok(()));
+        assert_eq!(
+            wave61_check_system_scope(&both, "missing.dll"),
+            Err(MODULE_NOT_FOUND)
+        );
+        assert_eq!(
+            wave61_check_system_scope(&both, "../xenora_chain.dll"),
+            Err(ERROR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn wave61_system_fixture_starts_initializers() {
+        // Original repository-authored PE, no commercial or host DLLs.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pe/loadlib/xenora_loadlib.dll");
+        let bytes: Arc<[u8]> = std::fs::read(path).unwrap().into();
+        for (api, wide) in [("LoadLibraryExA", false), ("LoadLibraryExW", true)] {
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            let mut registry = ImportRegistry::new();
+            register_standard_services(&mut registry, Arc::clone(&state));
+            let mut store = crate::module_store::ProvisionedModuleStore::new();
+            store
+                .insert_system_fixture("xenora_loadlib.dll", Arc::clone(&bytes), &registry)
+                .unwrap();
+            state.set_provisioned_modules(store);
+            let mut memory = GuestMemory::new();
+            const TLS: u64 = 0x30000;
+            const TEB: u64 = 0x40000;
+            const NAME: u64 = 0x50000;
+            for base in [TLS, TEB, NAME] {
+                memory
+                    .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+            }
+            memory
+                .write_u64(TEB + crate::startup::TEB_TLS_POINTER, TLS)
+                .unwrap();
+            let name = "xenora_loadlib.dll\0";
+            if wide {
+                let encoded: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                memory.write_bytes(NAME, &encoded).unwrap();
+            } else {
+                memory.write_bytes(NAME, name.as_bytes()).unwrap();
+            }
+            let mut cpu = CpuState::default();
+            cpu.gs_base = TEB;
+            cpu.set(Register::Rcx, NAME);
+            cpu.set(Register::Rdx, 0);
+            cpu.set(Register::R8, u64::from(WAVE61_SYSTEM_SCOPE));
             let start = registry
                 .start_callback_task(
                     LOADER_API,

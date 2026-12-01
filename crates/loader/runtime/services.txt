@@ -2204,6 +2204,14 @@ service ucrtbase.dll nearbyint(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
 service ucrtbase.dll nextafterf(x: f32, y: f32) -> f32
     handler nextafterf
     status partial
@@ -2940,9 +2948,243 @@ service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
     ref xnotify.cpp _Cnd_do_broadcast_at_thread_exit
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
 
-# The MSVCP140_2 special-math-function surface, following the released C++17
-# contract: the three-argument norm computes without intermediate overflow,
-# arguments and result traveling through the typed floating-point ABI.
+# The MSVCP Yarn string-helper surface, following the public STL contract:
+# the helper copies its source into owned storage so the original can die,
+# across the narrow and wide element families.
+
+service msvcp140.dll ??0?$_Yarn@D@std@@QEAA@XZ(object: ptr) -> u64
+    handler yarn_default_ctor_narrow
+    status partial
+    fails with the constructor fault behavior on unwritable object storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??0?$_Yarn@D@std@@QEAA@PEBD@Z(object: ptr, source: ptr) -> u64
+    handler yarn_pointer_ctor_narrow
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??0?$_Yarn@D@std@@QEAA@AEBV01@@Z(object: ptr, source_object: ptr) -> u64
+    handler yarn_copy_ctor_narrow
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??1?$_Yarn@D@std@@QEAA@XZ(object: ptr) -> u64
+    handler yarn_dtor_narrow
+    status partial
+    fails with never of its own: releasing the owned copy always succeeds for valid storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??4?$_Yarn@D@std@@QEAAAEAV01@AEBV01@@Z(object: ptr, source_object: ptr) -> u64
+    handler yarn_copy_assign_narrow
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z(object: ptr, source: ptr) -> u64
+    handler yarn_pointer_assign_narrow
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?empty@?$_Yarn@D@std@@QEBA_NXZ(object: ptr) -> u64
+    handler yarn_empty_narrow
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?_Empty@?$_Yarn@D@std@@QEBA_NXZ(object: ptr) -> u64
+    handler yarn_empty_narrow
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?c_str@?$_Yarn@D@std@@QEBAPEBDXZ(object: ptr) -> u64
+    handler yarn_c_str_narrow
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?_C_str@?$_Yarn@D@std@@QEBAPEBDXZ(object: ptr) -> u64
+    handler yarn_c_str_narrow
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?_Tidy@?$_Yarn@D@std@@AEAAXXZ(object: ptr) -> u64
+    handler yarn_tidy_narrow
+    status partial
+    fails with never of its own: releasing the owned copy always succeeds for valid storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??0?$_Yarn@_W@std@@QEAA@XZ(object: ptr) -> u64
+    handler yarn_default_ctor_wide
+    status partial
+    fails with the constructor fault behavior on unwritable object storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??0?$_Yarn@_W@std@@QEAA@PEB_W@Z(object: ptr, source: ptr) -> u64
+    handler yarn_pointer_ctor_wide
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??0?$_Yarn@_W@std@@QEAA@AEBV01@@Z(object: ptr, source_object: ptr) -> u64
+    handler yarn_copy_ctor_wide
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??1?$_Yarn@_W@std@@QEAA@XZ(object: ptr) -> u64
+    handler yarn_dtor_wide
+    status partial
+    fails with never of its own: releasing the owned copy always succeeds for valid storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??4?$_Yarn@_W@std@@QEAAAEAV01@AEBV01@@Z(object: ptr, source_object: ptr) -> u64
+    handler yarn_copy_assign_wide
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??4?$_Yarn@_W@std@@QEAAAEAV01@PEB_W@Z(object: ptr, source: ptr) -> u64
+    handler yarn_pointer_assign_wide
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?empty@?$_Yarn@_W@std@@QEBA_NXZ(object: ptr) -> u64
+    handler yarn_empty_wide
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?_Empty@?$_Yarn@_W@std@@QEBA_NXZ(object: ptr) -> u64
+    handler yarn_empty_wide
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?c_str@?$_Yarn@_W@std@@QEBAPEB_WXZ(object: ptr) -> u64
+    handler yarn_c_str_wide
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?_C_str@?$_Yarn@_W@std@@QEBAPEB_WXZ(object: ptr) -> u64
+    handler yarn_c_str_wide
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?_Tidy@?$_Yarn@_W@std@@AEAAXXZ(object: ptr) -> u64
+    handler yarn_tidy_wide
+    status partial
+    fails with never of its own: releasing the owned copy always succeeds for valid storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??0?$_Yarn@G@std@@QEAA@XZ(object: ptr) -> u64
+    handler yarn_default_ctor_wide
+    status partial
+    fails with the constructor fault behavior on unwritable object storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??0?$_Yarn@G@std@@QEAA@PEBG@Z(object: ptr, source: ptr) -> u64
+    handler yarn_pointer_ctor_wide
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??0?$_Yarn@G@std@@QEAA@AEBV01@@Z(object: ptr, source_object: ptr) -> u64
+    handler yarn_copy_ctor_wide
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??1?$_Yarn@G@std@@QEAA@XZ(object: ptr) -> u64
+    handler yarn_dtor_wide
+    status partial
+    fails with never of its own: releasing the owned copy always succeeds for valid storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??4?$_Yarn@G@std@@QEAAAEAV01@AEBV01@@Z(object: ptr, source_object: ptr) -> u64
+    handler yarn_copy_assign_wide
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ??4?$_Yarn@G@std@@QEAAAEAV01@PEBG@Z(object: ptr, source: ptr) -> u64
+    handler yarn_pointer_assign_wide
+    status partial
+    fails with the fault behavior the copy answers on unreadable source storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?empty@?$_Yarn@G@std@@QEBA_NXZ(object: ptr) -> u64
+    handler yarn_empty_wide
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?_Empty@?$_Yarn@G@std@@QEBA_NXZ(object: ptr) -> u64
+    handler yarn_empty_wide
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?c_str@?$_Yarn@G@std@@QEBAPEBGXZ(object: ptr) -> u64
+    handler yarn_c_str_wide
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?_C_str@?$_Yarn@G@std@@QEBAPEBGXZ(object: ptr) -> u64
+    handler yarn_c_str_wide
+    status partial
+    fails with the fault behavior unmapped object storage answers
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+
+service msvcp140.dll ?_Tidy@?$_Yarn@G@std@@AEAAXXZ(object: ptr) -> u64
+    handler yarn_tidy_wide
+    status partial
+    fails with never of its own: releasing the owned copy always succeeds for valid storage
+    ref xstring _Yarn
+    test msvc_yarn::compiled_guests_exercise_every_yarn_export
+# The MSVCP codecvt locale::id data exports, following the public STL contract:
+# one distinct zero-initialized pointer-sized guest object per specialization,
+# allocated lazily on first binding.
 
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_schar_data
@@ -3365,50 +3607,33 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
 # exactly as the handwritten services parked it. The alertable forms are
 # the documented unsupported shape.
 
-service kernel32.dll WaitForSingleObject(handle: u64, timeout: u32) -> u32
-    handler wait_for_single_object
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
     status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails WAIT_FAILED for a handle the object table does not carry, exactly as the wait machinery validates it
-    ref synchronization.h WaitForSingleObject
-    test runtime_threads::a_blocked_thread_resumes_when_it_is_signaled
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
 
-service kernel32.dll WaitForSingleObjectEx(handle: u64, timeout: u32, alertable: u32) -> u32
-    handler wait_for_single_object_ex
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
     status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, which the cooperative surface does not carry
-    ref synchronization.h WaitForSingleObjectEx
-    test runtime_threads::a_blocked_thread_resumes_when_it_is_signaled
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
 
-service kernel32.dll SignalObjectAndWait(signal: u64, wait: u64, timeout: u32, alertable: u32) -> u32
-    handler signal_and_wait
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
     status partial
-    fails WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED for a handle the object table does not carry
-    ref synchronization.h SignalObjectAndWait
-    test runtime_signal_wait::a_zero_timeout_still_signals_the_first_object
-
-service kernel32.dll WaitForMultipleObjects(count: u32, address: ptr, all: u32, timeout: u32) -> u32
-    handler wait_for_multiple_objects
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    alias api-ms-win-core-synch-l1-2-1.dll
-    fails WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array, and WAIT_FAILED for a handle the object table does not carry
-    ref synchronization.h WaitForMultipleObjects
-    test runtime_x15::test_guest_waits_for_multiple_events_through_iat
-
-service kernel32.dll WaitForMultipleObjectsEx(count: u32, address: ptr, all: u32, timeout: u32, alertable: u32) -> u32
-    handler wait_for_multiple_objects_ex
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    alias api-ms-win-core-synch-l1-2-1.dll
-    fails WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array
-    ref synchronization.h WaitForMultipleObjectsEx
-    test runtime_x15::test_guest_waits_for_multiple_events_through_iat
-
-
-# Locale and geo probes documented in winnls.h: only the en-US locale and the
-# US region are modeled, as the module documentation bounds the contract.
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+# The spawn family. A spawn creates another process, and the machine is one
+# process: there is no loader for a child and no kernel to schedule it, so
+# the child runs synchronously inside the call. Only the program's own image
+# can run; anything else is honestly ENOENT.
 
 service kernel32.dll LocaleNameToLCID(name: ptr, flags: u32) -> u32
     handler locale_name_to_lcid
@@ -3687,42 +3912,6 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
 
-service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
-    handler nexttowardf
-    status partial
-    alias api-ms-win-crt-math-l1-1-0.dll
-    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
-    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
-    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
-
-service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
-    handler wait_on_address
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
-    ref synchapi.h WaitOnAddress
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressSingle(address: ptr) -> void
-    handler wake_by_address_single
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressSingle
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressAll(address: ptr) -> void
-    handler wake_by_address_all
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressAll
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-# The spawn family. A spawn creates another process, and the machine is one
-# process: there is no loader for a child and no kernel to schedule it, so
-# the child runs synchronously inside the call. Only the program's own image
-# can run; anything else is honestly ENOENT.
-
 service xinput1_3.dll XInputGetState(user_index: u32, state: out<16>) -> u32
     handler xinput_get_state
     status partial
@@ -3981,6 +4170,51 @@ service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
     fails never; the argument tail of the wide command line
     ref Microsoft CRT startup source, _get_wide_winmain_command_line
     test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service kernel32.dll WaitForSingleObject(handle: u64, timeout: u32) -> u32
+    handler wait_for_single_object
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails WAIT_FAILED for a handle the object table does not carry, exactly as the wait machinery validates it
+    ref synchronization.h WaitForSingleObject
+    test runtime_threads::a_blocked_thread_resumes_when_it_is_signaled
+
+service kernel32.dll WaitForSingleObjectEx(handle: u64, timeout: u32, alertable: u32) -> u32
+    handler wait_for_single_object_ex
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, which the cooperative surface does not carry
+    ref synchronization.h WaitForSingleObjectEx
+    test runtime_threads::a_blocked_thread_resumes_when_it_is_signaled
+
+service kernel32.dll SignalObjectAndWait(signal: u64, wait: u64, timeout: u32, alertable: u32) -> u32
+    handler signal_and_wait
+    status partial
+    fails WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED for a handle the object table does not carry
+    ref synchronization.h SignalObjectAndWait
+    test runtime_signal_wait::a_zero_timeout_still_signals_the_first_object
+
+service kernel32.dll WaitForMultipleObjects(count: u32, address: ptr, all: u32, timeout: u32) -> u32
+    handler wait_for_multiple_objects
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    alias api-ms-win-core-synch-l1-2-1.dll
+    fails WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array, and WAIT_FAILED for a handle the object table does not carry
+    ref synchronization.h WaitForMultipleObjects
+    test runtime_x15::test_guest_waits_for_multiple_events_through_iat
+
+service kernel32.dll WaitForMultipleObjectsEx(count: u32, address: ptr, all: u32, timeout: u32, alertable: u32) -> u32
+    handler wait_for_multiple_objects_ex
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    alias api-ms-win-core-synch-l1-2-1.dll
+    fails WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array
+    ref synchronization.h WaitForMultipleObjectsEx
+    test runtime_x15::test_guest_waits_for_multiple_events_through_iat
+
+
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
 
 service kernel32.dll InitializeCriticalSection(section: ptr) -> void
     handler initialize_critical_section

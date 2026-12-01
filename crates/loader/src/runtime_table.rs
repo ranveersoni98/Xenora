@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 464] = [
+pub static SERVICES: [ServiceMetadata; 492] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -2753,6 +2753,17 @@ pub static SERVICES: [ServiceMetadata; 464] = [
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
+        symbol: "nexttowardf",
+        parameters: &[Parameter { name: "from", kind: "f32" }, Parameter { name: "toward", kind: "f64" }],
+        result: "f32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported",
+        reference: "https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions",
+        tests: &["guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
         symbol: "nextafterf",
         parameters: &[Parameter { name: "x", kind: "f32" }, Parameter { name: "y", kind: "f32" }],
         result: "f32",
@@ -3688,6 +3699,369 @@ pub static SERVICES: [ServiceMetadata; 464] = [
         tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
     },
     ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0?$_Yarn@D@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the constructor fault behavior on unwritable object storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0?$_Yarn@D@std@@QEAA@PEBD@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0?$_Yarn@D@std@@QEAA@AEBV01@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source_object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??1?$_Yarn@D@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with never of its own: releasing the owned copy always succeeds for valid storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??4?$_Yarn@D@std@@QEAAAEAV01@AEBV01@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source_object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?empty@?$_Yarn@D@std@@QEBA_NXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Empty@?$_Yarn@D@std@@QEBA_NXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_C_str@?$_Yarn@D@std@@QEBAPEBDXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Tidy@?$_Yarn@D@std@@AEAAXXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with never of its own: releasing the owned copy always succeeds for valid storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0?$_Yarn@_W@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the constructor fault behavior on unwritable object storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0?$_Yarn@_W@std@@QEAA@PEB_W@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0?$_Yarn@_W@std@@QEAA@AEBV01@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source_object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??1?$_Yarn@_W@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with never of its own: releasing the owned copy always succeeds for valid storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??4?$_Yarn@_W@std@@QEAAAEAV01@AEBV01@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source_object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??4?$_Yarn@_W@std@@QEAAAEAV01@PEB_W@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?empty@?$_Yarn@_W@std@@QEBA_NXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Empty@?$_Yarn@_W@std@@QEBA_NXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?c_str@?$_Yarn@_W@std@@QEBAPEB_WXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_C_str@?$_Yarn@_W@std@@QEBAPEB_WXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Tidy@?$_Yarn@_W@std@@AEAAXXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with never of its own: releasing the owned copy always succeeds for valid storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0?$_Yarn@G@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the constructor fault behavior on unwritable object storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0?$_Yarn@G@std@@QEAA@PEBG@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??0?$_Yarn@G@std@@QEAA@AEBV01@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source_object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??1?$_Yarn@G@std@@QEAA@XZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with never of its own: releasing the owned copy always succeeds for valid storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??4?$_Yarn@G@std@@QEAAAEAV01@AEBV01@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source_object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "??4?$_Yarn@G@std@@QEAAAEAV01@PEBG@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior the copy answers on unreadable source storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?empty@?$_Yarn@G@std@@QEBA_NXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Empty@?$_Yarn@G@std@@QEBA_NXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?c_str@?$_Yarn@G@std@@QEBAPEBGXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_C_str@?$_Yarn@G@std@@QEBAPEBGXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the fault behavior unmapped object storage answers",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Tidy@?$_Yarn@G@std@@AEAAXXZ",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with never of its own: releasing the owned copy always succeeds for valid storage",
+        reference: "xstring _Yarn",
+        tests: &["msvc_yarn::compiled_guests_exercise_every_yarn_export"],
+    },
+    ServiceMetadata {
         library: "msvcp140_codecvt_ids.dll",
         symbol: "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A",
         parameters: &[],
@@ -4305,58 +4679,36 @@ pub static SERVICES: [ServiceMetadata; 464] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "WaitForSingleObject",
-        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "timeout", kind: "u32" }],
-        result: "u32",
+        symbol: "WaitOnAddress",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "compare", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "timeout", kind: "u32" }],
+        result: "bool32",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "WAIT_FAILED for a handle the object table does not carry, exactly as the wait machinery validates it",
-        reference: "synchronization.h WaitForSingleObject",
-        tests: &["runtime_threads::a_blocked_thread_resumes_when_it_is_signaled"],
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached",
+        reference: "synchapi.h WaitOnAddress",
+        tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "WaitForSingleObjectEx",
-        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "timeout", kind: "u32" }, Parameter { name: "alertable", kind: "u32" }],
-        result: "u32",
+        symbol: "WakeByAddressSingle",
+        parameters: &[Parameter { name: "address", kind: "ptr" }],
+        result: "void",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, which the cooperative surface does not carry",
-        reference: "synchronization.h WaitForSingleObjectEx",
-        tests: &["runtime_threads::a_blocked_thread_resumes_when_it_is_signaled"],
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "never; waking an address nobody waits on is a documented no-op",
+        reference: "synchapi.h WakeByAddressSingle",
+        tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "SignalObjectAndWait",
-        parameters: &[Parameter { name: "signal", kind: "u64" }, Parameter { name: "wait", kind: "u64" }, Parameter { name: "timeout", kind: "u32" }, Parameter { name: "alertable", kind: "u32" }],
-        result: "u32",
+        symbol: "WakeByAddressAll",
+        parameters: &[Parameter { name: "address", kind: "ptr" }],
+        result: "void",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED for a handle the object table does not carry",
-        reference: "synchronization.h SignalObjectAndWait",
-        tests: &["runtime_signal_wait::a_zero_timeout_still_signals_the_first_object"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "WaitForMultipleObjects",
-        parameters: &[Parameter { name: "count", kind: "u32" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "all", kind: "u32" }, Parameter { name: "timeout", kind: "u32" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll", "api-ms-win-core-synch-l1-2-1.dll"],
-        failure: "WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array, and WAIT_FAILED for a handle the object table does not carry",
-        reference: "synchronization.h WaitForMultipleObjects",
-        tests: &["runtime_x15::test_guest_waits_for_multiple_events_through_iat"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "WaitForMultipleObjectsEx",
-        parameters: &[Parameter { name: "count", kind: "u32" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "all", kind: "u32" }, Parameter { name: "timeout", kind: "u32" }, Parameter { name: "alertable", kind: "u32" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll", "api-ms-win-core-synch-l1-2-1.dll"],
-        failure: "WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array",
-        reference: "synchronization.h WaitForMultipleObjectsEx",
-        tests: &["runtime_x15::test_guest_waits_for_multiple_events_through_iat"],
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "never; waking an address nobody waits on is a documented no-op",
+        reference: "synchapi.h WakeByAddressAll",
+        tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -4733,50 +5085,6 @@ pub static SERVICES: [ServiceMetadata; 464] = [
         failure: "never of its own: the EINVAL answer on a null file is the documented contract",
         reference: "crt stdio streams",
         tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
-    },
-    ServiceMetadata {
-        library: "ucrtbase.dll",
-        symbol: "nexttowardf",
-        parameters: &[Parameter { name: "from", kind: "f32" }, Parameter { name: "toward", kind: "f64" }],
-        result: "f32",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
-        failure: "finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported",
-        reference: "https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions",
-        tests: &["guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "WaitOnAddress",
-        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "compare", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "timeout", kind: "u32" }],
-        result: "bool32",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
-        failure: "FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached",
-        reference: "synchapi.h WaitOnAddress",
-        tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "WakeByAddressSingle",
-        parameters: &[Parameter { name: "address", kind: "ptr" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
-        failure: "never; waking an address nobody waits on is a documented no-op",
-        reference: "synchapi.h WakeByAddressSingle",
-        tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "WakeByAddressAll",
-        parameters: &[Parameter { name: "address", kind: "ptr" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
-        failure: "never; waking an address nobody waits on is a documented no-op",
-        reference: "synchapi.h WakeByAddressAll",
-        tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
     },
     ServiceMetadata {
         library: "xinput1_3.dll",
@@ -7336,6 +7644,15 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "nexttowardf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let a1 = call.f64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::nexttowardf(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "nextafterf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
@@ -8023,6 +8340,282 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0?$_Yarn@D@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_default_ctor_narrow(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0?$_Yarn@D@std@@QEAA@PEBD@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_pointer_ctor_narrow(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0?$_Yarn@D@std@@QEAA@AEBV01@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_copy_ctor_narrow(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??1?$_Yarn@D@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_dtor_narrow(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??4?$_Yarn@D@std@@QEAAAEAV01@AEBV01@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_copy_assign_narrow(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_pointer_assign_narrow(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?empty@?$_Yarn@D@std@@QEBA_NXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_empty_narrow(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Empty@?$_Yarn@D@std@@QEBA_NXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_empty_narrow(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_c_str_narrow(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_C_str@?$_Yarn@D@std@@QEBAPEBDXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_c_str_narrow(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Tidy@?$_Yarn@D@std@@AEAAXXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_tidy_narrow(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0?$_Yarn@_W@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_default_ctor_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0?$_Yarn@_W@std@@QEAA@PEB_W@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_pointer_ctor_wide(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0?$_Yarn@_W@std@@QEAA@AEBV01@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_copy_ctor_wide(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??1?$_Yarn@_W@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_dtor_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??4?$_Yarn@_W@std@@QEAAAEAV01@AEBV01@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_copy_assign_wide(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??4?$_Yarn@_W@std@@QEAAAEAV01@PEB_W@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_pointer_assign_wide(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?empty@?$_Yarn@_W@std@@QEBA_NXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_empty_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Empty@?$_Yarn@_W@std@@QEBA_NXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_empty_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?c_str@?$_Yarn@_W@std@@QEBAPEB_WXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_c_str_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_C_str@?$_Yarn@_W@std@@QEBAPEB_WXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_c_str_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Tidy@?$_Yarn@_W@std@@AEAAXXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_tidy_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0?$_Yarn@G@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_default_ctor_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0?$_Yarn@G@std@@QEAA@PEBG@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_pointer_ctor_wide(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??0?$_Yarn@G@std@@QEAA@AEBV01@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_copy_ctor_wide(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??1?$_Yarn@G@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_dtor_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??4?$_Yarn@G@std@@QEAAAEAV01@AEBV01@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_copy_assign_wide(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "??4?$_Yarn@G@std@@QEAAAEAV01@PEBG@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_pointer_assign_wide(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?empty@?$_Yarn@G@std@@QEBA_NXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_empty_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Empty@?$_Yarn@G@std@@QEBA_NXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_empty_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?c_str@?$_Yarn@G@std@@QEBAPEBGXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_c_str_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_C_str@?$_Yarn@G@std@@QEBAPEBGXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_c_str_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Tidy@?$_Yarn@G@std@@AEAAXXZ", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::yarn_tidy_wide(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_data("msvcp140_codecvt_ids.dll", "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A", ServiceStatus::Partial, move |memory| handlers::codecvt_id_schar_data(&s, memory));
     let s = state.clone();
     registry.register_data("msvcp140_codecvt_ids.dll", "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A", ServiceStatus::Partial, move |memory| handlers::codecvt_id_schar16_data(&s, memory));
@@ -8457,57 +9050,31 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WaitForSingleObject", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u32 = handlers::wait_for_single_object(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WaitForSingleObjectEx", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u32(1)?;
-        let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u32 = handlers::wait_for_single_object_ex(&mut context, a0, a1, a2)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SignalObjectAndWait", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "WaitOnAddress", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let a2 = call.u32(2)?;
+        let a2 = call.u64(2)?;
         let a3 = call.u32(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u32 = handlers::signal_and_wait(&mut context, a0, a1, a2, a3)?;
+        let result: bool = handlers::wait_on_address(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WaitForMultipleObjects", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "WakeByAddressSingle", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
-        let a0 = call.u32(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u32(2)?;
-        let a3 = call.u32(3)?;
+        let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u32 = handlers::wait_for_multiple_objects(&mut context, a0, a1, a2, a3)?;
-        Ok(result.place(cpu))
+        let () = handlers::wake_by_address_single(&mut context, a0)?;
+        Ok(0)
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WaitForMultipleObjectsEx", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "WakeByAddressAll", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
-        let a0 = call.u32(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u32(2)?;
-        let a3 = call.u32(3)?;
-        let a4 = call.u32(4)?;
+        let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u32 = handlers::wait_for_multiple_objects_ex(&mut context, a0, a1, a2, a3, a4)?;
-        Ok(result.place(cpu))
+        let () = handlers::wake_by_address_all(&mut context, a0)?;
+        Ok(0)
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "LocaleNameToLCID", ServiceStatus::Partial, move |args, cpu, memory| {
@@ -8789,42 +9356,6 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_stream_buffer_pointers(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("ucrtbase.dll", "nexttowardf", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.f32(0)?;
-        let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: crate::runtime::Float32 = handlers::nexttowardf(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WaitOnAddress", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let a3 = call.u32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: bool = handlers::wait_on_address(&mut context, a0, a1, a2, a3)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WakeByAddressSingle", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::wake_by_address_single(&mut context, a0)?;
-        Ok(0)
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WakeByAddressAll", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::wake_by_address_all(&mut context, a0)?;
-        Ok(0)
     });
     let s = state.clone();
     registry.register_with_status("xinput1_3.dll", "XInputGetState", ServiceStatus::Partial, move |args, cpu, memory| {

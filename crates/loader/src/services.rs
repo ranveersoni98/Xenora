@@ -5831,4 +5831,76 @@ pub(crate) mod handlers {
         nextafterf, nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf,
         sinh, tan, tanf, tanh, tgamma, trunc,
     };
+
+    pub fn release_srw_lock_shared(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::release_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Shared,
+        )
+    }
+
+    pub fn try_acquire_srw_lock_exclusive(
+        context: &mut ServiceContext<'_>,
+        lock: u64,
+    ) -> Outcome<u32> {
+        Ok(u32::from(super::synch::try_acquire_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Exclusive,
+        )?))
+    }
+
+    pub fn acquire_srw_lock_exclusive(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::acquire_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Exclusive,
+        )
+        .map(|_| ())
+    }
+
+    pub fn initialize_srw_lock(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::initialize_srw(context.state, context.memory, lock)
+    }
+
+    pub fn acquire_srw_lock_shared(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::acquire_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Shared,
+        )
+        .map(|_| ())
+    }
+
+    pub fn try_acquire_srw_lock_shared(
+        context: &mut ServiceContext<'_>,
+        lock: u64,
+    ) -> Outcome<u32> {
+        Ok(u32::from(super::synch::try_acquire_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Shared,
+        )?))
+    }
+
+    pub fn release_srw_lock_exclusive(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::release_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Exclusive,
+        )
+    }
 }

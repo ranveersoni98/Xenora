@@ -2204,14 +2204,6 @@ service ucrtbase.dll nearbyint(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
-service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
-    handler nexttowardf
-    status partial
-    alias api-ms-win-crt-math-l1-1-0.dll
-    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
-    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
-    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
-
 service ucrtbase.dll nextafterf(x: f32, y: f32) -> f32
     handler nextafterf
     status partial
@@ -2952,23 +2944,6 @@ service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
 # contract: the three-argument norm computes without intermediate overflow,
 # arguments and result traveling through the typed floating-point ABI.
 
-service msvcp140_2.dll __std_smf_hypot3(x: f64, y: f64, z: f64) -> f64
-    handler std_smf_hypot3
-    status implemented
-    fails never: the scaled computation answers every finite or non-finite input, exactly as the contract requires
-    ref smf.cpp __std_smf_hypot3
-    test guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow
-
-service msvcp140_2.dll __std_smf_hypot3f(x: f32, y: f32, z: f32) -> f32
-    handler std_smf_hypot3f
-    status implemented
-    fails never: the scaled computation answers every finite or non-finite input, exactly as the contract requires
-    ref smf.cpp __std_smf_hypot3f
-    test guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow
-# The MSVCP codecvt locale::id data exports, following the public STL contract:
-# one distinct zero-initialized pointer-sized guest object per specialization,
-# allocated lazily on first binding.
-
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_schar_data
     status partial
@@ -3385,36 +3360,69 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
-# Windows error reporting documented in werapi.h: bounded fail-safe success
-# with no host WER integration, exactly as the handwritten service contracted.
+# Slim reader/writer locks documented in synchronization.h: in-place cells,
+# one writer or many readers, with the guest wait machinery carrying blocking
+# acquisition exactly as the handwritten services did.
 
-service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
-    handler wait_on_address
+service kernel32.dll InitializeSRWLock(lock: ptr) -> void
+    handler initialize_srw_lock
     status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
-    ref synchapi.h WaitOnAddress
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for a free or absent lock; reinitializing live state is the documented unsupported case
+    ref synchronization.h InitializeSRWLock
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
 
-service kernel32.dll WakeByAddressSingle(address: ptr) -> void
-    handler wake_by_address_single
+service kernel32.dll AcquireSRWLockExclusive(lock: ptr) -> void
+    handler acquire_srw_lock_exclusive
     status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressSingle
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention blocks inside the guest wait machinery rather than failing
+    ref synchronization.h AcquireSRWLockExclusive
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
 
-service kernel32.dll WakeByAddressAll(address: ptr) -> void
-    handler wake_by_address_all
+service kernel32.dll AcquireSRWLockShared(lock: ptr) -> void
+    handler acquire_srw_lock_shared
     status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressAll
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-# The spawn family. A spawn creates another process, and the machine is one
-# process: there is no loader for a child and no kernel to schedule it, so
-# the child runs synchronously inside the call. Only the program's own image
-# can run; anything else is honestly ENOENT.
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention blocks inside the guest wait machinery rather than failing
+    ref synchronization.h AcquireSRWLockShared
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll TryAcquireSRWLockExclusive(lock: ptr) -> u32
+    handler try_acquire_srw_lock_exclusive
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention is the documented zero answer, not an error
+    ref synchronization.h TryAcquireSRWLockExclusive
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll TryAcquireSRWLockShared(lock: ptr) -> u32
+    handler try_acquire_srw_lock_shared
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention is the documented zero answer, not an error
+    ref synchronization.h TryAcquireSRWLockShared
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll ReleaseSRWLockExclusive(lock: ptr) -> void
+    handler release_srw_lock_exclusive
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for a lock the caller holds; releasing unheld state is the documented unsupported case
+    ref synchronization.h ReleaseSRWLockExclusive
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll ReleaseSRWLockShared(lock: ptr) -> void
+    handler release_srw_lock_shared
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for a lock the caller holds; releasing unheld state is the documented unsupported case
+    ref synchronization.h ReleaseSRWLockShared
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
 
 service kernel32.dll LocaleNameToLCID(name: ptr, flags: u32) -> u32
     handler locale_name_to_lcid
@@ -3693,6 +3701,42 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
 
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+# The spawn family. A spawn creates another process, and the machine is one
+# process: there is no loader for a child and no kernel to schedule it, so
+# the child runs synchronously inside the call. Only the program's own image
+# can run; anything else is honestly ENOENT.
+
 service xinput1_3.dll XInputGetState(user_index: u32, state: out<16>) -> u32
     handler xinput_get_state
     status partial
@@ -3867,6 +3911,23 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     fails 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result
     ref xinput.h XInputGetDSoundAudioDeviceGuids
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
+
+service msvcp140_2.dll __std_smf_hypot3(x: f64, y: f64, z: f64) -> f64
+    handler std_smf_hypot3
+    status implemented
+    fails never: the scaled computation answers every finite or non-finite input, exactly as the contract requires
+    ref smf.cpp __std_smf_hypot3
+    test guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow
+
+service msvcp140_2.dll __std_smf_hypot3f(x: f32, y: f32, z: f32) -> f32
+    handler std_smf_hypot3f
+    status implemented
+    fails never: the scaled computation answers every finite or non-finite input, exactly as the contract requires
+    ref smf.cpp __std_smf_hypot3f
+    test guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow
+# The MSVCP codecvt locale::id data exports, following the public STL contract:
+# one distinct zero-initialized pointer-sized guest object per specialization,
+# allocated lazily on first binding.
 
 service kernel32.dll GetStartupInfoA(output: ptr) -> void
     handler get_startup_info_a

@@ -4681,47 +4681,47 @@ pub static SERVICES: [ServiceMetadata; 463] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetProcessIdOfThread",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        symbol: "OpenProcess",
+        parameters: &[Parameter { name: "access", kind: "u64" }, Parameter { name: "inherit", kind: "u64" }, Parameter { name: "pid", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a thread and ERROR_ACCESS_DENIED without the query rights, exactly as documented",
-        reference: "processthreadsapi.h GetProcessIdOfThread",
-        tests: &["guest_thread_process_id::get_process_id_of_thread_resolves_owned_handles_and_checks_rights"],
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented",
+        reference: "processthreadsapi.h OpenProcess",
+        tests: &["runtime_snapshot::open_process_and_read_process_memory_see_the_one_process"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetCurrentThreadStackLimits",
-        parameters: &[Parameter { name: "low_out", kind: "ptr" }, Parameter { name: "high_out", kind: "ptr" }],
+        symbol: "ReadProcessMemory",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }, Parameter { name: "dest", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "read_out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processthreads-l1-1-1.dll"],
-        failure: "never with a last error: the bounds come from the calling thread's own TEB, and an output the guest cannot write stops it with a memory fault instead, exactly as documented for a service that returns nothing",
-        reference: "processthreadsapi.h GetCurrentThreadStackLimits",
-        tests: &["process_lifecycle::a_c_program_uses_the_lifecycle_services_and_terminates_itself"],
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented",
+        reference: "memoryapi.h ReadProcessMemory",
+        tests: &["runtime_snapshot::open_process_and_read_process_memory_see_the_one_process"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetThreadGroupAffinity",
+        symbol: "IsWow64Process",
         parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processtopology-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the query rights and ERROR_NOACCESS for an unwritable output, exactly as documented",
-        reference: "processtopologyapi.h GetThreadGroupAffinity",
-        tests: &["guest_thread_group_affinity::original_guest_checks_thread_group_affinity_through_the_exact_api_set"],
+        aliases: &[],
+        failure: "0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout",
+        reference: "processthreadsapi.h IsWow64Process",
+        tests: &["runtime_snapshot::nothing_runs_under_wow64"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "SetThreadGroupAffinity",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "requested", kind: "ptr" }, Parameter { name: "previous", kind: "ptr" }],
+        symbol: "GetProcessTimes",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "creation_out", kind: "ptr" }, Parameter { name: "exit_out", kind: "ptr" }, Parameter { name: "kernel_out", kind: "ptr" }, Parameter { name: "user_out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processtopology-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the set and query rights, ERROR_NOACCESS for an unreadable request or unwritable previous, ERROR_INVALID_PARAMETER for a mask outside the one group or nonzero reserved words, and ERROR_NOT_SUPPORTED for a restriction that has no meaning when guest threads take turns on one host thread, exactly as documented",
-        reference: "processtopologyapi.h SetThreadGroupAffinity",
-        tests: &["guest_thread_group_affinity::original_guest_checks_thread_group_affinity_through_the_exact_api_set"],
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented",
+        reference: "processthreadsapi.h GetProcessTimes",
+        tests: &["runtime_snapshot::the_process_times_of_the_one_process"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -8727,39 +8727,46 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetProcessIdOfThread", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_process_id_of_thread(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetCurrentThreadStackLimits", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_current_thread_stack_limits(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetThreadGroupAffinity", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_thread_group_affinity(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SetThreadGroupAffinity", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "OpenProcess", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_thread_group_affinity(&mut context, a0, a1, a2)?;
+        let result: u64 = handlers::open_process(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadProcessMemory", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_process_memory(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "IsWow64Process", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::is_wow64_process(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetProcessTimes", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_process_times(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

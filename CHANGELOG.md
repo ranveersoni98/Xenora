@@ -375,6 +375,18 @@ exact revision and known limitations.
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
+- A command list can clear a render target explicitly with
+  `cmd_clear_render_target`, which fills every texel of the target with one
+  colour when the command is reached in the list. The scissor rectangle and
+  the viewport do not limit the clear, the draws recorded after it compose
+  over the cleared texels, and a clear of the bound target replaces the frame
+  the execution reports, so a list that only clears still shows the cleared
+  colour. The clear accepts a nonempty, single-subresource `R8G8B8A8_UNORM`
+  2D texture owned by the command list's device and checks `RENDER_TARGET`
+  state when executed, after preceding barriers. Unsupported targets record
+  nothing, and an unknown handle is refused. Rectangles, depth and stencil
+  clears and float colours are not supported, and the command has no guest
+  export yet (#2071).
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - `advapi32.dll` now generates the security-token surface from the typed runtime-service catalog: `OpenProcessToken`, `DuplicateToken`, `GetTokenInformation`, `EqualSid`, `AccessCheck`, `CheckTokenMembership` and the honestly-refused `SetTokenInformation`, completing `register_tokens`. The fixed-identity answers are unchanged: one user, one logon session, one token, duplication yielding the same identity, the TokenUser record with its self-referencing header, byte-exact SID comparison, and the access grant that is machine truth on a machine without privilege separation. **New witness coverage written first**: `advapi_token_family.rs` pins the duplication, comparison, membership, access-check and refusal contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 

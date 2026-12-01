@@ -424,6 +424,7 @@ fn destroy_voice(
         xaudio2.diagnostics.invalid_call += 1;
         return Ok(0);
     }
+    xaudio2.source_callbacks.remove(&voice);
     // The guest object stays allocated as a tombstone, so a later call
     // through its vtable is refused instead of touching freed memory.
     if let Some(object) = xaudio2.objects.get_mut(&args.rcx) {

@@ -110,13 +110,14 @@ The supported linear formats are PCM16, packed PCM24 and finite IEEE float32
 in mono, stereo or six-channel 5.1, at source rates from 1,000 to 200,000 Hz.
 Canonical WAVEFORMATEXTENSIBLE PCM and float forms are accepted, with matching
 valid-bit counts and implicit or canonical channel masks. The Microsoft RIFF
-ADPCM subset supports
-mono and stereo full blocks with the seven standard predictors and 32–512
-samples per block. The decoder checks predictor indexes, delta, block and
-sample counts before producing finite normalized PCM. Partial blocks, including
-terminal ADPCM blocks that XAudio2 can silence-pad,
-custom coefficients, WMA and other codecs are outside this implementation. XMA1 is
-unsupported. The XMA2 extension is read only at its fixed public size and
+ADPCM subset supports mono and stereo blocks with the seven standard
+predictors and 32–512 samples per block. A terminal partial block must include
+its complete per-channel header. The decoder reads only submitted bytes,
+decodes complete payload bytes and pads the remaining decoded frames with
+silence. Compressed play and loop lengths still select whole decoded blocks.
+The decoder checks predictor indexes, delta, block and sample counts before
+producing finite normalized PCM. Custom coefficients, WMA and other codecs
+are outside this implementation. XMA1 is unsupported. The XMA2 extension is read only at its fixed public size and
 checked for structural allocation and range bounds before explicit refusal.
 No XMA codec or proprietary DSP is implemented.
 
@@ -156,8 +157,10 @@ interpolation, with a one-input-frame delay for unequal rates. The interpolators
 do not include a band-limited anti-alias filter. The device mix is
 stereo at 48 kHz. Xenora's default 5.1 fold-down preserves left and right,
 folds center and surrounds with `1/sqrt(2)` gain, and omits LFE. Custom send
-matrices override voice-level mappings. The mixer accumulates in finite
-wide precision and clips only after combining engines and WASAPI output.
+matrices override voice-level mappings. Same-rate routing borrows its input
+and per-source routing accumulates directly without a second PCM allocation.
+The mixer accumulates in finite wide precision across engines and WASAPI
+streams, preserving opposing gains until the final device mix is clipped.
 
 One quantum contains 480 stereo frames. The cooperative guest scheduler
 uses the monotonic ten-millisecond deadline to schedule a guest-owned
@@ -175,8 +178,8 @@ loop boundaries. `OnBufferStart` runs before the source bytes are read,
 `OnBufferEnd` before the next buffer is read, and `OnLoopEnd`, `OnStreamEnd`
 and processing-pass start/end are sequenced on the guest worker. A pass-start
 callback can supply queued audio; a buffer-end callback can submit the next
-buffer within the same quantum. The worker checks the live voice handle and
-callback vtable before each invocation. It blocks another guest thread's
+buffer within the same quantum. The worker indexes callback pointers by live
+voice generation and checks the guest callback vtable before each invocation. It blocks another guest thread's
 voice destruction or final engine release while a callback is executing.
 Creation and destruction from inside a voice callback are refused.
 Callback-enabled destinations above 48 kHz are explicitly unsupported.
@@ -184,11 +187,17 @@ Callback-enabled destinations above 48 kHz are explicitly unsupported.
 The native driver owns a macOS DefaultOutput AudioUnit on a separate thread.
 It configures interleaved float PCM at 48 kHz and uses a fixed-capacity
 single-producer, single-consumer ring with atomic frame slots. Output is
-prefilled before start when possible. The device callback allocates no
+prefilled before start when possible. The callback writes its requested PCM
+directly into the device buffer and initializes every underrun frame. The device callback allocates no
 memory, takes no lock, and fills a shortage with silence while counting
 underrun frames. Over-capacity producer submissions count rejected frames.
 Stop, uninitialize and component disposal are performed on the native owner
-thread. The scheduler lets queued frames drain before closing an idle unit.
+thread. The scheduler lets queued frames drain before pausing an idle unit for reuse.
+Final guest teardown requests a graceful, asynchronous drain and disposal on
+the device owner thread. A one-second host-monotonic liveness/drain deadline
+bounds an unresponsive output. Initial device negotiation has a five-second
+response deadline, and subsequent control operations have two seconds. A failed native session refuses further native starts;
+it does not silently fall back to offline playback.
 The guest completion callbacks report mixer consumption, which can precede
 physical device playback by the bounded ring depth. Stop and reset prevent
 further synthesis or queue consumption. Already mixed frames can still reach
@@ -211,7 +220,9 @@ format is 48 kHz mono or stereo PCM16 or float32, including corresponding
 extensible descriptions. The client allocates a bounded render buffer,
 reports padding and buffer size, and exposes `IAudioRenderClient` through
 `GetService`. `GetBuffer` and `ReleaseBuffer` validate the packet range,
-frame count, outstanding request and calling guest thread. Silence packets
+frame count, outstanding request and calling guest thread. Thread retirement
+reclaims an outstanding uncommitted packet and its zero-frame ownership before
+the guest thread environment block may be reused; committed frames remain queued. Silence packets
 are supported. `Start`, `Stop` and `Reset` control queued consumption.
 
 The WASAPI endpoint feeds the same 48 kHz stereo mixer and scheduled output
@@ -241,8 +252,11 @@ XAudio2 and WASAPI quanta with exact PCM readback (class A,
 CLAIM-GUEST-AUDIO-M1-SCHEDULED). With the native device and monotonic clock,
 the combined test also verified all source frames, exact permitted sample
 pairs, overlapping output and native ring consumption (class A,
-CLAIM-GUEST-AUDIO-M1-NATIVE-COMBINED). These are local results and independent
-acceptance remains pending.
+CLAIM-GUEST-AUDIO-M1-NATIVE-COMBINED). A separate native test filled a paused
+queue with 1,024 stereo frames, requested asynchronous finish, verified that
+submission closed and all frames were consumed, and joined the disposed
+AudioUnit owner (class A, CLAIM-AUDIO-M1-NATIVE-DRAIN). These are local
+results and independent acceptance remains pending.
 
 Reproduce the focused tests with:
 
@@ -251,6 +265,7 @@ cargo test --locked -j 4 -p xenora-xaudio2 -p xenora-audio
 cargo test --locked -j 4 -p xenora-loader --test guest_xaudio2 --test guest_xaudio2_callbacks --test guest_xaudio2_fractional_clock --test guest_xaudio2_pcm_prefix --test xaudio2_services --test guest_wasapi --test wasapi_services --test guest_audio_stream
 XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -j 4 -p xenora-loader --test guest_xaudio2_callbacks guest_xaudio2_samples_reach_native_output -- --ignored
 XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -j 4 -p xenora-loader --test guest_audio_stream guest_sustains_both_audio_apis_on_native_output -- --ignored
+cargo test --locked -j 4 -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored
 ```
 
 Engine flags, effects, filters, WMA, XMA decoding, engine callback registration,

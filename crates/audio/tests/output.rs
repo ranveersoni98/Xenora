@@ -136,6 +136,31 @@ fn native_default_output_pulls_queued_silence_and_counts_underruns() {
     assert_eq!(output.queued_frames(), 0);
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires a real macOS audio output device; run explicitly"]
+fn native_finish_drains_a_paused_queue_and_disposes_the_owner() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use xenora_audio::AudioOutput;
+
+    let mut output = AudioOutput::try_open_paused().expect("open actual default output unit");
+    assert_eq!(output.push_interleaved(&[0.0; 2048]), Ok(1024));
+    output.finish().unwrap();
+    assert_eq!(
+        output.push_interleaved(&[0.0; 2]),
+        Err(AudioError::DriverStopped)
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !output.is_finished() {
+        assert!(Instant::now() < deadline, "device owner failed to finish");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(output.queued_frames(), 0);
+    assert_eq!(output.diagnostics().rendered_frames, 1024);
+    output.close().unwrap();
+}
+
 #[test]
 fn interpolation_handles_extreme_finite_samples_and_bounds_cubic_overshoot() {
     let limit = f32::MAX;

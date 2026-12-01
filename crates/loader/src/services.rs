@@ -777,6 +777,13 @@ impl ServicesState {
 
     /// Consume the next 48 kHz stereo frames from started WASAPI render streams.
     pub fn drain_wasapi_pcm(&self, frames: usize) -> Vec<f32> {
+        self.drain_wasapi_pcm_wide(frames)
+            .into_iter()
+            .map(|sample| sample.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)
+            .collect()
+    }
+
+    pub(crate) fn drain_wasapi_pcm_wide(&self, frames: usize) -> Vec<f64> {
         self.wasapi.lock().expect("WASAPI state").drain(frames)
     }
 
@@ -1278,6 +1285,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
+    msvc_ostream_insert::register_wide(registry);
     msvc_streambuf::register(registry, locale_state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
@@ -1424,8 +1432,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     user32::register(registry, &state);
     xinput::register(registry, &state);
     iocp::register(registry, &state);
-    advapi::register_tokens(registry, &state);
-    advapi::register_safer(registry, &state);
     // The legacy CRT's printf family, which the variadic calling convention
     // keeps out of the typed table (#459).
     crt_streams::register_legacy(registry, &state);
@@ -3143,6 +3149,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn format_message_w(
         context: &mut ServiceContext<'_>,
         flags: u64,
@@ -3169,6 +3176,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn format_message_a(
         context: &mut ServiceContext<'_>,
         flags: u64,
@@ -3195,6 +3203,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn create_remote_thread(
         context: &mut ServiceContext<'_>,
         process: u64,
@@ -3210,6 +3219,7 @@ pub(crate) mod handlers {
         super::process::cross_process_unsupported_typed(context.state, teb)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn read_directory_changes_w(
         context: &mut ServiceContext<'_>,
         directory: u64,
@@ -3228,6 +3238,7 @@ pub(crate) mod handlers {
         super::process::cross_process_unsupported_typed(context.state, teb)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn create_named_pipe_a(
         context: &mut ServiceContext<'_>,
         name: u64,
@@ -3759,7 +3770,6 @@ pub(crate) mod handlers {
         _flags: u32,
     ) -> Outcome<i32> {
         Ok(0)
-
     }
 
     /// InitializeConditionVariable: zero the caller's cell.
@@ -8421,6 +8431,7 @@ pub(crate) mod handlers {
         super::msvc_streambuf::sb_wide_uflow_typed(context.state, context.memory, object)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn sb_init_fields(
         context: &mut ServiceContext<'_>,
         object: u64,
@@ -8984,6 +8995,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn get_security_info(
         context: &mut ServiceContext<'_>,
         handle: u64,
@@ -9881,6 +9893,7 @@ pub(crate) mod handlers {
         super::advapi::set_token_information_typed(context.state, teb, token)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn access_check(
         context: &mut ServiceContext<'_>,
         descriptor: u64,
@@ -9933,6 +9946,7 @@ pub(crate) mod handlers {
         super::advapi::equal_sid_typed(context.memory, left, right)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn device_io_control(
         context: &mut ServiceContext<'_>,
         handle: u64,
@@ -9968,6 +9982,7 @@ pub(crate) mod handlers {
         super::synch::fls_free(state, teb, index)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn qsort(
         _state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -9981,6 +9996,7 @@ pub(crate) mod handlers {
         super::crt_callbacks::qsort_typed(memory, base, count, width, compare)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn qsort_s(
         state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -9997,6 +10013,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn bsearch(
         _state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -10011,6 +10028,7 @@ pub(crate) mod handlers {
         super::crt_callbacks::bsearch_typed(memory, key, base, count, width, compare)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn bsearch_s(
         state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -10112,6 +10130,7 @@ pub(crate) mod handlers {
 
     /// InitOnceExecuteOnce: the callback form - run the initializer through
     /// the task machinery when the cell is fresh.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn init_once_execute_once(
         state: &Arc<ServicesState>,
         memory: &mut crate::memory::GuestMemory,

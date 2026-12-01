@@ -411,7 +411,10 @@ fn adpcm_extensions_and_decoded_frame_counts_are_checked() {
     }
     assert_eq!(format.frames_per_block(), 32);
     assert_eq!(format.frame_count(44).unwrap(), 64);
-    for length in [21, 23, 43] {
+    assert_eq!(format.frame_count(7).unwrap(), 32);
+    assert_eq!(format.frame_count(21).unwrap(), 32);
+    assert_eq!(format.frame_count(43).unwrap(), 64);
+    for length in [1, 6, 23, 28] {
         assert!(matches!(
             format.frame_count(length),
             Err(Error::InvalidArg(_))
@@ -496,6 +499,13 @@ fn mono_adpcm_decodes_seed_order_signed_nibbles_and_adaptation() {
         ]
     );
     assert_eq!(&samples[4..], &[290.0 / 32768.0; 28]);
+    let terminal = format.decode_block(&block[..8]).unwrap();
+    assert_eq!(&terminal[..4], &samples[..4]);
+    assert_eq!(&terminal[4..], &[0.0; 28]);
+    assert!(matches!(
+        format.decode_block(&block[..6]),
+        Err(Error::InvalidArg(_))
+    ));
     block[0] = 7;
     assert!(matches!(
         format.decode_block(&block),
@@ -579,7 +589,7 @@ fn xma_metadata_is_bounded_and_decoder_refusal_is_explicit() {
 }
 
 #[test]
-fn adpcm_queue_counts_decoded_frames_and_rejects_partial_blocks() {
+fn adpcm_queue_counts_decoded_frames_and_rejects_incomplete_headers() {
     let mut rt = Runtime::new();
     let engine = rt.create_engine(0, 1).unwrap();
     rt.create_mastering_voice(engine, 0, 0, 0, 0, 0, 6).unwrap();
@@ -588,7 +598,8 @@ fn adpcm_queue_counts_decoded_frames_and_rejects_partial_blocks() {
         .create_source_voice(engine, &format, 0, 2.0, 0, 0, 0)
         .unwrap();
     for invalid in [
-        buffer(43, (0, 0), (0, 0, 0), 1),
+        buffer(13, (0, 0), (0, 0, 0), 1),
+        buffer(45, (0, 0), (0, 0, 0), 1),
         buffer(44, (0, 31), (0, 0, 0), 1),
         buffer(44, (0, 0), (0, 31, 1), 1),
     ] {
@@ -597,7 +608,7 @@ fn adpcm_queue_counts_decoded_frames_and_rejects_partial_blocks() {
             Err(Error::InvalidArg(_))
         ));
     }
-    rt.submit_source_buffer(voice, &buffer(88, (0, 0), (0, 32, 1), 1), 0)
+    rt.submit_source_buffer(voice, &buffer(87, (0, 0), (0, 32, 1), 1), 0)
         .unwrap();
     rt.start(voice, 0, 0).unwrap();
     assert_eq!(

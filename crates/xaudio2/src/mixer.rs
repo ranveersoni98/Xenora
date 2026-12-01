@@ -2,6 +2,7 @@
 
 //! Offline renderer for the source, submix and mastering graph.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::buffer::Event;
@@ -111,7 +112,7 @@ where
             let block_frames = self.format.frames_per_block();
             let alignment = u32::from(self.format.block_align);
             let block = cursor / block_frames;
-            let blocks = buffer.desc.audio_bytes / alignment;
+            let blocks = buffer.desc.audio_bytes.div_ceil(alignment);
             if block >= blocks {
                 return Err(Error::InvalidArg("audio cursor leaves submitted data"));
             }
@@ -127,7 +128,9 @@ where
                 .audio_data
                 .checked_add(byte_offset)
                 .ok_or(Error::Pointer("audio address overflows"))?;
-            let mut bytes = vec![0; (block_count * alignment) as usize];
+            let remaining = u64::from(buffer.desc.audio_bytes) - byte_offset;
+            let byte_count = u64::from(block_count * alignment).min(remaining);
+            let mut bytes = vec![0; byte_count as usize];
             (self.read)(address, &mut bytes)?;
             let samples = if block_frames == 1 {
                 self.format.decode_linear(&bytes)?
@@ -496,9 +499,9 @@ impl BusBuffer {
     // A causal linear converter needs only two preceding input frames. Using
     // a fixed one-input-frame delay on unequal rates avoids reading a future
     // frame that would be available only for some render chunk lengths.
-    fn resample(&self, output_rate: u32, span: FrameSpan, history: &MixHistory) -> Vec<f64> {
+    fn resample(&self, output_rate: u32, span: FrameSpan, history: &MixHistory) -> Cow<'_, [f64]> {
         if self.rate == output_rate {
-            return self.pcm.clone();
+            return Cow::Borrowed(&self.pcm);
         }
         let mut output = vec![0.0; span.count * self.channels];
         for (offset, frame) in output.chunks_exact_mut(self.channels).enumerate() {
@@ -511,12 +514,12 @@ impl BusBuffer {
                 *sample = older * (1.0 - t) + recent * t;
             }
         }
-        output
+        Cow::Owned(output)
     }
 }
 
-fn route(
-    pcm: &[f64],
+fn route<T: Copy + Into<f64>>(
+    pcm: &[T],
     gain: f32,
     channels: &[f32],
     matrix: &[f32],
@@ -534,7 +537,7 @@ fn route(
                 .zip(channels)
                 .zip(weights)
                 .map(|((sample, channel), weight)| {
-                    sample * f64::from(*channel) * f64::from(*weight)
+                    (*sample).into() * f64::from(*channel) * f64::from(*weight)
                 })
                 .sum();
             *out += sum * f64::from(gain);
@@ -693,6 +696,16 @@ impl Runtime {
             };
             if !source.started || !source.callbacks_enabled {
                 continue;
+            }
+            if source.pending_advance == 0 {
+                let unchanged = if let Some(buffer) = source.queue.front() {
+                    buffer.notified_start || !may_read
+                } else {
+                    source.mix_phase == 0 && source.previous_frame.is_none()
+                };
+                if unchanged {
+                    continue;
+                }
             }
             let mut source = source.clone();
             if let Some(buffer) = source.queue.front_mut() {
@@ -911,7 +924,6 @@ impl Runtime {
                 self.interpolation,
                 &mut read,
             )?;
-            let pcm: Vec<f64> = pcm.into_iter().map(f64::from).collect();
             for send in &state.sends {
                 route(
                     &pcm,

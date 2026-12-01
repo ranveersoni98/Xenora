@@ -853,3 +853,57 @@ fn deferred_start_keeps_the_engine_ready_for_next_pass() {
     rt.end_processing_pass(engine).unwrap();
     assert!(!rt.has_started_voices());
 }
+
+#[test]
+fn terminal_adpcm_block_reads_only_present_bytes_and_pads_silence() {
+    let (mut rt, engine, _) = setup(2);
+    let format = WaveFormat {
+        format: xenora_xaudio2::SampleFormat::MsAdpcm {
+            samples_per_block: 32,
+        },
+        channels: 2,
+        sample_rate: 48_000,
+        block_align: 44,
+    };
+    let voice = rt
+        .create_source_voice(engine, &format, 0, 2.0, 0, 0, 0)
+        .unwrap();
+    let mut full = [0u8; 44];
+    // Predictor zero and zero residuals preserve each channel's seed.
+    full[..14].copy_from_slice(&[0, 0, 16, 0, 16, 0, 0, 64, 0, 192, 0, 64, 0, 192]);
+    let mut pcm = full.to_vec();
+    pcm.extend_from_slice(&full[..43]);
+    rt.submit_source_buffer(
+        voice,
+        &BufferDesc {
+            flags: 0,
+            audio_bytes: pcm.len() as u32,
+            audio_data: BASE,
+            play_begin: 0,
+            play_length: 0,
+            loop_begin: 0,
+            loop_length: 0,
+            loop_count: 0,
+            context: 9,
+        },
+        0,
+    )
+    .unwrap();
+    rt.start(voice, 0, 0).unwrap();
+    let mut reads = Vec::new();
+    let (output, events) = rt
+        .render_engine(engine, 64, |address, output| {
+            reads.push((address, output.len()));
+            read_pcm(&pcm, address, output)
+        })
+        .unwrap();
+    assert_eq!(reads, [(BASE, 44), (BASE + 44, 43)]);
+    assert_eq!(&output[..126], &[0.5, -0.5].repeat(63));
+    assert_eq!(&output[126..], &[0.0, 0.0]);
+    assert!(events.contains(&(
+        voice,
+        ProcessingEvent::Playback(Event::BufferEnd { context: 9 })
+    )));
+    assert_eq!(rt.state(voice, 0).unwrap().samples_played, 64);
+    assert_eq!(rt.state(voice, 0).unwrap().buffers_queued, 0);
+}

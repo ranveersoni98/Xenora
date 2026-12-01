@@ -110,7 +110,7 @@ impl Scheduler {
         let continues = report.outcome == Outcome::BudgetExhausted;
         self.state
             .detach_scheduler(memory, continues.then_some(&report.main));
-        self.state.detach_audio_pump();
+        self.state.detach_audio_pump(continues);
         Ok(report)
     }
 

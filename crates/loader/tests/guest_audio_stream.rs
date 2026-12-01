@@ -43,7 +43,12 @@ fn run_stream(clock: Arc<dyn Clock>, exact: bool) -> Arc<ServicesState> {
     let diagnostics = state.guest_audio_diagnostics();
     if exact {
         assert_eq!(samples.len(), expected_frames * 2);
-        for (quantum, pcm) in samples.chunks_exact(FRAMES_PER_QUANTUM * 2).enumerate() {
+        for (quantum, pcm) in samples
+            .as_chunks::<{ FRAMES_PER_QUANTUM * 2 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let expected = if quantum % 2 == 0 {
                 [0.375, -0.0625]
             } else {

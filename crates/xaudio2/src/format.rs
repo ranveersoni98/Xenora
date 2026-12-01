@@ -256,27 +256,36 @@ impl WaveFormat {
         }
     }
 
-    /// Count decoded frames for a whole number of encoded blocks, checking
-    /// overflow and acknowledging that byte count is not a PCM frame count.
+    /// Count decoded frames, including the silence-padded terminal ADPCM block.
+    /// Linear encodings must contain complete frames.
     pub fn frame_count(&self, audio_bytes: u32) -> Result<u32, Error> {
         self.validate()?;
         let align = u32::from(self.block_align);
-        if !audio_bytes.is_multiple_of(align) {
-            return Err(Error::InvalidArg(
-                "the buffer is not a whole number of audio blocks",
-            ));
+        let tail = audio_bytes % align;
+        if tail != 0
+            && (!matches!(self.format, SampleFormat::MsAdpcm { .. })
+                || tail < 7 * u32::from(self.channels))
+        {
+            return Err(Error::InvalidArg("the final audio block is incomplete"));
         }
-        (audio_bytes / align)
+        audio_bytes
+            .div_ceil(align)
             .checked_mul(self.frames_per_block())
             .ok_or(Error::InvalidArg("the decoded frame count overflows"))
     }
 
-    /// Decode one complete encoded block to interleaved f32 samples.
+    /// Decode one encoded block to interleaved f32 samples. A short terminal
+    /// ADPCM block with a complete header is padded with decoded silence.
     /// Integer samples use a power-of-two full-scale divisor. Float samples
     /// must be finite. Only the input block is read, with no external state.
     pub fn decode_block(&self, bytes: &[u8]) -> Result<Vec<f32>, Error> {
         self.validate()?;
-        if bytes.len() != usize::from(self.block_align) {
+        let max_size = usize::from(self.block_align);
+        let min_size = match self.format {
+            SampleFormat::MsAdpcm { .. } => 7 * usize::from(self.channels),
+            _ => max_size,
+        };
+        if !(min_size..=max_size).contains(&bytes.len()) {
             return Err(Error::InvalidArg(
                 "the encoded audio block has the wrong size",
             ));
@@ -488,6 +497,7 @@ fn decode_adpcm(bytes: &[u8], channels: usize, frames: usize) -> Result<Vec<f32>
     {
         output.push(state[index % channels].decode(nibble));
     }
+    output.resize(frames * channels, 0.0);
     Ok(output)
 }
 

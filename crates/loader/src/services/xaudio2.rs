@@ -65,8 +65,6 @@ pub(crate) struct Object {
     /// The version argument of XAudio2CreateWithVersionInfo, zero when the
     /// guest called XAudio2Create.
     pub version: u32,
-    /// Guest-owned IXAudio2VoiceCallback, if registered.
-    pub callback: u64,
 }
 
 /// The counters of the calls the loader refused.
@@ -103,6 +101,8 @@ pub(crate) struct XAudio2 {
     pub(crate) callback_tasks: usize,
     callback_threads: BTreeMap<u64, usize>,
     callback_voices: HashMap<VoiceId, usize>,
+    // Guest callback pointers keyed by the live generation of each source.
+    pub(crate) source_callbacks: HashMap<VoiceId, u64>,
     pub(crate) output: output::GuestAudioOutput,
     /// Hidden guest worker service used by the scheduler's audio clock.
     pub(crate) pump_trampoline: u64,
@@ -126,6 +126,7 @@ impl Default for XAudio2 {
             callback_tasks: 0,
             callback_threads: BTreeMap::new(),
             callback_voices: HashMap::new(),
+            source_callbacks: HashMap::new(),
             output: output::GuestAudioOutput::default(),
             pump_trampoline: 0,
             pump_deadline: None,
@@ -297,7 +298,11 @@ impl XAudio2 {
             if let Some(heap) = self.heap {
                 memory.release_heap_allocation(heap, address);
             }
-            self.objects.remove(&address);
+            if let Some(object) = self.objects.remove(&address)
+                && let Some(voice) = object.voice
+            {
+                self.source_callbacks.remove(&voice);
+            }
         }
     }
 
@@ -423,7 +428,6 @@ pub(crate) fn create_engine(
             references: 1,
             destroyed: false,
             version,
-            callback: 0,
         },
     );
     if !write_pointer(memory, out, address) {

@@ -35,6 +35,8 @@ pub enum AudioError {
     DeviceUnavailable,
     /// The dedicated driver thread could not be started or stopped unexpectedly.
     DriverStopped,
+    /// The native driver did not finish a control operation before its deadline.
+    DriverTimeout,
     /// The native operation returned an OSStatus error.
     Native {
         /// The operation that failed.
@@ -54,6 +56,7 @@ impl std::fmt::Display for AudioError {
             Self::NonFiniteSample => write!(f, "audio samples must be finite"),
             Self::DeviceUnavailable => write!(f, "no native audio output unit is available"),
             Self::DriverStopped => write!(f, "the native audio driver is unavailable"),
+            Self::DriverTimeout => write!(f, "the native audio driver did not respond in time"),
             Self::Native { operation, status } => {
                 write!(f, "{operation} failed (OSStatus {status})")
             }
@@ -200,25 +203,32 @@ impl AudioConsumer {
         if !output.len().is_multiple_of(CHANNELS) {
             return Err(AudioError::IncompleteFrame);
         }
-        Ok(self.render(output))
+        Ok(self.render(output, |sample| sample))
     }
 
-    fn render(&self, output: &mut [f32]) -> usize {
+    // Used by the native owner after producer submission has been closed.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn queued_frames(&self) -> usize {
+        let read = self.0.read.load(Ordering::Acquire);
+        self.0.write.load(Ordering::Acquire).wrapping_sub(read)
+    }
+
+    // Every output slot is initialized. The native callback can render directly
+    // into MaybeUninit<f32>, while ordinary callers use initialized f32 slices.
+    fn render<T: Copy>(&self, output: &mut [T], convert: impl Fn(f32) -> T) -> usize {
         let shared = &self.0;
         let read = shared.read.load(Ordering::Relaxed);
         let write = shared.write.load(Ordering::Acquire);
         let requested = output.len() / CHANNELS;
         let copied = requested.min(write.wrapping_sub(read));
         let mask = shared.capacity() - 1;
-        for (offset, frame) in output.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
-            if offset < copied {
-                let bits = shared.slots[read.wrapping_add(offset) & mask].load(Ordering::Relaxed);
-                frame[0] = f32::from_bits(bits as u32);
-                frame[1] = f32::from_bits((bits >> 32) as u32);
-            } else {
-                frame.fill(0.0);
-            }
+        let (available, silence) = output.as_chunks_mut::<CHANNELS>().0.split_at_mut(copied);
+        for (offset, frame) in available.iter_mut().enumerate() {
+            let bits = shared.slots[read.wrapping_add(offset) & mask].load(Ordering::Relaxed);
+            frame[0] = convert(f32::from_bits(bits as u32));
+            frame[1] = convert(f32::from_bits((bits >> 32) as u32));
         }
+        silence.fill([convert(0.0); CHANNELS]);
         shared
             .read
             .store(read.wrapping_add(copied), Ordering::Release);

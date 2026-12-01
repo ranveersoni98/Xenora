@@ -262,7 +262,6 @@ fn create_source_voice(
             references: 1,
             destroyed: false,
             version: 0,
-            callback,
         },
     );
     if !write_pointer(memory, out, address) {
@@ -271,6 +270,9 @@ fn create_source_voice(
         let _ = xaudio2.runtime.destroy_voice(voice);
         xaudio2.diagnostics.pointer += 1;
         return Ok(E_POINTER as u64);
+    }
+    if callback != 0 {
+        xaudio2.source_callbacks.insert(voice, callback);
     }
     Ok(S_OK as u64)
 }
@@ -336,7 +338,6 @@ fn create_submix_voice(
             references: 1,
             destroyed: false,
             version: 0,
-            callback: 0,
         },
     );
     if !write_pointer(memory, out, address) {
@@ -410,7 +411,6 @@ fn create_mastering_voice(
             references: 1,
             destroyed: false,
             version: 0,
-            callback: 0,
         },
     );
     if !write_pointer(memory, out, address) {

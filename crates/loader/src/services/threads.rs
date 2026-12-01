@@ -691,6 +691,43 @@ impl ServicesState {
         ExitReason::GuestThreadExited
     }
 
+    /// All threads except the one performing process shutdown stop before DLL
+    /// process-detach notifications. No thread-exit callbacks are scheduled.
+    pub(crate) fn stop_other_process_threads(&self, teb: u64, code: u32, memory: &mut GuestMemory) {
+        let others: Vec<_> = self
+            .threads
+            .lock()
+            .expect("guest thread table")
+            .threads
+            .iter()
+            .filter_map(|(&id, thread)| (thread.teb != teb).then_some(id))
+            .collect();
+        for id in others {
+            self.end_thread(id, code, memory);
+        }
+    }
+
+    /// Signal the shutdown caller after the final DLL detach. Its stack must
+    /// stay mapped until the non-returning process service has left the
+    /// dispatcher. The scheduler will reclaim the remaining thread state.
+    pub(crate) fn signal_process_shutdown_caller(&self, teb: u64, code: u32) {
+        let caller = {
+            let table = self.threads.lock().expect("guest thread table");
+            table
+                .id_of(teb)
+                .and_then(|id| table.threads.get(&id))
+                .map(|thread| Arc::clone(&thread.object))
+        };
+        let Some(caller) = caller else {
+            return;
+        };
+        if let Waitable::Thread { exit_code, .. } =
+            &mut *caller.lock().expect("guest waitable state")
+        {
+            *exit_code = Some(code);
+        }
+    }
+
     /// Record a thread's exit code, signal its object and reclaim its state.
     pub(crate) fn end_thread(&self, id: u32, code: u32, memory: &mut GuestMemory) {
         let thread = {
@@ -705,8 +742,11 @@ impl ServicesState {
             }
             thread
         };
+        // Process shutdown may have signaled this object already, before
+        // the caller left the dispatcher and the scheduler reclaimed it.
         if let Waitable::Thread { exit_code, .. } =
             &mut *thread.object.lock().expect("guest waitable state")
+            && exit_code.is_none()
         {
             *exit_code = Some(code);
         }
@@ -867,6 +907,9 @@ impl ServicesState {
         memory: &mut GuestMemory,
         request: &ThreadRequest,
     ) -> Result<u64, ExitReason> {
+        if self.process_shutdown_started() {
+            return self.fail(teb, ERROR_ACCESS_DENIED, 0);
+        }
         if request.id_output != 0 && memory.check_write(request.id_output, 4).is_err() {
             return self.fail(teb, ERROR_NOACCESS, 0);
         }
@@ -1324,4 +1367,72 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
     const _: () = assert!(THREAD_ALL_ACCESS & SYNCHRONIZE != 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_caller_stays_mapped_until_scheduler_reclaims_it() {
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        let handle = state
+            .create_thread(
+                main.gs_base,
+                &mut memory,
+                &ThreadRequest {
+                    stack: 0,
+                    start: 0x1000,
+                    parameter: 0,
+                    suspended: false,
+                    reservation: false,
+                    id_output: 0,
+                },
+            )
+            .unwrap();
+        assert_ne!(handle, 0);
+        let (teb, rsp, caller) = {
+            let table = state.threads.lock().unwrap();
+            let (_, worker) = table
+                .threads
+                .iter()
+                .find(|(id, _)| **id != main_id)
+                .unwrap();
+            (
+                worker.teb,
+                worker.cpu.as_ref().unwrap().get(Register::Rsp),
+                Arc::clone(&worker.object),
+            )
+        };
+        assert!(matches!(
+            *caller.lock().unwrap(),
+            Waitable::Thread {
+                exit_code: None,
+                ..
+            }
+        ));
+        state.stop_other_process_threads(teb, 37, &mut memory);
+        state.signal_process_shutdown_caller(teb, 37);
+        assert!(matches!(
+            *caller.lock().unwrap(),
+            Waitable::Thread {
+                exit_code: Some(37),
+                ..
+            }
+        ));
+        assert_eq!(memory.read_u64(rsp), Ok(THREAD_RETURN));
+        state.detach_scheduler(&mut memory, None);
+        assert!(memory.read_u64(rsp).is_err());
+        assert!(matches!(
+            *caller.lock().unwrap(),
+            Waitable::Thread {
+                exit_code: Some(37),
+                ..
+            }
+        ));
+    }
 }

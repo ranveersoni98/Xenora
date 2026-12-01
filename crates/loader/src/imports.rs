@@ -943,9 +943,32 @@ impl ImportRegistry {
         + Sync
         + 'static,
     ) {
-        self.register_with_status(module, symbol, status, |_, _, _| {
-            Err(ExitReason::IllegalInstruction(0xff))
-        });
+        self.register_callback_task_with_handler(
+            module,
+            symbol,
+            status,
+            |_, _, _| Err(ExitReason::IllegalInstruction(0xff)),
+            start,
+        );
+    }
+
+    /// A callback task with a direct host handler for invocations that need
+    /// no guest callback. Engine execution always uses the task start.
+    pub(crate) fn register_callback_task_with_handler(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        handler: impl Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<u64, ExitReason>
+        + Send
+        + Sync
+        + 'static,
+        start: impl Fn(&Win64Args, u64, &mut GuestMemory, u64) -> Result<CallbackStart, ExitReason>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.register_with_status(module, symbol, status, handler);
         let index = self
             .service_index(module, symbol)
             .expect("registered callback task");
@@ -1049,6 +1072,21 @@ impl ImportRegistry {
             else {
                 return Err(exit);
             };
+            if self.callback_tasks.contains_key(&index) {
+                // RET popped the root return slot. Restore the Win64 call
+                // frame so a callback-driven ExitProcess can use the same
+                // dispatch path as an explicit guest call.
+                let rsp = cpu
+                    .get(Register::Rsp)
+                    .checked_sub(8)
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                memory
+                    .write_u64(rsp, ENTRY_RETURN)
+                    .map_err(ExitReason::MemoryFault)?;
+                cpu.set(Register::Rsp, rsp);
+                cpu.set(Register::Rcx, u64::from(status));
+                return self.dispatch_service(index, cpu, memory);
+            }
             let mut args = Win64Args::new(cpu);
             args.rcx = u64::from(status);
             return Err((self.handlers[index].handler)(&args, cpu, memory)
@@ -1112,7 +1150,15 @@ impl ImportRegistry {
             .copied()
             .or_else(|| self.dynamic_trampolines.get(rip))
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
+        self.dispatch_service(service_idx, cpu, memory)
+    }
 
+    fn dispatch_service(
+        &self,
+        service_idx: usize,
+        cpu: &mut CpuState,
+        memory: &mut GuestMemory,
+    ) -> Result<(), ExitReason> {
         let descriptor = &self.handlers[service_idx];
         if descriptor.status == ServiceStatus::Stub && descriptor.status_explicit {
             // Record the invocation without changing the call: the registered

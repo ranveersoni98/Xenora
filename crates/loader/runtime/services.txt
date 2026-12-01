@@ -7756,3 +7756,30 @@ service kernel32.dll SwitchToThread() -> u64
     ref processthreadsapi.h SwitchToThread
     alias api-ms-win-core-processthreads-l1-1-0.dll
     test runtime_thread_queries::switch_to_thread_on_a_one_thread_machine_finds_no_other
+
+# The copy and temporary-name services of kernel32. The memory drive copies
+# bytes exactly as a filesystem does, and the temporary name materializes
+# the empty file it reserves exactly as documented.
+
+service kernel32.dll CopyFileW(source: ptr, target: ptr, fail_if_exists: u64) -> u64
+    handler copy_file_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored
+    ref winbase.h CopyFileW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll CopyFileA(source: ptr, target: ptr, fail_if_exists: u64) -> u64
+    handler copy_file_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored
+    ref winbase.h CopyFileA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll GetTempFileNameA(directory: ptr, prefix: ptr, unique: u64, output: ptr) -> u64
+    handler get_temp_file_name_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref fileapi.h GetTempFileNameA
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones

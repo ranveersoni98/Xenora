@@ -12065,7 +12065,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CopyFileA"
@@ -12075,7 +12075,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CopyFileW"
@@ -13665,7 +13665,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetTempFileNameA"
@@ -25300,13 +25300,13 @@
     "implemented": 300,
     "implicit_status_services": 32,
     "libraries": 31,
-    "manual_services": 441,
+    "manual_services": 438,
     "ordinal_aliases": 35,
     "partial": 1069,
     "structural_consistency_findings": 4,
     "stub": 8,
-    "typed_registry_entries": 936,
-    "typed_services": 936,
+    "typed_registry_entries": 939,
+    "typed_services": 939,
     "wanted_imports": null,
     "wanted_missing": null
   },

@@ -9903,4 +9903,62 @@ pub(crate) mod handlers {
     pub fn interlocked_flush_slist(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
         super::synch::interlocked_flush_slist_typed(context.state, context.memory, header)
     }
+
+    /// CopyFileW copies the file.
+    pub fn copy_file_w(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        fail_if_exists: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::copy_file_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            fail_if_exists,
+            false,
+        )
+    }
+
+    /// CopyFileA copies the file.
+    pub fn copy_file_a(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        fail_if_exists: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::copy_file_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            fail_if_exists,
+            true,
+        )
+    }
+
+    /// GetTempFileNameA creates the uniquely named empty file.
+    pub fn get_temp_file_name_a(
+        context: &mut ServiceContext<'_>,
+        directory: u64,
+        prefix: u64,
+        unique: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_temp_file_name_typed(
+            context.state,
+            context.memory,
+            teb,
+            directory,
+            prefix,
+            unique,
+            output,
+        )
+    }
 }

@@ -1,0 +1,15 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = const.u32 0x3fa00000
+0014: t2 = add.f32 t0, t1
+001c: t3 = sub.f32 t0, t1
+0024: t4 = sub.f32 t1, t0
+002c: t5 = mul.f32 t0, t1
+0034: t6 = min.f32 t0, t1
+0048: t7 = max.f32 t0, t1
+0048: t8 = merge.lanes mask=0xaaaaaaaa, t7, t0
+0054: t9 = xor.b32 t2, t3
+0058: t10 = xor.b32 t4, t9
+005c: t11 = xor.b32 t5, t10
+0060: t12 = xor.b32 t6, t11
+0064: t13 = xor.b32 t8, t12
+0068: store.u32 output[index], t13

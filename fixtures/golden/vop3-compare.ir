@@ -51,9 +51,45 @@
 014c: t50 = wave.mask v_cmp_t_u32_e64 t0, t3 -> vcc_lo exec=0xffffffff
 0158: t51 = lshl.b32 t49, t2
 015c: t52 = xor.b32 t51, t50
-0160: t53 = wave.mask v_cmp_eq_u32_e64 t0, t3 -> s8 exec=0xffffffff
-0168: t54 = wave.mask v_cmp_gt_u32_e64 t3, t0 -> vcc_lo exec=0xffffffff
-0170: branch.vccz t54 -> 0x0178
-0174: t56 = xor.b32 t4, t52
-0178: t57 = join.vccz t54, t56, t52
-0178: store.u32 output[index], t57
+0160: t53 = wave.mask v_cmp_lt_i16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+016c: t54 = lshl.b32 t52, t2
+0170: t55 = xor.b32 t54, t53
+0174: t56 = wave.mask v_cmp_eq_i16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+0180: t57 = lshl.b32 t55, t2
+0184: t58 = xor.b32 t57, t56
+0188: t59 = wave.mask v_cmp_le_i16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+0194: t60 = lshl.b32 t58, t2
+0198: t61 = xor.b32 t60, t59
+019c: t62 = wave.mask v_cmp_gt_i16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+01a8: t63 = lshl.b32 t61, t2
+01ac: t64 = xor.b32 t63, t62
+01b0: t65 = wave.mask v_cmp_ne_i16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+01bc: t66 = lshl.b32 t64, t2
+01c0: t67 = xor.b32 t66, t65
+01c4: t68 = wave.mask v_cmp_ge_i16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+01d0: t69 = lshl.b32 t67, t2
+01d4: t70 = xor.b32 t69, t68
+01d8: t71 = wave.mask v_cmp_lt_u16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+01e4: t72 = lshl.b32 t70, t2
+01e8: t73 = xor.b32 t72, t71
+01ec: t74 = wave.mask v_cmp_eq_u16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+01f8: t75 = lshl.b32 t73, t2
+01fc: t76 = xor.b32 t75, t74
+0200: t77 = wave.mask v_cmp_le_u16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+020c: t78 = lshl.b32 t76, t2
+0210: t79 = xor.b32 t78, t77
+0214: t80 = wave.mask v_cmp_gt_u16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+0220: t81 = lshl.b32 t79, t2
+0224: t82 = xor.b32 t81, t80
+0228: t83 = wave.mask v_cmp_ne_u16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+0234: t84 = lshl.b32 t82, t2
+0238: t85 = xor.b32 t84, t83
+023c: t86 = wave.mask v_cmp_ge_u16_e64 t0, t3 -> vcc_lo exec=0xffffffff
+0248: t87 = lshl.b32 t85, t2
+024c: t88 = xor.b32 t87, t86
+0250: t89 = wave.mask v_cmp_eq_u32_e64 t0, t3 -> s8 exec=0xffffffff
+0258: t90 = wave.mask v_cmp_gt_u32_e64 t3, t0 -> vcc_lo exec=0xffffffff
+0260: branch.vccz t90 -> 0x0268
+0264: t92 = xor.b32 t4, t88
+0268: t93 = join.vccz t90, t92, t88
+0268: store.u32 output[index], t93

@@ -15,17 +15,19 @@
 //! reach. Runtime-loaded modules importing service data cells fail before
 //! mutation with an explicit error.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 
 use crate::cpu::ExitReason;
 use crate::import_table::ImportName;
-use crate::imports::{CallbackStep, DynamicTrampolines, ImportRegistry, ServiceStatus};
+use crate::imports::{
+    CallbackStep, CallbackTask, DynamicTrampolines, ImportRegistry, ServiceStatus,
+};
 use crate::memory::GuestMemory;
 use crate::module_binding::{ModuleBindingError, ModuleBindingPlan};
 use crate::module_exceptions::{ModuleExceptionError, register_module_exception_directories};
-use crate::module_graph::{ModuleGraph, ModuleGraphError, PackageModule};
-use crate::module_iat::{ModuleIatError, bind_module_iat};
+use crate::module_graph::{DependencyComponent, ModuleGraph, ModuleGraphError, PackageModule};
+use crate::module_iat::{ModuleIatError, bind_module_iat_selected};
 use crate::module_init::{
     ModuleInitializationComponent, ModuleInitializationEntry, ModuleInitializationError,
     plan_module_initialization,
@@ -35,8 +37,8 @@ use crate::module_layout::{
     ModuleLayoutArena, ModuleLayoutError, ModuleLayoutPlan,
 };
 use crate::module_memory::{
-    ExplicitModuleImage, ModuleMemoryError, ModuleRelocationError, map_module_batch,
-    relocate_module_batch,
+    ExplicitModuleImage, ModuleMemoryError, ModuleRelocationError, ModuleReservation,
+    map_module_batch, relocate_module_batch,
 };
 use crate::module_store::ProvisionedModuleStore;
 use crate::module_tls::{ModuleTlsError, prepare_module_tls};
@@ -128,6 +130,12 @@ pub(crate) enum RuntimeLoadError {
     Registration {
         detail: String,
     },
+    TransitioningProvider {
+        name: String,
+    },
+    SharedCycle {
+        name: String,
+    },
     Memory(crate::memory::MemoryError),
 }
 
@@ -172,6 +180,15 @@ impl fmt::Display for RuntimeLoadError {
                 f,
                 "import {module}!{symbol} is structurally unbindable: {detail}"
             ),
+            Self::SharedCycle { name } => {
+                write!(
+                    f,
+                    "module {name:?} belongs to a cyclic load closure that cannot be shared"
+                )
+            }
+            Self::TransitioningProvider { name } => {
+                write!(f, "module {name:?} is initializing or unloading")
+            }
             Self::Registration { detail } => {
                 write!(f, "catalog registration rejected before mutation: {detail}")
             }
@@ -202,68 +219,56 @@ pub(crate) struct RuntimeLoadPreparation {
     /// `(file name, base, size_of_image, parsed export table)` for every
     /// newly mapped module, in graph order.
     pub registrations: Vec<(String, u64, u32, Option<crate::export_table::ExportTable>)>,
-    /// Canonical file names of every newly mapped module, for the already
-    /// loaded-overlap check the caller performs before preparation.
+    /// Attach calls for the newly mapped modules in dependency order.
     pub initializers: Vec<InitializerCall>,
     /// Static TLS replication templates of every newly mapped module, owned
     /// by image base so an unload can withdraw them from the process-wide
     /// replication list. Publish them with the catalog registration.
     pub tls_templates: Vec<crate::module_tls::StaticTlsTemplate>,
+    /// Direct dependencies owned by each freshly initialized module.
+    pub dependencies: BTreeMap<u64, Vec<u64>>,
+    /// Incoming references beyond the initial count of each fresh module.
+    pub additional_refs: Vec<u64>,
+    /// Existing module references acquired for fresh dependency edges.
+    pub resident_refs: Vec<u64>,
 }
 
-/// Canonical names of the transitive in-store dependency closure of one root,
-/// including the root itself. The module services use this to refuse a load
-/// whose dependency is already resident: re-loading a resident dependency is
-/// not yet supported, and the honest failure happens before any mutation.
-pub(crate) fn runtime_dependency_names(
-    store: &ProvisionedModuleStore,
-    root: &str,
-) -> Result<Vec<String>, RuntimeLoadError> {
-    let all_modules: Vec<_> = store.modules().collect();
-    let all_package: Vec<PackageModule<'_>> = all_modules
+/// One consumer owns every provisioned module its observed import traverses.
+/// Forwarder graph edges describe initialization order, but a new importer of
+/// a resident forwarder must itself retain the terminal target of its IAT.
+fn import_dependency_edges(graph: &ModuleGraph) -> BTreeSet<(usize, usize)> {
+    let names: BTreeMap<_, _> = graph
+        .modules()
         .iter()
-        .map(|module| PackageModule {
-            file_name: module.name(),
-            bytes: module.bytes(),
-        })
+        .enumerate()
+        .map(|(index, node)| (node.canonical_file_name.as_str(), index))
         .collect();
-    let all_graph = ModuleGraph::build(&all_package).map_err(RuntimeLoadError::Graph)?;
-    let canonical = root.to_ascii_lowercase();
-    let root_index = store
-        .get(&canonical)
-        .and_then(|module| {
-            all_graph
-                .modules()
-                .iter()
-                .position(|node| node.canonical_file_name == module.canonical_name())
-        })
-        .ok_or_else(|| RuntimeLoadError::UnknownModule {
-            name: root.to_owned(),
-        })?;
-    let mut selected = BTreeSet::from([root_index]);
-    let mut queue = VecDeque::from([root_index]);
-    while let Some(consumer) = queue.pop_front() {
-        for edge in all_graph
-            .dependency_edges()
-            .iter()
-            .filter(|edge| edge.consumer == consumer)
+    let mut edges = BTreeSet::new();
+    for resolution in graph.import_resolutions() {
+        let consumer = resolution.consumer.index;
+        if let Some(&provider) = names.get(resolution.normalized_module.as_str())
+            && graph
+                .dependency_edges()
+                .contains(&crate::module_graph::DependencyEdge { consumer, provider })
         {
-            if selected.insert(edge.provider) {
-                queue.push_back(edge.provider);
+            edges.insert((consumer, provider));
+        }
+        for step in &resolution.forwarder_chain {
+            edges.insert((consumer, step.provider.index));
+            if let Some(&provider) = names.get(step.target_module.as_str()) {
+                edges.insert((consumer, provider));
             }
         }
+        if let crate::module_graph::ImportOutcome::Resolved { provider, .. } = &resolution.outcome {
+            edges.insert((consumer, provider.index));
+        }
     }
-    Ok(selected
-        .iter()
-        .map(|&index| all_modules[index].canonical_name().to_owned())
-        .collect())
+    edges
 }
 
-/// Prepare one provisioned module and its transitive in-store dependencies as
-/// one memory transaction. On any error the address space is unchanged.
-///
-/// The caller must have already rejected modules that are already loaded;
-/// this function always maps the full transitive closure freshly.
+/// Prepare the fresh members of a provisioned dependency closure as one
+/// transaction. Resident providers keep their established image bases and
+/// existing import slots, TLS and initialization state.
 pub(crate) fn prepare_runtime_module_load(
     store: &ProvisionedModuleStore,
     root: &str,
@@ -294,16 +299,13 @@ pub(crate) fn prepare_runtime_module_load(
         .ok_or_else(|| RuntimeLoadError::UnknownModule {
             name: root.to_owned(),
         })?;
+    let all_edges = import_dependency_edges(&all_graph);
     let mut selected = BTreeSet::from([root_index]);
     let mut queue = VecDeque::from([root_index]);
     while let Some(consumer) = queue.pop_front() {
-        for edge in all_graph
-            .dependency_edges()
-            .iter()
-            .filter(|edge| edge.consumer == consumer)
-        {
-            if selected.insert(edge.provider) {
-                queue.push_back(edge.provider);
+        for &(_, provider) in all_edges.iter().filter(|(source, _)| *source == consumer) {
+            if selected.insert(provider) {
+                queue.push_back(provider);
             }
         }
     }
@@ -316,6 +318,10 @@ pub(crate) fn prepare_runtime_module_load(
         })
         .collect();
     let graph = ModuleGraph::build(&selected_package).map_err(RuntimeLoadError::Graph)?;
+    let cyclic_batch = graph
+        .dependency_order()
+        .iter()
+        .any(|component| matches!(component, DependencyComponent::Circular(_)));
 
     let parsed: Vec<ParsedPe> = selected_package
         .iter()
@@ -330,9 +336,34 @@ pub(crate) fn prepare_runtime_module_load(
             bytes: module.bytes,
         })
         .collect();
-    let descriptors: Vec<ModuleImageDescriptor> = parsed
+    let resident_bases: Vec<_> = graph
+        .modules()
         .iter()
-        .map(ModuleImageDescriptor::from_parsed_pe)
+        .map(|node| catalog.handle_for_normalized(&node.canonical_file_name))
+        .collect();
+    for (index, base) in resident_bases.iter().enumerate() {
+        if let Some(base) = base {
+            if cyclic_batch || catalog.is_cycle_batch_member(*base) {
+                return Err(RuntimeLoadError::SharedCycle {
+                    name: graph.modules()[index].file_name.clone(),
+                });
+            }
+            if !catalog.can_acquire_dynamic_reference(*base) {
+                return Err(RuntimeLoadError::TransitioningProvider {
+                    name: graph.modules()[index].file_name.clone(),
+                });
+            }
+        }
+    }
+    let fresh: BTreeSet<_> = resident_bases
+        .iter()
+        .enumerate()
+        .filter_map(|(index, base)| base.is_none().then_some(index))
+        .collect();
+    let fresh_images: Vec<_> = fresh.iter().map(|&index| images[index]).collect();
+    let descriptors: Vec<ModuleImageDescriptor> = fresh
+        .iter()
+        .map(|&index| ModuleImageDescriptor::from_parsed_pe(&parsed[index]))
         .collect();
     let occupied: Vec<AddressInterval> = memory
         .occupied_intervals()
@@ -349,9 +380,63 @@ pub(crate) fn prepare_runtime_module_load(
             });
         }
     }
-    let bases = plan
+    let fresh_bases = plan
         .base_addresses()
         .ok_or(RuntimeLoadError::ArithmeticOverflow)?;
+    let mut planned = fresh_bases.iter().copied();
+    let bases: Vec<_> = resident_bases
+        .iter()
+        .map(|base| {
+            base.unwrap_or_else(|| {
+                planned
+                    .next()
+                    .expect("one planned base for each fresh image")
+            })
+        })
+        .collect();
+    let root_position = graph
+        .modules()
+        .iter()
+        .position(|node| node.canonical_file_name == canonical)
+        .expect("root is in the selected graph");
+    let mut incoming: BTreeMap<u64, usize> = BTreeMap::from([(bases[root_position], 1)]);
+    let mut dependencies = BTreeMap::<u64, Vec<u64>>::new();
+    let mut resident_refs = Vec::new();
+    if cyclic_batch {
+        // Preserve the bounded fresh-only cyclic batch contract. The root
+        // owns one reference per other member; cyclic edges themselves must
+        // never be counted as independent owners.
+        let members = bases
+            .iter()
+            .copied()
+            .filter(|base| *base != bases[root_position])
+            .collect();
+        dependencies.insert(bases[root_position], members);
+    } else {
+        for (consumer, provider_index) in import_dependency_edges(&graph) {
+            if fresh.contains(&consumer) {
+                let provider = bases[provider_index];
+                dependencies
+                    .entry(bases[consumer])
+                    .or_default()
+                    .push(provider);
+                if fresh.contains(&provider_index) {
+                    *incoming.entry(provider).or_default() += 1;
+                } else {
+                    resident_refs.push(provider);
+                }
+            }
+        }
+    }
+    if !catalog.can_add_resident_references(&resident_refs) {
+        return Err(RuntimeLoadError::Registration {
+            detail: "resident dependency reference limit".into(),
+        });
+    }
+    let additional_refs: Vec<_> = incoming
+        .into_iter()
+        .flat_map(|(base, count)| std::iter::repeat_n(base, count - 1))
+        .collect();
     let binding_plan =
         ModuleBindingPlan::build(&graph, &bases).map_err(RuntimeLoadError::BindingPlan)?;
 
@@ -363,6 +448,9 @@ pub(crate) fn prepare_runtime_module_load(
     // first, then the graph-normalized module spelling.
     let mut service_slots = Vec::new();
     for resolution in binding_plan.slots() {
+        if !fresh.contains(&resolution.consumer.index) {
+            continue;
+        }
         use crate::module_binding::{BindingOutcome, UnresolvedBindingReason};
         match &resolution.outcome {
             BindingOutcome::Resolved(_) => continue,
@@ -418,6 +506,7 @@ pub(crate) fn prepare_runtime_module_load(
         .modules()
         .iter()
         .enumerate()
+        .filter(|(index, _)| fresh.contains(index))
         .map(
             |(index, node)| crate::services::modules::DynamicModuleRegistration {
                 name: node.file_name.clone(),
@@ -439,16 +528,61 @@ pub(crate) fn prepare_runtime_module_load(
 
     let before = memory.clone();
     let prepared = (|| {
-        let reservations =
-            map_module_batch(&images, &plan, memory).map_err(RuntimeLoadError::Map)?;
-        relocate_module_batch(&images, &reservations, memory)
+        let fresh_reservations =
+            map_module_batch(&fresh_images, &plan, memory).map_err(RuntimeLoadError::Map)?;
+        relocate_module_batch(&fresh_images, &fresh_reservations, memory)
             .map_err(RuntimeLoadError::Relocate)?;
-        register_module_exception_directories(&images, &reservations, memory)
+        register_module_exception_directories(&fresh_images, &fresh_reservations, memory)
             .map_err(RuntimeLoadError::Exceptions)?;
-        let iat_report = bind_module_iat(&images, &reservations, &graph, &binding_plan, memory)
-            .map_err(RuntimeLoadError::Bind)?;
-        let tls = prepare_module_tls(&images, &reservations, memory, thread_tls_base)
-            .map_err(RuntimeLoadError::Tls)?;
+        let mut fresh_records = fresh_reservations.iter();
+        let reservations: Vec<_> = parsed
+            .iter()
+            .enumerate()
+            .map(|(index, pe)| {
+                if fresh.contains(&index) {
+                    let mut reservation = *fresh_records.next().expect("mapped fresh image");
+                    reservation.image_index = index;
+                    reservation
+                } else {
+                    let base = bases[index];
+                    ModuleReservation {
+                        image_index: index,
+                        base,
+                        end: base + u64::from(pe.size_of_image),
+                        used_preferred_base: base == pe.image_base,
+                        entry_point: (pe.entry_point_rva != 0)
+                            .then_some(base + u64::from(pe.entry_point_rva)),
+                    }
+                }
+            })
+            .collect();
+        let iat_report = bind_module_iat_selected(
+            &images,
+            &reservations,
+            &graph,
+            &binding_plan,
+            memory,
+            Some(&fresh),
+        )
+        .map_err(RuntimeLoadError::Bind)?;
+        let fresh_tls =
+            prepare_module_tls(&fresh_images, &fresh_reservations, memory, thread_tls_base)
+                .map_err(RuntimeLoadError::Tls)?;
+        let mut fresh_reports = fresh_tls.into_iter();
+        let tls: Vec<_> = (0..images.len())
+            .map(|index| {
+                if fresh.contains(&index) {
+                    let mut report = fresh_reports.next().expect("prepared fresh image");
+                    report.image_index = index;
+                    report
+                } else {
+                    crate::module_tls::ModuleTlsReport {
+                        image_index: index,
+                        prepared: None,
+                    }
+                }
+            })
+            .collect();
         for &(index, slot_address) in &service_slots {
             // Trampoline exposure is deliberately outside the memory
             // transaction: it is deterministic and idempotent per service
@@ -463,11 +597,13 @@ pub(crate) fn prepare_runtime_module_load(
                 .map_err(RuntimeLoadError::Memory)?;
         }
         let written = iat_report.written_slot_count() + service_slots.len();
-        if written != binding_plan.slots().len() {
-            return Err(RuntimeLoadError::UnwrittenSlots {
-                written,
-                total: binding_plan.slots().len(),
-            });
+        let total = binding_plan
+            .slots()
+            .iter()
+            .filter(|slot| fresh.contains(&slot.consumer.index))
+            .count();
+        if written != total {
+            return Err(RuntimeLoadError::UnwrittenSlots { written, total });
         }
         // Initialization planning stays inside the rollback closure: the
         // contract is that any preparation error leaves the address space
@@ -490,10 +626,6 @@ pub(crate) fn prepare_runtime_module_load(
         }
     };
 
-    let cyclic_batch = init_plan
-        .components
-        .iter()
-        .any(|component| matches!(component, ModuleInitializationComponent::Circular(_)));
     let mut initializers = Vec::new();
     for component in &init_plan.components {
         // Circular strongly connected components initialize in package-index
@@ -505,6 +637,9 @@ pub(crate) fn prepare_runtime_module_load(
             ModuleInitializationComponent::Circular(members) => members.iter().collect(),
         };
         for metadata in members {
+            if !fresh.contains(&metadata.image_index) {
+                continue;
+            }
             let base = bases[metadata.image_index];
             for &callback in &metadata.tls_callbacks {
                 initializers.push(InitializerCall {
@@ -534,25 +669,22 @@ pub(crate) fn prepare_runtime_module_load(
             )
         })
         .collect();
-    let root_position = graph
-        .modules()
-        .iter()
-        .position(|node| node.canonical_file_name == canonical)
-        .expect("root is in the selected graph");
     Ok(RuntimeLoadPreparation {
         root_handle: bases[root_position],
         cyclic_batch,
         registrations,
         initializers,
         tls_templates: crate::module_tls::static_tls_templates_with_owners(&tls, &bases),
+        dependencies,
+        additional_refs,
+        resident_refs,
     })
 }
 
 /// Callback task driving the initializer sequence of one runtime load. Each
 /// step runs one TLS callback or `DllMain`; the first zero `DllMain` result
-/// fails the load with the documented process-resident deviation: the images
-/// stay mapped and registered, no reference is published, and `LoadLibrary`
-/// returns null.
+/// fails the load, detaches the fresh initialized modules and releases
+/// their references before returning null.
 pub(crate) struct RuntimeLoadTask {
     pub calls: VecDeque<InitializerCall>,
     pub handle: u64,
@@ -567,11 +699,14 @@ pub(crate) struct RuntimeLoadTask {
     /// `DllMain` refuses the attach: each leaves the catalog and its image
     /// memory releases, exactly as the `FreeLibrary` unload path.
     pub bases: Vec<u64>,
-    /// Bases whose `DllMain` attach already completed successfully, in
-    /// initialization order. A refused attach runs their detach sequences
-    /// in reverse before the teardown, matching the failed-attach unwind on
-    /// Windows — the failing module itself never initialized, so it is not
-    /// detached.
+    /// References acquired on resident providers while preparing this load.
+    pub resident_refs: Vec<u64>,
+    /// A resident provider can reach zero during refusal if its earlier
+    /// owner was released by a nested initializer call.
+    pub failure_unload: Option<RuntimeUnloadTask>,
+    /// Bases whose attach sequence already completed successfully, in
+    /// initialization order. A refused attach detaches the refusing module
+    /// and then these prior modules in reverse order.
     pub initialized: Vec<u64>,
     /// Base of the `DllMain` currently in flight, recorded when it is
     /// entered so a nonzero result completes its module's initialization.
@@ -592,41 +727,40 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
         _teb: u64,
         memory: &mut GuestMemory,
     ) -> Result<CallbackStep, ExitReason> {
+        if let Some(task) = &mut self.failure_unload {
+            match task.resume(result, _teb, memory)? {
+                CallbackStep::Call { entry, args } => {
+                    return Ok(CallbackStep::Call { entry, args });
+                }
+                CallbackStep::Return(_) => self.failure_unload = None,
+            }
+            return self.release_resident_references(_teb, memory);
+        }
+        if !self.pending_dll_main
+            && !self.unwinding
+            && self
+                .calls
+                .front()
+                .is_none_or(|call| call.args[0] != self.in_flight)
+        {
+            self.initialized.push(self.in_flight);
+        }
         if self.pending_dll_main {
             self.pending_dll_main = false;
             if result == 0 {
                 self.calls.clear();
                 self.state.set_last_error(_teb, ERROR_DLL_INIT_FAILED);
                 self.unwinding = true;
-                // The failed attach unwinds completely. Modules whose own
-                // attach already completed receive their detach sequences
-                // first, in reverse initialization order — Windows delivers
-                // DLL_PROCESS_DETACH for a failure-to-load unload, and the
-                // failing module itself is not among them because it never
-                // initialized. When the detach queue is empty the batch
-                // tears down below.
-                if let Some(modules) = self.catalog.get() {
-                    let mut detaches = VecDeque::new();
-                    for &base in self.initialized.iter().rev() {
-                        if let Some(init) = modules.detach_init(base) {
-                            for callback in init.tls_callbacks {
-                                detaches.push_back(InitializerCall {
-                                    entry: callback,
-                                    args: [base, 0, 0, 0],
-                                    dll_main: false,
-                                });
-                            }
-                            if init.dll_main != 0 {
-                                detaches.push_back(InitializerCall {
-                                    entry: init.dll_main,
-                                    args: [base, 0, 0, 0],
-                                    dll_main: true,
-                                });
-                            }
-                        }
-                    }
-                    self.calls = detaches;
+                // DllMain returning FALSE still receives PROCESS_DETACH
+                // before unload (Microsoft's DllMain contract). The failing
+                // module's attach callbacks have already finished. Detach it
+                // first, then all previously attached fresh modules in
+                // reverse initialization order.
+                let mut detaches = detach_calls(&self.catalog, self.in_flight);
+                for &base in self.initialized.iter().rev() {
+                    detaches.extend(detach_calls(&self.catalog, base));
                 }
+                self.calls = detaches;
             } else {
                 self.initialized.push(self.in_flight);
             }
@@ -637,8 +771,8 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
                     // Detach results are ignored, so a `DllMain` inside the
                     // unwind never re-enters the refusal path.
                     self.pending_dll_main = !self.unwinding;
-                    self.in_flight = call.args[0];
                 }
+                self.in_flight = call.args[0];
                 Ok(CallbackStep::Call {
                     entry: call.entry,
                     args: call.args,
@@ -660,11 +794,45 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
                             memory.release_module_image(base);
                         }
                     }
-                    return Ok(CallbackStep::Return(0));
+                    return self.release_resident_references(_teb, memory);
+                }
+                if let Some(modules) = self.catalog.get() {
+                    for &base in &self.bases {
+                        modules
+                            .set_dynamic_phase(base, crate::services::modules::ModulePhase::Ready);
+                    }
                 }
                 Ok(CallbackStep::Return(self.handle))
             }
         }
+    }
+}
+
+impl RuntimeLoadTask {
+    fn release_resident_references(
+        &mut self,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        while let Some(base) = self.resident_refs.pop() {
+            if !self
+                .catalog
+                .get()
+                .is_some_and(|modules| modules.release_dependency_reference(base))
+            {
+                continue;
+            }
+            let mut task = RuntimeUnloadTask::new(base, self.catalog.clone(), self.state.clone());
+            match task.resume(0, teb, memory)? {
+                CallbackStep::Return(_) => continue,
+                CallbackStep::Call { entry, args } => {
+                    self.failure_unload = Some(task);
+                    return Ok(CallbackStep::Call { entry, args });
+                }
+            }
+        }
+        self.state.set_last_error(teb, ERROR_DLL_INIT_FAILED);
+        Ok(CallbackStep::Return(0))
     }
 }
 
@@ -682,13 +850,59 @@ pub(crate) struct RuntimeUnloadTask {
     /// Shared static TLS replication list: the teardown withdraws each
     /// unloaded module's templates so workers created afterwards never write
     /// into released image memory.
-    pub tls_templates: std::sync::Arc<std::sync::Mutex<Vec<crate::module_tls::StaticTlsTemplate>>>,
-    /// Remaining batch members to cascade through, in registration order;
-    /// the cascade pops from the end. For circular components this is
-    /// a deterministic batch order. Each member's batch
-    /// reference drops once; a member reaching zero detaches and unloads in
-    /// turn, while one the guest separately counted stays resident.
+    pub state: std::sync::Arc<crate::services::ServicesState>,
+    /// Pending direct references released by unloaded consumers. Every edge
+    /// is dropped once, and a provider releases its own edges only after its
+    /// final reference has gone and its detach sequence is complete.
     pub cascade: Vec<u64>,
+}
+
+impl RuntimeUnloadTask {
+    pub(crate) fn new(
+        base: u64,
+        catalog: crate::services::modules::ModuleCatalog,
+        state: std::sync::Arc<crate::services::ServicesState>,
+    ) -> Self {
+        if let Some(modules) = catalog.get() {
+            modules.set_dynamic_phase(base, crate::services::modules::ModulePhase::Unloading);
+        }
+        let calls = detach_calls(&catalog, base);
+        let cascade = catalog
+            .get()
+            .map(|modules| modules.batch_members(base))
+            .unwrap_or_default();
+        Self {
+            calls,
+            base,
+            catalog,
+            state,
+            cascade,
+        }
+    }
+}
+
+fn detach_calls(
+    catalog: &crate::services::modules::ModuleCatalog,
+    base: u64,
+) -> VecDeque<InitializerCall> {
+    let mut calls = VecDeque::new();
+    if let Some(init) = catalog.get().and_then(|modules| modules.detach_init(base)) {
+        for entry in init.tls_callbacks {
+            calls.push_back(InitializerCall {
+                entry,
+                args: [base, 0, 0, 0],
+                dll_main: false,
+            });
+        }
+        if init.dll_main != 0 {
+            calls.push_back(InitializerCall {
+                entry: init.dll_main,
+                args: [base, 0, 0, 0],
+                dll_main: true,
+            });
+        }
+    }
+    calls
 }
 
 impl crate::imports::CallbackTask for RuntimeUnloadTask {
@@ -716,18 +930,14 @@ impl crate::imports::CallbackTask for RuntimeUnloadTask {
             // surviving member would loop back here and repeat the teardown
             // of the module just released — masked today only because both
             // removals are idempotent.
-            self.tls_templates
-                .lock()
-                .expect("static TLS templates")
-                .retain(|template| template.owner_base != self.base);
+            self.state.remove_static_tls_templates_for(self.base);
             if let Some(modules) = self.catalog.get() {
                 let _name = modules.remove_dynamic(self.base);
             }
             memory.release_module_image(self.base);
-            // Advance the cascade: drop the batch reference of the next
-            // member in reverse topological order. A surviving count means
-            // the guest separately loaded the member, so it stays resident
-            // and the cascade moves on without touching it. A member
+            // Drop the next outgoing dependency reference. A surviving
+            // count or pin keeps that provider and its own dependencies
+            // resident. A provider
             // reaching zero takes over as the active module; one without
             // detach initializers queues nothing, so the outer loop tears
             // it down on the next pass.
@@ -735,31 +945,18 @@ impl crate::imports::CallbackTask for RuntimeUnloadTask {
                 let Some(member) = self.cascade.pop() else {
                     return Ok(CallbackStep::Return(1));
                 };
-                let cascade_zero = self
-                    .catalog
-                    .get()
-                    .and_then(|modules| modules.decrement_count(member))
-                    == Some(0);
-                if !cascade_zero {
+                let Some(modules) = self.catalog.get() else {
+                    continue;
+                };
+                if !modules.release_dependency_reference(member) {
                     continue;
                 }
                 self.base = member;
-                if let Some(init) = self.catalog.get().and_then(|m| m.detach_init(member)) {
-                    for callback in init.tls_callbacks {
-                        self.calls.push_back(InitializerCall {
-                            entry: callback,
-                            args: [member, 0, 0, 0],
-                            dll_main: false,
-                        });
-                    }
-                    if init.dll_main != 0 {
-                        self.calls.push_back(InitializerCall {
-                            entry: init.dll_main,
-                            args: [member, 0, 0, 0],
-                            dll_main: true,
-                        });
-                    }
-                }
+                modules.set_dynamic_phase(member, crate::services::modules::ModulePhase::Unloading);
+                self.calls = detach_calls(&self.catalog, member);
+                // The member now owns the active detach. Only after it
+                // finishes will its own outgoing references be released.
+                self.cascade.extend(modules.batch_members(member));
                 break;
             }
         }
@@ -849,7 +1046,7 @@ mod tests {
             calls: VecDeque::new(),
             base: root,
             catalog: catalog.clone(),
-            tls_templates: state.static_tls_templates_shared(),
+            state: state.clone(),
             cascade: vec![dep],
         };
         // The root teardown runs first inside the task; the dependency's
@@ -874,7 +1071,7 @@ mod tests {
             calls: VecDeque::new(),
             base: root,
             catalog: catalog.clone(),
-            tls_templates: state.static_tls_templates_shared(),
+            state: state.clone(),
             cascade: vec![dep],
         };
         assert_eq!(drive_unload(&mut task, &mut memory), 1);
@@ -886,6 +1083,121 @@ mod tests {
         );
         assert!(memory.read_u64(root).is_err());
         assert!(memory.read_u64(dep).is_ok());
+    }
+
+    #[test]
+    fn retained_intermediate_module_keeps_its_own_dependency() {
+        use crate::services::modules::{DetachInit, DynamicModuleRegistration};
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state.clone());
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().unwrap();
+        let mut memory = GuestMemory::new();
+        let leaf = 0x180_0000_0000;
+        let middle = leaf + 0x10000;
+        let root = middle + 0x10000;
+        for (name, base, dependencies) in [
+            ("leaf.dll", leaf, vec![]),
+            ("middle.dll", middle, vec![leaf]),
+            ("root.dll", root, vec![middle]),
+        ] {
+            memory
+                .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory
+                .reserve_module_image_span(base, base + 0x1000)
+                .unwrap();
+            catalog
+                .register_dynamic_module(DynamicModuleRegistration {
+                    name: name.into(),
+                    base,
+                    size: 0x1000,
+                    exports: None,
+                    detach: Some(DetachInit {
+                        tls_callbacks: vec![],
+                        dll_main: base + 0x100,
+                    }),
+                    batch_members: dependencies,
+                })
+                .unwrap();
+        }
+        // The middle module also has an explicit LoadLibrary reference.
+        assert!(modules.increment_count(middle));
+        let mut task = RuntimeUnloadTask::new(root, catalog.clone(), state.clone());
+        assert_eq!(drive_unload(&mut task, &mut memory), 1);
+        assert!(!modules.is_dynamic_module(root));
+        assert!(modules.is_dynamic_module(middle));
+        assert!(modules.is_dynamic_module(leaf));
+        assert!(memory.read_u64(leaf).is_ok());
+        assert!(modules.release_dependency_reference(middle));
+        let mut task = RuntimeUnloadTask::new(middle, catalog.clone(), state);
+        assert_eq!(drive_unload(&mut task, &mut memory), 1);
+        assert!(!modules.is_dynamic_module(middle));
+        assert!(!modules.is_dynamic_module(leaf));
+        assert!(memory.read_u64(leaf).is_err());
+    }
+
+    #[test]
+    fn cyclic_load_with_resident_member_refuses_before_mapping() {
+        use crate::services::modules::DynamicModuleRegistration;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+        let mut store = ProvisionedModuleStore::new();
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pe/cycle");
+        for name in ["xenora_cycle_a.dll", "xenora_cycle_b.dll"] {
+            store
+                .insert(
+                    name,
+                    std::fs::read(directory.join(name)).unwrap(),
+                    &registry,
+                )
+                .unwrap();
+        }
+        let keys = RuntimeServiceKeys::capture(&registry);
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let base = 0x180_0000_0000;
+        memory
+            .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(base, 0x1234).unwrap();
+        catalog
+            .register_dynamic_module(DynamicModuleRegistration {
+                name: "xenora_cycle_b.dll".into(),
+                base,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+                batch_members: Vec::new(),
+            })
+            .unwrap();
+        let before = memory.occupied_intervals();
+        assert!(matches!(
+            prepare_runtime_module_load(&store, "xenora_cycle_a.dll", &keys, modules, 0x30000, &mut memory),
+            Err(RuntimeLoadError::SharedCycle { name }) if name == "xenora_cycle_b.dll"
+        ));
+        assert_eq!(memory.occupied_intervals(), before);
+        assert_eq!(memory.read_u64(base).unwrap(), 0x1234);
+        assert!(
+            modules
+                .handle_for_normalized("xenora_cycle_a.dll")
+                .is_none()
+        );
+        assert_eq!(
+            modules.handle_for_normalized("xenora_cycle_b.dll"),
+            Some(base)
+        );
+        assert!(
+            modules.release_dependency_reference(base),
+            "the refusal acquired no reference"
+        );
     }
 
     /// Two modules prepared into one address space while both stay loaded:
@@ -980,14 +1292,15 @@ mod tests {
             state,
             catalog: catalog_handle.clone(),
             bases: vec![dep, mid, root],
+            resident_refs: Vec::new(),
+            failure_unload: None,
             initialized: vec![dep, mid],
             in_flight: root,
             unwinding: false,
             tls_templates,
         };
-        // The refusal rebuilds the sequence: mid detaches before dep —
-        // reverse initialization order — each TLS callback before its
-        // DllMain, all with the detach reason zero.
+        // The refusing module receives PROCESS_DETACH, then its previously
+        // initialized dependencies detach in reverse order.
         use crate::imports::CallbackTask;
 
         let mut sequence = Vec::new();
@@ -1007,8 +1320,15 @@ mod tests {
         }
         assert_eq!(
             sequence,
-            vec![mid + 0x100, mid + 0x200, dep + 0x100, dep + 0x200,],
-            "mid detaches fully before dep, TLS before DllMain each"
+            vec![
+                root + 0x100,
+                root + 0x200,
+                mid + 0x100,
+                mid + 0x200,
+                dep + 0x100,
+                dep + 0x200,
+            ],
+            "refusing root detaches first; mid detaches fully before dep"
         );
         // The teardown unwound everything: no catalog entry resolves, the
         // image memory is gone, and reference traces left nothing behind.

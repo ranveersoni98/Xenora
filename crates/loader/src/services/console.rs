@@ -559,3 +559,85 @@ fn write_default_info(
 fn is_input(handle: u64) -> bool {
     handle == INPUT_HANDLE
 }
+
+pub(super) fn get_number_of_console_input_events_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    output: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_NOACCESS};
+    if !is_input(handle) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if output == 0 {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    memory
+        .write_u32(output, 0)
+        .map_err(crate::cpu::ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn set_console_cp_typed(
+    state: &ServicesState,
+    teb: u64,
+    codepage: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_NOT_SUPPORTED;
+    if codepage == 65001 {
+        Ok(1)
+    } else {
+        state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+    }
+}
+
+pub(super) fn peek_console_input_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    count_out: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_NOACCESS};
+    if !is_input(handle) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if count_out == 0 || !memory.can_write(count_out, 4) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    memory
+        .write_u32(count_out, 0)
+        .map_err(crate::cpu::ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn read_console_input_typed(
+    state: &ServicesState,
+    teb: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_NOT_SUPPORTED;
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+pub(super) fn generate_console_ctrl_event_typed(
+    state: &ServicesState,
+    teb: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_NOT_SUPPORTED;
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+pub(super) fn set_console_ctrl_handler_typed(
+    state: &ServicesState,
+    teb: u64,
+    handler: u64,
+    add: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_INVALID_PARAMETER;
+    if handler == 0 && add != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    Ok(1)
+}

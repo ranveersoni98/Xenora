@@ -3830,10 +3830,203 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The console screen-buffer services of kernel32. The grid is honest cell
-# memory: creations hand out fresh buffers, the info pack reports the grid
-# exactly, cursor and attribute writes land, resizes reshape, and the fills
-# walk the grid staying inside it.
+# The console input and codepage services of kernel32. The machine has no
+# keyboard: the input buffer stays empty, counting and peeking it are exact,
+# reading it is honestly unsupported rather than a silent hang, the code
+# pages are UTF-8, and control events never fire because nothing generates
+# them.
+
+service kernel32.dll GetNumberOfConsoleInputEvents(handle: ptr, output: ptr) -> u64
+    handler get_number_of_console_input_events
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for a null count output, exactly as documented
+    ref consoleapi.h GetNumberOfConsoleInputEvents
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_input::the_input_buffer_is_empty_and_countable
+
+service kernel32.dll PeekConsoleInputA(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64
+    handler peek_console_input
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing
+    ref consoleapi.h PeekConsoleInputA
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_input::peek_zeroes_only_the_fourth_argument_count_for_an_empty_queue
+
+service kernel32.dll PeekConsoleInputW(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64
+    handler peek_console_input
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing
+    ref consoleapi.h PeekConsoleInputW
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_input::peek_zeroes_only_the_fourth_argument_count_for_an_empty_queue
+
+service kernel32.dll ReadConsoleInputA(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64
+    handler read_console_input
+    status stub
+    fails 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang
+    ref consoleapi.h ReadConsoleInputA
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_input::the_input_buffer_is_empty_and_countable
+
+service kernel32.dll ReadConsoleInputW(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64
+    handler read_console_input
+    status stub
+    fails 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang
+    ref consoleapi.h ReadConsoleInputW
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_input::the_input_buffer_is_empty_and_countable
+
+service kernel32.dll SetConsoleCP(codepage: u64) -> u64
+    handler set_console_cp
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented
+    ref consoleapi.h SetConsoleCP
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert
+
+service kernel32.dll SetConsoleOutputCP(codepage: u64) -> u64
+    handler set_console_output_cp
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented
+    ref consoleapi.h SetConsoleOutputCP
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert
+
+service kernel32.dll SetConsoleCtrlHandler(handler: ptr, add: u64) -> u64
+    handler set_console_ctrl_handler
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a null handler being added, exactly as documented; handlers never fire because the machine generates no control events, which is correct rather than a missing feature
+    ref consoleapi.h SetConsoleCtrlHandler
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert
+
+service kernel32.dll GenerateConsoleCtrlEvent(event: u64, process_group: u64) -> u64
+    handler generate_console_ctrl_event
+    status stub
+    fails 0 with ERROR_NOT_SUPPORTED always: generating a control event would need asynchronous delivery to the one process, machinery the machine does not have
+    ref consoleapi.h GenerateConsoleCtrlEvent
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert
+
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+# The spawn family. A spawn creates another process, and the machine is one
+# process: there is no loader for a child and no kernel to schedule it, so
+# the child runs synchronously inside the call. Only the program's own image
+# can run; anything else is honestly ENOENT.
+
+service kernel32.dll GetStartupInfoA(output: ptr) -> void
+    handler get_startup_info_a
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    alias api-ms-win-core-processthreads-l1-1-2.dll
+    alias api-ms-win-core-processthreads-l1-1-3.dll
+    alias api-ms-win-core-processthreads-l1-1-4.dll
+    alias api-ms-win-core-processthreads-l1-1-5.dll
+    alias api-ms-win-core-processthreads-l1-1-6.dll
+    alias api-ms-win-core-processthreads-l1-1-7.dll
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-0.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-1.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-2.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-3.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-4.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-5.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias api-ms-win-downlevel-kernel32-l2-1-0.dll
+    fails never; the structure that cannot be written stops the guest — no window, console or handle follows from it
+    ref Microsoft Learn, GetStartupInfoA and STARTUPINFOA
+    test startup_info::a_c_program_reads_the_startup_information_it_was_given
+
+service kernel32.dll GetStartupInfoW(output: ptr) -> void
+    handler get_startup_info_w
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    alias api-ms-win-core-processthreads-l1-1-2.dll
+    alias api-ms-win-core-processthreads-l1-1-3.dll
+    alias api-ms-win-core-processthreads-l1-1-4.dll
+    alias api-ms-win-core-processthreads-l1-1-5.dll
+    alias api-ms-win-core-processthreads-l1-1-6.dll
+    alias api-ms-win-core-processthreads-l1-1-7.dll
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-0.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-1.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-2.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-3.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-4.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-5.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias api-ms-win-downlevel-kernel32-l2-1-0.dll
+    fails never; the structure that cannot be written stops the guest — no window, console or handle follows from it
+    ref Microsoft Learn, GetStartupInfoW and STARTUPINFOW
+    test startup_info::a_c_program_reads_the_startup_information_it_was_given
+
+service kernel32.dll GetCommandLineA() -> ptr
+    handler get_command_line_a
+    status partial
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    alias api-ms-win-core-processenvironment-l1-2-0.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    fails never; the process code page is always UTF-8
+    ref Microsoft Learn, GetCommandLineA
+    test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service kernel32.dll GetCommandLineW() -> ptr
+    handler get_command_line_w
+    status partial
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    alias api-ms-win-core-processenvironment-l1-2-0.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    fails never
+    ref Microsoft Learn, GetCommandLineW
+    test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service ucrtbase.dll _get_narrow_winmain_command_line() -> ptr
+    handler get_narrow_winmain
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    fails never; the argument tail of the narrow command line, as the CRT winmain startup consumes it
+    ref Microsoft CRT startup source, _get_narrow_winmain_command_line
+    test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
+    handler get_wide_winmain
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    fails never; the argument tail of the wide command line
+    ref Microsoft CRT startup source, _get_wide_winmain_command_line
+    test startup_info::the_command_line_splits_into_the_programs_arguments
 
 service kernel32.dll CreateConsoleScreenBuffer(access: u64, share: u64, security: ptr, flags: u64, reserved: ptr) -> u64
     handler create_console_screen_buffer
@@ -3906,42 +4099,6 @@ service kernel32.dll FillConsoleOutputAttribute(handle: ptr, value: u64, count: 
     ref consoleapi.h FillConsoleOutputAttribute
     alias api-ms-win-core-console-l2-1-0.dll
     test runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid
-
-service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
-    handler nexttowardf
-    status partial
-    alias api-ms-win-crt-math-l1-1-0.dll
-    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
-    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
-    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
-
-service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
-    handler wait_on_address
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
-    ref synchapi.h WaitOnAddress
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressSingle(address: ptr) -> void
-    handler wake_by_address_single
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressSingle
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressAll(address: ptr) -> void
-    handler wake_by_address_all
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressAll
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-# The spawn family. A spawn creates another process, and the machine is one
-# process: there is no loader for a child and no kernel to schedule it, so
-# the child runs synchronously inside the call. Only the program's own image
-# can run; anything else is honestly ENOENT.
 
 service kernel32.dll SetFilePointer(handle: ptr, low: u64, high: ptr, method: u64) -> u64
     handler set_file_pointer
@@ -4459,90 +4616,6 @@ service kernel32.dll GetLogicalProcessorInformationEx(relation: u32, buffer: ptr
     alias api-ms-win-core-sysinfo-l1-1-0.dll
     ref sysinfoapi.h GetLogicalProcessorInformationEx
     test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
-
-service kernel32.dll GetStartupInfoA(output: ptr) -> void
-    handler get_startup_info_a
-    status partial
-    alias api-ms-win-core-processthreads-l1-1-0.dll
-    alias api-ms-win-core-processthreads-l1-1-1.dll
-    alias api-ms-win-core-processthreads-l1-1-2.dll
-    alias api-ms-win-core-processthreads-l1-1-3.dll
-    alias api-ms-win-core-processthreads-l1-1-4.dll
-    alias api-ms-win-core-processthreads-l1-1-5.dll
-    alias api-ms-win-core-processthreads-l1-1-6.dll
-    alias api-ms-win-core-processthreads-l1-1-7.dll
-    alias api-ms-win-core-processthreads-l1-1-8.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-0.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-1.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-2.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-3.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-4.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-5.dll
-    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
-    alias api-ms-win-downlevel-kernel32-l2-1-0.dll
-    fails never; the structure that cannot be written stops the guest — no window, console or handle follows from it
-    ref Microsoft Learn, GetStartupInfoA and STARTUPINFOA
-    test startup_info::a_c_program_reads_the_startup_information_it_was_given
-
-service kernel32.dll GetStartupInfoW(output: ptr) -> void
-    handler get_startup_info_w
-    status partial
-    alias api-ms-win-core-processthreads-l1-1-0.dll
-    alias api-ms-win-core-processthreads-l1-1-1.dll
-    alias api-ms-win-core-processthreads-l1-1-2.dll
-    alias api-ms-win-core-processthreads-l1-1-3.dll
-    alias api-ms-win-core-processthreads-l1-1-4.dll
-    alias api-ms-win-core-processthreads-l1-1-5.dll
-    alias api-ms-win-core-processthreads-l1-1-6.dll
-    alias api-ms-win-core-processthreads-l1-1-7.dll
-    alias api-ms-win-core-processthreads-l1-1-8.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-0.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-1.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-2.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-3.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-4.dll
-    alias api-ms-win-core-kernel32-legacy-l1-1-5.dll
-    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
-    alias api-ms-win-downlevel-kernel32-l2-1-0.dll
-    fails never; the structure that cannot be written stops the guest — no window, console or handle follows from it
-    ref Microsoft Learn, GetStartupInfoW and STARTUPINFOW
-    test startup_info::a_c_program_reads_the_startup_information_it_was_given
-
-service kernel32.dll GetCommandLineA() -> ptr
-    handler get_command_line_a
-    status partial
-    alias api-ms-win-core-processenvironment-l1-1-0.dll
-    alias api-ms-win-core-processenvironment-l1-2-0.dll
-    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
-    fails never; the process code page is always UTF-8
-    ref Microsoft Learn, GetCommandLineA
-    test startup_info::the_command_line_splits_into_the_programs_arguments
-
-service kernel32.dll GetCommandLineW() -> ptr
-    handler get_command_line_w
-    status partial
-    alias api-ms-win-core-processenvironment-l1-1-0.dll
-    alias api-ms-win-core-processenvironment-l1-2-0.dll
-    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
-    fails never
-    ref Microsoft Learn, GetCommandLineW
-    test startup_info::the_command_line_splits_into_the_programs_arguments
-
-service ucrtbase.dll _get_narrow_winmain_command_line() -> ptr
-    handler get_narrow_winmain
-    status partial
-    alias api-ms-win-crt-runtime-l1-1-0.dll
-    fails never; the argument tail of the narrow command line, as the CRT winmain startup consumes it
-    ref Microsoft CRT startup source, _get_narrow_winmain_command_line
-    test startup_info::the_command_line_splits_into_the_programs_arguments
-
-service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
-    handler get_wide_winmain
-    status partial
-    alias api-ms-win-crt-runtime-l1-1-0.dll
-    fails never; the argument tail of the wide command line
-    ref Microsoft CRT startup source, _get_wide_winmain_command_line
-    test startup_info::the_command_line_splits_into_the_programs_arguments
 
 service kernel32.dll FileTimeToSystemTime(filetime: ptr, system_time: ptr) -> u64
     handler filetime_to_system_time

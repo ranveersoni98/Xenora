@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 462 |
+| Services with a declared ABI | 468 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 447 |
-| Unique handler implementations | 402 |
+| Generated adapters | 453 |
+| Unique handler implementations | 407 |
 | Implemented | 141 |
-| Partial | 321 |
-| Stub | 0 |
-| Conformance-tested through guest dispatch | 462 |
-| API-set aliases (not services) | 409 |
+| Partial | 324 |
+| Stub | 3 |
+| Conformance-tested through guest dispatch | 468 |
+| API-set aliases (not services) | 451 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -468,16 +468,22 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!CreateConsoleScreenBuffer` | `(access: u64, share: u64, security: ptr, flags: u64, reserved: ptr) -> u64` | partial | with the invalid handle value: ERROR_INVALID_PARAMETER for security attributes, a type other than CONSOLE_TEXTMODE_BUFFER or a nonzero reserved parameter, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented |
-| `kernel32.dll!GetConsoleScreenBufferInfo` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented |
-| `kernel32.dll!SetConsoleCursorPosition` | `(handle: ptr, position: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
-| `kernel32.dll!SetConsoleTextAttribute` | `(handle: ptr, attribute: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented |
-| `kernel32.dll!SetConsoleScreenBufferSize` | `(handle: ptr, size: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a zero dimension, exactly as documented |
-| `kernel32.dll!SetConsoleActiveScreenBuffer` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer, exactly as documented |
-| `kernel32.dll!FillConsoleOutputCharacterA` | `(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
-| `kernel32.dll!FillConsoleOutputCharacterW` | `(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
-| `kernel32.dll!FillConsoleOutputAttribute` | `(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
+| `kernel32.dll!GetNumberOfConsoleInputEvents` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for a null count output, exactly as documented |
+| `kernel32.dll!PeekConsoleInputA` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing |
+| `kernel32.dll!PeekConsoleInputW` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing |
+| `kernel32.dll!ReadConsoleInputA` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | stub | 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang |
+| `kernel32.dll!ReadConsoleInputW` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | stub | 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang |
+| `kernel32.dll!SetConsoleCP` | `(codepage: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented |
+| `kernel32.dll!SetConsoleOutputCP` | `(codepage: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented |
+| `kernel32.dll!SetConsoleCtrlHandler` | `(handler: ptr, add: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null handler being added, exactly as documented; handlers never fire because the machine generates no control events, which is correct rather than a missing feature |
+| `kernel32.dll!GenerateConsoleCtrlEvent` | `(event: u64, process_group: u64) -> u64` | stub | 0 with ERROR_NOT_SUPPORTED always: generating a control event would need asynchronous delivery to the one process, machinery the machine does not have |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
+| `kernel32.dll!GetStartupInfoW` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
+| `kernel32.dll!GetCommandLineA` | `() -> ptr` | partial | never; the process code page is always UTF-8 |
+| `kernel32.dll!GetCommandLineW` | `() -> ptr` | partial | never |
+| `ucrtbase.dll!_get_narrow_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the narrow command line, as the CRT winmain startup consumes it |
+| `ucrtbase.dll!_get_wide_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the wide command line |

@@ -7487,4 +7487,78 @@ pub(crate) mod handlers {
             reserved,
         )
     }
+
+    pub fn set_console_cp(context: &mut ServiceContext<'_>, codepage: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cp_typed(context.state, teb, codepage)
+    }
+
+    pub fn peek_console_input(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        buffer: u64,
+        length: u64,
+        count_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (buffer, length);
+        super::console::peek_console_input_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            count_out,
+        )
+    }
+
+    pub fn set_console_ctrl_handler(
+        context: &mut ServiceContext<'_>,
+        handler: u64,
+        add: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_ctrl_handler_typed(context.state, teb, handler, add)
+    }
+
+    pub fn set_console_output_cp(context: &mut ServiceContext<'_>, codepage: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cp_typed(context.state, teb, codepage)
+    }
+
+    pub fn generate_console_ctrl_event(
+        context: &mut ServiceContext<'_>,
+        event: u64,
+        process_group: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (event, process_group);
+        super::console::generate_console_ctrl_event_typed(context.state, teb)
+    }
+
+    pub fn get_number_of_console_input_events(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::get_number_of_console_input_events_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    pub fn read_console_input(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        buffer: u64,
+        length: u64,
+        count_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (handle, buffer, length, count_out);
+        super::console::read_console_input_typed(context.state, teb)
+    }
 }

@@ -171,18 +171,138 @@ kernel void xenora_compute(
         uint lane_index = (index & ~31u) + lane;
         if (lane_index >= grid) { break; }
         uint l0 = input[lane_index];
-        uint pass = (l0 == t3) ? 1u : 0u;
+        uint pass = (as_type<short>(ushort(l0)) < as_type<short>(ushort(t3))) ? 1u : 0u;
         t53 |= ((0xffffffffu >> lane) & pass) << lane;
     }
-    uint t54 = 0u;
+    uint t54 = t52 << (t2 & 31u);
+    uint t55 = t54 ^ t53;
+    uint t56 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (as_type<short>(ushort(l0)) == as_type<short>(ushort(t3))) ? 1u : 0u;
+        t56 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t57 = t55 << (t2 & 31u);
+    uint t58 = t57 ^ t56;
+    uint t59 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (as_type<short>(ushort(l0)) <= as_type<short>(ushort(t3))) ? 1u : 0u;
+        t59 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t60 = t58 << (t2 & 31u);
+    uint t61 = t60 ^ t59;
+    uint t62 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (as_type<short>(ushort(l0)) > as_type<short>(ushort(t3))) ? 1u : 0u;
+        t62 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t63 = t61 << (t2 & 31u);
+    uint t64 = t63 ^ t62;
+    uint t65 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (as_type<short>(ushort(l0)) != as_type<short>(ushort(t3))) ? 1u : 0u;
+        t65 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t66 = t64 << (t2 & 31u);
+    uint t67 = t66 ^ t65;
+    uint t68 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (as_type<short>(ushort(l0)) >= as_type<short>(ushort(t3))) ? 1u : 0u;
+        t68 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t69 = t67 << (t2 & 31u);
+    uint t70 = t69 ^ t68;
+    uint t71 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (ushort(l0) < ushort(t3)) ? 1u : 0u;
+        t71 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t72 = t70 << (t2 & 31u);
+    uint t73 = t72 ^ t71;
+    uint t74 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (ushort(l0) == ushort(t3)) ? 1u : 0u;
+        t74 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t75 = t73 << (t2 & 31u);
+    uint t76 = t75 ^ t74;
+    uint t77 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (ushort(l0) <= ushort(t3)) ? 1u : 0u;
+        t77 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t78 = t76 << (t2 & 31u);
+    uint t79 = t78 ^ t77;
+    uint t80 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (ushort(l0) > ushort(t3)) ? 1u : 0u;
+        t80 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t81 = t79 << (t2 & 31u);
+    uint t82 = t81 ^ t80;
+    uint t83 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (ushort(l0) != ushort(t3)) ? 1u : 0u;
+        t83 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t84 = t82 << (t2 & 31u);
+    uint t85 = t84 ^ t83;
+    uint t86 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (ushort(l0) >= ushort(t3)) ? 1u : 0u;
+        t86 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t87 = t85 << (t2 & 31u);
+    uint t88 = t87 ^ t86;
+    uint t89 = 0u;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        uint lane_index = (index & ~31u) + lane;
+        if (lane_index >= grid) { break; }
+        uint l0 = input[lane_index];
+        uint pass = (l0 == t3) ? 1u : 0u;
+        t89 |= ((0xffffffffu >> lane) & pass) << lane;
+    }
+    uint t90 = 0u;
     for (uint lane = 0u; lane < 32u; ++lane) {
         uint lane_index = (index & ~31u) + lane;
         if (lane_index >= grid) { break; }
         uint l0 = input[lane_index];
         uint pass = (t3 > l0) ? 1u : 0u;
-        t54 |= ((0xffffffffu >> lane) & pass) << lane;
+        t90 |= ((0xffffffffu >> lane) & pass) << lane;
     }
-    uint t56 = t4 ^ t52;
-    uint t57 = t54 != 0u ? t56 : t52;
-    output[index] = t57;
+    uint t92 = t4 ^ t88;
+    uint t93 = t90 != 0u ? t92 : t88;
+    output[index] = t93;
 }

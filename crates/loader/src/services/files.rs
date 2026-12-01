@@ -830,6 +830,114 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed find-files services, one per catalog handler ----
+
+/// FindFirstFile of either width: the search root resolves exactly as
+/// opening a file does, and only the trailing component is the wildcard
+/// pattern.
+pub(super) fn find_first_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    match find_first(state, memory, &path, output, write, 0) {
+        Ok(handle) => Ok(handle),
+        Err(error) => state.fail(teb, error, INVALID_HANDLE),
+    }
+}
+
+/// FindFirstFileEx of either width: the information levels Standard and
+/// Basic share the one output layout, the search operations filter the
+/// snapshot by kind, and the flags are performance hints the answers do
+/// not depend on. An unknown level or operation refuses honestly rather
+/// than guessing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_first_file_ex_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    level: u64,
+    output: u64,
+    search_op: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if level as u32 > 1 || search_op as u32 > 2 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    match find_first(state, memory, &path, output, write, search_op as u32) {
+        Ok(handle) => Ok(handle),
+        Err(error) => state.fail(teb, error, INVALID_HANDLE),
+    }
+}
+
+/// FindNextFile of either width answers the next entry of the snapshot the
+/// search handle carries, ending honestly when it is exhausted.
+pub(super) fn find_next_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Search(search)) = objects.handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let Some(entry) = search.entries.get(search.next) else {
+        return state.fail(teb, 18, 0); // ERROR_NO_MORE_FILES
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    // The entry fields copy out before the write so the borrow of the
+    // search state ends first.
+    let entry = SearchEntry {
+        name: entry.name.clone(),
+        attributes: entry.attributes,
+        size: entry.size,
+        times: entry.times,
+        tag: entry.tag,
+    };
+    if write(memory, output, &entry).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    search.next += 1;
+    Ok(1)
+}
+
 // ---- typed link creation services, one per catalog handler ----
 
 /// CreateHardLink of either width: the link names the file the target
@@ -1801,85 +1909,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    for (symbol, narrow) in [("FindFirstFileW", false), ("FindFirstFileA", true)] {
-        let find = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            let Some(path) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return find.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-            };
-            let write = if narrow {
-                write_find_data_a
-            } else {
-                write_find_data
-            };
-            match find_first(&find, memory, &path, args.rdx, write, 0) {
-                Ok(handle) => Ok(handle),
-                Err(error) => find.fail(cpu.gs_base, error, INVALID_HANDLE),
-            }
-        });
-    }
-
-    // `FindFirstFileEx` of either width: the information levels Standard and
-    // Basic share the one output layout, the search operations filter the
-    // snapshot by kind, and the flags are performance hints the answers do
-    // not depend on. An unknown level or operation refuses honestly rather
-    // than guessing.
-    for (symbol, narrow) in [("FindFirstFileExW", false), ("FindFirstFileExA", true)] {
-        let find_ex = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let level = args.rdx as u32;
-            let search_op = args.r9 as u32;
-            if level > 1 || search_op > 2 {
-                return find_ex.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
-            }
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            let Some(path) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return find_ex.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-            };
-            let write = if narrow {
-                write_find_data_a
-            } else {
-                write_find_data
-            };
-            match find_first(&find_ex, memory, &path, args.r8, write, search_op) {
-                Ok(handle) => Ok(handle),
-                Err(error) => find_ex.fail(cpu.gs_base, error, INVALID_HANDLE),
-            }
-        });
-    }
-
-    for (symbol, narrow) in [("FindNextFileW", false), ("FindNextFileA", true)] {
-        let find_next = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let mut objects = find_next.objects.lock().expect("guest object state");
-            let Some(GuestObject::Search(search)) = objects.handles.get_mut(&args.rcx) else {
-                return find_next.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            let Some(entry) = search.entries.get(search.next) else {
-                return find_next.fail(cpu.gs_base, 18, 0); // ERROR_NO_MORE_FILES
-            };
-            let write = if narrow {
-                write_find_data_a
-            } else {
-                write_find_data
-            };
-            if write(memory, args.rdx, entry).is_err() {
-                return find_next.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            search.next += 1;
-            Ok(1)
-        });
-    }
-
     let find_close = Arc::clone(state);
 
     let size = Arc::clone(state);
@@ -2378,16 +2407,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "DeleteFileW",
         "GetFileAttributesW",
         "MoveFileW",
-        "FindFirstFileW",
-        "FindNextFileW",
         "FindClose",
         "CreateDirectoryA",
         "RemoveDirectoryA",
         "MoveFileA",
         "CopyFileW",
         "CopyFileA",
-        "FindFirstFileA",
-        "FindNextFileA",
         "SetFileAttributesW",
         "SetFilePointer",
         "GetTempFileNameA",

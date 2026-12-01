@@ -18,6 +18,13 @@ __declspec(noinline) static void throwing() {
     throw 21;
 }
 
+#ifdef RETHROW_HELPER
+__declspec(noinline) static void relay() {
+    Scope helper{5};
+    throw;
+}
+#endif
+
 __declspec(noinline) static void middle() {
     Scope second{2};
     try {
@@ -27,7 +34,11 @@ __declspec(noinline) static void middle() {
         if (value != 21) ExitProcess(21);
         inner_object = &value;
         value *= 2;
+#ifdef RETHROW_HELPER
+        relay();
+#else
         throw;
+#endif
     }
     ExitProcess(22);
 }
@@ -43,5 +54,9 @@ extern "C" void entry() {
     } catch (...) {
         ExitProcess(33);
     }
+#ifdef RETHROW_HELPER
+    ExitProcess(destruction_order == 15324 ? 0 : 1);
+#else
     ExitProcess(destruction_order == 1324 ? 0 : 1);
+#endif
 }

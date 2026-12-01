@@ -110,6 +110,7 @@ impl Scheduler {
         let continues = report.outcome == Outcome::BudgetExhausted;
         self.state
             .detach_scheduler(memory, continues.then_some(&report.main));
+        self.state.detach_audio_pump(continues);
         Ok(report)
     }
 
@@ -121,6 +122,15 @@ impl Scheduler {
         budget: usize,
         report: &mut ScheduleReport,
     ) -> Turn {
+        if !self.all_ended()
+            && let Err(reason) = self.state.schedule_audio_pump(memory)
+        {
+            return Turn::Stop(Outcome::Fault {
+                thread: main_id,
+                reason,
+                rip: report.main.rip,
+            });
+        }
         if let Some(outcome) = self.wake(engine, memory, main_id, budget, report) {
             return Turn::Stop(outcome);
         }
@@ -253,12 +263,20 @@ impl Scheduler {
         if table.threads.is_empty() {
             return Turn::Stop(Outcome::AllThreadsExited);
         }
-        if let Some(deadline) = table.next_deadline() {
-            drop(table);
+        let thread_deadline = table.next_deadline();
+        drop(table);
+        // A blocked guest can be woken by an audio callback, even if its own
+        // wait has no deadline. The audio clock uses the same injected clock.
+        if let Some(deadline) = thread_deadline
+            .into_iter()
+            .chain(self.state.audio_deadline())
+            .min()
+        {
             let now = self.state.clock.performance_count();
             self.state.clock.sleep(deadline.saturating_sub(now));
             return Turn::Continue;
         }
+        let table = self.state.threads.lock().expect("guest thread table");
         let mut blocked = Vec::new();
         let mut suspended = Vec::new();
         for (&id, thread) in &table.threads {

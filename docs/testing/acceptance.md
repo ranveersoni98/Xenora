@@ -112,15 +112,15 @@ and lld-link.
 
 ### Blocked V1 cases
 
-Each blocked form runs on one input set.
-
-| Cases | Issue |
-| --- | --- |
-| `vex256-logic`, `vpmovzxbw-ymm`, `vpmovsxbw-ymm`, `vpalignr-ymm`, `vpblendw-ymm` | [#1602](https://github.com/ranveersoni98/Xenora/issues/1602): AVX2 256-bit forms are illegal instructions |
+None. Every form in the V1 form table now executes correctly on all four input
+sets.
 
 `pushfq` was promoted in place when `PUSHFQ` and `POPFQ` began executing
 ([#1603](https://github.com/ranveersoni98/Xenora/issues/1603)); its entry stays in
-the form table and now runs on all four input sets.
+the form table and now runs on all four input sets. The VEX.256 integer cases
+formerly listed under
+[#1602](https://github.com/ranveersoni98/Xenora/issues/1602) were promoted in
+place as well. Their oracle and compiled fixture remain unchanged.
 
 ### Not covered by V1
 

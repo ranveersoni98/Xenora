@@ -12,12 +12,6 @@ use crate::cpu::{CPUID_CMPXCHG16B, CPUID_CX8, CPUID_TSC, ExitReason};
 
 use crate::memory::{ALLOCATION_GRANULARITY, DYNAMIC_BUDGET, GuestMemory, MemoryError};
 
-const SYSINFO_API: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
-const SYSINFO_API_2: &str = "api-ms-win-core-sysinfo-l1-2-0.dll";
-const TIMEZONE_API: &str = "api-ms-win-core-timezone-l1-1-0.dll";
-const REALTIME_API: &str = "api-ms-win-core-realtime-l1-1-0.dll";
-const PROCESS_THREADS_API_1: &str = "api-ms-win-core-processthreads-l1-1-1.dll";
-
 const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 const PROCESSOR_AMD_X8664: u32 = 8664;
 const GUEST_PAGE_SIZE: u32 = 4096;
@@ -260,7 +254,6 @@ const RELATION_PROCESSOR_CORE: u32 = 0;
 const RELATION_NUMA_NODE: u32 = 1;
 const RELATION_PROCESSOR_PACKAGE: u32 = 3;
 const RELATION_ALL: u32 = 0xffff;
-const VERSION_API: &str = "api-ms-win-core-version-l1-1-0.dll";
 const WIN32_NT_PLATFORM: u32 = 2;
 // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX with a PROCESSOR_RELATIONSHIP
 // body of one group affinity: 8 bytes of head, then flags, efficiency
@@ -413,29 +406,6 @@ pub(super) fn get_user_default_geo_name(
             .map_err(ExitReason::MemoryFault)?;
     }
     Ok(name.len() as i32)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn calendar_conversion_round_trips_across_leap_and_century_boundaries() {
-        for days in (-DAYS_1601_TO_1970..2_000_000).step_by(997) {
-            let (year, month, day) = civil_from_days(days);
-            assert_eq!(days_from_civil(year, month, day), days);
-        }
-        assert!(is_leap(2000) && is_leap(2024) && !is_leap(1900) && !is_leap(2100));
-    }
-
-    #[test]
-    fn host_capabilities_are_detected_on_this_mac() {
-        let host = HostCapabilities::detect();
-        assert!(host.logical_processors.unwrap() >= 1);
-        assert!(host.page_size.unwrap() >= 4096);
-        #[cfg(target_os = "macos")]
-        assert!(host.physical_memory.unwrap() >= 1 << 30);
-    }
 }
 
 pub(super) fn get_computer_name_w_typed(
@@ -767,4 +737,27 @@ fn get_version_ex_impl(
         memory.write_u8(ex + 7, 0).map_err(fault)?;
     }
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_conversion_round_trips_across_leap_and_century_boundaries() {
+        for days in (-DAYS_1601_TO_1970..2_000_000).step_by(997) {
+            let (year, month, day) = civil_from_days(days);
+            assert_eq!(days_from_civil(year, month, day), days);
+        }
+        assert!(is_leap(2000) && is_leap(2024) && !is_leap(1900) && !is_leap(2100));
+    }
+
+    #[test]
+    fn host_capabilities_are_detected_on_this_mac() {
+        let host = HostCapabilities::detect();
+        assert!(host.logical_processors.unwrap() >= 1);
+        assert!(host.page_size.unwrap() >= 4096);
+        #[cfg(target_os = "macos")]
+        assert!(host.physical_memory.unwrap() >= 1 << 30);
+    }
 }

@@ -5704,3 +5704,36 @@ service kernel32.dll GetFileType(handle: ptr) -> u64
     ref fileapi.h GetFileType
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::the_file_type_distinguishes_disks_consoles_and_other_objects
+
+
+service kernel32.dll WriteConsoleOutputW(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler write_console_output_w
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension, exactly as documented
+    ref wincon.h WriteConsoleOutputW
+    test runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+
+service kernel32.dll WriteConsoleOutputA(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler write_console_output_a
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension, exactly as documented
+    ref wincon.h WriteConsoleOutputA
+    test runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+
+service kernel32.dll ReadConsoleOutputW(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler read_console_output_w
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension, exactly as documented
+    ref wincon.h ReadConsoleOutputW
+    test runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+
+service kernel32.dll ReadConsoleOutputA(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler read_console_output_a
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension, exactly as documented
+    ref wincon.h ReadConsoleOutputA
+    test runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+

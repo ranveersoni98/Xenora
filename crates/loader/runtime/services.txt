@@ -2203,6 +2203,14 @@ service ucrtbase.dll nearbyint(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
 service ucrtbase.dll nextafterf(x: f32, y: f32) -> f32
     handler nextafterf
     status partial
@@ -2945,7 +2953,86 @@ service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
     ref xnotify.cpp _Cnd_do_broadcast_at_thread_exit
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
 
+# The MSVCP thread surface, following the public STL contract: thread
+# lifetime, identification and scheduling cooperation share the runtime's
+# guest thread table and cooperative scheduler.
 
+service msvcp140.dll _Thrd_start(out: ptr, function: ptr, argument: ptr) -> u64
+    handler thrd_start
+    status implemented
+    fails with the documented error answer when the launch cannot complete
+    ref thread.cpp _Thrd_start
+    test guest_msvc_thread_create::thrd_create_handoff_and_completion_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_join(descriptor: ptr, out: ptr) -> u64
+    handler thrd_join
+    status implemented
+    fails with the documented error answer for a descriptor the table does not carry
+    ref thread.cpp _Thrd_join
+    test guest_msvc_thread::thread_services_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_detach(descriptor: ptr) -> u64
+    handler thrd_detach
+    status implemented
+    fails never of its own: THRD_ERROR for an invalid handle is the documented answer, not a failure
+    ref thread.cpp _Thrd_detach
+    test guest_msvc_thread::thread_services_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_exit(code: u32) -> u64
+    handler thrd_exit
+    status implemented
+    fails never of its own: the service never returns, unwinding the guest thread exactly as the contract requires
+    ref thread.cpp _Thrd_exit
+    test guest_msvc_thread::thread_services_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_equal(left: ptr, right: ptr) -> u64
+    handler thrd_equal
+    status implemented
+    fails with the memory fault unmapped descriptor storage answers
+    ref thread.cpp _Thrd_equal
+    test guest_msvc_thread::thread_services_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_current(out: ptr) -> u64
+    handler thrd_current
+    status implemented
+    fails with the memory fault unwritable descriptor storage answers
+    ref thread.cpp _Thrd_current
+    test guest_msvc_thread::thread_services_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_id() -> u64
+    handler thrd_id
+    status implemented
+    fails never: the calling thread always has an identifier
+    ref thread.cpp _Thrd_id
+    test guest_msvc_thread::thread_services_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_yield() -> u64
+    handler thrd_yield
+    status implemented
+    fails never: the cooperation hint always succeeds
+    ref thread.cpp _Thrd_yield
+    test guest_msvc_thread::thread_services_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_sleep(duration: ptr) -> u64
+    handler thrd_sleep
+    status implemented
+    fails with the memory fault unmapped timespec storage answers
+    ref thread.cpp _Thrd_sleep
+    test guest_msvc_thread::thread_services_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_abort() -> u64
+    handler thrd_abort
+    status partial
+    fails never of its own: the service never returns, ending the process exactly as the contract requires
+    ref thread.cpp _Thrd_abort
+    test guest_msvc_thread_compat::thread_compat_topology_and_abort_follow_the_microsoft_contract
+
+service msvcp140.dll _Thrd_hardware_concurrency() -> u64
+    handler thrd_hardware_concurrency
+    status partial
+    fails never: the clamped processor count is always available
+    ref thread.cpp _Thrd_hardware_concurrency
+    test guest_msvc_thread_compat::thread_compat_topology_and_abort_follow_the_microsoft_contract
 # The MSVCP codecvt locale::id data exports, following the public STL contract:
 # one distinct zero-initialized pointer-sized guest object per specialization,
 # allocated lazily on first binding.
@@ -2956,13 +3043,11 @@ data msvcp140_codecvt_ids.dll ?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
 
-
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_schar16_data
     status partial
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
-
 
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_uchar_data
@@ -2970,13 +3055,11 @@ data msvcp140_codecvt_ids.dll ?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
 
-
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_uchar16_data
     status partial
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
-
 
 # The MSVCP ostream insertion surface, following the public STL contract:
 # formatted output honoring the stream's flags, width and precision through
@@ -3381,6 +3464,34 @@ service kernel32.dll WerRegisterFile(file: ptr, kind: u32, flags: u32) -> i32
     alias api-ms-win-core-windowserrorreporting-l1-1-0.dll
     fails never: registration is accepted and forgotten, since no host WER integration exists
     ref werapi.h WerRegisterFile
+
+
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
 
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the

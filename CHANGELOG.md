@@ -176,6 +176,7 @@ exact revision and known limitations.
   null-block inheritance (#1823).
 
 ### Added
+- The MSVCP thread surface (`_Thrd_start`/`_Thrd_join`/`_Thrd_detach`/`_Thrd_exit`, the identification queries `_Thrd_equal`/`_Thrd_current`/`_Thrd_id`, and the scheduling cooperation `_Thrd_yield`/`_Thrd_sleep`/`_Thrd_abort`/`_Thrd_hardware_concurrency`) moved into the typed runtime-service catalog, the launch handoff and the cooperative-scheduler integration moving verbatim.
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 
 - The compute and graphics MSL emitters now append only the binary16 helper

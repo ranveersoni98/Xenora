@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Add bounded FLAT/GLOBAL dword and dwordx4 compute memory forms with separate input and output apertures, static alignment and lane-disjoint bounds checks, and a synthetic copy fixture.
+
 - `kernel32.dll` now generates the copy and temporary-name services from the typed runtime-service catalog: `CopyFileW`, `CopyFileA` and `GetTempFileNameA`. The contracts are unchanged: the copy honors the fail-if-exists flag through the shared drive helper, and the temporary name materializes the empty file it reserves with the lowercased three-byte prefix, the guest-or-allocated unique number and the documented refusal ordering. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
 - The kernel32 yield service `SwitchToThread` now generates from the typed runtime-service catalog alongside the rest of the thread query family, with `crates/loader/tests/runtime_thread_queries.rs` witnessing the one-thread case (`#2142`).
@@ -440,6 +442,12 @@ exact revision and known limitations.
   supported. Synthetic pixel, range, non-finite and alias tests passed on
   the software reference and, for pixel, non-finite and alias cases, native
   Apple Silicon Metal with validation enabled (#2125).
+- A textured `DrawInstanced` draws each complete triangle in order from the
+  start vertex, using the position and texture coordinate in every vertex
+  record. A trailing partial triangle and fewer than three vertices draw
+  nothing. The draw preflights all complete vertex data and refuses input
+  resources aliased with the target or from another device. The single-
+  instance limit remains (#2172).
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 

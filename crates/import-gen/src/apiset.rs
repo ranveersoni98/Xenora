@@ -75,6 +75,10 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             "api-ms-win-core-errorhandling-l1-1-0.dll",
             "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
             "api-ms-win-core-string-l1-1-0.dll",
+            // The obsolete string set is on Microsoft's "Windows API sets"
+            // page as well: it carries the legacy lstr family beside the
+            // supported string set above.
+            "api-ms-win-core-string-obsolete-l1-1-0.dll",
             "api-ms-win-core-localization-l1-2-0.dll",
             "api-ms-win-core-localization-l1-2-3.dll",
             "api-ms-win-core-console-l1-1-0.dll",

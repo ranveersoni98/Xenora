@@ -4235,6 +4235,52 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// ReadFile transfers bytes from the file or pipe at its position.
+    pub fn read_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            false,
+        )
+    }
+
+    /// WriteFile transfers bytes into the file or pipe at its position.
+    pub fn write_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            true,
+        )
+    }
+
     /// _fullpath resolves the narrow CRT form with the errno contract.
     pub fn crt_fullpath(
         context: &mut ServiceContext<'_>,

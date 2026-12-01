@@ -4242,6 +4242,60 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// CreateFileW opens or creates the wide path through the shared core.
+    pub fn create_file_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            path,
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+            false,
+        )
+    }
+
+    /// CreateFileA opens or creates the narrow path through the shared core.
+    pub fn create_file_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            path,
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+            true,
+        )
+    }
+
     /// RegOpenKeyW answers the legacy wide open of the current-user hive.
     pub fn reg_open_key_w(
         context: &mut ServiceContext<'_>,

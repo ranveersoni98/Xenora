@@ -15,13 +15,10 @@ use crate::meta::EncodingFamily;
 pub use crate::semantics_gen::{FORM_IDS, FORMS, GENERATED_SCHEMA};
 
 /// Version of the registry schema this crate was generated against.
-
 pub const SCHEMA: u32 = 1;
 
 /// Reusable semantic primitive selected by a form. Closed: the generator rejects
-
 /// any other name, and each primitive has one implementation in `primitive.rs`.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     /// Integer addition.
@@ -172,6 +169,8 @@ pub enum Operation {
     BranchVccZero,
     /// Branch when EXEC is zero.
     BranchExecZero,
+    /// Branch when EXEC is nonzero.
+    BranchExecNonzero,
     /// Complete an outstanding vector load.
     WaitLoad,
     /// Swap the two old per-lane VGPR values (guide 12.8).
@@ -265,9 +264,7 @@ pub enum Operation {
 }
 
 /// Per-lane operation with one input and one result: integer and bit forms,
-
 /// binary32 rounding to an integral value and integer to binary32 conversion.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorUnary {
     /// Bitwise complement.
@@ -353,11 +350,8 @@ pub enum VectorUnary {
 }
 
 /// The per-lane integer operation a vector form lowers to. One reusable MSL
-
 /// template exists per variant; a form selects it through its declared
-
 /// operation and signedness, never through its opcode.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorBinary {
     /// Wrapping `a + b`.
@@ -487,7 +481,6 @@ impl VectorBinary {
 }
 
 /// Per-lane operation with three inputs and one result.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorTernary {
     /// Binary32 median under the guide 12.12 V_MED3_F32 pseudocode.
@@ -537,21 +530,13 @@ pub enum VectorTernary {
 }
 
 /// Per-lane packed 16-bit operation selected by the VOP3P registry forms.
-
 ///
-
 /// Guide 12.10, printed pages 162-164: each variant operates on both 16-bit
-
 /// halves of the dword. The integer results wrap at 16 bits; CLAMP, which
-
 /// would saturate, is outside the first batch. The operand order matches the
-
 /// encoding fields: for the three shift variants S0 carries the per-half
-
 /// count (`S0.u[3:0]` for the low half, `S0.u[19:16]` for the high half) and
-
 /// S1 the shifted value, because the guide pseudocode is `D = S1 op S0`.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorPacked {
     /// Unsigned 16-bit addition of each half.
@@ -665,7 +650,6 @@ impl VectorPacked {
 }
 
 /// How the operands are interpreted. `Bitwise` exactly when the operation is logical.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Signedness {
     /// Unsigned integers.
@@ -679,7 +663,6 @@ pub enum Signedness {
 }
 
 /// Per-lane VOP2 operation selected by the semantic registry.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorLowering {
     /// Two explicit operands, with no implicit lane input.
@@ -689,7 +672,6 @@ pub enum VectorLowering {
 }
 
 /// VOP2 primitives with an implicit per-lane VCC input.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorVcc {
     /// Choose S1 when the VCC bit is set, otherwise S0.
@@ -701,7 +683,6 @@ pub enum VectorVcc {
 }
 
 /// Implicit condition or carry input.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CarryIn {
     /// No implicit condition or carry input.
@@ -713,7 +694,6 @@ pub enum CarryIn {
 }
 
 /// What a form writes to SCC.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SccEffect {
     /// SCC is not written.
@@ -733,7 +713,6 @@ pub enum SccEffect {
 }
 
 /// Where a form writes its lane mask, if any.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaskEffect {
     /// Not written.
@@ -754,7 +733,6 @@ pub enum MaskEffect {
 }
 
 /// Wave-size restriction.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wave {
     /// Behaviour does not depend on the wave size.
@@ -764,7 +742,6 @@ pub enum Wave {
 }
 
 /// Shared operand rule. The decoder implements each rule once.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperandRule {
     /// SOP2: SDST is s0-s105; SSRC0/SSRC1 are s0-s105, inline integers -16..64
@@ -932,7 +909,6 @@ pub enum OperandRule {
 }
 
 /// Evidence a form needs before it counts as verified.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Evidence {
     /// `crates/ref` lockstep reference.
@@ -946,7 +922,6 @@ pub enum Evidence {
 }
 
 /// Public document a [`SpecRef`] points at.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Document {
     /// AMD RDNA 2 ISA reference guide (PDF).
@@ -956,7 +931,6 @@ pub enum Document {
 }
 
 /// One public specification reference.
-
 pub struct SpecRef {
     /// Source document.
     pub document: Document,
@@ -967,7 +941,6 @@ pub struct SpecRef {
 }
 
 /// One validated registry row, emitted as a static table by the generator.
-
 pub struct FormSemantics {
     /// XML instruction name, the stable form identity.
     pub name: &'static str,

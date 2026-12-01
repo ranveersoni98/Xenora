@@ -16,16 +16,16 @@ independent acceptance or compatibility claims.
 | Typed registry services | 459 |
 | Manual code registrations | 933 |
 | Canonical libraries | 33 |
-| Implemented | 321 |
-| Partial | 1071 |
+| Implemented | 317 |
+| Partial | 1075 |
 | Stub | 0 |
 | Data-import services | 20 |
 | Aliases of every kind | 1112 |
 | API-set aliases | 897 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 77 |
+| Statuses never explicitly set | 73 |
 | Duplicate canonical registrations | 0 |
-| Structural consistency findings | 9 |
+| Structural consistency findings | 8 |
 
 ## Canonical services by library
 
@@ -38,7 +38,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 368 | 81 | 287 | 0 | 45 | 323 | 0 | 31 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 368 | 81 | 287 | 0 | 41 | 327 | 0 | 27 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -97,16 +97,13 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!FindFirstFileExA (name)</code> | implemented | manual |
 | <code>kernel32.dll!FindFirstFileExW (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetCompressedFileSizeA (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetDiskFreeSpaceExA (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetDriveTypeA (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetDriveTypeW (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetFileSize (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetFileTime (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetLogicalDrives (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetProcessTimes (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
 | <code>kernel32.dll!IsWow64Process (name)</code> | implemented | manual |
+| <code>kernel32.dll!LocalFileTimeToFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!MapViewOfFileEx (name)</code> | implemented | manual |
 | <code>kernel32.dll!MoveFileExA (name)</code> | implemented | manual |
 | <code>kernel32.dll!MoveFileExW (name)</code> | implemented | manual |
@@ -118,7 +115,6 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceFrequency (name)</code> | implemented | manual |
 | <code>kernel32.dll!SetFileAttributesA (name)</code> | implemented | manual |
-| <code>kernel32.dll!SetHandleInformation (name)</code> | implemented | manual |
 | <code>msvcrt.dll!__iob_func (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_getpid (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_onexit (name)</code> | implemented | manual |
@@ -192,9 +188,7 @@ None.
 
 ### Typed/live status mismatches
 
-| Row | Detail |
-| --- | --- |
-| 1 | <code>{"kind": "name", "library": "kernel32.dll", "live_status": "partial", "symbol": "IsDBCSLeadByteEx", "typed_status": "implemented"}</code> |
+None.
 
 ### Typed aliases absent from the live registry
 

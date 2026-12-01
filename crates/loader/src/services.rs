@@ -6938,4 +6938,42 @@ pub(crate) mod handlers {
         let teb = context.teb;
         super::events::create_mutex_ex_typed(context.state, teb, attributes, name, flags, access)
     }
+
+    pub fn get_disk_free_space_ex(
+        context: &mut ServiceContext<'_>,
+        _root: u64,
+        free_to_user: u64,
+        total: u64,
+        total_free: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            free_to_user,
+            total,
+            total_free,
+        )
+    }
+
+    pub fn set_handle_information(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        _mask: u64,
+        _flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_handle_information_typed(context.state, teb, handle)
+    }
+
+    pub fn get_logical_drives(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let _ = context;
+        super::files::get_logical_drives_typed()
+    }
+
+    pub fn get_drive_type(context: &mut ServiceContext<'_>, _root: u64) -> Outcome<u64> {
+        let _ = context;
+        super::files::get_drive_type_typed()
+    }
 }

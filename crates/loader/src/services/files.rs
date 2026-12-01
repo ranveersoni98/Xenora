@@ -3931,3 +3931,50 @@ mod tests {
         assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
     }
 }
+
+pub(super) fn get_drive_type_typed() -> Result<u64, ExitReason> {
+    Ok(3)
+}
+
+pub(super) fn get_disk_free_space_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    free_to_user: u64,
+    total: u64,
+    total_free: u64,
+) -> Result<u64, ExitReason> {
+    let gig = 1u64 << 30;
+    for pointer in [free_to_user, total, total_free] {
+        if pointer == 0 {
+            continue;
+        }
+        if memory.check_write(pointer, 8).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        memory
+            .write_u64(pointer, gig)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if free_to_user == 0 && total == 0 && total_free == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_logical_drives_typed() -> Result<u64, ExitReason> {
+    Ok(1 << 2)
+}
+
+pub(super) fn set_handle_information_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    if objects.handles.contains_key(&handle) {
+        Ok(1)
+    } else {
+        state.fail(teb, ERROR_INVALID_HANDLE, 0)
+    }
+}

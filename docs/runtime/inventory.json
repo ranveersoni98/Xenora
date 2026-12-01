@@ -1117,7 +1117,7 @@
       "canonical_symbol": "LocalFileTimeToFileTime",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "partial",
+      "status": "implemented",
       "symbol": "LocalFileTimeToFileTime"
     },
     {
@@ -11254,27 +11254,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetDiskFreeSpaceExA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetDriveTypeA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetDriveTypeW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetFileSize"
       },
       {
@@ -11283,13 +11262,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "GetFileTime"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetLogicalDrives"
       },
       {
         "kind": "name",
@@ -11318,6 +11290,13 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "IsWow64Process"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "LocalFileTimeToFileTime"
       },
       {
         "kind": "name",
@@ -11395,13 +11374,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "SetFileAttributesA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "SetHandleInformation"
       },
       {
         "kind": "name",
@@ -11729,15 +11701,7 @@
     "source_mismatches": [],
     "typed_aliases_missing": [],
     "typed_entries_missing_live": [],
-    "typed_status_mismatches": [
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "live_status": "partial",
-        "symbol": "IsDBCSLeadByteEx",
-        "typed_status": "implemented"
-      }
-    ]
+    "typed_status_mismatches": []
   },
   "schema": 1,
   "services": [
@@ -12256,7 +12220,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "AreFileApisANSI"
@@ -13326,9 +13290,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetDiskFreeSpaceExA"
     },
     {
@@ -13336,7 +13300,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetDiskFreeSpaceExW"
@@ -13356,9 +13320,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetDriveTypeA"
     },
     {
@@ -13366,9 +13330,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetDriveTypeW"
     },
     {
@@ -13526,7 +13490,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileType"
@@ -13606,9 +13570,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetLogicalDrives"
     },
     {
@@ -14336,7 +14300,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "IsDBCSLeadByteEx"
@@ -14466,9 +14430,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "LocalFileTimeToFileTime"
     },
     {
@@ -15206,7 +15170,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileApisToANSI"
@@ -15216,7 +15180,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileApisToOEM"
@@ -15276,9 +15240,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "SetHandleInformation"
     },
     {
@@ -25668,13 +25632,13 @@
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 321,
-    "implicit_status_services": 77,
+    "implemented": 317,
+    "implicit_status_services": 73,
     "libraries": 33,
     "manual_services": 933,
     "ordinal_aliases": 35,
-    "partial": 1071,
-    "structural_consistency_findings": 9,
+    "partial": 1075,
+    "structural_consistency_findings": 8,
     "stub": 0,
     "typed_registry_entries": 459,
     "typed_services": 459,

@@ -6896,3 +6896,49 @@ service msvcrt.dll waitpid(handle: u64, status: ptr, options: u32) -> u64
     note the POSIX-compatibility spelling of the same collection, handle first; absent from the UCRT import surface, legacy msvcrt only
     ref process.h waitpid
     test waitpid_collects_with_the_handle_in_the_posix_position
+
+# Condition variables documented in synchronization.h: in-place cells, the
+# sleep releasing exactly one entry of the caller's lock, timeout zero the
+# documented expiry answer.
+
+service kernel32.dll InitializeConditionVariable(variable: ptr) -> void
+    handler initialize_condition_variable
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never
+    ref synchronization.h InitializeConditionVariable
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll WakeConditionVariable(variable: ptr) -> void
+    handler wake_condition_variable
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never
+    ref synchronization.h WakeConditionVariable
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll WakeAllConditionVariable(variable: ptr) -> void
+    handler wake_all_condition_variable
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never
+    ref synchronization.h WakeAllConditionVariable
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll SleepConditionVariableCS(variable: ptr, section: ptr, timeout: u32) -> u32
+    handler sleep_condition_variable_cs
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails 0 with ERROR_TIMEOUT when the timeout expires; sleeping on an unheld or doubly-held section is the documented unsupported case
+    ref synchronization.h SleepConditionVariableCS
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll SleepConditionVariableSRW(variable: ptr, lock: ptr, timeout: u32, flags: u32) -> u32
+    handler sleep_condition_variable_srw
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails 0 with ERROR_TIMEOUT when the timeout expires, and 0 with ERROR_INVALID_PARAMETER for unknown lock-mode flags; sleeping on an unheld lock is the documented unsupported case
+    ref synchronization.h SleepConditionVariableSRW
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+

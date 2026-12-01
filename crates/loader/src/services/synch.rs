@@ -567,7 +567,6 @@ fn write_slist(
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    register_srw_and_conditions(registry, state);
     register_init_once(registry, state);
     register_slist(registry, state);
 }
@@ -701,88 +700,89 @@ pub(super) fn initialize_srw(
     Ok(())
 }
 
-fn register_srw_and_conditions(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    registry.register(KERNEL32, "InitializeConditionVariable", |args, _, mem| {
-        check_word(mem, args.rcx)?;
-        mem.write_u64(args.rcx, 0).map_err(fault)?;
-        Ok(0)
-    });
-    for (symbol, all) in [
-        ("WakeConditionVariable", false),
-        ("WakeAllConditionVariable", true),
-    ] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, _, mem| {
-            check_word(mem, args.rcx)?;
-            s.wake_condition(args.rcx, all);
-            Ok(0)
-        });
+/// `InitializeConditionVariable`: zero the caller's cell.
+pub(super) fn initialize_condition_variable(
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Result<(), ExitReason> {
+    check_word(memory, address)?;
+    memory.write_u64(address, 0).map_err(fault)?;
+    Ok(())
+}
+
+/// `WakeConditionVariable`/`WakeAllConditionVariable`: wake one or every
+/// sleeper parked on the variable.
+pub(super) fn wake_condition_variable(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    all: bool,
+) -> Result<(), ExitReason> {
+    check_word(memory, address)?;
+    state.wake_condition(address, all);
+    Ok(())
+}
+
+/// `SleepConditionVariableCS`: sleep on the variable, releasing one entry of
+/// the caller's critical section. A doubly-held section would stay owned
+/// while its owner sleeps, the documented unsupported shape.
+pub(super) fn sleep_condition_variable_cs(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    variable: u64,
+    section: u64,
+    timeout: u32,
+) -> Result<u64, ExitReason> {
+    if let Some(result) = resume_sleep(state, memory, teb) {
+        return result;
     }
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SleepConditionVariableCS",
-        move |args, cpu, mem| {
-            if let Some(result) = resume_sleep(&s, mem, cpu.gs_base) {
-                return result;
-            }
-            check_word(mem, args.rcx)?;
-            let timeout = args.r8 as u32;
-            let recursion = {
-                let synch = s.synch.lock().expect("guest synchronization state");
-                synch
-                    .sections
-                    .get(&args.rdx)
-                    .filter(|section| section.owner == Some(cpu.gs_base))
-                    .map(|section| section.recursion)
-            };
-            // A sleep releases one entry, so another one would keep the section
-            // owned while its owner sleeps.
-            if recursion.is_none_or(|count| timeout != 0 && count != 1) {
-                return unsupported();
-            }
-            let lock = SleepLock::Section(args.rdx);
-            sleep_condition(&s, mem, cpu.gs_base, args.rcx, lock, timeout)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SleepConditionVariableSRW",
-        move |args, cpu, mem| {
-            if let Some(result) = resume_sleep(&s, mem, cpu.gs_base) {
-                return result;
-            }
-            check_word(mem, args.rcx)?;
-            let flags = args.r9 as u32;
-            if flags & !CONDITION_VARIABLE_LOCKMODE_SHARED != 0 {
-                return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let mode = if flags == 0 {
-                SrwMode::Exclusive
-            } else {
-                SrwMode::Shared
-            };
-            if !holds_srw(&s, args.rdx, cpu.gs_base, mode) {
-                return unsupported();
-            }
-            let lock = SleepLock::Srw(args.rdx, mode);
-            sleep_condition(&s, mem, cpu.gs_base, args.rcx, lock, args.r8 as u32)
-        },
-    );
-
-    for symbol in [
-        "InitializeConditionVariable",
-        "WakeConditionVariable",
-        "WakeAllConditionVariable",
-        "SleepConditionVariableCS",
-        "SleepConditionVariableSRW",
-    ] {
-        registry.alias(SYNCH_API_2, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
+    check_word(memory, variable)?;
+    let recursion = {
+        let synch = state.synch.lock().expect("guest synchronization state");
+        synch
+            .sections
+            .get(&section)
+            .filter(|section| section.owner == Some(teb))
+            .map(|section| section.recursion)
+    };
+    // A sleep releases one entry, so another one would keep the section
+    // owned while its owner sleeps.
+    if recursion.is_none_or(|count| timeout != 0 && count != 1) {
+        return unsupported();
     }
+    let lock = SleepLock::Section(section);
+    sleep_condition(state, memory, teb, variable, lock, timeout)
+}
+
+/// `SleepConditionVariableSRW`: sleep on the variable, releasing the caller's
+/// SRW entry in the mode the flags carry.
+pub(super) fn sleep_condition_variable_srw(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    variable: u64,
+    lock_address: u64,
+    timeout: u32,
+    flags: u32,
+) -> Result<u64, ExitReason> {
+    if let Some(result) = resume_sleep(state, memory, teb) {
+        return result;
+    }
+    check_word(memory, variable)?;
+    if flags & !CONDITION_VARIABLE_LOCKMODE_SHARED != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mode = if flags == 0 {
+        SrwMode::Exclusive
+    } else {
+        SrwMode::Shared
+    };
+    if !holds_srw(state, lock_address, teb, mode) {
+        return unsupported();
+    }
+    let lock = SleepLock::Srw(lock_address, mode);
+    sleep_condition(state, memory, teb, variable, lock, timeout)
 }
 
 /// Release the lock and sleep on a condition variable. A zero timeout releases

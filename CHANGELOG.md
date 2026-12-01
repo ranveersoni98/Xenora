@@ -190,6 +190,13 @@ exact revision and known limitations.
 
 - The x86 MFENCE, LFENCE and SFENCE forms now lower in the ARM64 DBT to one conservative inner-shareable data memory barrier each instead of using interpreter fallbacks. Guest state is unchanged under the current single-host-thread scheduler; this is preparation for future concurrent execution, not multi-thread TSO validation (#2183).
 
+- Moved the UCRT probe string and conversion services — `atoll`, `strtof`,
+  `_wcsicoll`, `strcpy_s`, `strcat_s`, `strncpy_s`, `strtok_s`, `wcscat_s` and
+  `wcsncpy` — from handwritten registrations into the typed runtime-service
+  catalog, with new direct-invocation witness coverage written first. The
+  dead `strtok` static fallback is gone: the registration always passed the
+  caller-owned context the CRT documents. Guest-visible behavior is unchanged.
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

@@ -4065,3 +4065,78 @@ service ucrtbase.dll _wspawnve(mode: i32, path: ptr, argv: ptr, envp: ptr) -> pt
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
 # US region are modeled, as the module documentation bounds the contract.
+# The probe string and conversion services (`api-ms-win-crt-convert-l1-1-0.dll`
+# and `api-ms-win-crt-string-l1-1-0.dll`): parsing, secure copies and the
+# tokenizing pair, each with its documented errno answer.
+
+service ucrtbase.dll atoll(input: ptr) -> u64
+    handler atoll_s
+    status implemented
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    fails never of its own: a non-numeric input answers zero; stops the guest for memory it cannot read
+    ref stdlib.h atoll
+    test crt_probe_strings::atoll_parses_digits_signs_and_saturation_edges
+
+service ucrtbase.dll strtof(input: ptr, endptr: ptr) -> f32
+    handler strtof_s
+    status implemented
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    fails zero for a non-numeric input; stops the guest for memory it cannot read or write
+    ref stdlib.h strtof
+    test crt_probe_strings::strtof_answers_in_xmm0_and_reports_the_end
+
+service ucrtbase.dll _wcsicoll(a: ptr, b: ptr) -> u64
+    handler wcsicoll_s
+    status implemented
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails never of its own; stops the guest for memory it cannot read
+    ref string.h _wcsicoll
+    test crt_probe_strings::wcsicoll_compares_case_insensitively_with_length_fallback
+
+service ucrtbase.dll strcpy_s(dst: ptr, dstsz: u64, src: ptr) -> u64
+    handler strcpy_s_s
+    status implemented
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails EINVAL for a null argument, ERANGE with the destination emptied when the text does not fit
+    ref string.h strcpy_s
+    test crt_probe_strings::strcpy_s_copies_or_empty_string_on_range
+
+service ucrtbase.dll strcat_s(dst: ptr, dstsz: u64, src: ptr) -> u64
+    handler strcat_s_s
+    status implemented
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails EINVAL for a null argument, ERANGE with the destination emptied when the concatenation does not fit
+    ref string.h strcat_s
+    test crt_probe_strings::strcat_s_appends_within_the_declared_size
+
+service ucrtbase.dll strncpy_s(dst: ptr, dstsz: u64, src: ptr, reserved: u64, count: u64) -> u64
+    handler strncpy_s_s
+    status implemented
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails EINVAL for a null argument, ERANGE with the destination emptied when the counted copy does not fit
+    ref string.h strncpy_s — the probe binaries pass the count as the fifth argument, on the stack
+    test crt_probe_strings::strncpy_s_counts_from_the_fifth_stack_argument
+
+service ucrtbase.dll strtok_s(s: ptr, delim: ptr, ctx: ptr) -> u64
+    handler strtok_s_s
+    status implemented
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails null when the input is exhausted; stops the guest for memory it cannot read or write
+    ref string.h strtok_s
+    test crt_probe_strings::strtok_s_sequences_tokens_through_the_caller_context
+
+service ucrtbase.dll wcscat_s(dst: ptr, dstsz: u64, src: ptr) -> u64
+    handler wcscat_s_s
+    status implemented
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails EINVAL for a null argument, ERANGE with the destination emptied when the concatenation does not fit
+    ref wchar.h wcscat_s
+    test crt_probe_strings::wcscat_s_appends_wide_within_the_declared_size
+
+service ucrtbase.dll wcsncpy(dst: ptr, src: ptr, count: u64) -> u64
+    handler wcsncpy_s
+    status implemented
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails never of its own: the copy zero-pads the remaining width exactly as the CRT documents; stops the guest for memory it cannot read or write
+    ref wchar.h wcsncpy
+    test crt_probe_strings::wcsncpy_pads_the_remaining_width_with_zeroes

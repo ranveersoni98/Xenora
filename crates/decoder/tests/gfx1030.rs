@@ -1928,6 +1928,36 @@ fn llvm_disassemble(fixture: &[u8]) -> std::process::Output {
     llvm_mc(&["-disassemble"], input.as_bytes())
 }
 
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn graphics_vop3_unary_fixture_matches_llvm() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/x9-vop3-unary-ps.bin");
+    let output = llvm_disassemble(fixture);
+    assert_llvm_success(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let llvm: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.split_once("; encoding: ["))
+        .collect();
+    let decoded = decode(Architecture::Gfx1030, fixture).unwrap();
+    assert_eq!(llvm.len(), 8);
+    assert_eq!(decoded.len(), llvm.len());
+    let mut offset = 0;
+    for ((assembly, encoding), instruction) in llvm.into_iter().zip(decoded) {
+        let bytes = encoding_bytes(encoding);
+        let end = offset + bytes.len();
+        assert_eq!(instruction.offset, offset);
+        assert_eq!(usize::from(instruction.byte_len), bytes.len());
+        assert_eq!(bytes, fixture[offset..end]);
+        assert_eq!(
+            instruction.instruction.to_string(),
+            normalize_llvm_assembly(assembly.trim(), end)
+        );
+        offset = end;
+    }
+    assert_eq!(offset, fixture.len());
+}
+
 fn distinguishes_llvm_invalid_encodings_from_xenora_subset_rejections() {
     let malformed: &[&[u32]] = &[
         &[0xffff_ffff],

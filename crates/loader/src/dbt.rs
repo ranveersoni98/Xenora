@@ -1618,6 +1618,7 @@ pub fn is_native(insn: &Insn) -> bool {
         Op::Bt => scanned && insn.encoding == Encoding::RmReg,
         Op::Pop => insn.encoding == Encoding::OpReg,
         Op::Mov
+        | Op::Movbe
         | Op::Movzx
         | Op::Movsx
         | Op::Movsxd
@@ -2425,6 +2426,23 @@ impl Emitter<'_> {
                     self.store_rm(insn, X10, completed);
                 }
             },
+            Op::Movbe => {
+                match insn.encoding {
+                    Encoding::RmReg => self.load_reg(X9, insn.reg),
+                    Encoding::RegRm => self.load_rm(X9, insn, completed),
+                    _ => unreachable!("MOVBE has only memory register forms"),
+                }
+                match insn.size {
+                    2 => self.asm.rev16_32(X10, X9),
+                    4 => self.asm.rev(X10, X9, false),
+                    _ => self.asm.rev(X10, X9, true),
+                }
+                match insn.encoding {
+                    Encoding::RmReg => self.store_rm(insn, X10, completed),
+                    Encoding::RegRm => self.store_reg(insn.reg, insn.size, X10),
+                    _ => unreachable!("MOVBE has only memory register forms"),
+                }
+            }
             Op::Movzx | Op::Movsx | Op::Movsxd => {
                 self.load_rm(X9, insn, completed);
                 match (insn.op, insn.rm_size) {

@@ -297,6 +297,11 @@ impl Arm64Assembler {
         );
     }
 
+    /// REV16 Wd, Wn: reverse the bytes in each 16-bit halfword.
+    pub fn rev16_32(&mut self, d: u8, n: u8) {
+        self.emit(0x5ac0_0400 | ((u32::from(n) & 0x1f) << 5) | (u32::from(d) & 0x1f));
+    }
+
     /// REV Xd, Xn, or REV Wd, Wn when not `wide`
     pub fn rev(&mut self, d: u8, n: u8, wide: bool) {
         self.emit(

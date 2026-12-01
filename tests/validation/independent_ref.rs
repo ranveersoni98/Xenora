@@ -196,8 +196,31 @@ enum Insn {
     VUnary(u32, u8, CmpSrc),
     /// `v_swap_b32 vD, vS` (VOP1 opcode 101).
     VSwap(u8, u8),
-    Load(u8, LoadWidth),
-    Store(u8, StoreWidth),
+    /// Indexed MUBUF load of `width`-spanned consecutive dwords; narrowed
+    /// widths mask or sign-extend the addressed word.
+    Load {
+        data: u8,
+        index: u8,
+        width: LoadWidth,
+    },
+    /// Indexed MUBUF store of `width`-spanned consecutive dwords.
+    Store {
+        data: u8,
+        index: u8,
+        width: StoreWidth,
+    },
+    /// Indexed wrapping unsigned buffer add; GLC selects the old-value return.
+    AtomicAdd {
+        data: u8,
+        index: u8,
+        returning: bool,
+    },
+    /// Indexed buffer compare-and-swap; `data + 1` is the comparand.
+    AtomicCmpSwap {
+        data: u8,
+        index: u8,
+        returning: bool,
+    },
     WaitRead,
     WaitWrite,
     /// SMEM `s_buffer_load_dword`, `_x2` or `_x4` from the synthetic input
@@ -237,26 +260,56 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
         return Err("code exceeds limit".to_string());
     }
     let program = decode(code)?;
-    let mut output = Vec::with_capacity(input.len());
-    for wave in input.chunks(32) {
-        output.extend(run_wave(&program, wave, input)?);
+    let initial_output = if uses_indexed_buffer_memory(&program) {
+        0
+    } else {
+        OUTPUT_POISON
+    };
+    let mut memory = vec![initial_output; input.len()];
+    let mut normal_writes = vec![false; input.len()];
+    let mut atomic_writes = vec![false; input.len()];
+    for (wave_index, wave) in input.chunks(32).enumerate() {
+        run_wave(
+            &program,
+            wave,
+            input,
+            wave_index * 32,
+            &mut memory,
+            &mut normal_writes,
+            &mut atomic_writes,
+        )?;
     }
-    Ok(output)
+    Ok(memory)
 }
 
 /// Per-lane vector and memory state of one wave lane.
 type PendingDsValue = Option<(u8, u32, Option<(u8, u32)>)>;
 
 struct Lane {
-    input: u32,
     vgpr: [Option<u32>; 256],
-    pending_read: Option<(u8, LoadWidth)>,
-    pending_write: Option<u32>,
+    pending_read: Option<PendingRead>,
+    pending_write: bool,
     /// Old/read values of one outstanding returning DS instruction.
     pending_ds: PendingDsValue,
-    written: Option<u32>,
+    store_executed: bool,
     /// A lane-local failure; the lane stops executing.
     error: Option<String>,
+}
+
+/// Captured results of one outstanding vector-memory read or returning atomic.
+#[derive(Clone, Copy)]
+struct PendingRead {
+    base: u8,
+    width: LoadWidth,
+    values: [u32; 4],
+}
+
+impl PendingRead {
+    fn contains(self, register: u8) -> bool {
+        register
+            .checked_sub(self.base)
+            .is_some_and(|delta| delta < self.width.span())
+    }
 }
 
 /// The lowest-index failed lane's error, in dispatch order.
@@ -273,17 +326,213 @@ fn wave_error(lanes: &mut [Lane], error: String) -> String {
     first_error(lanes).unwrap_or(error)
 }
 
-fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<Vec<u32>, String> {
+fn uses_indexed_buffer_memory(program: &[(usize, Insn)]) -> bool {
+    program.iter().any(|(_, insn)| match insn {
+        Insn::Load { index, width, .. } => *index != 0 || width.span() != 1,
+        Insn::Store { index, width, .. } => *index != 0 || width.span() != 1,
+        Insn::AtomicAdd { .. } | Insn::AtomicCmpSwap { .. } => true,
+        _ => false,
+    })
+}
+
+// Independently enumerate every possible dispatch index. Each known register
+// is represented by its value at all 4096 lanes, and arithmetic that could
+// wrap a word invalidates the address proof. The occupancy set is independent
+// of the actual buffer length, so discarded writes cannot hide aliases.
+struct WriteProof {
+    registers: Vec<Option<Vec<u32>>>,
+    occupied: std::collections::BTreeSet<u64>,
+}
+
+impl WriteProof {
+    fn new() -> Self {
+        let mut registers = vec![None; 256];
+        registers[0] = Some((0..MAX_INPUT_WORDS as u32).collect());
+        Self {
+            registers,
+            occupied: Default::default(),
+        }
+    }
+
+    fn clear(&mut self, start: u8, width: usize) {
+        let start = usize::from(start);
+        self.registers[start..start + width].fill(None);
+    }
+
+    fn write(&mut self, index: u8, width: u8, offset: usize) -> Result<(), String> {
+        let words = self.registers[usize::from(index)].as_ref().ok_or_else(|| {
+            format!("{offset:#x}: output index is not a provably affine lane expression")
+        })?;
+        for base in words {
+            for component in 0..width {
+                if !self
+                    .occupied
+                    .insert(u64::from(*base) + u64::from(component))
+                {
+                    return Err(format!("{offset:#x}: overlapping output memory writes"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn step(
+        &mut self,
+        insn: Insn,
+        mask: u32,
+        scalar: impl Fn(u8) -> Option<u32>,
+        offset: usize,
+    ) -> Result<(), String> {
+        if mask != u32::MAX
+            && matches!(
+                insn,
+                Insn::Load { .. }
+                    | Insn::Store { .. }
+                    | Insn::AtomicAdd { .. }
+                    | Insn::AtomicCmpSwap { .. }
+            )
+        {
+            return Err(format!(
+                "{offset:#x}: vector-memory operation requires statically full EXEC"
+            ));
+        }
+        if mask == 0 {
+            return Ok(());
+        }
+        let index = |reg: u8| self.registers[usize::from(reg)].as_ref();
+        let constant = |value: u32| vec![value; MAX_INPUT_WORDS];
+        let add = |left: &[u32], right: &[u32]| -> Option<Vec<u32>> {
+            left.iter()
+                .zip(right)
+                .map(|(left, right)| left.checked_add(*right))
+                .collect()
+        };
+        let (dst, proof) = match insn {
+            Insn::Store { index, width, .. } => return self.write(index, width.span(), offset),
+            Insn::AtomicAdd {
+                data,
+                index,
+                returning,
+            }
+            | Insn::AtomicCmpSwap {
+                data,
+                index,
+                returning,
+            } => {
+                self.write(index, 1, offset)?;
+                if returning {
+                    self.clear(data, 1);
+                }
+                return Ok(());
+            }
+            Insn::Load { data, width, .. } => {
+                self.clear(data, usize::from(width.span()));
+                return Ok(());
+            }
+            Insn::Ds(shape @ (2 | 3 | 5), _, dst, ..) => {
+                self.clear(dst, if shape == 3 { 2 } else { 1 });
+                return Ok(());
+            }
+            Insn::ImageSample { dst, dmask, .. } => {
+                self.clear(dst, dmask.count_ones() as usize);
+                return Ok(());
+            }
+            Insn::VSwap(dst, src) => {
+                if mask == u32::MAX {
+                    self.registers.swap(usize::from(dst), usize::from(src));
+                } else {
+                    self.clear(dst, 1);
+                    self.clear(src, 1);
+                }
+                return Ok(());
+            }
+            Insn::VMov(dst, Src::Imm(value)) => (dst, Some(constant(value))),
+            Insn::VMov(dst, Src::Reg(reg)) => (dst, index(reg).cloned()),
+            Insn::VMovFromSgpr(dst, src) => (dst, scalar(src).map(constant)),
+            Insn::VMovFromVcc(dst) => (dst, scalar(106).map(constant)),
+            Insn::VAddNc(dst, left, right) => {
+                (dst, index(left).and_then(|left| add(left, index(right)?)))
+            }
+            Insn::VInt(37, dst, left, right) => {
+                let left = match left {
+                    CmpSrc::Imm(value) => Some(constant(value)),
+                    CmpSrc::Vgpr(reg) => index(reg).cloned(),
+                    CmpSrc::Sgpr(reg) => scalar(reg).map(constant),
+                    CmpSrc::Vcc => scalar(106).map(constant),
+                };
+                (dst, left.and_then(|left| add(&left, index(right)?)))
+            }
+            Insn::VShiftLeft(dst, count, value) => {
+                let scaled = index(count).and_then(|counts| {
+                    let shift = counts[0];
+                    if counts.iter().any(|count| *count != shift) {
+                        return None;
+                    }
+                    let factor = 1_u32.checked_shl(shift)?;
+                    index(value)?
+                        .iter()
+                        .map(|value| value.checked_mul(factor))
+                        .collect()
+                });
+                (dst, scaled)
+            }
+            Insn::VAnd(dst, ..)
+            | Insn::VOr(dst, ..)
+            | Insn::VShiftRight(dst, ..)
+            | Insn::VShiftRightArithmetic(dst, ..)
+            | Insn::VXor(dst, ..)
+            | Insn::VInt(_, dst, ..)
+            | Insn::VF16(_, dst, ..)
+            | Insn::VPkrtz(dst, ..)
+            | Insn::VFloatVop3(_, dst, ..)
+            | Insn::VInt3(_, dst, ..)
+            | Insn::VF16Vop3(_, dst, ..)
+            | Insn::VF16TernaryVop3(_, dst, ..)
+            | Insn::VPackB32F16(dst, ..)
+            | Insn::VLdexpF16(dst, ..)
+            | Insn::VTernaryVop3(dst, ..)
+            | Insn::VPacked(_, dst, ..)
+            | Insn::VPackedMad(_, dst, ..)
+            | Insn::VPackedDot(_, dst, ..)
+            | Insn::VPackedF16(_, dst, ..)
+            | Insn::VPackedF16Fma(dst, ..)
+            | Insn::VIntVcc(_, dst, ..)
+            | Insn::VUnary(_, dst, ..) => (dst, None),
+            _ => return Ok(()),
+        };
+        self.registers[usize::from(dst)] = if mask == u32::MAX { proof } else { None };
+        Ok(())
+    }
+}
+
+fn run_wave(
+    program: &[(usize, Insn)],
+    wave: &[u32],
+    buffer: &[u32],
+    wave_start: usize,
+    memory: &mut [u32],
+    normal_writes: &mut [bool],
+    atomic_writes: &mut [bool],
+) -> Result<(), String> {
+    let indexed = uses_indexed_buffer_memory(program);
+    let mut write_proof = indexed.then(WriteProof::new);
+    let mut scalar_dynamic = [false; 128];
+    let mut scc_dynamic = false;
+    let mut proof_region_end = 0;
     let mut lanes: Vec<Lane> = wave
         .iter()
-        .map(|&input| Lane {
-            input,
-            vgpr: [None; 256],
-            pending_read: None,
-            pending_write: None,
-            pending_ds: None,
-            written: None,
-            error: None,
+        .enumerate()
+        .map(|(lane_index, _)| {
+            let mut vgpr = [None; 256];
+            vgpr[0] = indexed.then_some((wave_start + lane_index) as u32);
+            Lane {
+                vgpr,
+                pending_read: None,
+                pending_write: false,
+                pending_ds: None,
+                store_executed: false,
+                error: None,
+            }
         })
         .collect();
     // Scalar state is wave-uniform and shared by all lanes.
@@ -319,22 +568,119 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
             Err(error) => return Err(wave_error(&mut lanes, error)),
         };
 
+        if let Some(proof) = &mut write_proof {
+            let conditional = match insn {
+                Insn::BranchScc0(target) if scc_dynamic => Some(target),
+                Insn::BranchMask {
+                    target, register, ..
+                } if scalar_dynamic[register] => Some(target),
+                _ => None,
+            };
+            if let Some(end) = conditional {
+                let mut region_end = end;
+                for &(at, branch) in &program[pc + 1..] {
+                    if at >= end {
+                        break;
+                    }
+                    if let Insn::Branch(target) = branch {
+                        region_end = region_end.max(target);
+                    }
+                }
+                proof_region_end = region_end;
+                for &(at, skipped) in &program[pc + 1..] {
+                    if at >= proof_region_end {
+                        break;
+                    }
+                    proof.step(skipped, 1, |_| None, at)?;
+                }
+            }
+            let mask = if scalar_dynamic[EXEC_LO] || offset < proof_region_end {
+                1
+            } else {
+                execution_mask
+            };
+            proof.step(
+                insn,
+                mask,
+                |src| {
+                    if scalar_dynamic[usize::from(src)] {
+                        None
+                    } else {
+                        sgpr[usize::from(src)]
+                    }
+                },
+                offset,
+            )?;
+            let source_dynamic = |src: Src| match src {
+                Src::Reg(reg) => scalar_dynamic[usize::from(reg)],
+                Src::Imm(_) => false,
+            };
+            match insn {
+                Insn::SMov(dst, src) => scalar_dynamic[usize::from(dst)] = source_dynamic(src),
+                Insn::SUnary(opcode, dst, src) => {
+                    let dynamic = source_dynamic(src);
+                    scalar_dynamic[usize::from(dst)] = dynamic;
+                    if matches!(opcode, 7 | 13 | 15 | 52) {
+                        scc_dynamic = dynamic;
+                    }
+                }
+                Insn::SAlu(opcode, dst, a, b) => {
+                    let dynamic = source_dynamic(a)
+                        || source_dynamic(b)
+                        || (matches!(opcode, 4 | 5 | 10) && scc_dynamic);
+                    scalar_dynamic[usize::from(dst)] = dynamic;
+                    if !matches!(opcode, 10 | 36 | 38 | 53 | 54) {
+                        scc_dynamic = dynamic;
+                    }
+                }
+                Insn::SSaveExec(_, dst, src) => {
+                    let dynamic = source_dynamic(src) || scalar_dynamic[EXEC_LO];
+                    scalar_dynamic[usize::from(dst)] = dynamic;
+                    scalar_dynamic[EXEC_LO] = dynamic;
+                    scc_dynamic = dynamic;
+                }
+                Insn::SImm(opcode, dst, _) => match opcode {
+                    0 => scalar_dynamic[usize::from(dst)] = false,
+                    2 => scalar_dynamic[usize::from(dst)] |= scc_dynamic,
+                    3..=15 => scc_dynamic = scalar_dynamic[usize::from(dst)],
+                    _ => {}
+                },
+                Insn::SCmp(_, a, b) => scc_dynamic = source_dynamic(a) || source_dynamic(b),
+                Insn::SCmp64(_, a, b) => {
+                    scc_dynamic = [a, a + 1, b, b + 1]
+                        .into_iter()
+                        .any(|reg| scalar_dynamic[usize::from(reg)]);
+                }
+                Insn::SBitCmp(opcode, a, b) => {
+                    scc_dynamic = scalar_dynamic[usize::from(a)]
+                        || scalar_dynamic[usize::from(b)]
+                        || (opcode >= 14 && scalar_dynamic[usize::from(a) + 1]);
+                }
+                Insn::SLoad { dst, dwords, .. } => {
+                    let start = usize::from(dst);
+                    scalar_dynamic[start..start + usize::from(dwords)].fill(true);
+                }
+                Insn::VCmp { dst, .. } => scalar_dynamic[usize::from(dst)] = true,
+                Insn::VIntVcc(..) => scalar_dynamic[106] = true,
+                _ => {}
+            }
+        }
         let scalar: Result<Option<usize>, String> = match insn {
             Insn::End => {
                 for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
                     if lane.pending_read.is_some()
-                        || lane.pending_write.is_some()
+                        || lane.pending_write
                         || lane.pending_ds.is_some()
                     {
                         lane.error = Some(format!("{offset:#x}: outstanding transfer at end"));
-                    } else if lane.written.is_none() {
+                    } else if !lane.store_executed {
                         lane.error = Some(format!("{offset:#x}: missing output store"));
                     }
                 }
                 if let Some(error) = first_error(&lanes) {
                     return Err(error);
                 }
-                return Ok(lanes.iter().map(|lane| lane.written.unwrap()).collect());
+                return Ok(());
             }
             Insn::VCmp {
                 dst,
@@ -578,7 +924,9 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                 let write = |lds: &mut [u32; 256], writes: &mut [bool; 256], address, value| {
                     if let Some(index) = access(address)? {
                         if std::mem::replace(&mut writes[index], true) {
-                            return Err(format!("{offset:#x}: overlapping ordinary data-share writes"));
+                            return Err(format!(
+                                "{offset:#x}: overlapping ordinary data-share writes"
+                            ));
                         }
                         lds[index] = value;
                     }
@@ -587,10 +935,15 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                 for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
                     if matches!(shape, 2 | 3 | 5) {
                         if lane.pending_ds.is_some() {
-                            lane.error = Some(format!("{offset:#x}: overlapping data-share return"));
+                            lane.error =
+                                Some(format!("{offset:#x}: overlapping data-share return"));
                             continue;
                         }
-                        let destinations = if shape == 3 { [Some(x), x.checked_add(1)] } else { [Some(x), None] };
+                        let destinations = if shape == 3 {
+                            [Some(x), x.checked_add(1)]
+                        } else {
+                            [Some(x), None]
+                        };
                         let invalid = destinations.into_iter().flatten().find_map(|dst| {
                             check_destination(dst, lane.pending_read, lane.pending_ds, offset).err()
                         });
@@ -695,19 +1048,21 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                                         Err(e) => lane.error = Some(e),
                                     }
                                 }
-                                2 => {
-                                    match read(at) {
-                                        Ok(v) => {
-                                            lane.vgpr[x as usize] = None;
-                                            lane.pending_ds = Some((x, v, None));
-                                        }
-                                        Err(e) => lane.error = Some(e),
+                                2 => match read(at) {
+                                    Ok(v) => {
+                                        lane.vgpr[x as usize] = None;
+                                        lane.pending_ds = Some((x, v, None));
                                     }
-                                }
+                                    Err(e) => lane.error = Some(e),
+                                },
                                 _ => {
                                     let second_at = base.wrapping_add(u32::from(off1) * 4);
                                     let first = read(at);
-                                    let second = if at == second_at { first.clone() } else { read(second_at) };
+                                    let second = if at == second_at {
+                                        first.clone()
+                                    } else {
+                                        read(second_at)
+                                    };
                                     match (first, second) {
                                         (Ok(v0), Ok(v1)) => {
                                             lane.vgpr[x as usize] = None;
@@ -751,8 +1106,19 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
             _ => {
                 for (lane_index, lane) in lanes.iter_mut().enumerate() {
                     if lane.error.is_none()
-                        && let Err(error) =
-                            lane_step(lane, &sgpr, execution_mask, insn, offset, lane_index)
+                        && let Err(error) = lane_step(
+                            lane,
+                            &sgpr,
+                            execution_mask,
+                            insn,
+                            offset,
+                            lane_index,
+                            wave_start,
+                            buffer,
+                            memory,
+                            normal_writes,
+                            atomic_writes,
+                        )
                     {
                         lane.error = Some(error);
                     }
@@ -1294,10 +1660,10 @@ fn saveexec_mask(opcode: u32, s0: u32, exec: u32) -> u32 {
 }
 
 fn read_vgpr(lane: &Lane, reg: u8, offset: usize) -> Result<u32, String> {
-    if reg == 0 {
-        return Err(format!("{offset:#x}: v0 is the resource index"));
-    }
-    if lane.pending_read.is_some_and(|(pending, _)| pending == reg) {
+    if lane
+        .pending_read
+        .is_some_and(|pending| pending.contains(reg))
+    {
         return Err(format!("{offset:#x}: read before load wait"));
     }
     lane.vgpr[reg as usize].ok_or_else(|| format!("{offset:#x}: uninitialized v{reg}"))
@@ -1516,6 +1882,11 @@ fn lane_step(
     insn: Insn,
     offset: usize,
     lane_index: usize,
+    wave_start: usize,
+    input: &[u32],
+    memory: &mut [u32],
+    normal_writes: &mut [bool],
+    atomic_writes: &mut [bool],
 ) -> Result<(), String> {
     let read_s = |reg: u8| -> Result<u32, String> {
         sgpr[reg as usize].ok_or_else(|| format!("{offset:#x}: uninitialized s{reg}"))
@@ -1523,7 +1894,10 @@ fn lane_step(
     let read_vcc = || sgpr[106].ok_or_else(|| format!("{offset:#x}: uninitialized vcc_lo"));
     if execution_mask.count_ones() < 32 {
         match insn {
-            Insn::Load(..) | Insn::Store(..) => {
+            Insn::Load { .. }
+            | Insn::Store { .. }
+            | Insn::AtomicAdd { .. }
+            | Insn::AtomicCmpSwap { .. } => {
                 return Err(format!(
                     "{offset:#x}: incomplete EXEC on a buffer instruction"
                 ));
@@ -1643,32 +2017,131 @@ fn lane_step(
     let read_v = |reg: u8| read_vgpr(lane, reg, offset);
     let pending_read = lane.pending_read;
     let value = match insn {
-        Insn::Load(data, width) => {
+        Insn::Load { data, index, width } => {
             if data == 0 || pending_read.is_some() {
                 return Err(format!("{offset:#x}: invalid or overlapping load"));
             }
-            check_destination(data, pending_read, lane.pending_ds, offset)?;
-            lane.pending_read = Some((data, width));
+            for component in 0..width.span() {
+                check_destination(data + component, pending_read, lane.pending_ds, offset)?;
+            }
+            let word = if index == 0 {
+                wave_start + lane_index
+            } else {
+                read_v(index)? as usize
+            };
+            let mut values = [0_u32; 4];
+            for (component, value) in values
+                .iter_mut()
+                .enumerate()
+                .take(usize::from(width.span()))
+            {
+                *value = word
+                    .checked_add(component)
+                    .and_then(|word| input.get(word))
+                    .copied()
+                    .unwrap_or(0);
+            }
+            lane.pending_read = Some(PendingRead {
+                base: data,
+                width,
+                values,
+            });
             return Ok(());
         }
-        Insn::Store(data, width) => {
-            let value = read_v(data)?;
-            if lane.pending_write.is_some() || lane.written.is_some() {
+        Insn::Store { data, index, width } => {
+            if lane.store_executed {
                 return Err(format!("{offset:#x}: multiple output writes"));
             }
-            lane.pending_write = Some(store_part(width, OUTPUT_POISON, value));
+            let base = if index == 0 {
+                wave_start + lane_index
+            } else {
+                read_v(index)? as usize
+            };
+            for component in 0..width.span() {
+                let value = read_v(data + component)?;
+                if let Some(word) = base.checked_add(usize::from(component))
+                    && word < memory.len()
+                {
+                    if normal_writes[word] || atomic_writes[word] {
+                        return Err(format!("{offset:#x}: overlapping output memory writes"));
+                    }
+                    normal_writes[word] = true;
+                    memory[word] = store_part(width, memory[word], value);
+                }
+            }
+            lane.pending_write = true;
+            lane.store_executed = true;
+            return Ok(());
+        }
+        Insn::AtomicAdd {
+            data,
+            index,
+            returning,
+        }
+        | Insn::AtomicCmpSwap {
+            data,
+            index,
+            returning,
+        } => {
+            if returning && data == 0 {
+                return Err(format!(
+                    "{offset:#x}: returning atomic writes immutable index VGPR"
+                ));
+            }
+            if returning && lane.pending_read.is_some() {
+                return Err(format!("{offset:#x}: overlapping vector-memory read"));
+            }
+            let cmpswap = matches!(insn, Insn::AtomicCmpSwap { .. });
+            let word = if index == 0 {
+                wave_start + lane_index
+            } else {
+                read_v(index)? as usize
+            };
+            let source = read_v(data)?;
+            let compare = if cmpswap { read_v(data + 1)? } else { 0 };
+            let old = memory.get(word).copied().unwrap_or(0);
+            let new = if cmpswap {
+                if old == compare { source } else { old }
+            } else {
+                old.wrapping_add(source)
+            };
+            if word < memory.len() {
+                if normal_writes[word] || atomic_writes[word] {
+                    return Err(format!("{offset:#x}: overlapping output memory writes"));
+                }
+                atomic_writes[word] = true;
+                memory[word] = new;
+            }
+            if returning {
+                lane.pending_read = Some(PendingRead {
+                    base: data,
+                    width: LoadWidth::Dword,
+                    values: [old, 0, 0, 0],
+                });
+            } else {
+                lane.pending_write = true;
+            }
             return Ok(());
         }
         Insn::WaitRead => {
-            if let Some((dst, width)) = lane.pending_read.take() {
-                lane.vgpr[dst as usize] = Some(load_part(width, lane.input));
+            if let Some(pending) = lane.pending_read.take() {
+                match pending.width {
+                    LoadWidth::Dwordx2 | LoadWidth::Dwordx4 => {
+                        for component in 0..pending.width.span() {
+                            lane.vgpr[usize::from(pending.base + component)] =
+                                Some(pending.values[usize::from(component)]);
+                        }
+                    }
+                    width => {
+                        lane.vgpr[usize::from(pending.base)] =
+                            Some(load_part(width, pending.values[0]));
+                    }
+                }
             }
             return Ok(());
         }
         Insn::WaitWrite => {
-            if let Some(value) = lane.pending_write.take() {
-                lane.written = Some(value);
-            }
+            lane.pending_write = false;
             return Ok(());
         }
         Insn::VMov(dst, src) => {
@@ -2289,14 +2762,14 @@ fn ripple(a: u32, b: u32, carry_in: bool) -> (u32, bool) {
 
 fn check_destination(
     dst: u8,
-    load: Option<(u8, LoadWidth)>,
+    load: Option<PendingRead>,
     ds: PendingDsValue,
     offset: usize,
 ) -> Result<(), String> {
     let ds_pending = ds.is_some_and(|(first, _, second)| {
         first == dst || second.is_some_and(|(register, _)| register == dst)
     });
-    if dst == 0 || load.is_some_and(|(pending, _)| pending == dst) || ds_pending {
+    if dst == 0 || load.is_some_and(|pending| pending.contains(dst)) || ds_pending {
         return Err(format!("{offset:#x}: write to the index or pending VGPR"));
     }
     Ok(())
@@ -2889,46 +3362,59 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
     let first = word(code, offset)?;
     let fail = |detail: &str| format!("{offset:#x}: {detail}");
 
-    // The synthetic ABI permits only idxen with zero offsets. Only the
-    // data VGPR varies across each complete eight-byte encoding.
-    if matches!(
-        first,
-        0xe020_2000
-            | 0xe024_2000
-            | 0xe028_2000
-            | 0xe02c_2000
-            | 0xe030_2000
-            | 0xe060_2000
-            | 0xe068_2000
-            | 0xe070_2000
-    ) {
-        let load_width = match first {
-            0xe020_2000 => Some(LoadWidth::U8),
-            0xe024_2000 => Some(LoadWidth::S8),
-            0xe028_2000 => Some(LoadWidth::U16),
-            0xe02c_2000 => Some(LoadWidth::S16),
-            0xe030_2000 => Some(LoadWidth::Dword),
-            _ => None,
-        };
-        let store_width = match first {
-            0xe060_2000 => Some(StoreWidth::Byte),
-            0xe068_2000 => Some(StoreWidth::Short),
-            0xe070_2000 => Some(StoreWidth::Dword),
-            _ => None,
-        };
-        let load = load_width.is_some();
-        let expected = if load { 0x8000_0000 } else { 0x8001_0000 };
-        let second = word(code, offset + 4)?;
-        if second & 0xffff_00ff != expected {
-            return Err(fail("buffer operand outside synthetic ABI"));
+    // MUBUF: the bounded synthetic ABI uses IDXEN with zero immediate,
+    // vector and scalar offsets. Loads and stores require GLC=0; for atomics
+    // GLC selects the old-value return rather than a cache policy here.
+    if first >> 26 == 0b111000 {
+        let opcode = (first >> 18) & 0xff;
+        if matches!(
+            opcode,
+            8 | 9 | 10 | 11 | 12 | 13 | 14 | 24 | 26 | 28 | 29 | 30 | 49 | 50
+        ) {
+            let mode = first & 0x0003_ffff;
+            let idxen = 1 << 13;
+            let glc = 1 << 14;
+            let atomic = matches!(opcode, 49 | 50);
+            if (mode != idxen && (!atomic || mode != idxen | glc)) || (!atomic && mode & glc != 0) {
+                return Err(fail("buffer operand outside synthetic ABI"));
+            }
+            let second = word(code, offset + 4)?;
+            if second & 0xffe0_0000 != 0x8000_0000 {
+                return Err(fail("buffer operand outside synthetic ABI"));
+            }
+            let index = second as u8;
+            let data = (second >> 8) as u8;
+            let resource = ((second >> 16) & 0x1f) * 4;
+            let returning = atomic && mode & glc != 0;
+            let load_width = |width| Insn::Load { data, index, width };
+            let store_width = |width| Insn::Store { data, index, width };
+            let insn = match opcode {
+                8 if index == 0 && resource == 0 => load_width(LoadWidth::U8),
+                9 if index == 0 && resource == 0 => load_width(LoadWidth::S8),
+                10 if index == 0 && resource == 0 => load_width(LoadWidth::U16),
+                11 if index == 0 && resource == 0 => load_width(LoadWidth::S16),
+                12 if resource == 0 => load_width(LoadWidth::Dword),
+                13 if resource == 0 && data.is_multiple_of(2) => load_width(LoadWidth::Dwordx2),
+                14 if resource == 0 && data.is_multiple_of(4) => load_width(LoadWidth::Dwordx4),
+                24 if index == 0 && resource == 4 => store_width(StoreWidth::Byte),
+                26 if index == 0 && resource == 4 => store_width(StoreWidth::Short),
+                28 if resource == 4 => store_width(StoreWidth::Dword),
+                29 if resource == 4 && data.is_multiple_of(2) => store_width(StoreWidth::Dwordx2),
+                30 if resource == 4 && data.is_multiple_of(4) => store_width(StoreWidth::Dwordx4),
+                49 if resource == 4 && data.is_multiple_of(2) => Insn::AtomicCmpSwap {
+                    data,
+                    index,
+                    returning,
+                },
+                50 if resource == 4 => Insn::AtomicAdd {
+                    data,
+                    index,
+                    returning,
+                },
+                _ => return Err(fail("buffer operand outside synthetic ABI")),
+            };
+            return Ok((insn, 8));
         }
-        let data = (second >> 8) as u8;
-        let insn = if let Some(width) = load_width {
-            Insn::Load(data, width)
-        } else {
-            Insn::Store(data, store_width.expect("store width matched above"))
-        };
-        return Ok((insn, 8));
     }
     if first & 0xfe01_fe00 == 0x7e00_0200 {
         let dst = (first >> 17) as u8;
@@ -4531,6 +5017,19 @@ enum LoadWidth {
     U16,
     S16,
     Dword,
+    Dwordx2,
+    Dwordx4,
+}
+
+impl LoadWidth {
+    /// Number of consecutive destination VGPRs a load of this width writes.
+    fn span(self) -> u8 {
+        match self {
+            LoadWidth::Dwordx2 => 2,
+            LoadWidth::Dwordx4 => 4,
+            _ => 1,
+        }
+    }
 }
 
 /// Width of a byte-granular buffer store.
@@ -4539,6 +5038,19 @@ enum StoreWidth {
     Byte,
     Short,
     Dword,
+    Dwordx2,
+    Dwordx4,
+}
+
+impl StoreWidth {
+    /// Number of consecutive source VGPRs a store of this width reads.
+    fn span(self) -> u8 {
+        match self {
+            StoreWidth::Dwordx2 => 2,
+            StoreWidth::Dwordx4 => 4,
+            _ => 1,
+        }
+    }
 }
 
 const OUTPUT_POISON: u32 = 0xa5a5_a5a5;
@@ -4559,7 +5071,7 @@ fn load_part(width: LoadWidth, word: u32) -> u32 {
                 low
             }
         }
-        LoadWidth::Dword => word,
+        LoadWidth::Dword | LoadWidth::Dwordx2 | LoadWidth::Dwordx4 => word,
     }
 }
 
@@ -4567,7 +5079,7 @@ fn store_part(width: StoreWidth, old: u32, value: u32) -> u32 {
     match width {
         StoreWidth::Byte => (old / 0x100 * 0x100) + value % 0x100,
         StoreWidth::Short => (old / 0x1_0000 * 0x1_0000) + value % 0x1_0000,
-        StoreWidth::Dword => value,
+        StoreWidth::Dword | StoreWidth::Dwordx2 | StoreWidth::Dwordx4 => value,
     }
 }
 

@@ -18,12 +18,14 @@ mod rdna2_meta;
 mod semantics_gen;
 
 pub use rdna2::{
-    BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, IMAGE_SAMPLE_LZ, S_BRANCH, S_CBRANCH_EXECZ,
-    S_CBRANCH_SCC0, S_CBRANCH_VCCZ, S_ENDPGM, S_MOV_B32, S_WAITCNT, S_WAITCNT_VSCNT, V_ADD_F32,
-    V_ADD_NC_U32, V_AND_B32, V_ASHRREV_I32, V_CMP_EQ_I32, V_CMP_EQ_U32, V_CMP_GE_I32, V_CMP_GE_U32,
-    V_CMP_GT_I32, V_CMP_GT_U32, V_CMP_LE_I32, V_CMP_LE_U32, V_CMP_LT_I32, V_CMP_LT_U32,
-    V_CMP_NE_I32, V_CMP_NE_U32, V_INTERP_P1_F32, V_INTERP_P2_F32, V_LSHLREV_B32, V_LSHRREV_B32,
-    V_MOV_B32, V_MUL_F32, V_OR_B32, V_XOR_B32,
+    BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORD, BUFFER_LOAD_DWORDX2,
+    BUFFER_LOAD_DWORDX4, BUFFER_STORE_DWORD, BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP,
+    IMAGE_SAMPLE_LZ, S_BRANCH, S_CBRANCH_EXECZ, S_CBRANCH_SCC0, S_CBRANCH_VCCZ, S_ENDPGM,
+    S_MOV_B32, S_WAITCNT, S_WAITCNT_VSCNT, V_ADD_F32, V_ADD_NC_U32, V_AND_B32, V_ASHRREV_I32,
+    V_CMP_EQ_I32, V_CMP_EQ_U32, V_CMP_GE_I32, V_CMP_GE_U32, V_CMP_GT_I32, V_CMP_GT_U32,
+    V_CMP_LE_I32, V_CMP_LE_U32, V_CMP_LT_I32, V_CMP_LT_U32, V_CMP_NE_I32, V_CMP_NE_U32,
+    V_INTERP_P1_F32, V_INTERP_P2_F32, V_LSHLREV_B32, V_LSHRREV_B32, V_MOV_B32, V_MUL_F32, V_OR_B32,
+    V_XOR_B32,
 };
 
 pub use semantics_gen::{
@@ -429,6 +431,22 @@ pub enum Instruction {
         index: u8,
         resource: u8,
         width: BufferStoreWidth,
+    },
+    /// Indexed wrapping unsigned buffer add. `data` is the addend and, when
+    /// `returning`, also receives the previous memory value.
+    BufferAtomicAdd {
+        data: u8,
+        index: u8,
+        resource: u8,
+        returning: bool,
+    },
+    /// Indexed buffer compare-and-swap. `data` is the replacement and
+    /// `data + 1` the comparand; when `returning`, `data` receives the old value.
+    BufferAtomicCmpSwap {
+        data: u8,
+        index: u8,
+        resource: u8,
+        returning: bool,
     },
     /// `s_waitcnt vmcnt(0)`.
     WaitLoad,
@@ -846,12 +864,18 @@ impl Instruction {
                 BufferLoadWidth::U16 => "buffer_load_ushort",
                 BufferLoadWidth::S16 => "buffer_load_sshort",
                 BufferLoadWidth::Dword => "buffer_load_dword",
+                BufferLoadWidth::Dwordx2 => "buffer_load_dwordx2",
+                BufferLoadWidth::Dwordx4 => "buffer_load_dwordx4",
             },
             Self::BufferStore { width, .. } => match width {
                 BufferStoreWidth::Byte => "buffer_store_byte",
                 BufferStoreWidth::Short => "buffer_store_short",
                 BufferStoreWidth::Dword => "buffer_store_dword",
+                BufferStoreWidth::Dwordx2 => "buffer_store_dwordx2",
+                BufferStoreWidth::Dwordx4 => "buffer_store_dwordx4",
             },
+            Self::BufferAtomicAdd { .. } => "buffer_atomic_add",
+            Self::BufferAtomicCmpSwap { .. } => "buffer_atomic_cmpswap",
             Self::WaitLoad | Self::WaitScalarLoad => "s_waitcnt",
             Self::ScalarBufferLoad { dwords: 1, .. } => "s_buffer_load_dword",
             Self::ScalarBufferLoad { dwords: 2, .. } => "s_buffer_load_dwordx2",
@@ -933,18 +957,77 @@ impl fmt::Display for Instruction {
                 data,
                 index,
                 resource,
-                ..
+                width,
+            } => {
+                let last = u16::from(resource) + 3;
+                let span = match width {
+                    BufferLoadWidth::Dwordx2 => 1,
+                    BufferLoadWidth::Dwordx4 => 3,
+                    _ => 0,
+                };
+                if span == 0 {
+                    write!(
+                        formatter,
+                        " v{data}, v{index}, s[{resource}:{last}], 0 idxen"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        " v[{data}:{}], v{index}, s[{resource}:{last}], 0 idxen",
+                        u16::from(data) + span
+                    )
+                }
             }
-            | Self::BufferStore {
+            Self::BufferStore {
                 data,
                 index,
                 resource,
-                ..
+                width,
+            } => {
+                let last = u16::from(resource) + 3;
+                let span = match width {
+                    BufferStoreWidth::Dwordx2 => 1,
+                    BufferStoreWidth::Dwordx4 => 3,
+                    _ => 0,
+                };
+                if span == 0 {
+                    write!(
+                        formatter,
+                        " v{data}, v{index}, s[{resource}:{last}], 0 idxen"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        " v[{data}:{}], v{index}, s[{resource}:{last}], 0 idxen",
+                        u16::from(data) + span
+                    )
+                }
+            }
+            Self::BufferAtomicAdd {
+                data,
+                index,
+                resource,
+                returning,
             } => {
                 let last = u16::from(resource) + 3;
                 write!(
                     formatter,
-                    " v{data}, v{index}, s[{resource}:{last}], 0 idxen"
+                    " v{data}, v{index}, s[{resource}:{last}], 0 idxen{}",
+                    if returning { " glc" } else { "" }
+                )
+            }
+            Self::BufferAtomicCmpSwap {
+                data,
+                index,
+                resource,
+                returning,
+            } => {
+                let last = u16::from(resource) + 3;
+                write!(
+                    formatter,
+                    " v[{data}:{}], v{index}, s[{resource}:{last}], 0 idxen{}",
+                    u16::from(data) + 1,
+                    if returning { " glc" } else { "" }
                 )
             }
             Self::DataShareWrite {
@@ -1413,6 +1496,10 @@ pub enum BufferLoadWidth {
     S16,
     /// Whole dword.
     Dword,
+    /// Two consecutive dwords into consecutive VGPRs.
+    Dwordx2,
+    /// Four consecutive dwords into consecutive VGPRs.
+    Dwordx4,
 }
 
 /// Width of a MUBUF store in the narrowed synthetic ABI.
@@ -1425,4 +1512,8 @@ pub enum BufferStoreWidth {
     Short,
     /// Replace the whole lane output word.
     Dword,
+    /// Replace two consecutive lane output words.
+    Dwordx2,
+    /// Replace four consecutive lane output words.
+    Dwordx4,
 }

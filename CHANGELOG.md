@@ -411,14 +411,23 @@ exact revision and known limitations.
   vertex, reads one `float4` position per vertex at the bound vertex buffer
   view's stride, and draws every complete triangle in order, discarding a
   trailing partial triangle. A flat draw with fewer than three vertices still
-  draws nothing and is not counted, and a flat draw with other than one
-  instance is still refused. Flat draws require a vertex buffer on the
+  draws nothing and is not counted. Flat draws require a vertex buffer on the
   command list and queue device with a stride of at least 16 bytes. They
   check that every complete vertex fits in the resource, is readable and
   contains a finite position before drawing any triangle. Synthetic
   pixel tests and late non-finite rejection passed locally on the software
   reference and native Apple Silicon Metal with validation enabled; other
   rejection tests passed locally on the software path (#2101).
+- A flat (untextured) draw accepts any instance count. The bounded flat
+  pipeline has no per-instance inputs or instance-dependent shader behavior,
+  so each positive count draws the same image as one instance and is counted
+  once. The host command API also accepts any start instance. A flat draw
+  refuses a resource bound simultaneously as its vertex buffer and target,
+  preserving the vertex input. Zero instances draw nothing. Textured and
+  indexed draws retain their instance limits.
+  Synthetic pixel and range/rejection tests passed locally, including
+  native Apple Silicon Metal with validation enabled, and the guest service
+  round trip passed for instance counts 1, 3 and the largest `u32` (#2106).
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
@@ -645,6 +654,7 @@ exact revision and known limitations.
 
 - A freestanding tagged-counter guest fixture now stresses locked CMPXCHG16B through four contending scheduler threads at multiple deterministic quanta, validating exact 128-bit count/tag pairing and final totals. The evidence remains limited to Xenora's one-host-thread interleaving model (#2224).
 - RDTSCP now decodes and executes in both CPU engines using the documented deterministic guest time-stamp counter, returning zero for the fixed TSC_AUX contract and reporting its CPUID feature bit; no host timer, frequency, writable MSR or hardware comparison is implied (#2194).
+- Added the bounded gfx1030 MUBUF multi-word and buffer-atomic subset: `buffer_load_dwordx2`, `buffer_load_dwordx4`, `buffer_store_dwordx2`, `buffer_store_dwordx4`, `buffer_atomic_add` and `buffer_atomic_cmpswap`. The synthetic output memory is now documented as a zero-initialized dispatch-wide image for these forms, with per-component out-of-range behavior, exact compare-and-swap/wrapping-add semantics, static disjointness proofs for every output write, independent structural write proofs in both CPU references, checked high-register and out-of-range component handling, and a zero-initialized native output path selected through the compiled shader’s explicit output-memory contract. Local verification on Apple M1 Max includes 11 Metal programs with API and shader validation, 52 targeted three-way LLVM instruction comparisons and CPU known answers, including mutation and overlap refusals. Independent acceptance remains pending. The poison-filled legacy fixture path remains available (#2197).
 
 - A bounded gfx1030 Local Data Share subset decodes, interprets and lowers `ds_write_b32`, `ds_write2_b32`, `ds_read_b32`, `ds_read2_b32`, `ds_add_u32`, `ds_add_rtn_u32` and `s_barrier`. Each synthetic Wave32 wave owns a 1024-byte zero-initialized allocation. Translation requires provable alignment, bounds and full EXEC, and allows one outstanding returning DS operation completed by `s_waitcnt lgkmcnt(0)`. Metal uses atomic threadgroup words throughout, avoiding non-atomic memory races, and declares a 512-thread pipeline ceiling for the backed wave partitions. Deterministic fixtures require disjoint ordinary writes and barrier-separated cross-lane dependencies. Equal paired offsets use one access, and both CPU references reject overlapping ordinary writes. The six independent cases, three assembled fixtures and threadgroup-width boundary passed local native tests on Apple M1 Max with Metal API and shader validation, including the effective limit of 512 threads and refusal of 513. Independent acceptance is pending (#2178).
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.

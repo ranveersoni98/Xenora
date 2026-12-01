@@ -268,16 +268,6 @@ impl References {
     fn unpin(&mut self, handle: u64) {
         self.pinned.remove(&handle);
     }
-
-    /// Retract the reference a failed dynamic attach never published. The
-    /// image stays mapped and catalogued — memory is never reclaimed — but
-    /// with neither a count nor a pin it is invisible to `GetModuleHandle`
-    /// and `GetProcAddress`, matching the loaded-ness a failed `DllMain`
-    /// attach would leave on Windows.
-    fn retract(&mut self, handle: u64) {
-        self.counts.remove(&handle);
-        self.pinned.remove(&handle);
-    }
 }
 
 fn read_name(
@@ -470,17 +460,6 @@ impl Modules {
         Ok(base)
     }
 
-    /// Undo the reference publication of [`Modules::register_dynamic`] for a
-    /// module batch whose initialization failed. The catalog entries stay —
-    /// the memory is process-resident — so a later load of the same name
-    /// fails its registration collision check rather than double-mapping.
-    pub(crate) fn retract_dynamic_reference(&self, base: u64) {
-        self.references
-            .lock()
-            .expect("module references")
-            .retract(base);
-    }
-
     /// Remove the process-resident pin of a freshly registered module. The
     /// LoadLibrary integration unpins exactly the root the guest receives:
     /// dependency modules keep their pin in this iteration because reference
@@ -511,6 +490,16 @@ impl Modules {
         let dynamic = self.dynamic.lock().expect("dynamic module catalog");
         let index = *dynamic.by_base.get(&base)?;
         dynamic.modules.get(index)?.detach.clone()
+    }
+
+    /// Drop every reference-counting trace of one module: its load count and
+    /// any process-resident pin. Used by teardown paths that remove the
+    /// catalog entry — leaving either behind would leak invisible entries
+    /// keyed by a base a later unrelated load can reuse.
+    pub(crate) fn clean_references(&self, base: u64) {
+        let mut references = self.references.lock().expect("module references");
+        references.counts.remove(&base);
+        references.pinned.remove(&base);
     }
 
     pub(crate) fn remove_dynamic(&self, base: u64) -> Option<String> {
@@ -929,6 +918,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             state: Arc::clone(&load_state),
                             catalog: catalog_handle,
                             bases,
+                            initialized: Vec::new(),
+                            in_flight: first.args[0],
+                            unwinding: false,
                         };
                         Ok(CallbackStart::Call {
                             task: Box::new(task),
@@ -1910,7 +1902,7 @@ mod tests {
     }
 
     #[test]
-    fn retracted_dynamic_reference_hides_a_failed_attach() {
+    fn unwound_dynamic_module_leaves_no_catalog_or_memory_state() {
         let mut registry = ImportRegistry::new();
         registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
         register_standard_services(
@@ -1931,16 +1923,74 @@ mod tests {
                 detach: None,
             })
             .expect("fresh registration");
-        let memory = GuestMemory::new();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .reserve_module_image_span(base, base + 0x1000)
+            .unwrap();
         {
             let catalog = modules.get().expect("built-in module catalog");
             let references = catalog.references.lock().expect("module references");
             assert!(references.is_loaded(&memory, base));
         }
+        // The failed-attach unwind path: catalog removal, then memory release.
         let catalog = modules.get().expect("built-in module catalog");
-        catalog.retract_dynamic_reference(base);
+        assert_eq!(
+            catalog.remove_dynamic(base).as_deref(),
+            Some("synthetic_failed.dll")
+        );
+        assert!(memory.release_module_image(base));
+        // The name no longer resolves anywhere, and the memory is gone.
+        assert!(
+            catalog
+                .handle_for_normalized("synthetic_failed.dll")
+                .is_none()
+        );
+        assert!(memory.read_u64(base).is_err());
+        // The name can register again: the batch is fully unwound.
+        assert!(
+            catalog
+                .register_dynamic(crate::services::modules::DynamicModuleRegistration {
+                    name: "synthetic_failed.dll".to_owned(),
+                    base,
+                    size: 0x1000,
+                    exports: None,
+                    detach: None,
+                })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn clean_references_drops_count_and_pin() {
+        let mut registry = ImportRegistry::new();
+        registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let modules = registry.module_catalog.clone();
+        let base = 0x180_0000_0000u64;
+        modules
+            .register_dynamic_module(crate::services::modules::DynamicModuleRegistration {
+                name: "synthetic_clean.dll".to_owned(),
+                base,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+            })
+            .expect("fresh registration");
+        let catalog = modules.get().expect("built-in module catalog");
+        {
+            let references = catalog.references.lock().expect("module references");
+            assert!(references.counts.contains_key(&base));
+        }
+        catalog.clean_references(base);
         let references = catalog.references.lock().expect("module references");
-        assert!(!references.is_loaded(&memory, base));
+        assert!(!references.counts.contains_key(&base));
+        assert!(!references.pinned.contains(&base));
     }
 
     #[test]

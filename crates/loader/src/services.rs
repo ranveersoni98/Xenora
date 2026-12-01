@@ -577,7 +577,7 @@ pub struct ServicesState {
     /// package preparation assigns the process-global indexes. Every created
     /// worker replicates them into independent per-thread storage; empty in
     /// synthetic startup and module-free runs.
-    static_tls_templates: Mutex<Vec<crate::module_tls::StaticTlsTemplate>>,
+    static_tls_templates: std::sync::Arc<Mutex<Vec<crate::module_tls::StaticTlsTemplate>>>,
 }
 
 /// The console state: the mode bits round-tripping per handle and the
@@ -615,6 +615,36 @@ impl ServicesState {
     }
 
     /// The templates every created worker replicates, in package order.
+    /// Shared handle to the replication list, for callback tasks that must
+    /// withdraw templates when a load fails after publication.
+    pub(crate) fn static_tls_templates_shared(
+        &self,
+    ) -> std::sync::Arc<Mutex<Vec<crate::module_tls::StaticTlsTemplate>>> {
+        self.static_tls_templates.clone()
+    }
+
+    /// Append runtime-loaded module templates so workers created afterwards
+    /// replicate correct static TLS storage. Publication ordering matches the
+    /// catalog: templates appear only after the whole preparation succeeded.
+    pub(crate) fn append_static_tls_templates(
+        &self,
+        templates: Vec<crate::module_tls::StaticTlsTemplate>,
+    ) {
+        self.static_tls_templates
+            .lock()
+            .expect("static TLS templates")
+            .extend(templates);
+    }
+
+    /// Drop every template owned by one module image base, so workers created
+    /// after an unload never replicate storage into released image memory.
+    pub(crate) fn remove_static_tls_templates_for(&self, owner_base: u64) {
+        self.static_tls_templates
+            .lock()
+            .expect("static TLS templates")
+            .retain(|template| template.owner_base != owner_base || owner_base == 0);
+    }
+
     pub(crate) fn static_tls_templates(&self) -> Vec<crate::module_tls::StaticTlsTemplate> {
         self.static_tls_templates
             .lock()
@@ -717,7 +747,7 @@ impl ServicesState {
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             xaudio2: Mutex::default(),
-            static_tls_templates: Mutex::default(),
+            static_tls_templates: std::sync::Arc::new(Mutex::default()),
         }
     }
 

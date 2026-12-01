@@ -6361,3 +6361,60 @@ service ucrtbase.dll _strnicmp(left: ptr, right: ptr, count: u64) -> u64
     ref string.h strnicmp
     test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
 
+
+
+service libwinpthread-1.dll pthread_key_create(output: ptr, destructor: ptr) -> u32
+    handler pthread_key_create
+    status partial
+    fails 0 when the key is minted, 12 (EAGAIN) when the bounded table of 1024 keys is full; destructors are accepted and never called
+    ref winpthreads pthread_key_create; statically linked mingw guests use keys for CRT and C++ thread-local state
+    test pthread_services::keys_mint_in_order_and_thread_values_are_independent
+
+
+service libwinpthread-1.dll pthread_getspecific(key: u32) -> u64
+    handler pthread_getspecific
+    status implemented
+    fails never; a key never set answers zero
+    ref winpthreads pthread_getspecific; the value belongs to the calling thread
+    test pthread_services::keys_mint_in_order_and_thread_values_are_independent
+
+
+service libwinpthread-1.dll pthread_setspecific(key: u32, value: u64) -> u32
+    handler pthread_setspecific
+    status implemented
+    fails 22 (EINVAL) for a key the table does not know
+    ref winpthreads pthread_setspecific
+    test pthread_services::keys_mint_in_order_and_thread_values_are_independent
+
+
+service libwinpthread-1.dll pthread_mutex_init(mutex: ptr, attributes: ptr) -> u32
+    handler pthread_mutex_init
+    status partial
+    fails stops the guest for a non-null attribute pointer: recursive and error-checking types are not modelled
+    ref winpthreads pthread_mutex_init
+    test pthread_services::keys_mint_in_order_and_thread_values_are_independent
+
+
+service libwinpthread-1.dll pthread_mutex_lock(mutex: ptr) -> u32
+    handler pthread_mutex_lock
+    status partial
+    fails 35 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest
+    ref winpthreads pthread_mutex_lock
+    test pthread_services::default_mutex_follows_the_ownership_contract
+
+
+service libwinpthread-1.dll pthread_mutex_unlock(mutex: ptr) -> u32
+    handler pthread_mutex_unlock
+    status implemented
+    fails 1 (EPERM) when the calling thread does not own the mutex
+    ref winpthreads pthread_mutex_unlock
+    test pthread_services::default_mutex_follows_the_ownership_contract
+
+
+service libwinpthread-1.dll pthread_mutex_destroy(mutex: ptr) -> u32
+    handler pthread_mutex_destroy
+    status implemented
+    fails 16 (EBUSY) while the mutex is locked
+    ref winpthreads pthread_mutex_destroy
+    test pthread_services::default_mutex_follows_the_ownership_contract
+

@@ -467,6 +467,11 @@ pub struct ServicesState {
     /// the level services model in the process table.
     /// The shared scan position of `strtok`, one per CRT instance exactly as
     /// the CRT documents — the reason the CRT later grew `strtok_s`.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// The winpthreads key and mutex state of statically linked guests.
+    pub(crate) pthreads: Mutex<static_cxx::Pthreads>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
@@ -640,6 +645,7 @@ impl ServicesState {
                 };
                 Arc::new(Mutex::new(objects))
             },
+            pthreads: Mutex::default(),
             crt_strtok_position: Mutex::new(0),
             safer_levels: Mutex::new(advapi::SaferLevels::default()),
             provisioned_modules: Mutex::new(None),
@@ -1645,6 +1651,11 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    pub(crate) use super::static_cxx::{
+        pthread_getspecific, pthread_key_create, pthread_mutex_destroy, pthread_mutex_init,
+        pthread_mutex_lock, pthread_mutex_unlock, pthread_setspecific,
+    };
 
     /// strrchr finds the last occurrence.
     pub fn crt_strrchr(context: &mut ServiceContext<'_>, text: u64, wanted: u64) -> Outcome<u64> {

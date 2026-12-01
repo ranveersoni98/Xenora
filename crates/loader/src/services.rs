@@ -6844,4 +6844,51 @@ pub(crate) mod handlers {
         let teb = context.teb;
         super::events::set_or_reset_event_typed(context.state, teb, handle, false)
     }
+
+    pub fn release_mutex(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::release_mutex_typed(context.state, teb, handle)
+    }
+
+    pub fn create_mutex_ex_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_ex_typed(context.state, teb, attributes, name, flags, access)
+    }
+
+    pub fn create_mutex_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        initial_owner: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_typed(context.state, teb, attributes, initial_owner, name)
+    }
+
+    pub fn create_mutex_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        initial_owner: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_typed(context.state, teb, attributes, initial_owner, name)
+    }
+
+    pub fn create_mutex_ex_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_ex_typed(context.state, teb, attributes, name, flags, access)
+    }
 }

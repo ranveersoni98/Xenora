@@ -3830,8 +3830,85 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The unnamed event surface of kernel32. Named events are honestly
-# unsupported: the machine models no cross-process event sharing.
+# The mutex surface of kernel32. The machine models no named mutexes: a name
+# or security attributes are honestly unsupported in either form, so the
+# narrow and wide entries share one implementation.
+
+service kernel32.dll CreateMutexA(attributes: ptr, initial_owner: u64, name: ptr) -> u64
+    handler create_mutex_a
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h CreateMutexA
+    test kernel32_mutex_narrow::the_narrow_mutex_forms_validate_and_create_exactly_as_the_wide_ones
+
+service kernel32.dll CreateMutexW(attributes: ptr, initial_owner: u64, name: ptr) -> u64
+    handler create_mutex_w
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h CreateMutexW
+    test runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads
+
+service kernel32.dll CreateMutexExA(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64
+    handler create_mutex_ex_a
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h CreateMutexExA
+    test kernel32_mutex_narrow::the_narrow_mutex_forms_validate_and_create_exactly_as_the_wide_ones
+
+service kernel32.dll CreateMutexExW(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64
+    handler create_mutex_ex_w
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h CreateMutexExW
+    test runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads
+
+service kernel32.dll ReleaseMutex(handle: ptr) -> u64
+    handler release_mutex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a foreign or non-mutex handle and ERROR_NOT_OWNER for a thread that does not own the recursion, exactly as documented
+    alias api-ms-win-core-synch-l1-1-0.dll
+    ref synchapi.h ReleaseMutex
+    test runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads
+
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+# The spawn family. A spawn creates another process, and the machine is one
+# process: there is no loader for a child and no kernel to schedule it, so
+# the child runs synchronously inside the call. Only the program's own image
+# can run; anything else is honestly ENOENT.
 
 service kernel32.dll CreateEventA(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64
     handler create_event
@@ -3887,42 +3964,6 @@ service kernel32.dll ResetEvent(handle: ptr) -> u64
     alias api-ms-win-core-synch-l1-1-0.dll
     ref synchapi.h ResetEvent
     test runtime_x15::test_guest_event_signaling_through_iat
-
-service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
-    handler nexttowardf
-    status partial
-    alias api-ms-win-crt-math-l1-1-0.dll
-    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
-    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
-    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
-
-service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
-    handler wait_on_address
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
-    ref synchapi.h WaitOnAddress
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressSingle(address: ptr) -> void
-    handler wake_by_address_single
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressSingle
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressAll(address: ptr) -> void
-    handler wake_by_address_all
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressAll
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-# The spawn family. A spawn creates another process, and the machine is one
-# process: there is no loader for a child and no kernel to schedule it, so
-# the child runs synchronously inside the call. Only the program's own image
-# can run; anything else is honestly ENOENT.
 
 service kernel32.dll GetSystemInfo(out: ptr) -> u64
     handler get_system_info

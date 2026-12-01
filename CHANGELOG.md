@@ -215,6 +215,7 @@ exact revision and known limitations.
   null-block inheritance (#1823).
 
 ### Added
+- `kernel32.dll` now generates the mutex surface from the typed runtime-service catalog: both `CreateMutex` forms, both extended forms with their documented API-set forwarders, and `ReleaseMutex`. The machine models no named mutexes, so names and security attributes are honestly unsupported in either form exactly as before; the ownership, recursion and abandoned-release semantics are unchanged. The compiled recursion/exclusivity guests and the narrow-form validation witness pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 - `kernel32.dll` now generates the unnamed event surface from the typed runtime-service catalog: both `CreateEvent` forms, both `CreateEventEx` forms with their three API-set forwarders each, and the `SetEvent`/`ResetEvent` pair. The documented not-supported failures for names and security attributes, the invalid-parameter flag validation, the modify-state access check and the waiter-waking signal are unchanged. The compiled event-rights, signaling and multiple-wait guests pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 - The MSVCP facet reference-counting pair (`_Incref`/`_Decref`) and the narrow ctype `do_widen` moved into the typed runtime-service catalog as partial-status entries, the shared-lock count arithmetic and the identity widening moving verbatim.
 

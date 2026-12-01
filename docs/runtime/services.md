@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 459 |
+| Services with a declared ABI | 458 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 444 |
-| Unique handler implementations | 398 |
+| Generated adapters | 443 |
+| Unique handler implementations | 399 |
 | Implemented | 141 |
-| Partial | 318 |
+| Partial | 317 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 459 |
-| API-set aliases (not services) | 410 |
+| Conformance-tested through guest dispatch | 458 |
+| API-set aliases (not services) | 405 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -468,12 +468,11 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!CreateEventA` | `(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
-| `kernel32.dll!CreateEventW` | `(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
-| `kernel32.dll!CreateEventExA` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
-| `kernel32.dll!CreateEventExW` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
-| `kernel32.dll!SetEvent` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented |
-| `kernel32.dll!ResetEvent` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented |
+| `kernel32.dll!CreateMutexA` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateMutexW` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateMutexExA` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!CreateMutexExW` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!ReleaseMutex` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-mutex handle and ERROR_NOT_OWNER for a thread that does not own the recursion, exactly as documented |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

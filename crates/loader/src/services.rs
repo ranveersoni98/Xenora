@@ -1669,6 +1669,102 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// WriteConsoleOutputW transfers wide caller cells into the clipped screen rectangle.
+    pub fn write_console_output_w(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            true,
+            false,
+        )
+    }
+
+    /// WriteConsoleOutputA transfers narrow caller cells into the clipped screen rectangle.
+    pub fn write_console_output_a(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            true,
+            true,
+        )
+    }
+
+    /// ReadConsoleOutputW transfers the clipped screen rectangle into wide caller cells.
+    pub fn read_console_output_w(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            false,
+            false,
+        )
+    }
+
+    /// ReadConsoleOutputA transfers the clipped screen rectangle into narrow caller cells.
+    pub fn read_console_output_a(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            false,
+            false,
+        )
+    }
+
     /// AreFileApisANSI answers the selected file API mode.
     pub fn are_file_apis_ansi(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::files::are_file_apis_ansi_typed(context.state)

@@ -2402,6 +2402,9 @@ fn sopc_bit_tests_and_wide_compares_lower_resolved_and_runtime_paths() {
     let cmp64 = compile(Architecture::Gfx1030, &runtime_program(0xbf12_0a08)).unwrap();
     assert!(cmp64.ir.contains("test.uniform Equal.u64"), "{}", cmp64.ir);
     assert!(cmp64.msl.contains("&&"), "{}", cmp64.msl);
+}
+
+#[test]
 fn mubuf_memory_fixtures_match_ir_and_msl_goldens() {
     macro_rules! golden {
         ($name:literal) => {{

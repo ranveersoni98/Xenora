@@ -14,8 +14,8 @@ pub use xenora_isa::{
 };
 use xenora_isa::{
     BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORDX2, BUFFER_LOAD_DWORDX4,
-    BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP,
-    S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32, V_MOV_B32, VCC_LO,
+    BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32,
+    V_INTERP_P2_F32, V_MOV_B32, VCC_LO,
 };
 
 use xenora_isa::meta::EncodingFamily;
@@ -84,7 +84,7 @@ impl fmt::Display for DecodedInstruction {
 
 /// Decoder failures classified for callers.
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeErrorKind {
     /// An instruction, second word or literal extends past the available input.
     Truncated {
@@ -114,7 +114,7 @@ pub enum DecodeErrorKind {
 
 /// A decoder error and the offset of the offending instruction.
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeError {
     /// Byte offset from the start of the stream.
     pub offset: usize,
@@ -252,8 +252,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if let Some((_, width, mnemonic)) = load_width {
         let len = 8;
         let second = word(bytes, len)?;
-        let (data, index, resource, _) =
-            buffer_operands(first, second, mnemonic, false)?;
+        let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
         return Ok((
             Instruction::BufferLoad {
                 data,
@@ -274,8 +273,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if let Some((_, width, mnemonic)) = store_width {
         let len = 8;
         let second = word(bytes, len)?;
-        let (data, index, resource, _) =
-            buffer_operands(first, second, mnemonic, false)?;
+        let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
         return Ok((
             Instruction::BufferStore {
                 data,

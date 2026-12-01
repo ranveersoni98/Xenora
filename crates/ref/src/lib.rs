@@ -2676,7 +2676,8 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             [
                 0,
                 flags @ (0x20 | 0x60),
-                opcode @ (0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 | 0x38 | 0x60 | 0x68 | 0x70 | 0x74 | 0x78 | 0xc4 | 0xc8),
+                opcode @ (0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 | 0x38 | 0x60 | 0x68 | 0x70
+                | 0x74 | 0x78 | 0xc4 | 0xc8),
                 0xe0,
                 index,
                 data,
@@ -4051,9 +4052,6 @@ fn execute_wave(
             loaded[destination] = runtime;
         }
         let read = |lane: usize, register: u8| {
-            if register == 0 {
-                return Err(error(offset, "v0 is reserved for the resource index"));
-            }
             if pending_vmem_contains(&pending_read, register) {
                 return Err(error(offset, "VGPR read before load wait"));
             }
@@ -4159,7 +4157,7 @@ fn execute_wave(
                                 return Err(error(offset, "overlapping output memory writes"));
                             }
                             normal_writes[word] = true;
-                            memory[word] = store_subword(width, memory[word], value);
+                            memory[word] = store_subword(width, OUTPUT_POISON, value);
                         }
                     }
                     pending_write[lane] = true;

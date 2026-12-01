@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 965 |
+| Services with a declared ABI | 969 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 950 |
-| Unique handler implementations | 875 |
+| Generated adapters | 954 |
+| Unique handler implementations | 879 |
 | Implemented | 208 |
-| Partial | 750 |
+| Partial | 754 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 965 |
-| API-set aliases (not services) | 817 |
+| Conformance-tested through guest dispatch | 969 |
+| API-set aliases (not services) | 821 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -972,6 +972,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!CopyFileW` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
 | `kernel32.dll!CopyFileA` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
 | `kernel32.dll!GetTempFileNameA` | `(directory: ptr, prefix: ptr, unique: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented |
+| `ucrtbase.dll!_findfirst64i32` | `(input: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for an invalid pattern; unreadable guest memory can fault, ENOENT for a missing directory or no match, EACCES for an output the guest cannot write, and ENOMEM beyond the snapshot budget, exactly as the CRT error channel documents them |
+| `ucrtbase.dll!_findnext64i32` | `(handle: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for a handle that is not a search, ENOENT when the snapshot is exhausted, and EACCES for an output the guest cannot write, exactly as the CRT error channel documents them |
+| `ucrtbase.dll!_findclose` | `(handle: ptr) -> u64` | partial | with -1 and EBADF for a handle that is not a search, exactly as the CRT error channel documents it |
+| `ucrtbase.dll!_fullpath` | `(buffer: ptr, input: ptr, size: u64) -> u64` | partial | null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated or the output cannot be written in this model; unreadable guest input can fault |
 | `kernel32.dll!FindFirstVolumeW` | `(buffer: ptr, capacity: u64) -> u64` | partial | with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model |
 | `kernel32.dll!FindFirstVolumeA` | `(buffer: ptr, capacity: u64) -> u64` | partial | with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model |
 | `kernel32.dll!FindNextVolumeW` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model |

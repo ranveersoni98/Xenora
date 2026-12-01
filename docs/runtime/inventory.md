@@ -12,17 +12,17 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1768 |
+| Canonical services | 1775 |
 | Typed registry services | 361 |
-| Manual code registrations | 1407 |
-| Canonical libraries | 63 |
+| Manual code registrations | 1414 |
+| Canonical libraries | 65 |
 | Implemented | 326 |
-| Partial | 1369 |
+| Partial | 1376 |
 | Stub | 73 |
 | Data-import services | 23 |
-| Aliases of every kind | 1117 |
+| Aliases of every kind | 1118 |
 | API-set aliases | 901 |
-| Ordinal aliases | 35 |
+| Ordinal aliases | 36 |
 | Statuses never explicitly set | 78 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 16 |
@@ -47,6 +47,7 @@ independent acceptance or compatibility claims.
 | <code>bink2scarlett.dll</code> | <code>other</code> | 18 | 0 | 18 | 0 | 0 | 18 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
 | <code>d3d12.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>gameinput.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>kernel32.dll</code> | <code>windows-system</code> | 365 | 70 | 295 | 0 | 46 | 319 | 0 | 32 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
@@ -74,6 +75,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_audio_fixture.dll</code> | <code>xenora-fixture</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>xenora_bink_fixture.dll</code> | <code>xenora-fixture</code> | 25 | 0 | 25 | 0 | 0 | 25 | 0 | 0 |
 | <code>xenora_bvh_fixture.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
+| <code>xenora_d3d12_xs_fixture.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_d3d_blob.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 0 | 22 | 0 | 22 | 0 | 0 | 20 |
@@ -103,7 +105,7 @@ metadata, are in `inventory.json`.
 | Alias kind | Count |
 | --- | --- |
 | API-set | 901 |
-| Ordinal | 35 |
+| Ordinal | 36 |
 | Other module | 181 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.

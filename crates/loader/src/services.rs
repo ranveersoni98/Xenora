@@ -42,6 +42,7 @@ mod crt_wformat;
 mod crt_wide;
 mod cxx;
 mod cxx_abi;
+mod d3d12_xs_fixture;
 mod d3d_root_blob;
 mod datetime;
 mod dstorage_identity;
@@ -1407,6 +1408,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     bvh_fixture_bridge::register(registry);
     ffx_loader_public::register(registry);
     d3d_root_blob::register(registry);
+    d3d12_xs_fixture::register(registry, &state);
     if registry
         .service_index("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature")
         .is_none()

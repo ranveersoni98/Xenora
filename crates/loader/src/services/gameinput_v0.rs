@@ -265,5 +265,8 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
             Ok(0)
         },
     );
-    // No ordinal alias without independent evidence.
+    // Public Windows export inventory supports ordinal 1; console ABI remains experimental.
+    registry
+        .try_ordinal_alias(DLL, "GameInputCreate", 1)
+        .expect("GameInput ordinal 1");
 }

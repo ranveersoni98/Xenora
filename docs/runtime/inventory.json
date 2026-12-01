@@ -9023,6 +9023,16 @@
     {
       "api_set": false,
       "canonical_kind": "name",
+      "canonical_library": "gameinput.dll",
+      "canonical_symbol": "GameInputCreate",
+      "kind": "ordinal",
+      "library": "gameinput.dll",
+      "status": "partial",
+      "symbol": "Ordinal#1"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
       "canonical_symbol": "FlushProcessWriteBuffers",
       "kind": "name",
@@ -12705,6 +12715,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "D3D12SerializeVersionedRootSignature"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "d3d12_xs.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "D3D12ConfigureVirtualMemoryX"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "d3d12_xs.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "D3D12XboxCreateDevice"
     },
     {
       "data_import": false,
@@ -25990,6 +26020,56 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
+      "library": "xenora_d3d12_xs_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_xs_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetGraphicsHandle"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_xs_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetLogicalVa"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_xs_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_xs_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
       "library": "xenora_d3d_blob.dll",
       "source": "manual",
       "status": "partial",
@@ -29528,17 +29608,17 @@
     }
   ],
   "summary": {
-    "aliases": 1117,
+    "aliases": 1118,
     "api_set_aliases": 901,
-    "canonical_services": 1768,
+    "canonical_services": 1775,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 326,
     "implicit_status_services": 78,
-    "libraries": 63,
-    "manual_services": 1407,
-    "ordinal_aliases": 35,
-    "partial": 1369,
+    "libraries": 65,
+    "manual_services": 1414,
+    "ordinal_aliases": 36,
+    "partial": 1376,
     "structural_consistency_findings": 16,
     "stub": 73,
     "typed_registry_entries": 361,

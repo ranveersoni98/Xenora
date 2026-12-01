@@ -3755,3 +3755,83 @@ fn wave41_xapu_tagged_queue() {
     assert_eq!(g.call("XApuDisconnect", &[h, 0]), 0);
     assert_eq!(g.call("XApuDisconnect", &[h, 0]), 0x80070057);
 }
+
+#[test]
+fn wave42_gameinput_ordinal_alias() {
+    use std::sync::Arc;
+    use xenora_loader::import_table::ImportName;
+    use xenora_loader::imports::ImportRegistry;
+    use xenora_loader::pe::ParsedPe;
+    use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
+    let mut r = ImportRegistry::new();
+    register_standard_services(
+        &mut r,
+        Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+    );
+    let named = r
+        .resolve("gameinput.dll", &ImportName::Name("GameInputCreate".into()))
+        .unwrap();
+    let ordinal = r.resolve("GameInput.dll", &ImportName::Ordinal(1)).unwrap();
+    assert!(std::ptr::eq(named, ordinal));
+    let (bytes, slots) = support::build_ordinal_image(&[("GameInput.dll", 1)]);
+    let pe = ParsedPe::parse(&bytes).unwrap();
+    let mut m = pe.load_into_memory(&bytes).unwrap().memory;
+    assert_eq!(
+        r.bind_imports(&pe, &bytes, support::BASE, &mut m).unwrap(),
+        1
+    );
+    assert_ne!(m.read_u64(support::BASE + u64::from(slots[0])).unwrap(), 0);
+}
+#[test]
+fn wave42_d3d_device_fixture() {
+    const D: &str = "d3d12_xs.dll";
+    const F: &str = "xenora_d3d12_xs_fixture.dll";
+    let mut g = Guest::new(
+        &[
+            (D, "D3D12ConfigureVirtualMemoryX"),
+            (D, "D3D12XboxCreateDevice"),
+            (F, "GetGraphicsHandle"),
+            (F, "GetLogicalVa"),
+            (F, "Release"),
+        ],
+        &[],
+    );
+    let cfg = SCRATCH;
+    let params = SCRATCH + 64;
+    let iid = SCRATCH + 128;
+    let out = SCRATCH + 192;
+    let mut w = [0; 24];
+    w[..4].copy_from_slice(&0x314d5658u32.to_le_bytes());
+    w[8..16].copy_from_slice(&0x10000000u64.to_le_bytes());
+    w[16..24].copy_from_slice(&65536u64.to_le_bytes());
+    g.memory.write_bytes(cfg, &w).unwrap();
+    g.memory.write_u32(params, 0x31445658).unwrap();
+    g.memory
+        .write_bytes(iid, &[0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46])
+        .unwrap();
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[cfg]), 0);
+    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid, out]), 0);
+    let object = g.u64_at(out);
+    assert_ne!(object, 0);
+    assert_eq!(g.u64_at(object), object + 8);
+    assert_eq!(g.call("GetGraphicsHandle", &[object, out]), 0);
+    assert_ne!(g.u64_at(out), 0);
+    assert_eq!(g.call("GetLogicalVa", &[object, out]), 0);
+    assert_eq!(g.u64_at(out), 0x10000000);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid, out]),
+        0x8007000e
+    );
+    assert_eq!(g.u64_at(out), 0);
+    assert_eq!(g.call("Release", &[object]), 0);
+    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid, out]), 0);
+    let second = g.u64_at(out);
+    assert_eq!(g.call("Release", &[second]), 0);
+    g.memory.write_u32(params, 0).unwrap();
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid, out]),
+        0x80004001
+    );
+    g.memory.write_u32(cfg, 0).unwrap();
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[cfg]), 0x80004001);
+}

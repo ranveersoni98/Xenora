@@ -4236,6 +4236,311 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// ReadFile transfers bytes from the file or pipe at its position.
+    pub fn read_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            false,
+        )
+    }
+
+    /// WriteFile transfers bytes into the file or pipe at its position.
+    pub fn write_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            true,
+        )
+    }
+
+    /// _fullpath resolves the narrow CRT form with the errno contract.
+    pub fn crt_fullpath(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        input: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_fullpath_typed(context.state, teb, context.memory, buffer, input, size)
+    }
+
+    /// _findfirst64i32 opens the CRT search snapshot in the mingw layout.
+    pub fn crt_findfirst(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findfirst_typed(context.state, teb, context.memory, input, output)
+    }
+
+    /// _findnext64i32 answers the next entry of the CRT search snapshot.
+    pub fn crt_findnext(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findnext_typed(context.state, teb, context.memory, handle, output)
+    }
+
+    /// _findclose releases the CRT search snapshot.
+    pub fn crt_findclose(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findclose_typed(context.state, teb, context.memory, handle)
+    }
+
+    /// FindFirstVolumeW opens the volume enumeration in the wide width.
+    pub fn find_first_volume_w(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_volume_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            capacity,
+            true,
+        )
+    }
+
+    /// FindFirstVolumeA opens the volume enumeration in the narrow width.
+    pub fn find_first_volume_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_volume_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            capacity,
+            false,
+        )
+    }
+
+    /// FindNextVolume ends the one-volume enumeration.
+    pub fn find_next_volume(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_volume_typed(context.state, teb, handle)
+    }
+
+    /// GetVolumeInformationW returns fixed volume facts in the wide width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_volume_information_w(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        label: u64,
+        label_capacity: u64,
+        serial_out: u64,
+        component_out: u64,
+        flags_out: u64,
+        fs: u64,
+        fs_capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            label,
+            label_capacity,
+            serial_out,
+            component_out,
+            flags_out,
+            fs,
+            fs_capacity,
+            true,
+        )
+    }
+
+    /// GetVolumeInformationA returns fixed volume facts in the narrow width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_volume_information_a(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        label: u64,
+        label_capacity: u64,
+        serial_out: u64,
+        component_out: u64,
+        flags_out: u64,
+        fs: u64,
+        fs_capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            label,
+            label_capacity,
+            serial_out,
+            component_out,
+            flags_out,
+            fs,
+            fs_capacity,
+            false,
+        )
+    }
+
+    /// GetVolumeNameForVolumeMountPointW translates the mount point in the wide width.
+    pub fn get_volume_name_for_mount_point_w(
+        context: &mut ServiceContext<'_>,
+        point: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_name_for_mount_point_typed(
+            context.state,
+            context.memory,
+            teb,
+            point,
+            out,
+            capacity,
+            true,
+        )
+    }
+
+    /// GetVolumeNameForVolumeMountPointA translates the mount point in the narrow width.
+    pub fn get_volume_name_for_mount_point_a(
+        context: &mut ServiceContext<'_>,
+        point: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_name_for_mount_point_typed(
+            context.state,
+            context.memory,
+            teb,
+            point,
+            out,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetVolumePathNamesForVolumeNameW answers the one mounting in the wide width.
+    pub fn get_volume_path_names_w(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_path_names_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            out,
+            capacity,
+            true,
+        )
+    }
+
+    /// GetVolumePathNamesForVolumeNameA answers the one mounting in the narrow width.
+    pub fn get_volume_path_names_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_path_names_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            out,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetDiskFreeSpaceA answers the volume budget in the narrow width.
+    pub fn get_disk_free_space_a(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        sectors_out: u64,
+        bytes_out: u64,
+        free_out: u64,
+        total_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            sectors_out,
+            bytes_out,
+            free_out,
+            total_out,
+            true,
+        )
+    }
+
+    /// GetDiskFreeSpaceW answers the volume budget in the wide width.
+    pub fn get_disk_free_space_w(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        sectors_out: u64,
+        bytes_out: u64,
+        free_out: u64,
+        total_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            sectors_out,
+            bytes_out,
+            free_out,
+            total_out,
+            false,
+        )
+    }
+
     /// FindFirstFileW opens a search snapshot of the directory, wide form.
     pub fn find_first_file_w(
         context: &mut ServiceContext<'_>,

@@ -175,8 +175,180 @@ fn copy_blob(m: &mut GuestMemory, src: u64, len: u64, dst: u64, cap: u64) -> R<u
     m.write_bytes(dst, &canonical).map_err(|_| INVALID)?;
     Ok(0)
 }
+
+// Wave 45: deliberately private contracts behind the remaining decorated names.
+const W45_BUILD: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z";
+const W45_COPY: &str = "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z";
+const W45_PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z";
+const W45_REHYDRATE: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z";
+const W45_TAG: u64 = 0x5842_5648_3435_0001;
+const W45_COPY_MODE: u64 = 0x5842_3435;
+const W45_MAX_BATCH: usize = 16;
+const W45_UNSUPPORTED: u64 = 0x80004001;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct W45Record {
+    src: u64,
+    count_or_len: u64,
+    dst: u64,
+    cap: u64,
+}
+fn w45_record(b: &[u8]) -> R<W45Record> {
+    if b.len() != 32 {
+        return Err(INVALID);
+    }
+    let q = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    Ok(W45Record {
+        src: q(0),
+        count_or_len: q(8),
+        dst: q(16),
+        cap: q(24),
+    })
+}
+fn w45_blob_count(n: usize) -> R<usize> {
+    if n < 16 || (n - 16) % ITEM_BYTES != 0 {
+        return Err(INVALID);
+    }
+    count(((n - 16) / ITEM_BYTES) as u64)
+}
+fn w45_accumulate(total: usize, n: usize) -> R<usize> {
+    total.checked_add(n).filter(|v| *v <= MAX_ITEMS).ok_or(OOM)
+}
+impl State {
+    fn w45_builder(&self, m: &GuestMemory, p: u64) -> R<&Builder> {
+        self.owned(m, p)?;
+        self.objects.get(&p).and_then(Option::as_ref).ok_or(INVALID)
+    }
+    fn w45_output(&self, m: &GuestMemory, dst: u64, len: usize) -> R<()> {
+        check(m, dst, len, "write")?;
+        if self.objects.keys().any(|&p| !disjoint(dst, len, p, 8)) {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+    fn w45_batch(&self, m: &mut GuestMemory, a: &Win64Args, rehydrate: bool) -> R<u64> {
+        let builder = self.w45_builder(m, a.rcx)?;
+        if a.rdx != W45_TAG {
+            return Err(W45_UNSUPPORTED);
+        }
+        // Fixture rehydration contains source addresses in its own records.
+        if rehydrate && a.get(4, m).map_err(|_| INVALID)? != 0 {
+            return Err(W45_UNSUPPORTED);
+        }
+        let n = usize::try_from(a.r8).map_err(|_| INVALID)?;
+        if !(1..=W45_MAX_BATCH).contains(&n) {
+            return Err(INVALID);
+        }
+        let desc_len = n * 32;
+        check(m, a.r9, desc_len, "read")?;
+        let mut desc = vec![0; desc_len];
+        m.read_bytes(a.r9, &mut desc).map_err(|_| INVALID)?;
+        let mut total = 0;
+        let mut pending: Vec<(u64, Vec<u8>)> = Vec::with_capacity(n);
+        // Snapshot and validate every input and output before any guest write.
+        for record in desc.chunks_exact(32) {
+            let r = w45_record(record)?;
+            let (items, source_len, output_len) = if rehydrate {
+                let len = usize::try_from(r.count_or_len).map_err(|_| INVALID)?;
+                (w45_blob_count(len)?, len, len)
+            } else {
+                let count = count(r.count_or_len)?;
+                (
+                    count,
+                    count * ITEM_BYTES,
+                    prebuild(count).map_err(|_| INVALID)?.serialized_bytes,
+                )
+            };
+            total = w45_accumulate(total, items)?;
+            if r.cap < output_len as u64 {
+                return Err(SMALL);
+            }
+            self.w45_output(m, r.dst, output_len)?;
+            if !disjoint(r.dst, output_len, a.r9, desc_len)
+                || pending
+                    .iter()
+                    .any(|(p, b)| !disjoint(r.dst, output_len, *p, b.len()))
+            {
+                return Err(INVALID);
+            }
+            let mut bytes = vec![0; source_len];
+            if source_len != 0 {
+                check(m, r.src, source_len, "read")?;
+                m.read_bytes(r.src, &mut bytes).map_err(|_| INVALID)?;
+            }
+            let tree = if rehydrate {
+                Bvh::rehydrate(&bytes).map_err(|_| INVALID)?
+            } else {
+                builder.build(&parse_items(&bytes)?).map_err(|_| INVALID)?
+            };
+            let result = tree.serialize();
+            if result.len() != output_len {
+                return Err(INVALID);
+            }
+            pending.push((r.dst, result));
+        }
+        for (dst, bytes) in pending {
+            m.write_bytes(dst, &bytes).map_err(|_| INVALID)?;
+        }
+        Ok(0)
+    }
+    fn w45_copy(&self, m: &mut GuestMemory, a: &Win64Args) -> R<u64> {
+        self.w45_builder(m, a.rcx)?;
+        if a.rdx != W45_TAG || a.get(4, m).map_err(|_| INVALID)? != W45_COPY_MODE {
+            return Err(W45_UNSUPPORTED);
+        }
+        check(m, a.r9, 16, "read")?;
+        let mut header = [0; 16];
+        m.read_bytes(a.r9, &mut header).map_err(|_| INVALID)?;
+        if &header[..4] != b"XBVH" {
+            return Err(INVALID);
+        }
+        let n = count(u32::from_le_bytes(header[12..16].try_into().unwrap()) as u64)?;
+        let len = prebuild(n).map_err(|_| INVALID)?.serialized_bytes;
+        self.w45_output(m, a.r8, len)?;
+        // Copy is canonicalized by Wave 40, including format and bounds validation.
+        copy_blob(m, a.r9, len as u64, a.r8, len as u64)
+    }
+    fn w45_prebuild(&self, m: &mut GuestMemory, a: &Win64Args) -> R<u64> {
+        self.w45_builder(m, a.rcx)?;
+        if a.r8 != W45_TAG {
+            return Err(W45_UNSUPPORTED);
+        }
+        check(m, a.rdx, 8, "read")?;
+        let n = m.read_u64(a.rdx).map_err(|_| INVALID)?;
+        self.w45_output(m, a.r9, 16)?;
+        sizes(m, n, a.r9)
+    }
+}
+fn wave45_register(registry: &mut ImportRegistry, shared: &Arc<Mutex<State>>) {
+    for (op, name) in [
+        (0, W45_BUILD),
+        (1, W45_COPY),
+        (2, W45_PREBUILD),
+        (3, W45_REHYDRATE),
+    ] {
+        let shared = Arc::clone(shared);
+        registry.register_with_status(DLL, name, ServiceStatus::Partial, move |a, _, m| {
+            let s = shared.lock().map_err(|_| FAULT)?;
+            let result = match op {
+                0 => s.w45_batch(m, a, false),
+                1 => s.w45_copy(m, a),
+                2 => s.w45_prebuild(m, a),
+                _ => s.w45_batch(m, a, true),
+            };
+            // The decorated rehydrate method has HRESULT return; the other
+            // methods are void and must stop rather than silently ignore failure.
+            if op == 3 {
+                Ok(result.unwrap_or_else(|e| e))
+            } else {
+                result.map_err(|_| FAULT)
+            }
+        });
+    }
+}
+
 pub(super) fn register(registry: &mut ImportRegistry) {
     let shared = Arc::new(Mutex::new(State::default()));
+    wave45_register(registry, &shared);
     for (op, name) in [(0, CTOR), (1, DTOR), (2, SET)] {
         let shared = Arc::clone(&shared);
         registry.register_with_status(DLL, name, ServiceStatus::Partial, move |a, _, m| {
@@ -214,6 +386,38 @@ pub(super) fn register(registry: &mut ImportRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave45_record_and_blob_bounds() {
+        let bytes: Vec<u8> = [1u64, 2, 3, 4]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        assert_eq!(
+            w45_record(&bytes),
+            Ok(W45Record {
+                src: 1,
+                count_or_len: 2,
+                dst: 3,
+                cap: 4
+            })
+        );
+        assert_eq!(w45_record(&bytes[..31]), Err(INVALID));
+        assert_eq!(w45_blob_count(16), Ok(0));
+        assert_eq!(w45_blob_count(44), Ok(1));
+        assert_eq!(w45_blob_count(43), Err(INVALID));
+        assert_eq!(
+            w45_blob_count(16 + (MAX_ITEMS + 1) * ITEM_BYTES),
+            Err(INVALID)
+        );
+    }
+    #[test]
+    fn wave45_batch_budget() {
+        assert_eq!(w45_accumulate(MAX_ITEMS - 1, 1), Ok(MAX_ITEMS));
+        assert_eq!(w45_accumulate(MAX_ITEMS, 1), Err(OOM));
+        assert_eq!(w45_accumulate(usize::MAX, 1), Err(OOM));
+    }
+
     #[test]
     fn wave40_lifecycle() {
         let mut s = State::default();

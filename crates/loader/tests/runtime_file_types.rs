@@ -3977,3 +3977,90 @@ fn wave44_shape_reject_generic_free() {
     let p = g.u64_at(o);
     assert_eq!(g.fails("ApuFree", &[p]), support::RUNTIME_LIMIT);
 }
+
+#[test]
+fn wave45_bvh_batch_bridge() {
+    const N: &str = "XboxBvhBuilder.dll";
+    const F: &str = "xenora_bvh_fixture.dll";
+    const C: &str = "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z";
+    const D: &str = "??1XboxBvhBuilder@@QEAA@XZ";
+    const B: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z";
+    const P: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z";
+    const K: &str = "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z";
+    const R: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z";
+    const TAG: u64 = 0x5842_5648_3435_0001;
+    let mut g = Guest::new(
+        &[
+            (N, C),
+            (N, D),
+            (N, B),
+            (N, P),
+            (N, K),
+            (N, R),
+            (F, "Reserve"),
+            (F, "Release"),
+        ],
+        &[],
+    );
+    let o = SCRATCH;
+    let input = o + 64;
+    let desc = o + 128;
+    let dst = o + 256;
+    let dst2 = o + 320;
+    let copy = o + 384;
+    let restored = o + 448;
+    assert_eq!(g.call("Reserve", &[o]), 0);
+    let h = g.u64_at(o);
+    assert_eq!(g.call(C, &[h, 0, 0]), h);
+    g.memory.write_u64(o + 16, 1).unwrap();
+    g.call(P, &[h, o + 16, TAG, o + 24]);
+    assert_eq!(g.u64_at(o + 24), 1);
+    assert_eq!(g.u64_at(o + 32), 44);
+    let mut primitive = [0; 28];
+    primitive[..4].copy_from_slice(&5u32.to_le_bytes());
+    g.memory.write_bytes(input, &primitive).unwrap();
+    let rec = |src: u64, n: u64, d: u64, cap: u64| {
+        [src, n, d, cap]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<u8>>()
+    };
+    g.memory.write_bytes(desc, &rec(input, 1, dst, 44)).unwrap();
+    g.memory
+        .write_bytes(desc + 32, &rec(input, 1, dst2, 43))
+        .unwrap();
+    // A bad second record must not write the first result.
+    g.fails(B, &[h, TAG, 2, desc]);
+    assert_eq!(g.u64_at(dst), 0);
+    g.memory
+        .write_bytes(desc + 32, &rec(input, 1, dst, 44))
+        .unwrap();
+    g.fails(B, &[h, TAG, 2, desc]);
+    assert_eq!(g.u64_at(dst), 0);
+    g.memory
+        .write_bytes(desc + 32, &rec(input, 1, dst2, 44))
+        .unwrap();
+    g.fails(B, &[h, 0, 2, desc]);
+    assert_eq!(g.u64_at(dst), 0);
+    g.call(B, &[h, TAG, 2, desc]);
+    g.call(K, &[h, TAG, copy, dst, 0x5842_3435]);
+    g.memory
+        .write_bytes(desc, &rec(copy, 44, restored, 44))
+        .unwrap();
+    assert_eq!(g.call(R, &[h, TAG, 1, desc, 0]), 0);
+    let mut expected = [0; 44];
+    g.memory.read_bytes(dst, &mut expected).unwrap();
+    assert_eq!(&expected[..4], b"XBVH");
+    for p in [dst2, copy, restored] {
+        let mut actual = [0; 44];
+        g.memory.read_bytes(p, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+    g.memory.write_bytes(copy, b"BAD!").unwrap();
+    assert_eq!(g.call(R, &[h, TAG, 1, desc, 0]), 0x80070057);
+    let mut actual = [0; 44];
+    g.memory.read_bytes(restored, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+    g.call(D, &[h]);
+    assert_eq!(g.call("Release", &[h]), 0);
+}

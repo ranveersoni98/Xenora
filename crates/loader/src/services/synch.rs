@@ -9,7 +9,8 @@
 //! that would block returns `ERROR_NOT_SUPPORTED`. The synchronization state is
 //! locked before the thread table.
 
-use super::threads::{AddressWait, ConditionSleep, Pending, SleepLock, SleepPhase, SrwMode};
+pub(super) use super::threads::SrwMode;
+use super::threads::{AddressWait, ConditionSleep, Pending, SleepLock, SleepPhase};
 use super::{
     ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, KERNEL32, ServicesState,
 };
@@ -566,162 +567,141 @@ fn write_slist(
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    register_critical_sections(registry, state);
     register_srw_and_conditions(registry, state);
-    register_address_waits(registry, state);
     register_init_once(registry, state);
     register_slist(registry, state);
-    register_tls(registry, state);
 }
 
-fn register_critical_sections(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "InitializeCriticalSection",
-        move |args, _, mem| {
-            if !initialize_section(&s, mem, args.rcx, 0)? {
-                return unsupported();
-            }
-            Ok(0)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "InitializeCriticalSectionAndSpinCount",
-        move |args, cpu, mem| {
-            if !initialize_section(&s, mem, args.rcx, args.rdx & 0xffff_ffff)? {
-                return s.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            Ok(1)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "InitializeCriticalSectionEx",
-        move |args, cpu, mem| {
-            let flags = args.r8 as u32;
-            if flags & !CRITICAL_SECTION_NO_DEBUG_INFO != 0 {
-                return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            if !initialize_section(&s, mem, args.rcx, args.rdx & 0xffff_ffff)? {
-                return s.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            Ok(1)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "EnterCriticalSection", move |args, cpu, mem| {
-        if !enter_section(&s, mem, args.rcx, cpu.gs_base)? {
-            return blocked(&s);
-        }
-        Ok(0)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "TryEnterCriticalSection",
-        move |args, cpu, mem| Ok(u64::from(enter_section(&s, mem, args.rcx, cpu.gs_base)?)),
-    );
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "LeaveCriticalSection", move |args, cpu, mem| {
-        leave_section(&s, mem, args.rcx, cpu.gs_base)?;
-        Ok(0)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "DeleteCriticalSection", move |args, _, _| {
-        let mut synch = s.synch.lock().expect("guest synchronization state");
-        if synch.sections.remove(&args.rcx).is_none() {
-            return unsupported();
-        }
-        Ok(0)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SetCriticalSectionSpinCount",
-        move |args, _, mem| {
-            let mut synch = s.synch.lock().expect("guest synchronization state");
-            let section = synch.section(args.rcx)?;
-            let previous = section.spin;
-            section.spin = args.rdx & 0xffff_ffff & CS_SPIN_MASK;
-            mem.write_u64(args.rcx + CS_SPIN, section.spin)
-                .map_err(fault)?;
-            Ok(previous)
-        },
-    );
-
-    for symbol in [
-        "InitializeCriticalSection",
-        "InitializeCriticalSectionAndSpinCount",
-        "InitializeCriticalSectionEx",
-        "EnterCriticalSection",
-        "TryEnterCriticalSection",
-        "LeaveCriticalSection",
-        "DeleteCriticalSection",
-        "SetCriticalSectionSpinCount",
-    ] {
-        registry.alias(SYNCH_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
+/// `InitializeCriticalSection`: initialize the caller's cell with no spin
+/// count. Reinitializing live state is the documented unsupported case.
+pub(super) fn initialize_critical_section(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Result<(), ExitReason> {
+    if !initialize_section(state, memory, address, 0)? {
+        return unsupported();
     }
+    Ok(())
+}
+
+/// `InitializeCriticalSectionAndSpinCount`: the same initialization carrying
+/// the caller's spin count, Boolean-success as the contract documents.
+pub(super) fn initialize_critical_section_and_spin_count(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+    spin: u32,
+) -> Result<u32, ExitReason> {
+    if !initialize_section(state, memory, address, spin as u64 & 0xffff_ffff)? {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    Ok(1)
+}
+
+/// `InitializeCriticalSectionEx`: the flags-validating form of the same
+/// initialization.
+pub(super) fn initialize_critical_section_ex(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+    spin: u32,
+    flags: u32,
+) -> Result<u32, ExitReason> {
+    if flags & !CRITICAL_SECTION_NO_DEBUG_INFO != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if !initialize_section(state, memory, address, spin as u64 & 0xffff_ffff)? {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    Ok(1)
+}
+
+/// `EnterCriticalSection`: enter, or park the caller inside the guest wait
+/// machinery when another thread owns the section.
+pub(super) fn enter_critical_section(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<(), ExitReason> {
+    if !enter_section(state, memory, address, teb)? {
+        return blocked(state);
+    }
+    Ok(())
+}
+
+/// `TryEnterCriticalSection`: the non-blocking Boolean twin.
+pub(super) fn try_enter_critical_section(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<u32, ExitReason> {
+    Ok(u32::from(enter_section(state, memory, address, teb)?))
+}
+
+/// `LeaveCriticalSection`: release one entry of the caller's ownership.
+pub(super) fn leave_critical_section(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<(), ExitReason> {
+    leave_section(state, memory, address, teb)
+}
+
+/// `DeleteCriticalSection`: drop the section state. Deleting a section that
+/// was never initialized is the documented unsupported case.
+pub(super) fn delete_critical_section(
+    state: &ServicesState,
+    address: u64,
+) -> Result<(), ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    if synch.sections.remove(&address).is_none() {
+        return unsupported();
+    }
+    Ok(())
+}
+
+/// `SetCriticalSectionSpinCount`: replace the spin count, answering the
+/// previous one exactly as the contract documents.
+pub(super) fn set_critical_section_spin_count(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    spin: u32,
+) -> Result<u32, ExitReason> {
+    let (previous, spin) = {
+        let mut synch = state.synch.lock().expect("guest synchronization state");
+        let section = synch.section(address)?;
+        let previous = section.spin;
+        section.spin = spin as u64 & 0xffff_ffff & CS_SPIN_MASK;
+        (previous, section.spin)
+    };
+    memory.write_u64(address + CS_SPIN, spin).map_err(fault)?;
+    Ok(previous as u32)
+}
+
+/// `InitializeSRWLock`: zero the caller's cell. A lock with live state is
+/// the documented unsupported reinitialization; a free one reinitializes.
+pub(super) fn initialize_srw(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Result<(), ExitReason> {
+    check_word(memory, address)?;
+    let synch = state.synch.lock().expect("guest synchronization state");
+    if synch.srw.get(&address).is_some_and(|lock| !lock.is_free()) {
+        return unsupported();
+    }
+    memory.write_u64(address, 0).map_err(fault)?;
+    Ok(())
 }
 
 fn register_srw_and_conditions(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "InitializeSRWLock", move |args, _, mem| {
-        check_word(mem, args.rcx)?;
-        let synch = s.synch.lock().expect("guest synchronization state");
-        if synch.srw.get(&args.rcx).is_some_and(|lock| !lock.is_free()) {
-            return unsupported();
-        }
-        mem.write_u64(args.rcx, 0).map_err(fault)?;
-        Ok(0)
-    });
-
-    for (acquire, try_acquire, release, mode) in [
-        (
-            "AcquireSRWLockExclusive",
-            "TryAcquireSRWLockExclusive",
-            "ReleaseSRWLockExclusive",
-            SrwMode::Exclusive,
-        ),
-        (
-            "AcquireSRWLockShared",
-            "TryAcquireSRWLockShared",
-            "ReleaseSRWLockShared",
-            SrwMode::Shared,
-        ),
-    ] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, acquire, move |args, cpu, mem| {
-            acquire_srw(&s, mem, args.rcx, cpu.gs_base, mode)
-        });
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, try_acquire, move |args, cpu, mem| {
-            Ok(u64::from(try_acquire_srw(
-                &s,
-                mem,
-                args.rcx,
-                cpu.gs_base,
-                mode,
-            )?))
-        });
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, release, move |args, cpu, mem| {
-            release_srw(&s, mem, args.rcx, cpu.gs_base, mode)?;
-            Ok(0)
-        });
-    }
-
     registry.register(KERNEL32, "InitializeConditionVariable", |args, _, mem| {
         check_word(mem, args.rcx)?;
         mem.write_u64(args.rcx, 0).map_err(fault)?;
@@ -793,18 +773,6 @@ fn register_srw_and_conditions(registry: &mut ImportRegistry, state: &Arc<Servic
         },
     );
 
-    for symbol in [
-        "InitializeSRWLock",
-        "AcquireSRWLockExclusive",
-        "AcquireSRWLockShared",
-        "TryAcquireSRWLockExclusive",
-        "TryAcquireSRWLockShared",
-        "ReleaseSRWLockExclusive",
-        "ReleaseSRWLockShared",
-    ] {
-        registry.alias(SYNCH_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
     for symbol in [
         "InitializeConditionVariable",
         "WakeConditionVariable",
@@ -893,65 +861,60 @@ pub(super) fn resume_sleep(
     })
 }
 
-fn register_address_waits(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let wait = Arc::clone(state);
-    registry.register_with_status(
-        SYNCH_API_2,
-        "WaitOnAddress",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let teb = cpu.gs_base;
-            if let Some(result) = resume_address_wait(&wait, teb) {
-                return result;
-            }
-            if !matches!(args.r8, 1 | 2 | 4 | 8) {
-                return wait.fail(teb, ERROR_INVALID_PARAMETER, 0);
-            }
-
-            let width = args.r8 as usize;
-            let mut value = [0; 8];
-            let mut compare = [0; 8];
-            memory
-                .read_bytes(args.rcx, &mut value[..width])
-                .map_err(fault)?;
-            memory
-                .read_bytes(args.rdx, &mut compare[..width])
-                .map_err(fault)?;
-            if value != compare {
-                return Ok(1);
-            }
-
-            let timeout = args.r9 as u32;
-            if timeout == 0 {
-                return wait.fail(teb, ERROR_TIMEOUT, 0);
-            }
-            if !wait.hooks.is_attached() {
-                return wait.fail(teb, ERROR_NOT_SUPPORTED, 0);
-            }
-
-            let mut table = wait.threads.lock().expect("guest thread table");
-            let pending = AddressWait {
-                address: args.rcx,
-                deadline: wait.deadline(timeout),
-                ticket: table.ticket(),
-                woken: false,
-            };
-            table.waits.insert(teb, Pending::Address(pending));
-            Err(ExitReason::GuestBlocked)
-        },
-    );
-    for (symbol, all) in [("WakeByAddressSingle", false), ("WakeByAddressAll", true)] {
-        let wake = Arc::clone(state);
-        registry.register_with_status(
-            SYNCH_API_2,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, _| {
-                wake.wake_address(args.rcx, all);
-                Ok(0)
-            },
-        );
+/// `WaitOnAddress`: TRUE when the address no longer holds the compared value,
+/// FALSE with the last error when the wait expires or never starts. The first
+/// entry of a resumed thread only completes the wait it parked in.
+pub(super) fn wait_on_address(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+    compare: u64,
+    size: u64,
+    timeout: u32,
+) -> Result<bool, ExitReason> {
+    if let Some(result) = resume_address_wait(state, teb) {
+        return result.map(|woken| woken == 1);
     }
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, false);
+    }
+
+    let width = size as usize;
+    let mut value = [0; 8];
+    let mut comparing = [0; 8];
+    memory
+        .read_bytes(address, &mut value[..width])
+        .map_err(fault)?;
+    memory
+        .read_bytes(compare, &mut comparing[..width])
+        .map_err(fault)?;
+    if value != comparing {
+        return Ok(true);
+    }
+
+    if timeout == 0 {
+        return state.fail(teb, ERROR_TIMEOUT, false);
+    }
+    if !state.hooks.is_attached() {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, false);
+    }
+
+    let mut table = state.threads.lock().expect("guest thread table");
+    let pending = AddressWait {
+        address,
+        deadline: state.deadline(timeout),
+        ticket: table.ticket(),
+        woken: false,
+    };
+    table.waits.insert(teb, Pending::Address(pending));
+    Err(ExitReason::GuestBlocked)
+}
+
+/// `WakeByAddressSingle` and `WakeByAddressAll`: wake one or every wait parked
+/// on the address. Waking never fails, as the contract documents.
+pub(super) fn wake_by_address(state: &ServicesState, address: u64, all: bool) {
+    state.wake_address(address, all);
 }
 
 fn resume_address_wait(state: &ServicesState, teb: u64) -> Option<Result<u64, ExitReason>> {
@@ -1332,44 +1295,39 @@ pub(super) fn fls_set_value(
     Ok(1)
 }
 
-fn register_tls(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register_callback_task(
-        KERNEL32,
-        "FlsFree",
-        ServiceStatus::Partial,
-        move |args, teb, _, _| {
-            let index = args.rcx as u32;
-            let mut synch = s.synch.lock().expect("guest synchronization state");
-            let Some(slot) = synch.fls_slots.remove(&index) else {
-                drop(synch);
-                s.fail(teb, ERROR_INVALID_PARAMETER, 0)?;
-                return Ok(CallbackStart::Return(0));
-            };
-            // The slot is released first; its callback then receives each
-            // thread's nonnull value, in TEB order, on the calling thread.
-            let mut values = Vec::new();
-            synch.fls_values.retain(|&(_, slot), value| {
-                if slot == index {
-                    values.push(*value);
-                }
-                slot != index
-            });
-            if slot.callback == 0 || values.is_empty() {
-                return Ok(CallbackStart::Return(1));
-            }
-            let first = values.remove(0);
-            Ok(CallbackStart::Call {
-                task: Box::new(FlsCleanup {
-                    callback: slot.callback,
-                    values: values.into_iter(),
-                }),
-                entry: slot.callback,
-                args: [first, 0, 0, 0],
-            })
-        },
-    );
-
-    registry.alias(FLS_API, KERNEL32, "FlsFree");
-    registry.set_status(KERNEL32, "FlsFree", ServiceStatus::Partial);
+/// `FlsFree`: release the slot, then run its cleanup callback for each
+/// thread's nonnull value through the task machinery. The slot is released
+/// first; the callbacks then run in TEB order on the calling thread.
+pub(super) fn fls_free(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    index: u32,
+) -> Result<CallbackStart, ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    let Some(slot) = synch.fls_slots.remove(&index) else {
+        drop(synch);
+        state.fail(teb, ERROR_INVALID_PARAMETER, 0)?;
+        return Ok(CallbackStart::Return(0));
+    };
+    // The slot is released first; its callback then receives each
+    // thread's nonnull value, in TEB order, on the calling thread.
+    let mut values = Vec::new();
+    synch.fls_values.retain(|&(_, slot), value| {
+        if slot == index {
+            values.push(*value);
+        }
+        slot != index
+    });
+    if slot.callback == 0 || values.is_empty() {
+        return Ok(CallbackStart::Return(1));
+    }
+    let first = values.remove(0);
+    Ok(CallbackStart::Call {
+        task: Box::new(FlsCleanup {
+            callback: slot.callback,
+            values: values.into_iter(),
+        }),
+        entry: slot.callback,
+        args: [first, 0, 0, 0],
+    })
 }

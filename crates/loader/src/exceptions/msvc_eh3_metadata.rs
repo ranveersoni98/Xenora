@@ -5,8 +5,9 @@
 //! The layouts are the public LLVM Win64 emitter's `FuncInfo`, unwind map,
 //! try-block map, handler type, `ThrowInfo`, catchable-type array and
 //! catchable-type records. They are image-relative on x64. This module only
-//! describes scalar exception objects; record copying, nontrivial destruction
-//! and virtual-base adjustment remain explicit boundaries.
+//! describes scalar exception objects and ordinary non-polymorphic class objects;
+//! copy-constructor records and virtual-base adjustment remain explicit
+//! boundaries.
 
 use super::{at, fault};
 use crate::cpu::ExitReason;
@@ -29,6 +30,8 @@ pub(super) const EH_SYNCHRONOUS: u32 = 0x1;
 const MAX_EH_ENTRIES: u32 = 4096;
 const MAX_CATCHABLE_TYPES: u32 = 64;
 const MAX_TYPE_NAME: usize = 512;
+/// Maximum bytes accepted for one ordinary class exception object.
+const MAX_CLASS_OBJECT_BYTES: u32 = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FuncInfo {
@@ -69,11 +72,13 @@ pub(super) struct Handler {
 pub(super) struct CatchableType {
     pub(super) type_descriptor: u64,
     pub(super) size: u32,
+    pub(super) class_object: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct ThrowInfo {
     pub(super) attributes: u32,
+    pub(super) destructor: u64,
     pub(super) types: Vec<CatchableType>,
 }
 
@@ -234,9 +239,9 @@ fn optional_rva(memory: &GuestMemory, base: u64, address: u64) -> Result<u64, Ex
     }
 }
 
-/// Read and validate the scalar subset of a `ThrowInfo`. Nontrivial object
-/// cleanup, copy construction, virtual bases and non-scalar types are refused
-/// rather than silently mishandled.
+/// Read and validate the supported subset of a `ThrowInfo`. Scalar objects and
+/// ordinary non-polymorphic class objects are accepted; copy constructors,
+/// virtual bases and other type shapes are refused rather than silently mishandled.
 pub(super) fn throw_info(
     memory: &GuestMemory,
     address: u64,
@@ -246,7 +251,7 @@ pub(super) fn throw_info(
     let destructor = optional_rva(memory, throw_base, at(address, 4)?)?;
     let forward = optional_rva(memory, throw_base, at(address, 8)?)?;
     let array = rva(memory, throw_base, at(address, 12)?)?;
-    if destructor != 0 || forward != 0 {
+    if forward != 0 {
         return Err(ExitReason::InvalidUnwind);
     }
     let count = u32_at(memory, array)?;
@@ -263,9 +268,11 @@ pub(super) fn throw_info(
         let virtual_displacement = i32_at(memory, at(catchable, 16)?)?;
         let size = u32_at(memory, at(catchable, 20)?)?;
         let copy_constructor = optional_rva(memory, throw_base, at(catchable, 24)?)?;
-        if properties & TYPE_SIMPLE_SCALAR == 0
+        let scalar = properties & TYPE_SIMPLE_SCALAR != 0;
+        let class_object = properties == 0;
+        if !(scalar || class_object)
             || size == 0
-            || size > 16
+            || size > if scalar { 16 } else { MAX_CLASS_OBJECT_BYTES }
             || copy_constructor != 0
             || member_displacement != 0
             || base_pointer_displacement != -1
@@ -276,9 +283,14 @@ pub(super) fn throw_info(
         types.push(CatchableType {
             type_descriptor,
             size,
+            class_object,
         });
     }
-    Ok(ThrowInfo { attributes, types })
+    Ok(ThrowInfo {
+        attributes,
+        destructor,
+        types,
+    })
 }
 
 /// The decorated type name in a Microsoft RTTI type descriptor. The first

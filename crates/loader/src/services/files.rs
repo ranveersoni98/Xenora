@@ -894,6 +894,94 @@ pub(super) fn get_file_type_typed(
     }
 }
 
+// ---- typed copy and temporary-name services, one per catalog handler ----
+
+/// CopyFile copies the file exactly as documented, the fail-if-exists flag
+/// honored by the shared drive helper.
+pub(super) fn copy_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    fail_if_exists: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow { guest_path_a } else { guest_path };
+    let Some(source) = reader(memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = reader(memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match copy_file(&mut objects, &source, &target, fail_if_exists != 0) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+/// GetTempFileNameA creates the uniquely named empty file exactly as
+/// documented: the guest's own number when nonzero, else the next one, the
+/// prefix lowercased and truncated at three bytes, and the empty file
+/// materialized on the drive.
+pub(super) fn get_temp_file_name_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    directory_ptr: u64,
+    prefix_ptr: u64,
+    unique: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let Some(directory) = guest_path_a(memory, directory_ptr).map_err(ExitReason::MemoryFault)?
+    else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut prefix_bytes = Vec::new();
+    for index in 0..3u64 {
+        match memory.read_u8(prefix_ptr + index) {
+            Ok(0) | Err(_) => break,
+            Ok(byte) => prefix_bytes.push(byte),
+        }
+    }
+    let prefix = String::from_utf8_lossy(&prefix_bytes).to_ascii_lowercase();
+    if prefix.is_empty() {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !directory.is_empty() && !objects.directories.contains(&directory) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    let mut number = unique as u32;
+    if number == 0 {
+        objects.next_temp = objects.next_temp.max(1) + 1;
+        number = objects.next_temp;
+    }
+    let name = format!("{prefix}{number:x}.tmp");
+    let path = if directory.is_empty() {
+        name.clone()
+    } else {
+        format!("{directory}\\{name}")
+    };
+    if !valid_component(&name)
+        || objects.files.contains_key(&path)
+        || objects.hardlinks.contains_key(&path)
+    {
+        return state.fail(teb, FILE_EXISTS, 0);
+    }
+    if objects.files.len() >= MAX_FILES {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    objects.files.insert(path, Vec::new());
+    let mut output_bytes = name.into_bytes();
+    output_bytes.push(0);
+    if memory.write_bytes(output, &output_bytes).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(u64::from(number))
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -1453,26 +1541,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    // CopyFile of both widths: the copy shares the content within the drive,
-    // the `fail_if_exists` flag is the third parameter of the contract.
-    for (symbol, narrow) in [("CopyFileW", false), ("CopyFileA", true)] {
-        let copy = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow { guest_path_a } else { guest_path };
-            let Some(source) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return copy.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(target) = reader(memory, args.rdx).map_err(ExitReason::MemoryFault)? else {
-                return copy.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let mut objects = copy.objects.lock().expect("guest object state");
-            match copy_file(&mut objects, &source, &target, args.r8 != 0) {
-                Ok(()) => Ok(1),
-                Err(error) => copy.fail(cpu.gs_base, error, 0),
-            }
-        });
-    }
-
     // CreateHardLink of either width: the link names the file the target
     // names, security attributes of the one machine unimplemented either
     // way. Windows refuses directories here - hard links are file-only -
@@ -1834,60 +1902,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // pre-Ex form. Its error answer is u32::MAX with NO_ERROR ambiguity the
     // page documents; the guest reads GetLastError to disambiguate.
     let pointer = Arc::clone(state);
-
-    // GetTempFileNameA: a unique name of the `xxxTMP` form in the given
-    // directory, in the narrow width the survey measured. The counter makes
-    // each answer unique within the run.
-    let temp = Arc::clone(state);
-    registry.register(KERNEL32, "GetTempFileNameA", move |args, cpu, memory| {
-        let Some(directory) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return temp.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut prefix_bytes = Vec::new();
-        for index in 0..3u64 {
-            match memory.read_u8(args.rdx + index) {
-                Ok(0) | Err(_) => break,
-                Ok(byte) => prefix_bytes.push(byte),
-            }
-        }
-        let prefix = String::from_utf8_lossy(&prefix_bytes).to_ascii_lowercase();
-        if prefix.is_empty() {
-            return temp.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        let mut objects = temp.objects.lock().expect("guest object state");
-        if !directory.is_empty() && !objects.directories.contains(&directory) {
-            return temp.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-        }
-        // The unique number: the guest's own when nonzero, else the next one.
-        let mut number = args.r8 as u32;
-        if number == 0 {
-            objects.next_temp = objects.next_temp.max(1) + 1;
-            number = objects.next_temp;
-        }
-        let name = format!("{prefix}{number:x}.tmp");
-        let path = if directory.is_empty() {
-            name.clone()
-        } else {
-            format!("{directory}\\{name}")
-        };
-        if !valid_component(&name)
-            || objects.files.contains_key(&path)
-            || objects.hardlinks.contains_key(&path)
-        {
-            return temp.fail(cpu.gs_base, FILE_EXISTS, 0);
-        }
-        if objects.files.len() >= MAX_FILES {
-            return temp.fail(cpu.gs_base, DISK_FULL, 0);
-        }
-        objects.files.insert(path, Vec::new());
-        let mut output = name.clone().into_bytes();
-        output.push(0);
-        if memory.write_bytes(args.r9, &output).is_err() {
-            return temp.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        Ok(u64::from(number))
-    });
 
     for (symbol, writing) in [("ReadFile", false), ("WriteFile", true)] {
         let state = Arc::clone(state);

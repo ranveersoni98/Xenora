@@ -5067,6 +5067,7 @@ service kernel32.dll FileTimeToSystemTime(filetime: ptr, system_time: ptr) -> u6
     handler filetime_to_system_time
     status partial
     fails 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented
+    alias api-ms-win-core-timezone-l1-1-0.dll
     ref timezoneapi.h FileTimeToSystemTime
     test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
 
@@ -5074,6 +5075,7 @@ service kernel32.dll SystemTimeToFileTime(system_time: ptr, filetime: ptr) -> u6
     handler system_time_to_filetime
     status partial
     fails 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented
+    alias api-ms-win-core-timezone-l1-1-0.dll
     ref timezoneapi.h SystemTimeToFileTime
     test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
 
@@ -5081,6 +5083,7 @@ service kernel32.dll QueryUnbiasedInterruptTime(out: ptr) -> u64
     handler query_unbiased_interrupt_time
     status partial
     fails never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented
+    alias api-ms-win-core-realtime-l1-1-0.dll
     ref realtimeapiset.h QueryUnbiasedInterruptTime
     test runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit
     test runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock
@@ -6176,6 +6179,7 @@ service kernel32.dll WerRegisterFile(file: ptr, kind: u32, flags: u32) -> i32
     fails never: registration is accepted and forgotten, since no host WER integration exists
     ref werapi.h WerRegisterFile
     test runtime_services::wer_register_file_accepts_and_forgets_the_registration
+    test runtime_errors::the_error_reporting_tail_answers_its_constant_zero
 
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
@@ -7370,3 +7374,412 @@ service msvcrt.dll _umask(mask: u64) -> u64
     fails never: the mask is state without effect today, which is what makes this partial
     ref io.h _umask
     test legacy_time_pid_mask_and_random_services_run
+
+# The single-precision classification helpers and host-result primitives of
+# math.h (#468): the f32 analogues of the migrated f64 surface. The exact
+# functions are exact here as well; the host forms can differ from the
+# Universal CRT's by one unit in the last place, as the module documents.
+
+service ucrtbase.dll _fdsign(x: f32) -> u64
+    handler fdsign
+    status implemented
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails never: extracting a sign bit cannot fail
+    ref math.h _fdsign
+    test guest_crt_float_classify::original_guest_classifies_raw_bits_through_exact_math_api_set_imports
+
+service ucrtbase.dll _fdtest(input: ptr) -> u64
+    handler fdtest
+    status implemented
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails stops the guest for memory it cannot read
+    ref math.h _fdtest
+    test guest_crt_float_classify::original_guest_classifies_raw_bits_through_exact_math_api_set_imports
+    test guest_crt_float_classify::classifier_checks_the_full_width_of_its_guest_operand
+
+service ucrtbase.dll _dtest(input: ptr) -> u64
+    handler dtest
+    status implemented
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails stops the guest for memory it cannot read
+    ref math.h _dtest
+    test guest_crt_float_classify::original_guest_classifies_raw_bits_through_exact_math_api_set_imports
+    test guest_crt_float_classify::classifier_checks_the_full_width_of_its_guest_operand
+
+service ucrtbase.dll atanf(x: f32) -> f32
+    handler atanf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails never of its own: the host result can differ from the Universal CRT's by one unit in the last place
+    ref math.h atanf
+    test crt_math_host_functions_are_within_one_ulp_of_reference
+
+service ucrtbase.dll cbrtf(x: f32) -> f32
+    handler cbrtf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails never of its own: the host result can differ from the Universal CRT's by one unit in the last place
+    ref math.h cbrtf
+    test crt_math_host_functions_are_within_one_ulp_of_reference
+
+service ucrtbase.dll erff(x: f32) -> f32
+    handler erff
+    status implemented
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails never of its own: the host result can differ from the Universal CRT's by one unit in the last place
+    ref math.h erff
+    test crt_math_host_functions_are_within_one_ulp_of_reference
+
+service ucrtbase.dll exp2f(x: f32) -> f32
+    handler exp2f
+    status implemented
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails never of its own: the host result can differ from the Universal CRT's by one unit in the last place
+    ref math.h exp2f
+    test crt_math_host_functions_are_within_one_ulp_of_reference
+
+service ucrtbase.dll log10f(x: f32) -> f32
+    handler log10f
+    status implemented
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails never of its own: the host result can differ from the Universal CRT's by one unit in the last place
+    ref math.h log10f
+    test crt_math_host_functions_are_within_one_ulp_of_reference
+
+service ucrtbase.dll log2f(x: f32) -> f32
+    handler log2f
+    status implemented
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails never of its own: the host result can differ from the Universal CRT's by one unit in the last place
+    ref math.h log2f
+    test crt_math_host_functions_are_within_one_ulp_of_reference
+
+service ucrtbase.dll sinhf(x: f32) -> f32
+    handler sinhf
+    status implemented
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails never of its own: the host result can differ from the Universal CRT's by one unit in the last place
+    ref math.h sinhf
+    test crt_math_host_functions_are_within_one_ulp_of_reference
+
+service ucrtbase.dll acosf(x: f32) -> f32
+    handler acosf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input
+    ref math.h acosf
+    test crt_math_special_values_follow_annex_f
+
+service ucrtbase.dll asinf(x: f32) -> f32
+    handler asinf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input
+    ref math.h asinf
+    test crt_math_special_values_follow_annex_f
+
+# The sleeping surface of kernel32. No APCs can be queued, so an alertable
+# SleepEx always runs to completion; a thread attached to the scheduler
+# yields through it while a detached one advances the injected clock.
+
+service kernel32.dll Sleep(millis: u32) -> u64
+    handler sleep
+    status partial
+    fails never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported
+    ref synchapi.h Sleep
+    alias api-ms-win-core-synch-l1-2-0.dll
+    test runtime_sysinfo::sleeping_advances_the_injected_clock
+
+service kernel32.dll SleepEx(millis: u32, alertable: u64) -> u64
+    handler sleep_ex
+    status partial
+    fails never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported
+    ref synchapi.h SleepEx
+    alias api-ms-win-core-synch-l1-1-0.dll
+    test runtime_sysinfo::sleeping_advances_the_injected_clock
+
+service kernel32.dll FlushProcessWriteBuffers() -> u64
+    handler flush_process_write_buffers
+    status partial
+    fails never of its own
+    ref processthreadsapi.h FlushProcessWriteBuffers
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    alias api-ms-win-core-processthreads-l1-1-2.dll
+    alias api-ms-win-core-processthreads-l1-1-3.dll
+    alias api-ms-win-core-processthreads-l1-1-4.dll
+    alias api-ms-win-core-processthreads-l1-1-5.dll
+    alias api-ms-win-core-processthreads-l1-1-6.dll
+    alias api-ms-win-core-processthreads-l1-1-7.dll
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    alias kernelbase.dll
+    test runtime_process_diagnostics::canonical_services_find_the_main_image_and_record_a_barrier
+    test runtime_process_diagnostics::documented_api_sets_resolve_to_the_synthetic_services
+
+service bcrypt.dll BCryptOpenAlgorithmProvider(output: ptr, algorithm: ptr, implementation: ptr, flags: u64) -> u64
+    handler bcrypt_open_algorithm_provider
+    status partial
+    fails with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented
+    ref bcrypt.h BCryptOpenAlgorithmProvider
+    test runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes
+    test runtime_bcrypt::invalid_provider_arguments_leave_guest_memory_untouched
+
+service bcrypt.dll BCryptGenRandom(provider: ptr, buffer: ptr, length: u64, flags: u64) -> u64
+    handler bcrypt_gen_random
+    status partial
+    fails with STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable buffer or a system-preferred misuse, STATUS_INVALID_HANDLE for a foreign provider and STATUS_UNSUCCESSFUL when the host entropy source fails, exactly as documented
+    ref bcrypt.h BCryptGenRandom
+    test runtime_bcrypt::system_preferred_rng_and_algorithm_pseudo_handle_work_without_opening
+    test runtime_bcrypt::invalid_generation_leaves_buffers_and_foreign_handles_untouched
+
+service bcrypt.dll BCryptCloseAlgorithmProvider(provider: ptr, flags: u64) -> u64
+    handler bcrypt_close_algorithm_provider
+    status partial
+    fails with STATUS_INVALID_PARAMETER for nonzero flags and STATUS_INVALID_HANDLE for a foreign or already-closed provider, exactly as documented
+    ref bcrypt.h BCryptCloseAlgorithmProvider
+    test runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes
+
+service kernel32.dll CreateToolhelp32Snapshot(flags: u64, pid: u64) -> u64
+    handler create_toolhelp32_snapshot
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for a snapshot kind other than the process enumeration, ERROR_INVALID_PARAMETER for a process id that is neither zero nor the one process, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented
+    ref tlhelp32.h CreateToolhelp32Snapshot
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32FirstW(handle: ptr, entry: ptr) -> u64
+    handler process32_first_w
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented
+    ref tlhelp32.h Process32FirstW
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32NextW(handle: ptr, entry: ptr) -> u64
+    handler process32_next_w
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented
+    ref tlhelp32.h Process32NextW
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32First(handle: ptr, entry: ptr) -> u64
+    handler process32_first
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented
+    ref tlhelp32.h Process32First
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32Next(handle: ptr, entry: ptr) -> u64
+    handler process32_next
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented
+    ref tlhelp32.h Process32Next
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll ExpandEnvironmentStringsW(source: ptr, target: ptr, capacity: u64) -> u64
+    handler expand_environment_strings_w
+    status partial
+    fails 0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented
+    ref processenv.h ExpandEnvironmentStringsW
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test guest_environment_expansion_utf8::compiled_environment_expansion_preserves_both_encodings
+
+service kernel32.dll ExpandEnvironmentStringsA(source: ptr, target: ptr, capacity: u64) -> u64
+    handler expand_environment_strings_a
+    status partial
+    fails 0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented
+    ref processenv.h ExpandEnvironmentStringsA
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test guest_environment_ansi_limit::ansi_environment_value_limit_preserves_existing_values
+
+service kernel32.dll GetEnvironmentStringsW() -> u64
+    handler get_environment_strings_w
+    status partial
+    fails 0 when the process heap cannot hold the copy or the copy cannot be written, exactly as documented
+    ref processenv.h GetEnvironmentStringsW
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll GetEnvironmentStrings() -> u64
+    handler get_environment_strings_narrow
+    status partial
+    fails 0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented
+    ref processenv.h GetEnvironmentStrings
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll GetEnvironmentStringsA() -> u64
+    handler get_environment_strings_narrow
+    status partial
+    fails 0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented
+    ref processenv.h GetEnvironmentStringsA
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll FreeEnvironmentStringsW(block: ptr) -> u64
+    handler free_environment_strings_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a block the process heap does not own, exactly as documented
+    ref processenv.h FreeEnvironmentStringsW
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll FreeEnvironmentStringsA(block: ptr) -> u64
+    handler free_environment_strings_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a block the narrow copies owner does not own, exactly as documented
+    ref processenv.h FreeEnvironmentStringsA
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll SetEnvironmentVariableW(name: ptr, value: ptr) -> u64
+    handler set_environment_variable_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented
+    ref processenv.h SetEnvironmentVariableW
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test guest_environment_expansion_utf8::compiled_environment_expansion_preserves_both_encodings
+
+service kernel32.dll SetEnvironmentVariableA(name: ptr, value: ptr) -> u64
+    handler set_environment_variable_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented
+    ref processenv.h SetEnvironmentVariableA
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test guest_environment_ansi_limit::ansi_environment_value_limit_preserves_existing_values
+
+service kernel32.dll FormatMessageW(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64
+    handler format_message_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented
+    ref errhandlingapi.h FormatMessageW
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    test runtime_errors::format_message_answers_the_system_text_in_both_widths
+
+service kernel32.dll FormatMessageA(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64
+    handler format_message_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented
+    ref errhandlingapi.h FormatMessageA
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    alias api-ms-win-core-localization-l1-2-0.dll
+    test runtime_errors::format_message_answers_the_system_text_in_both_widths
+
+service kernel32.dll CreateRemoteThread(process: ptr, security: ptr, stack: u64, start: ptr, parameter: ptr, flags: u64, id_out: ptr) -> u64
+    handler create_remote_thread
+    status stub
+    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process
+    ref processthreadsapi.h CreateRemoteThread
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+
+service kernel32.dll ReadDirectoryChangesW(directory: ptr, buffer: ptr, length: u64, subtree: u64, filter: u64, returned: ptr, overlapped: ptr, completion: ptr) -> u64
+    handler read_directory_changes_w
+    status stub
+    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine
+    ref winbase.h ReadDirectoryChangesW
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+
+service kernel32.dll CreateNamedPipeA(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64
+    handler create_named_pipe_a
+    status stub
+    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process
+    ref namedpipeapi.h CreateNamedPipeA
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+
+service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
+    handler unhandled_exception_filter
+    status stub
+    fails never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act
+    ref errhandlingapi.h UnhandledExceptionFilter
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    test runtime_errors::the_error_reporting_tail_answers_its_constant_zero
+
+service kernel32.dll CreateFileMappingW(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64
+    handler create_file_mapping_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices
+    ref memoryapi.h CreateFileMappingW
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases
+
+service kernel32.dll CreateFileMappingA(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64
+    handler create_file_mapping_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices
+    ref memoryapi.h CreateFileMappingA
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases
+
+service kernel32.dll MapViewOfFile(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64) -> u64
+    handler map_view_of_file
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented
+    ref memoryapi.h MapViewOfFile
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping
+
+service kernel32.dll MapViewOfFileEx(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64, base_address: ptr) -> u64
+    handler map_view_of_file_ex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset and placed views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented
+    ref memoryapi.h MapViewOfFileEx
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping
+
+service kernel32.dll FlushViewOfFile(base_address: ptr, size: u64) -> u64
+    handler flush_view_of_file
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a range no live view contains, exactly as documented; paging-file-backed views have no file to write back, but the backing store observes the flush
+    ref memoryapi.h FlushViewOfFile
+    test runtime_file_mapping::flushing_checks_the_range_of_a_live_view
+
+service kernel32.dll UnmapViewOfFile(base_address: ptr) -> u64
+    handler unmap_view_of_file
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for an address no live view starts at, exactly as documented; the view copies out to its backing store before its memory releases
+    ref memoryapi.h UnmapViewOfFile
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases
+
+service kernel32.dll VirtualQueryEx(process: ptr, address: ptr, information: out<48>, length: u64) -> u64
+    handler virtual_query_ex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is no process, and ERROR_NOT_SUPPORTED for another process whose address space is not live on a machine where one process executes at a time, exactly as documented
+    ref memoryapi.h VirtualQueryEx
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_virtual_query_ex::original_guest_queries_regions_through_the_exact_memory_api_set
+
+service kernel32.dll SwitchToThread() -> u64
+    handler switch_to_thread
+    status partial
+    fails never: the answer is whether another thread is ready and not suspended, with the turn yielded exactly when one exists, as documented
+    ref processthreadsapi.h SwitchToThread
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_thread_queries::switch_to_thread_on_a_one_thread_machine_finds_no_other
+
+# The copy and temporary-name services of kernel32. The memory drive copies
+# bytes exactly as a filesystem does, and the temporary name materializes
+# the empty file it reserves exactly as documented.
+
+service kernel32.dll CopyFileW(source: ptr, target: ptr, fail_if_exists: u64) -> u64
+    handler copy_file_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored
+    ref winbase.h CopyFileW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll CopyFileA(source: ptr, target: ptr, fail_if_exists: u64) -> u64
+    handler copy_file_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored
+    ref winbase.h CopyFileA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll GetTempFileNameA(directory: ptr, prefix: ptr, unique: u64, output: ptr) -> u64
+    handler get_temp_file_name_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref fileapi.h GetTempFileNameA
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones

@@ -490,6 +490,9 @@ pub struct ServicesState {
     /// The private backing heap behind the movable local-memory handles,
     /// shared with the public heap services so they never accept it.
     pub(crate) local_heap_backing: Arc<std::sync::atomic::AtomicU64>,
+    /// The lazy private heap owning the narrow environment-block copies, so
+    /// neither the wide release nor a process-heap free can release them.
+    pub(crate) narrow_environment_heap: Mutex<Option<u64>>,
     pub(crate) crypto_providers: Mutex<advapi::CryptoProviders>,
     /// The legacy CRT's `rand` seeds per thread, independent of the UCRT's —
     /// the two libraries are separate CRT instances on Windows.
@@ -499,6 +502,10 @@ pub struct ServicesState {
     /// The legacy CRT's file creation mask: state without effect today,
     /// which is what makes `_umask` partial.
     pub(crate) crt_umask: Mutex<u64>,
+    /// The live CNG random-generation provider tokens of the process. The
+    /// token values come from a machine-wide atomic so a handle from one
+    /// process can never equal a handle in another's table.
+    pub(crate) cng_providers: Mutex<std::collections::BTreeSet<u64>>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
@@ -703,7 +710,9 @@ impl ServicesState {
                 Arc::new(Mutex::new(objects))
             },
             local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            narrow_environment_heap: Mutex::new(None),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
+            cng_providers: Mutex::new(std::collections::BTreeSet::new()),
             crt_rand_legacy: crt_legacy::RandState::default(),
             crt_rand_ucrt: crt_legacy::RandState::default(),
             crt_umask: Mutex::new(0),
@@ -1384,7 +1393,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.set_status(KERNEL32, "DuplicateHandle", ServiceStatus::Partial);
 
     synch::register(registry, &state);
-    sysinfo::register(registry, &state);
     console::register(registry, &state);
     graphics::register(registry, &state);
     msvc_stl::register_vcruntime_memory(registry);
@@ -1396,13 +1404,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt_fpenv::register(registry);
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
-    environment::register(registry, &state);
     errors::register(registry, &state);
     registry::register(registry, &state);
-    file_mapping::register(registry, &state);
     user32::register(registry, &state);
     xinput::register(registry, &state);
-    advapi::register(registry, &state);
     iocp::register(registry, &state);
     advapi::register_tokens(registry, &state);
     advapi::register_safer(registry, &state);
@@ -2864,6 +2869,524 @@ pub(crate) mod handlers {
             context.teb,
             seed,
         )
+    }
+
+    /// Sleep suspends the calling thread for the requested milliseconds.
+    pub fn sleep(context: &mut ServiceContext<'_>, millis: u32) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::sleep_typed(context.state, teb, millis)
+    }
+
+    /// SleepEx is the alertable form; no APCs can be queued, so it always
+    /// runs to completion exactly as documented.
+    pub fn sleep_ex(
+        context: &mut ServiceContext<'_>,
+        millis: u32,
+        _alertable: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::sleep_typed(context.state, teb, millis)
+    }
+
+    /// FlushProcessWriteBuffers records one synthetic barrier of hardware
+    /// memory ordering.
+    pub fn flush_process_write_buffers(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::process::flush_process_write_buffers_typed(context.state)
+    }
+
+    /// BCryptOpenAlgorithmProvider opens the RNG provider.
+    pub fn bcrypt_open_algorithm_provider(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+        algorithm: u64,
+        implementation: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_open_algorithm_provider_typed(
+            context.state,
+            context.memory,
+            output,
+            algorithm,
+            implementation,
+            flags,
+        )
+    }
+
+    /// BCryptGenRandom fills the buffer with real host entropy.
+    pub fn bcrypt_gen_random(
+        context: &mut ServiceContext<'_>,
+        provider: u64,
+        buffer: u64,
+        length: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_gen_random_typed(
+            context.state,
+            context.memory,
+            provider,
+            buffer,
+            length,
+            flags,
+        )
+    }
+
+    /// BCryptCloseAlgorithmProvider ends the provider's life.
+    pub fn bcrypt_close_algorithm_provider(
+        context: &mut ServiceContext<'_>,
+        provider: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_close_algorithm_provider_typed(context.state, provider, flags)
+    }
+
+    /// CreateToolhelp32Snapshot opens the process enumeration.
+    pub fn create_toolhelp32_snapshot(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        pid: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::create_toolhelp32_snapshot_typed(context.state, teb, flags, pid)
+    }
+
+    /// Process32FirstW packs the one process entry in the wide width.
+    pub fn process32_first_w(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            true,
+            true,
+        )
+    }
+
+    /// Process32NextW ends the one-process enumeration in the wide width.
+    pub fn process32_next_w(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            false,
+            true,
+        )
+    }
+
+    /// Process32First packs the one process entry in the narrow width.
+    pub fn process32_first(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            true,
+            false,
+        )
+    }
+
+    /// Process32Next ends the one-process enumeration in the narrow width.
+    pub fn process32_next(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            false,
+            false,
+        )
+    }
+
+    /// ExpandEnvironmentStringsW resolves the percent tokens in the wide width.
+    pub fn expand_environment_strings_w(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        super::environment::expand_environment_strings_typed(
+            context.state,
+            context.memory,
+            source,
+            target,
+            capacity,
+            true,
+        )
+    }
+
+    /// ExpandEnvironmentStringsA resolves the percent tokens in the narrow width.
+    pub fn expand_environment_strings_a(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        super::environment::expand_environment_strings_typed(
+            context.state,
+            context.memory,
+            source,
+            target,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetEnvironmentStringsW hands the caller its own copy of the block.
+    pub fn get_environment_strings_w(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::environment::get_environment_strings_w_typed(context.state, context.memory)
+    }
+
+    /// The narrow GetEnvironmentStrings hands copies from their own owner.
+    pub fn get_environment_strings_narrow(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::get_environment_strings_narrow_typed(context.state, context.memory, teb)
+    }
+
+    /// FreeEnvironmentStringsW releases the block copy.
+    pub fn free_environment_strings_w(
+        context: &mut ServiceContext<'_>,
+        block: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::free_environment_strings_w_typed(
+            context.state,
+            context.memory,
+            teb,
+            block,
+        )
+    }
+
+    /// FreeEnvironmentStringsA releases a narrow block copy.
+    pub fn free_environment_strings_a(
+        context: &mut ServiceContext<'_>,
+        block: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::free_environment_strings_a_typed(
+            context.state,
+            context.memory,
+            teb,
+            block,
+        )
+    }
+
+    /// SetEnvironmentVariableW sets and deletes variables in the wide width.
+    pub fn set_environment_variable_w(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::set_environment_variable_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            value,
+            true,
+        )
+    }
+
+    /// SetEnvironmentVariableA sets and deletes variables in the narrow width.
+    pub fn set_environment_variable_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::environment::set_environment_variable_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            value,
+            false,
+        )
+    }
+
+    pub fn format_message_w(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        source: u64,
+        identifier: u64,
+        language: u64,
+        buffer: u64,
+        size: u64,
+        arguments: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = language;
+        super::errors::format_message(
+            context.state,
+            teb,
+            context.memory,
+            flags as u32,
+            source,
+            identifier as u32,
+            buffer,
+            size as u32,
+            arguments,
+            true,
+        )
+    }
+
+    pub fn format_message_a(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        source: u64,
+        identifier: u64,
+        language: u64,
+        buffer: u64,
+        size: u64,
+        arguments: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = language;
+        super::errors::format_message(
+            context.state,
+            teb,
+            context.memory,
+            flags as u32,
+            source,
+            identifier as u32,
+            buffer,
+            size as u32,
+            arguments,
+            false,
+        )
+    }
+
+    pub fn create_remote_thread(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        security: u64,
+        stack: u64,
+        start: u64,
+        parameter: u64,
+        flags: u64,
+        id_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (process, security, stack, start, parameter, flags, id_out);
+        super::process::cross_process_unsupported_typed(context.state, teb)
+    }
+
+    pub fn read_directory_changes_w(
+        context: &mut ServiceContext<'_>,
+        directory: u64,
+        buffer: u64,
+        length: u64,
+        subtree: u64,
+        filter: u64,
+        returned: u64,
+        overlapped: u64,
+        completion: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (
+            directory, buffer, length, subtree, filter, returned, overlapped, completion,
+        );
+        super::process::cross_process_unsupported_typed(context.state, teb)
+    }
+
+    pub fn create_named_pipe_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        open_mode: u64,
+        pipe_mode: u64,
+        instances: u64,
+        out_buffer: u64,
+        in_buffer: u64,
+        timeout: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (
+            name, open_mode, pipe_mode, instances, out_buffer, in_buffer, timeout, security,
+        );
+        super::process::cross_process_unsupported_typed(context.state, teb)
+    }
+
+    /// UnhandledExceptionFilter answers the fail-safe zero.
+    pub fn unhandled_exception_filter(
+        context: &mut ServiceContext<'_>,
+        exception_pointers: u64,
+    ) -> Outcome<u64> {
+        let _ = (context, exception_pointers);
+        super::errors::unhandled_exception_filter_typed()
+    }
+
+    /// CreateFileMappingW creates a paging-file-backed mapping object.
+    pub fn create_file_mapping_w(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        attrs: u64,
+        protect: u64,
+        size_high: u64,
+        size_low: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (attrs, name);
+        super::file_mapping::create_file_mapping_typed(
+            context.state,
+            teb,
+            file,
+            protect,
+            size_high,
+            size_low,
+        )
+    }
+
+    /// CreateFileMappingA creates a paging-file-backed mapping object.
+    pub fn create_file_mapping_a(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        attrs: u64,
+        protect: u64,
+        size_high: u64,
+        size_low: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (attrs, name);
+        super::file_mapping::create_file_mapping_typed(
+            context.state,
+            teb,
+            file,
+            protect,
+            size_high,
+            size_low,
+        )
+    }
+
+    /// MapViewOfFile maps a whole-object view sharing the backing store.
+    pub fn map_view_of_file(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        access: u64,
+        offset_high: u64,
+        offset_low: u64,
+        requested: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::file_mapping::map_view_of_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            object,
+            access,
+            offset_high,
+            offset_low,
+            requested,
+            0,
+        )
+    }
+
+    /// MapViewOfFileEx maps a whole-object view; placed views are not modelled.
+    pub fn map_view_of_file_ex(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        access: u64,
+        offset_high: u64,
+        offset_low: u64,
+        requested: u64,
+        base_address: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::file_mapping::map_view_of_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            object,
+            access,
+            offset_high,
+            offset_low,
+            requested,
+            base_address,
+        )
+    }
+
+    /// FlushViewOfFile copies the containing view out to its backing store.
+    pub fn flush_view_of_file(
+        context: &mut ServiceContext<'_>,
+        base_address: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::file_mapping::flush_view_of_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            base_address,
+            size,
+        )
+    }
+
+    /// UnmapViewOfFile copies the view out and releases its memory.
+    pub fn unmap_view_of_file(context: &mut ServiceContext<'_>, base_address: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::file_mapping::unmap_view_of_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            base_address,
+        )
+    }
+
+    /// VirtualQueryEx answers for the current process; other processes have
+    /// no live address space to query here.
+    pub fn virtual_query_ex(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        address: u64,
+        information: OutPtr<48>,
+        length: u64,
+    ) -> Outcome<u64> {
+        if process != CURRENT_PROCESS {
+            let teb = context.teb;
+            let error = {
+                let objects = context.state.objects.lock().expect("guest object state");
+                match objects.handles.get(&process) {
+                    Some(GuestObject::Process | GuestObject::ChildProcess { .. }) => {
+                        ERROR_NOT_SUPPORTED
+                    }
+                    _ => ERROR_INVALID_HANDLE,
+                }
+            };
+            return context.state.fail(teb, error, 0);
+        }
+        virtual_query(context, address, information, length)
+    }
+
+    /// SwitchToThread yields the turn when another thread is ready.
+    pub fn switch_to_thread(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::switch_to_thread_typed(context.state, teb)
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
@@ -7071,11 +7594,12 @@ pub(crate) mod handlers {
 
     // The rest of math.h (#468); `crt_math.rs` says which are exact.
     pub use super::crt_math::{
-        acos, asin, atan, atan2, atan2f, cbrt, ceil, ceilf, copysign, cos, cosf, cosh, erf, exp,
-        exp2, expf, expm1, fdim, floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp,
-        llround, log, log1p, log2, log10, logf, lround, lroundf, modf, modff, nearbyint,
-        nextafterf, nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf,
-        sinh, tan, tanf, tanh, tgamma, trunc,
+        acos, acosf, asin, asinf, atan, atan2, atan2f, atanf, cbrt, cbrtf, ceil, ceilf, copysign,
+        cos, cosf, cosh, dtest, erf, erff, exp, exp2, exp2f, expf, expm1, fdim, fdsign, fdtest,
+        floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp, llround, log, log1p, log2,
+        log2f, log10, log10f, logf, lround, lroundf, modf, modff, nearbyint, nextafterf,
+        nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf, sinh, sinhf,
+        tan, tanf, tanh, tgamma, trunc,
     };
 
     pub fn release_srw_lock_shared(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
@@ -9378,5 +9902,63 @@ pub(crate) mod handlers {
     /// InterlockedFlushSList removes every entry.
     pub fn interlocked_flush_slist(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
         super::synch::interlocked_flush_slist_typed(context.state, context.memory, header)
+    }
+
+    /// CopyFileW copies the file.
+    pub fn copy_file_w(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        fail_if_exists: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::copy_file_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            fail_if_exists,
+            false,
+        )
+    }
+
+    /// CopyFileA copies the file.
+    pub fn copy_file_a(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        fail_if_exists: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::copy_file_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            fail_if_exists,
+            true,
+        )
+    }
+
+    /// GetTempFileNameA creates the uniquely named empty file.
+    pub fn get_temp_file_name_a(
+        context: &mut ServiceContext<'_>,
+        directory: u64,
+        prefix: u64,
+        unique: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_temp_file_name_typed(
+            context.state,
+            context.memory,
+            teb,
+            directory,
+            prefix,
+            unique,
+            output,
+        )
     }
 }

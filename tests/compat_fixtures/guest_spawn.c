@@ -17,6 +17,7 @@
 
 enum { inherited_fd = 7 };
 
+
 static int read_byte(int fd, char expected) {
     char byte = 0;
     return _read(fd, &byte, 1) == 1 && byte == expected;
@@ -79,10 +80,48 @@ static int wrapped_parent(const char *program) {
     return 0;
 }
 
+/* The _P_NOWAIT twin of the parent's flow: the spawn answers a process
+ * handle instead of the exit status, and `_cwait` collects the finished
+ * child later. The POSIX-order `waitpid` twin of the same collector is
+ * covered by direct service dispatch in the loader tests, because the
+ * mingw-w64 import libraries do not carry that legacy-msvcrt name. */
+static int nowait_parent(const char *program) {
+    FILE *out = fopen("spawn-shared.txt", "w");
+    if (out == NULL)
+        return 30;
+    fputs("parent data", out);
+    fclose(out);
+
+    const char *child_argv[3];
+    child_argv[0] = program;
+    child_argv[1] = "child";
+    child_argv[2] = NULL;
+
+    intptr_t child = _spawnve(_P_NOWAIT, program, child_argv, NULL);
+    if (child == -1)
+        return 31;
+
+    int status = 0;
+    if (_cwait(&status, child, _WAIT_CHILD) != child || status != 42)
+        return 33;
+    /* expected: "guest spawn: cwait collected status 42\n" */
+    printf("guest spawn: cwait collected status %d\n", status);
+
+    /* A second collect of the same handle is the documented EINVAL: the
+     * child is collected exactly once. */
+    if (_cwait(&status, child, _WAIT_CHILD) != -1)
+        return 35;
+    /* expected: "guest spawn: second collect failed as documented\n" */
+    printf("guest spawn: second collect failed as documented\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         if (strcmp(argv[1], "wrapped-parent") == 0)
             return wrapped_parent(argv[0]);
+        if (strcmp(argv[1], "nowait-parent") == 0)
+            return nowait_parent(argv[0]);
         if (strcmp(argv[1], "wrapped-close") == 0 || strcmp(argv[1], "wrapped-exit") == 0)
             return wrapped_child(argv[1]);
     }

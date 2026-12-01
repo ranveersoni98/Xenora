@@ -1393,7 +1393,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.set_status(KERNEL32, "DuplicateHandle", ServiceStatus::Partial);
 
     synch::register(registry, &state);
-    console::register(registry, &state);
     graphics::register(registry, &state);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
@@ -9773,6 +9772,102 @@ pub(crate) mod handlers {
     pub fn set_end_of_file(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
         let teb = context.teb;
         super::files::set_end_of_file_typed(context.state, teb, handle)
+    }
+
+    /// WriteConsoleOutputW transfers wide caller cells into the clipped screen rectangle.
+    pub fn write_console_output_w(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            true,
+            false,
+        )
+    }
+
+    /// WriteConsoleOutputA transfers narrow caller cells into the clipped screen rectangle.
+    pub fn write_console_output_a(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            true,
+            true,
+        )
+    }
+
+    /// ReadConsoleOutputW transfers the clipped screen rectangle into wide caller cells.
+    pub fn read_console_output_w(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            false,
+            false,
+        )
+    }
+
+    /// ReadConsoleOutputA transfers the clipped screen rectangle into narrow caller cells.
+    pub fn read_console_output_a(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            false,
+            false,
+        )
     }
 
     pub fn set_console_cursor_position(

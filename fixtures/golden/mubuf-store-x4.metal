@@ -14,8 +14,8 @@ kernel void xenora_compute(
     uint t6 = t0 + t5;
     uint t7 = 0x00000003u;
     uint t8 = t0 + t7;
-    if ((t2 + 0u) < grid) { output[(t2 + 0u)] = t0; }
-    if ((t2 + 1u) < grid) { output[(t2 + 1u)] = t4; }
-    if ((t2 + 2u) < grid) { output[(t2 + 2u)] = t6; }
-    if ((t2 + 3u) < grid) { output[(t2 + 3u)] = t8; }
+    if ((ulong(t2) + 0ul) < grid) { output[(ulong(t2) + 0ul)] = t0; }
+    if ((ulong(t2) + 1ul) < grid) { output[(ulong(t2) + 1ul)] = t4; }
+    if ((ulong(t2) + 2ul) < grid) { output[(ulong(t2) + 2ul)] = t6; }
+    if ((ulong(t2) + 3ul) < grid) { output[(ulong(t2) + 3ul)] = t8; }
 }

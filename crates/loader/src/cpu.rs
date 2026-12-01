@@ -184,6 +184,8 @@ pub const CPUID_MOVBE: u32 = 1 << 22;
 pub const CPUID_POPCNT: u32 = 1 << 23;
 /// CPUID leaf 7, EBX: BMI1.
 pub const CPUID_BMI1: u32 = 1 << 3;
+/// CPUID leaf 7, EBX: BMI2.
+pub const CPUID_BMI2: u32 = 1 << 8;
 /// CPUID leaf 0x8000_0001, ECX: LAHF and SAHF in 64-bit mode.
 pub const CPUID_LAHF_SAHF: u32 = 1;
 /// CPUID leaf 0x8000_0001, ECX: LZCNT.
@@ -212,10 +214,11 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
             CPUID_CMPXCHG16B | CPUID_MOVBE | CPUID_POPCNT,
             CPUID_TSC | CPUID_CX8 | CPUID_CMOV,
         ],
-        // Structured extended features. EAX is the maximum subleaf. Only
-        // BMI1 is reported because all six of its instruction families run;
-        // AVX2, BMI2 and the other leaf-7 features remain partial or absent.
-        7 if subleaf == 0 => [0, CPUID_BMI1, 0, 0],
+        // Structured extended features. EAX is the maximum subleaf. BMI1
+        // and BMI2 are reported because every instruction of those bounded
+        // families runs; AVX2 and the other leaf-7 features remain partial
+        // or absent.
+        7 if subleaf == 0 => [0, CPUID_BMI1 | CPUID_BMI2, 0, 0],
         // Highest extended leaf.
         0x8000_0000 => [0x8000_0001, 0, 0, 0],
         0x8000_0001 => [

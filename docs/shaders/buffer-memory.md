@@ -9,10 +9,14 @@ implementation contract for compiler and validation work.
 ## Addressing
 
 The implemented encodings use VGPR data and index operands, a four-SGPR
-resource, `idxen`, zero immediate offsets and all other flags clear. SGPRs
+resource, `idxen`, zero immediate offsets and all other flags clear except
+GLC on returning atomics. SGPRs
 0–3 select the read-only input and SGPRs 4–7 select the output. With the fixed
 four-byte stride, the index operand is the word index. The output is a
-dispatch-wide image, not one private word per lane.
+dispatch-wide image. This narrowed subset requires the first data VGPR to
+be aligned to the number of data registers (two or four for multi-word
+operations, two for compare-and-swap). LLVM also assembles unaligned VGPR
+ranges on gfx1030, which remain outside this synthetic subset.
 
 A multi-word load evaluates each component independently. Missing components
 read as zero. A multi-word store drops only the missing components. Atomics
@@ -24,16 +28,19 @@ out-of-range atomic yields zero.
 Metal does not give a cross-thread ordering that matches the CPU interpreters.
 The compiler therefore accepts only statically disjoint output writes. Address
 expressions must be affine lane expressions within the bounded dispatch. A
-normal store's own lanes must not overlap, normal and atomic footprints must
+normal store's or atomic's own lanes must not overlap, normal and atomic footprints must
 not overlap, and two atomics must not overlap. This is deliberately stricter
 than the architecture: overlapping atomics are meaningful hardware operations,
 but their interleaving cannot be validated exactly with the present CPU and
 Metal oracles.
 
-The static rule is checked before MSL generation. The CPU reference and the
-independent semantic-review interpreter also track written output words
-dynamically and reject overlap, so a compiler escape cannot become a silent
-memory ordering assumption.
+The compiler checks the static rule before MSL generation. The CPU reference
+independently proves address ranges from their endpoints, and the independent
+semantic-review interpreter enumerates the address values for all 4,096
+possible dispatch lanes. Both reserve the proposed word footprints, including
+out-of-range components, before executing writes. They also check actual
+written output words for overlap. A runtime input-dependent address can be
+used for a load but cannot establish a disjoint output write.
 
 ## Waits and Metal lowering
 
@@ -56,3 +63,16 @@ The native validation path uses `NativeCompute::run_words_zeroed` for these
 fixtures so the output memory starts at zero, matching both CPU interpreters.
 The older `run_words` poison fill remains unchanged for lane-local fixtures
 that use it as a write-coverage diagnostic.
+
+Encoding and operation descriptions come from the public AMD RDNA 2 ISA
+manual (sections 4.4 and 8.1 and Table 35) and the pinned public AMD XML.
+Metal atomics follow the Metal Shading Language specification, sections 2.6
+and 6.16. These are spec-derived synthetic ABI checks on Apple Silicon.
+
+Local Apple M1 Max verification passed nine native Metal known-answer programs
+with API and shader validation enabled, including a partial final component and
+a two-word load at index `0xffffffff` into v254:v255. The LLVM comparison
+covered 52 instructions in the five assembled fixtures, including all six new
+forms. Both CPU interpreters passed the independent boundary cases and
+refused input-dependent or constant overlapping output addresses. Independent
+acceptance is pending.

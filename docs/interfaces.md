@@ -6,7 +6,7 @@ The first input is little-endian gfx1030 machine code for a compute fixture with
 
 The production decoder takes borrowed code bytes. Its output records typed instructions, operand classes, original offsets and byte lengths. Unknown encodings and unsupported forms fail with a byte offset. The reference interpreter takes the original bytes and input words and performs its own decoding. It shares no production instruction definitions.
 
-The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The buffer subset uses two disjoint equal-length word buffers. The input is read-only. Lane-local single-word accesses keep the original rule that an invocation writes its own output word. Multi-word and atomic forms use the bounded shared output image of [ADR 0005](adr/0005-mubuf-shared-output-memory.md): output memory starts at zero, out-of-range components read as zero or are dropped, and every normal or atomic write footprint must be statically disjoint across the dispatch. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time known forward scalar branches. Dynamic branches, workgroup barriers and cross-lane operations remain unsupported.
+The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The buffer subset uses two disjoint equal-length word buffers. The input is read-only. Lane-local single-word accesses keep the original rule that an invocation writes its own output word. Multi-word, non-lane-local indexed dword and atomic forms use the bounded shared output image of [ADR 0005](adr/0005-mubuf-shared-output-memory.md): output memory starts at zero, out-of-range components read as zero or are dropped, and every normal or atomic write footprint must be statically disjoint across the dispatch. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time known forward scalar branches. Dynamic branches and cross-lane operations outside the bounded Local Data Share subset remain unsupported. That subset gives each Wave32 wave a zero-initialized 1024-byte synthetic LDS allocation, requires provably aligned in-range accesses and full EXEC, permits at most one outstanding returning DS operation, completes it with `s_waitcnt lgkmcnt(0)`, and maps `s_barrier` to a threadgroup memory barrier. All generated DS accesses use atomic threadgroup words. Deterministic DS fixture inputs must keep ordinary writes disjoint across lanes and synchronize cross-lane dependencies; contending returning atomics do not promise a fixed lane assignment. The DS kernel declares a Metal pipeline limit of 512 threads per threadgroup, enforced by the native backend before dispatch. Callers must select a nonzero multiple of 32 within the available limit; the validated fixtures use the default width of 64.
 
 The Wave32 execution mask (EXEC) starts full. A supported scalar move can
 assign a known 32-bit value to its low half. Each bit selects the corresponding
@@ -336,25 +336,38 @@ traces drop and its image memory releases. The refusing module itself never
 initialized, so it is not detached. A later load of the same name maps and
 initializes a fresh copy. Static TLS indexes are never reused.
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
+Static TLS templates of a runtime-loaded batch join the process-wide
+replication list when the batch publishes, so workers created afterwards
+initialize correct static TLS storage for the runtime-loaded modules; the
+templates leave the list when the module unloads or its attach fails, so
+new threads never write into released image memory. Threads already running
+when the module loads keep their existing TLS arrays — only the loading
+thread is initialized, a documented deviation from Windows, which copies
+the templates into every live thread.
 `FreeLibrary` unloads a dynamically loaded module when its count reaches
 zero and it is neither pinned nor resident. The module's detach sequence
 runs first on the calling thread: its TLS callbacks and then its `DllMain`,
 each with the detach reason, their return values ignored as on Windows. Only
 when the sequence completes does the teardown run — the catalog entry is
 removed and the image memory releases together with the retained reservation
-span and the image's function table. Exactly the root handle the guest
-received is unpinned at load time; dependency modules of a batch keep their
-process-resident pin until inter-module reference tracking exists and never
-detach. Nested service calls from inside TLS callbacks and `DllMain` execute
-with correct Windows nesting order: a nested `LoadLibrary` completes the
-inner module's full initialization before the calling attach resumes,
-and a nested `FreeLibrary` completes the inner detach before the calling
-detach resumes — both locked by guest-observable fixture evidence.
-True loader-lock serialization is not meaningful in the cooperative
-single-threaded executor, and circular import graphs are refused before
-mutation as documented above. Detach during process teardown, delay-load
-imports, `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES`
-remain unsupported. Sharing one already-resident dependency
+span and the image's function table. Batch modules carry no
+process-resident pin: one count is the batch's own reference, matching
+Windows per-load counting. A root unload cascades in reverse topological
+order — each member's batch reference drops once, members reaching zero run
+their own detach sequence and unload in turn, and a member the guest
+separately loaded keeps its extra count and stays resident. The closure is
+batch-private because resident-dependency sharing is refused before
+mutation, so the cascade is exactly the batch list. Nested service calls
+from inside TLS callbacks and `DllMain` execute with correct Windows
+nesting order: a nested `LoadLibrary` completes the inner module's full
+initialization before the calling attach resumes, and a nested
+`FreeLibrary` completes the inner detach before the calling detach resumes
+— both locked by guest-observable fixture evidence. True loader-lock
+serialization is not meaningful in the cooperative single-threaded
+executor, and circular import graphs are refused before mutation as
+documented above. Detach during process teardown, delay-load imports,
+`LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES` remain
+unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects
@@ -2303,7 +2316,10 @@ The vertex stage supports a bounded set of 32-bit floating-point add and
 multiply forms. Both stages support the VOP1 unary operations whose semantics
 the compute path implements (the bitwise complement, bit reverse, bit scans,
 binary32 rounding to an integral value, the binary32/integer and half-precision
-conversions) and the VOP2 integer and bitwise operations, all lowered through
+conversions) and the VOP2 integer and bitwise operations. Both stages also
+accept the declared default-field VOP3 `_e64` encodings of the 32-bit rounding,
+bitwise, integer-to-binary32 and binary16 conversion forms, binary16 rounding,
+fract and frexp, and FLR/RPI binary32-to-integer conversions. These forms lower through
 the same expression builders as the compute path with values kept in dword SSA
 slots and reinterpreted with `as_type`. Both stages also support the
 default-field packed binary16 forms `V_PK_ADD_F16`, `V_PK_MUL_F16`,
@@ -2414,11 +2430,16 @@ no-CRT C++ fixture exercises the compiler-emitted guard calls and all three
 services directly, and the hosted C++ fixture now uses the default thread-safe
 initialization.
 
-Microsoft x64 C++ EH3 is implemented for synchronous scalar throws: typed
-by-value and reference catches plus `catch(...)` can cross images, with
-non-scalar, nested, rethrow and consolidation cases explicitly refused. GNU
-C++ exception propagation is not implemented, so GNU C++ guests are still
-built with `-fno-exceptions`.
+Microsoft x64 C++ EH3 is implemented for synchronous scalar throws and a
+bounded ordinary class-object subset. Scalar by-value and reference catches
+plus `catch(...)` can cross images. A simple non-inherited class object can
+be caught by const reference or, when its metadata records trivial copying,
+by value: the catch parameter copy is destroyed by the compiler catch funclet
+and the original exception object is destroyed after the handler returns.
+Copy-constructor metadata, inherited or virtual-base shapes, nested, rethrow
+and consolidation cases remain explicit refusals. GNU C++ exception
+propagation is not implemented, so GNU C++ guests are still built with
+`-fno-exceptions`.
 
 ## Guest graphics command path
 
@@ -2446,22 +2467,31 @@ must be closed before it is destroyed. A refusal is an explicit error.
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
 
-### Command list buffer copies
+### Command list resource copies
 
-A command list can copy bytes between two buffers. The copy runs in command
-order when the list executes, so the draws recorded around it observe the
-copied bytes: a draw recorded before the copy reads the old bytes and a draw
-recorded after it reads the new ones.
+A command list can copy bytes between two buffers, or copy a whole resource
+into another one. Every copy runs in command order when the list executes, so
+the draws recorded around it observe the copied contents: a draw recorded
+before the copy reads the old contents and a draw recorded after it reads the
+new ones.
 
 | Command | Effect |
 | --- | --- |
-| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Texture copies, copies into guest memory and a guest export are not provided. |
+| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Copies into guest memory and a guest export are not provided. |
+| `cmd_copy_resource` | Copies the whole contents of `src` into `dst`. Both must be distinct, nonempty buffers or single-subresource packed `R8G8B8A8_UNORM` 2D textures on the command list's device, with identical shape, storage size and format. The destination cannot have guest backing. A shape, byte-length or format mismatch returns `GraphicsError::CopyResourceMismatch`; unsupported resources, self-copies and cross-device copies return `GraphicsError::Unsupported`. A refused recording adds no command. At execution, the source must include `COPY_SOURCE` with only modeled read states and the destination must be in `COPY_DEST`, taking preceding barriers into account. Invalid execution state returns `ResourceLifetimeViolation` before writing the destination. A guest-backed source is read at execution and a failed read leaves the destination untouched. A copy into the bound RGBA8 render target replaces the reported frame; a subsequent draw composes over its texels. A recording list retains both resource handles. |
 
 The handles are checked again when the list executes, so a resource destroyed
 after the recording fails the copy with `GraphicsError::InvalidResourceHandle`.
-Only buffer-to-buffer copies exist: there are no texture copies and no copy
-into guest memory, and the command has no guest export yet, so it is not
-reachable from `xenora_graphics.dll`.
+`cmd_copy_buffer_region` copies between buffers only: there is no copy into
+guest memory, and the command has no guest export yet, so it is not reachable
+from `xenora_graphics.dll`.
+
+The source contract follows Microsoft's public
+[`CopyResource`](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copyresource)
+reference for whole-resource dimensions and copy states. The synthetic host
+API implements a bounded subset: no region copies, format reinterpretation,
+multisampling, additional mip or array slices, or guest export for this
+command. A guest-backed source acts as an upload source in this model.
 
 ### Guest texture binding (descriptor tables)
 
@@ -2539,6 +2569,19 @@ including across a render-target bind. A list that sets no rectangle is not
 clipped at all. That is a deliberate deviation from D3D12, which requires a
 rectangle to be set before a draw. No guest export sets a rectangle yet, so
 the command list API is the only way to set one.
+
+### Explicit render-target clears
+
+A command list can clear a render target explicitly, in command order, the
+way `ClearRenderTargetView` with no rectangles does. The clear fills every
+texel of the target when the command is reached; the scissor rectangle and
+the viewport do not limit it, and the draws recorded after it compose over
+the cleared texels.
+
+| Command | Effect |
+| --- | --- |
+| `cmd_set_render_targets` | Binds the colour target and sets the colour that the bind clears it with. |
+| `cmd_clear_render_target` | Fills every texel of `target` with `color` when the command is reached in the list. A clear of the target that is currently bound also replaces the frame the execution reports, so a list that only clears still shows the cleared colour; a clear of a texture that is not bound changes only that texture, and a later `cmd_set_render_targets` starts a new cleared frame as it does today. The target must be a nonempty, single-subresource `R8G8B8A8_UNORM` 2D texture on the list’s device. Unsupported targets record nothing. The command checks `RENDER_TARGET` state at execution, after any preceding barriers. An unknown target is refused with `GraphicsError::InvalidResourceHandle`. Rectangles, depth and stencil clears and float colours are not supported. A texture a recording list names in a clear cannot be destroyed while the list records, as for every resource a recording list references. The command has no guest export, so it is reachable only through the command list API. |
 
 ## Bounded GPU workload resource budget
 

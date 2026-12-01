@@ -8,8 +8,8 @@ kernel void xenora_compute(
     uint t0 = index;
     uint t1 = 0x00000001u;
     uint t2 = t0 << (t1 & 31u);
-    uint t3 = (t2 + 0u) < grid ? input[(t2 + 0u)] : 0u;
-    uint t4 = (t2 + 1u) < grid ? input[(t2 + 1u)] : 0u;
+    uint t3 = (ulong(t2) + 0ul) < grid ? input[(ulong(t2) + 0ul)] : 0u;
+    uint t4 = (ulong(t2) + 1ul) < grid ? input[(ulong(t2) + 1ul)] : 0u;
     uint t5 = t3 + t4;
     output[index] = t5;
 }

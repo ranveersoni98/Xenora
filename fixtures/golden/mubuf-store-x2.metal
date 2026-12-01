@@ -9,6 +9,6 @@ kernel void xenora_compute(
     uint t1 = 0x00000001u;
     uint t2 = t0 << (t1 & 31u);
     uint t3 = t0 + t1;
-    if ((t2 + 0u) < grid) { output[(t2 + 0u)] = t0; }
-    if ((t2 + 1u) < grid) { output[(t2 + 1u)] = t3; }
+    if ((ulong(t2) + 0ul) < grid) { output[(ulong(t2) + 0ul)] = t0; }
+    if ((ulong(t2) + 1ul) < grid) { output[(ulong(t2) + 1ul)] = t3; }
 }

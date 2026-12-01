@@ -76,6 +76,29 @@ fn links_constant_and_varying_graphics_fixtures() {
 }
 
 #[test]
+fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/x9-vop3-unary-ps.bin");
+    let shader = compile_graphics(Gfx1030, VARYING_VS, fixture).unwrap();
+    assert!(shader.disassembly.contains("v_ceil_f32_e64 v12, v8"));
+    assert!(shader.disassembly.contains("v_rndne_f32_e64 v13, v8"));
+
+    let mut reserved_dst = fixture.to_vec();
+    reserved_dst[16] = 0; // VOP3 VDST, replace v12 with interpolation input v0.
+    let error = compile_graphics(Gfx1030, VARYING_VS, &reserved_dst).unwrap_err();
+    assert_stage_error(&error, "pixel", 16, "pixel VGPRs 0 and 1 are reserved");
+
+    let mut reserved_src = fixture.to_vec();
+    reserved_src[20] = 0; // Low byte of VOP3 SRC0, replace v8 with v0.
+    let error = compile_graphics(Gfx1030, VARYING_VS, &reserved_src).unwrap_err();
+    assert_stage_error(
+        &error,
+        "pixel",
+        16,
+        "source VGPR is uninitialized or reserved",
+    );
+}
+
+#[test]
 fn preserves_transform_operands_and_keeps_vertex_arithmetic_unfused() {
     let shader = compile_graphics(Gfx1030, TRANSFORM_VS, CONSTANT_PS).unwrap();
     assert!(shader.ir.contains("0010: t10 = mul.f32 t0, t8"));

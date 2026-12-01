@@ -1056,6 +1056,21 @@ pub(super) fn set_thread_group_affinity_typed(
     state.set_group_affinity(teb, handle, requested, previous, memory)
 }
 
+/// SwitchToThread yields the turn when another thread is ready and not
+/// suspended, and answers whether such a thread exists.
+pub(super) fn switch_to_thread_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    let table = state.threads.lock().expect("guest thread table");
+    let current = table.id_of(teb);
+    let other = table.threads.iter().any(|(&id, thread)| {
+        Some(id) != current && thread.run == RunState::Ready && thread.suspend == 0
+    });
+    drop(table);
+    if other {
+        state.hooks.yield_turn();
+    }
+    Ok(u64::from(other))
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let s = Arc::clone(state);
     registry.register(KERNEL32, "CreateThread", move |args, cpu, memory| {
@@ -1118,20 +1133,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "SwitchToThread", move |_, cpu, _| {
-        let table = s.threads.lock().expect("guest thread table");
-        let current = table.id_of(cpu.gs_base);
-        let other = table.threads.iter().any(|(&id, thread)| {
-            Some(id) != current && thread.run == RunState::Ready && thread.suspend == 0
-        });
-        drop(table);
-        if other {
-            s.hooks.yield_turn();
-        }
-        Ok(u64::from(other))
-    });
-
     for symbol in [
         "CreateThread",
         "ExitThread",
@@ -1139,7 +1140,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "GetExitCodeThread",
         "SuspendThread",
         "ResumeThread",
-        "SwitchToThread",
     ] {
         registry.alias(PROCESS_THREADS_V1, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);

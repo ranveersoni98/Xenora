@@ -466,6 +466,77 @@ mod review {
         assert_eq!(xenora_ref::execute(FIXTURE, input).unwrap(), expected);
     }
 
+    const DATA_SHARE_FIXTURE: &[u8] = include_bytes!("../../fixtures/rdna2/data-share.bin");
+    const DATA_SHARE_ATOMIC_FIXTURE: &[u8] =
+        include_bytes!("../../fixtures/rdna2/data-share-atomic.bin");
+    const DATA_SHARE_PAIR_FIXTURE: &[u8] =
+        include_bytes!("../../fixtures/rdna2/data-share-pair.bin");
+
+    fn data_share_input() -> Vec<u32> {
+        (0..64).map(|lane| lane * 4).collect()
+    }
+
+    fn data_share_expected() -> Vec<u32> {
+        data_share_input()
+            .iter()
+            .map(|x| if x % 8 == 0 { x + 5 } else { x - 3 })
+            .collect()
+    }
+
+    fn data_share_pair_input() -> Vec<u32> {
+        (0..64).map(|lane| lane * 8).collect()
+    }
+
+    fn data_share_pair_expected() -> Vec<u32> {
+        data_share_pair_input().iter().map(|x| 2 * x + 3).collect()
+    }
+
+    #[test]
+    fn data_share_fixtures_match_known_answers_on_both_interpreters() {
+        let input = data_share_input();
+        let pair_input = data_share_pair_input();
+        verify(DATA_SHARE_FIXTURE, &input, Some(&data_share_expected()));
+        verify(DATA_SHARE_ATOMIC_FIXTURE, &[0; 64], Some(&[64; 64]));
+        verify(
+            DATA_SHARE_PAIR_FIXTURE,
+            &pair_input,
+            Some(&data_share_pair_expected()),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn data_share_fixtures_match_known_answers_on_native_metal() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let metal = xenora_metal::NativeCompute::new().unwrap();
+        let input = data_share_input();
+        let expected = data_share_expected();
+        let atomic_input = [0; 64];
+        let atomic_expected = [64; 64];
+        let pair_input = data_share_pair_input();
+        let pair_expected = data_share_pair_expected();
+        for (code, input, expected) in [
+            (DATA_SHARE_FIXTURE, input.as_slice(), expected.as_slice()),
+            (
+                DATA_SHARE_ATOMIC_FIXTURE,
+                atomic_input.as_slice(),
+                atomic_expected.as_slice(),
+            ),
+            (
+                DATA_SHARE_PAIR_FIXTURE,
+                pair_input.as_slice(),
+                pair_expected.as_slice(),
+            ),
+        ] {
+            let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            let actual = metal
+                .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
     const IMAGE_SAMPLE_LZ_DMASK1: &[u8] =
         include_bytes!("../../fixtures/rdna2/image-sample-lz-dmask1.bin");
     const IMAGE_SAMPLE_LZ_DMASK8: &[u8] =
@@ -697,6 +768,15 @@ mod review {
             );
             let compiled = compile(Architecture::Gfx1030, &code);
             let reference = xenora_ref::execute(&code, &[42]);
+            if reference
+                .as_ref()
+                .is_err_and(|error| error.detail == "binary32 operand or result outside domain")
+            {
+                // Runtime-domain refusal is distinct from a structural refusal.
+                // The exact acceptance comparison above uses an in-domain value.
+                assert!(compiled.is_ok());
+                continue;
+            }
             if reference.is_ok() {
                 match compiled {
                     Ok(_) => {}
@@ -2290,6 +2370,75 @@ mod review {
         (atomic, load_x2, load_x4, store_x2, store_x4)
     }
 
+    fn mubuf_boundary_cases() -> Vec<(Vec<u8>, Vec<u32>, Vec<u32>)> {
+        vec![
+            (
+                // LLVM gfx1030: the two-word load starts at the maximum
+                // index and writes v254:v255. Neither component is in range;
+                // the second must not wrap to word zero.
+                words(&[
+                    0x7e02_02c1, // v_mov_b32 v1, -1
+                    0xe034_2000,
+                    0x8000_fe01, // buffer_load_dwordx2 v[254:255], v1
+                    0xbf8c_3f70, // s_waitcnt vmcnt(0)
+                    0xd525_0002,
+                    0x0203_fffe, // v_add_nc_u32 v2, v254, v255
+                    0xe070_2000,
+                    0x8001_0200, // buffer_store_dword v2, v0
+                    0xbbfd_0000,
+                    0xbf81_0000,
+                ]),
+                vec![7, 11, 13],
+                vec![0, 0, 0],
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-load-x2.bin").to_vec(),
+                vec![7, 11, 13],
+                vec![18, 13, 0],
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-store-x2.bin").to_vec(),
+                vec![7, 11, 13],
+                vec![0, 1, 1],
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin").to_vec(),
+                vec![0, 0, 0],
+                vec![0, 1, 1],
+            ),
+        ]
+    }
+
+    #[test]
+    fn mubuf_boundaries_match_both_interpreters() {
+        for (code, input, expected) in mubuf_boundary_cases() {
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn mubuf_rejects_output_indices_without_a_dispatch_wide_disjointness_proof() {
+        let mut input_index = FIXTURE.to_vec();
+        input_index[32] = 1; // The output index is v1 = input + 0x12345678.
+        let colliding_input = 0_u32.wrapping_sub(0x1234_5678);
+        // Two invocations would both write index zero. The one-lane case is
+        // also outside the bounded structural ABI, regardless of its values.
+        verify(&input_index, &[colliding_input, colliding_input], None);
+        verify(&input_index, &[0x3f80_0000], None);
+
+        let mut constant_index = FIXTURE.to_vec();
+        constant_index[32] = 2; // v2 holds the constant 0x12345678.
+        verify(&constant_index, &[42, 42], None);
+
+        let mut atomic = include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin").to_vec();
+        atomic[28] = 3; // First atomic uses the constant v3 as its index.
+        verify(&atomic, &[0, 0], None);
+
+        let mut atomic = include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin").to_vec();
+        atomic[61] = 0; // A returning compare-and-swap would overwrite v0.
+        verify(&atomic, &[0, 0], None);
+    }
+
     #[test]
     #[ignore = "requires a native Metal device with API and shader validation"]
     fn mubuf_memory_native_metal_known_answers() {
@@ -2332,7 +2481,18 @@ mod review {
                 .unwrap();
             assert_eq!(actual, expected);
         }
-        eprintln!("5 MUBUF memory programs matched on native Metal");
+        let boundaries = mubuf_boundary_cases();
+        for (code, input, expected) in &boundaries {
+            let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            let actual = metal
+                .run_words_zeroed(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                .unwrap();
+            assert_eq!(&actual, expected);
+        }
+        eprintln!(
+            "{} MUBUF memory programs matched on native Metal",
+            5 + boundaries.len()
+        );
     }
 
     #[test]

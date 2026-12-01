@@ -428,6 +428,14 @@ exact revision and known limitations.
   Synthetic pixel and range/rejection tests passed locally, including
   native Apple Silicon Metal with validation enabled, and the guest service
   round trip passed for instance counts 1, 3 and the largest `u32` (#2106).
+- `DrawIndexedInstanced` draws complete groups of three indices from the
+  start index, applies the signed base vertex and discards a trailing
+  partial triangle. Flat and textured indexed lists check the complete
+  input ranges and finite vertex attributes before rendering and refuse
+  target aliasing with their inputs. One instance per indexed draw remains
+  supported. Synthetic pixel, range, non-finite and alias tests passed on
+  the software reference and, for pixel, non-finite and alias cases, native
+  Apple Silicon Metal with validation enabled (#2125).
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 

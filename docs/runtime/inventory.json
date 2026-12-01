@@ -15899,7 +15899,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_getspecific"
@@ -15909,7 +15909,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_key_create"
@@ -15919,7 +15919,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_mutex_destroy"
@@ -15929,7 +15929,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_mutex_init"
@@ -15939,7 +15939,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_mutex_lock"
@@ -15949,7 +15949,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_mutex_unlock"
@@ -15969,7 +15969,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_setspecific"
@@ -25314,13 +25314,13 @@
     "implemented": 292,
     "implicit_status_services": 24,
     "libraries": 31,
-    "manual_services": 392,
+    "manual_services": 385,
     "ordinal_aliases": 35,
     "partial": 1078,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 985,
-    "typed_services": 985,
+    "typed_registry_entries": 992,
+    "typed_services": 992,
     "wanted_imports": null,
     "wanted_missing": null
   },

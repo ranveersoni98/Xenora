@@ -14649,7 +14649,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReadConsoleOutputA"
@@ -14659,7 +14659,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReadConsoleOutputW"
@@ -15609,7 +15609,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WriteConsoleOutputA"
@@ -15619,7 +15619,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WriteConsoleOutputW"
@@ -25314,13 +25314,13 @@
     "implemented": 292,
     "implicit_status_services": 24,
     "libraries": 31,
-    "manual_services": 404,
+    "manual_services": 400,
     "ordinal_aliases": 35,
     "partial": 1078,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 973,
-    "typed_services": 973,
+    "typed_registry_entries": 977,
+    "typed_services": 977,
     "wanted_imports": null,
     "wanted_missing": null
   },

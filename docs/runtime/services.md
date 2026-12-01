@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 468 |
+| Services with a declared ABI | 472 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 453 |
-| Unique handler implementations | 407 |
+| Generated adapters | 457 |
+| Unique handler implementations | 411 |
 | Implemented | 141 |
-| Partial | 327 |
+| Partial | 331 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 468 |
-| API-set aliases (not services) | 414 |
+| Conformance-tested through guest dispatch | 472 |
+| API-set aliases (not services) | 418 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -487,3 +487,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!IsProcessorFeaturePresent` | `(feature: u32) -> u64` | partial | never of its own: the answer reflects the guest CPUID table, never the Apple host, exactly as documented |
 | `kernel32.dll!GetLogicalProcessorInformation` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented |
 | `kernel32.dll!GetLogicalProcessorInformationEx` | `(relation: u32, buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

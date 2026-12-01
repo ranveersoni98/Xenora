@@ -53,7 +53,7 @@ PREFIXES = {"", "66", "f3", "f2"}
 TABLES = {("1", ""): "ONE_BYTE", ("0f", ""): "TWO_BYTE", ("0f", "66"): "TWO_BYTE_66",
           ("0f", "f3"): "TWO_BYTE_F3", ("0f", "f2"): "TWO_BYTE_F2",
           ("0f38", "66"): "THREE_BYTE_38_66", ("0f38", "f2"): "THREE_BYTE_38_F2",
-          ("0f3a", "66"): "THREE_BYTE_3A_66"}
+          ("0f3a", "66"): "THREE_BYTE_3A_66", ("0f38", ""): "THREE_BYTE_38_NP"}
 MAPS = {opcode_map for opcode_map, _ in TABLES}
 SIZES = {"b": "Byte", "v": "Variable", "q": "Quad", "y": "Wide", "n": "None", "x": "Xmm"}
 IMMS = {"": "None", "ib": "SignedByte", "iz": "SignedFull", "iv": "Full", "iw": "Word", "ub": "Byte",

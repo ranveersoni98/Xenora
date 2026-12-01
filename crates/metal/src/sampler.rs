@@ -51,9 +51,15 @@ impl MetalSampler {
 
             let s_address = match desc.address_u {
                 AddressMode::ClampToEdge => MTLSamplerAddressMode::ClampToEdge,
+                AddressMode::Wrap => MTLSamplerAddressMode::Repeat,
+                AddressMode::Mirror => MTLSamplerAddressMode::MirrorRepeat,
+                AddressMode::MirrorOnce => MTLSamplerAddressMode::MirrorClampToEdge,
             };
             let t_address = match desc.address_v {
                 AddressMode::ClampToEdge => MTLSamplerAddressMode::ClampToEdge,
+                AddressMode::Wrap => MTLSamplerAddressMode::Repeat,
+                AddressMode::Mirror => MTLSamplerAddressMode::MirrorRepeat,
+                AddressMode::MirrorOnce => MTLSamplerAddressMode::MirrorClampToEdge,
             };
 
             descriptor.setMinFilter(min_filter);

@@ -1,0 +1,19 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = const.u32 0x3c01b2a1
+0014: t2 = const.u32 0x80017bff
+001c: t3 = packed.add.i16 t0, t1 sel_lo=1 sel_hi=6 clamp
+0024: t4 = packed.sub.u16 t3, t1 sel_lo=2 sel_hi=5
+002c: t5 = packed.mad.i16 t4, t0, t1 sel_lo=3 sel_hi=6 clamp
+0034: t6 = packed.lshlrev.b16 t0, t4 sel_lo=1 sel_hi=6
+003c: t7 = packed.min.u16 t6, t1 sel_lo=3 sel_hi=4
+0044: t8 = packed.add.f16 t7, t1 sel_lo=1 sel_hi=6 clamp
+004c: t9 = packed.mul.f16 t8, t2 neg_lo=1 sel_lo=2 sel_hi=5 clamp
+0054: t10 = packed.fma.f16 t9, t1, t2 neg_lo=4 neg_hi=1 sel_lo=2 sel_hi=5 clamp
+005c: t11 = xor.b32 t3, t4
+0060: t12 = xor.b32 t5, t11
+0064: t13 = xor.b32 t6, t12
+0068: t14 = xor.b32 t7, t13
+006c: t15 = xor.b32 t8, t14
+0070: t16 = xor.b32 t9, t15
+0074: t17 = xor.b32 t10, t16
+0078: store.u32 output[index], t17

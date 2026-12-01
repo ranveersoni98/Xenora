@@ -6,7 +6,191 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Added
+
+- Bounded RDNA 2 2D texture swizzle addressing and linear detiling in `xenora-texture::tiling` (#2154): `SwizzleMode` (`Linear`, `Micro256BS`, `Block4KBS`, `Block64KBS`, `Block64KBZ`), `ElementLayout` (`1`/`2`/`4`/`8`/`16` bytes, including BC formats), `TiledSurfaceLayout`, `detile_to_linear`, and `tile_from_linear`, with explicit refusal of non-zero `pipe_bank_xor`, zero/overflowing layouts, out-of-bounds element access, and mismatched byte lengths.
+- Bounded RDNA 2 tiled BC mip-chain/array composition and Metal compute detiling (#2180): `TiledBcTextureLayout` covers independently tiled BC1-BC7 subresources, while `NativeCompute::detile_tiled_bc` copies logical 8/16-byte blocks on the GPU without tile-padding leakage and `upload_tiled_bc` populates matching native compressed mip chains and texture arrays. The bounds, synthetic layout model and non-zero-copy upload path are documented in `docs/interfaces.md`.
+
+- Bounded Apple Silicon UMA zero-copy buffers in `xenora-metal::uma` (#2163): `UmaSharedBuffer`, `APPLE_VM_PAGE_SIZE` (`16 KiB`), `MAX_UMA_BUFFER_BYTES` (`64 MiB`), `NativeCompute::allocate_uma_buffer`, `NativeCompute::allocate_uma_exact_pages`, and synchronous `NativeCompute::dispatch_uma_words` backed by `newBufferWithBytesNoCopy:length:options:deallocator:`.
+
+- Added regression coverage of every pair of bit positions in the two Wave32 full-width VOP3 multiplication operands, including destination aliases, partial execution masks and a partial final wave. Both CPU interpreters and local Metal readback passed all 12,348 new lane checks (#2100).
+
+- Added 7,884 Wave32 multiplication lane checks with two runtime operands, destination aliases and partial execution masks. Both CPU interpreters and local Metal readback passed (#2100).
+
+- Added Wave32 VOP3A full-width 32-bit multiplication (`v_mul_lo_u32`, `v_mul_hi_u32`, `v_mul_hi_i32`) across `xenora-isa`, `xenora-decoder`, `xenora-shader`, `xenora-ref`, the independent CPU interpreter, LLVM three-way checks, and native Metal validation (#2100).
+
+- Bounded `MTLBinaryArchive` persistent compute pipeline cache in `xenora-metal::archive` (#2158): `PipelineBinaryArchive` and `NativeCompute` archive methods (`create_binary_archive`, `open_binary_archive`, `attach_binary_archive`, `save_binary_archive`, `detach_binary_archive`, `binary_archive_stats`) with leaf symlink/regular-file/64 MiB checks, atomic temp-file + rename persistence, and `MTL_SHADER_VALIDATION` mode matching.
+
+- Added 840 lane checks for Wave32 bitfield insertion with all one-bit and one-clear-bit selectors, aliased destinations and partial execution masks. Both CPU interpreters and local Metal readback passed (#1897).
+
+- Added 568 lane checks for the two Wave32 shift-add forms. They cover all 32 shift amounts, ignored high bits and a partial final wave. Both CPU interpreters and local Metal readback passed (#1897).
+
+- Added regression coverage for all 32 bit offsets and 32 encoded widths of signed and unsigned 32-bit Wave32 bitfield extraction. Both CPU interpreters and local Metal readback passed all 8,192 new lane results (#1897).
+
+- Added all 256 input byte values to the regression matrix for each of the four Wave32 `_e64` unsigned-byte conversions with a varying `v255` source. The cases include aliased destinations and partial execution masks. Both CPU interpreters and local Metal readback passed all 4,096 new lane checks (#1885).
+
+- Added 16 Wave32 memory regression cases for 7-word and 35-word dispatches, covering byte and halfword extension and preservation of untouched output bytes. Both CPU interpreters and local Metal readback passed with API and shader validation enabled (#1898).
+
+- Added a Wave32 VOP3 regression shader that reads the results of two unsigned halfword comparisons from separate scalar registers (#1872). Both CPU interpreters and local Metal readback passed, including a partial final wave on Apple M1 Max with validation enabled.
+
+- Added Wave32 VOP3 regression shaders for dependent integer instructions under changing EXEC masks and consecutive binary32 comparisons with separate scalar masks. Both additions passed the CPU interpreters and local Apple M1 Max Metal readback with API and shader validation enabled (#1892, #1862).
+
+- Added a Wave32 VOP3SDST regression shader that propagates carry between two additions under partial EXEC (#1866). The new case passed both CPU interpreters and a local Apple M1 Max Metal readback with API and shader validation enabled.
+
+- Wave32 RDNA2 shader coverage expanded by 92 encoding-validated forms: 86 VOP3/VOP3SDST integer, floating-point compare, unary, conversion, rounding, ternary, explicit-mask carry and wide/constant compare encodings, plus six narrowed sub-dword MUBUF load/store encodings. Decoder, compiler lowering, production and independent reference execution enforce the documented narrowed operand domains, including explicit VCC shapes, 64-bit source pairs, byte-granular sub-dword memory behavior and inactive-lane destination preservation. Local validation covers the form-specific CPU matrices and native Apple Metal readback with API and shader validation enabled; malformed operands, modifiers, truncations and out-of-scope memory shapes remain controlled refusals. Independent acceptance, Xbox hardware verification and game compatibility are not claimed.
+
+- Added native Metal framebuffer checks for all 15 texture component masks
+  with packed outputs that overlap coordinates at v255, including dependent
+  samples on a 2×2 texture that detect stale X or Y coordinates (#2151).
+
+- Wave32 pixel shaders can sample any nonempty subset of RGBA with `image_sample_lz`. The compiler emits one Metal sample per instruction and packs selected channels into consecutive registers. Disassembly also handles valid results ending at v255 without overflowing (#2151).
+
+- Native render coverage now pins the translated graphics maximum paths:
+  `translated_vop3_max_pixel_shader` computes max2 = 0.5 through `V_MAX_F16`
+  `_e64` and max3 = 1.0 through `V_MAX3_F16`, checking 128 and 255 pixels. All
+  28 translated graphics tests pass on the local Apple M1 Max with API and
+  shader validation (#2244).
+
+- The translated graphics stages now accept `V_PACK_B32_F16` (785) in both
+  vertex and pixel stages through a pack-specific mask/shift emit. A new pixel
+  fixture packs f16(0.25) and f16(0.5) and exports both halves (64 and 128);
+  all 27 translated graphics tests pass on the local Apple M1 Max with API and
+  shader validation (#2243).
+
+- `V_MED3_F16` (855) now works end to end: the median of three binary16 values
+  is computed as the maximum of the two non-maximum values through the exact
+  min/max kernels, with a dedicated MSL helper. The compute and translated
+  graphics paths both accept it; a new pixel fixture computes
+  med3(0.25, 1.0, 0.5) = 0.5 and checks 128/128/128/255 pixels. The f16 suite is
+  220 CPU cases per interpreter and 220 native Metal cases in 164 programs; the
+  three-way comparison is 1,985 comparisons across 282 forms (#2242).
+
+- The translated graphics stages now accept the three-source `V_MIN3_F16`
+  (849) and `V_MAX3_F16` (852) in both vertex and pixel stages, chaining the
+  exact binary16 minimum/maximum helpers. A new pixel fixture computes
+  min(0.25, 1.0, 0.5) with `V_MIN3_F16` and checks 64/64/64/255 pixels; all 25
+  translated graphics tests pass on the local Apple M1 Max with API and shader
+  validation (#2241).
+
+- The three-source `V_MIN3_F16` (849) and `V_MAX3_F16` (852) forms now work end
+  to end: nested exact binary16 minimum/maximum with the guide signed-zero
+  rules and a zero-extended result. The graphics stages keep refusing them
+  explicitly. The fixture, three-way comparison (1,983 comparisons across 281
+  forms) and f16 suite (212 CPU cases per interpreter, 212 native Metal cases
+  in 156 programs) cover them. Independent acceptance remains pending (#2240).
+
+- The translated graphics stages now accept `V_LDEXP_F16` (315) in both
+  vertex and pixel stages, routing it through the shared binary16 expression
+  and emitting the dedicated ldexp helper block only when the operation is
+  present. The pixel helper block now starts before the output declaration so
+  Metal accepts its floating-point pragmas. A new pixel fixture scales an
+  interpolated 0.25 by `2^1` and checks 128/128/128/255 pixels; all 24
+  validation (#2239).
+
+- `V_LDEXP_F16` (315) now works end to end: SRC0 scales by `2^S1` with SRC1's
+  low half read as a signed 16-bit exponent, normalising exactly, overflowing
+  to infinity and rounding to nearest-even only on subnormal underflow. The
+  fixture, three-way comparison (1,979 comparisons across 279 forms) and f16
+  suite (196 CPU cases per interpreter, 196 native Metal cases in 140
+  programs) cover it. Independent acceptance remains pending (#2238).
+
+- The translated graphics stages now accept the three-source `V_FMA_F16` (843)
+  in both vertex and pixel stages, reusing the existing fused binary16 node and
+  helper inclusion. A new pixel fixture computes 0.25 * 0.5 + 0.5 with the
+  three-source encoding and checks 159/159/159/255 pixels; all 23 translated
+  graphics tests pass on the local Apple M1 Max with API and shader validation.
+  Independent acceptance remains pending (#2236).
+
+- `V_PACK_B32_F16` (785) now works end to end: a VOP3 bitwise pack of the two
+  source low halves into one dword with default modifier fields, without any
+  conversion or rounding. The f16 suite is 184 CPU cases per interpreter and
+  184 native Metal cases in 128 programs; the three-way comparison is 1,976
+  comparisons across 278 forms. Independent acceptance remains pending
+  (#2237).
+- The VOP3 `V_MAX_F16` (313) and `V_MIN_F16` (314) encodings now work end to
+  end with default modifier fields, completing the two-source VOP3 binary16
+  arithmetic set. The f16 suite is 176 CPU cases per interpreter and 176 native
+  Metal cases in 120 programs; the three-way comparison is 1,974 comparisons
+  across 277 forms. Independent acceptance remains pending (#2235).
+- The three-source `V_FMA_F16` VOP3 form (843) now works end to end: SRC0 and
+  SRC1 multiply with SRC2 as the addend on the low binary16 halves, round once
+  with denormals allowed and zero-extend the result. The fixture, three-way
+  comparison (1,970 comparisons across 275 forms) and f16 suite (160 CPU cases
+  per interpreter, 160 native Metal cases in 120 programs) cover it.
+  Independent acceptance remains pending (#2234).
+
+- The translated graphics stages now accept the VOP3 `_e64` binary16
+  arithmetic encodings (add, subtract, reversed subtract, multiply and the
+  fused accumulate) in both vertex and pixel stages, reusing the compute
+  lowering, dword SSA slots and MSL helper inclusion. A new pixel fixture
+  computes 0.25 * 0.5 + 0.5 with `V_FMAC_F16` `_e64` and checks
+  159/159/159/255 pixels; all 22 translated graphics tests pass on the local
+  Apple M1 Max with API and shader validation. Independent acceptance remains
+  pending (#2233).
+
+- `V_FMAC_F16` in its VOP3 `_e64` encoding (310) now works end to end: the old
+  destination is read as the fused addend, multiplied by the narrowed SRC0 and
+  SRC1 halves with one round-to-nearest-even step, and the result is
+  zero-extended. The fixture, three-way comparison (1,966 comparisons across
+  274 forms) and f16 suite (152 CPU cases per interpreter, 152 native Metal
+  cases in 112 programs) cover it. Independent acceptance remains pending
+  (#2232).
+
+- The VOP3 `_e64` encodings of `V_ADD_F16` (306), `V_SUB_F16` (307),
+  `V_SUBREV_F16` (308) and `V_MUL_F16` (309) now work end to end with default
+  modifier fields and the narrowed VOP3 source domain, lowering through the
+  same exact binary16 kernels and zero-extending the result. The reversed form's
+  sources are swapped once in the decoder so the lifting keeps a single operand
+  order while the assembly keeps the encoded order. A new fixture and three-way
+  comparison cover the encodings (1,963 comparisons across 273 forms); the f16
+  suite grows to 144 CPU cases per interpreter and 144 native Metal cases in
+  112 programs. Independent acceptance remains pending (#2231).
+
+- The translated graphics stages now accept non-default `OP_SEL`,
+  `OP_SEL_HI`, `CLAMP` and per-half NEG/NEG_HI fields for the packed binary16
+  and packed integer forms (the dot products keep the default-field rule).
+  The decoded fields flow through the compute expression builders and helper
+  arguments; a new pixel render test selects the high halves of two binary16
+  constants, computes 1.0 * 0.5 = 0.5 and checks 128/128/128/255 pixels. All 21
+  validation. Independent acceptance remains pending (#2230).
+
+- `V_CVT_PKRTZ_F16_F32` now works end to end on Wave32: both binary32 sources
+  convert to packed binary16 with round-toward-zero regardless of the hardware
+  mode, creating binary16 subnormals, truncating the 65520 midpoint to 65504
+  and overflowing values at or above 65536 to infinity. Both CPU references
+  keep independent integer kernels; the new suite runs 21 CPU cases per
+  interpreter with 20 controlled rejections and the NaN refusals, and 21 native
+  Metal programs on an Apple M1 Max. The fixture and three-way comparison grow
+  to 1,950 comparisons across 269 forms. Independent acceptance remains
+  pending (#2228).
+
+- `V_FMAC_F16` now works end to end on Wave32: the old destination value is
+  read as the fused addend, multiplied by S0 and S1's low binary16 halves and
+  rounded once. The translated vertex and pixel stages also accept the VOP2
+  binary16 arithmetic forms including the fused accumulate form; a new native
+  render test rounds 0.25 to binary16, computes 0.25 * 0.5 + 0.5 with
+  `V_FMAC_F16` and checks 159/159/159/255 pixels. The f16 suite grows to 112
+  CPU cases per interpreter and 112 native Metal programs, and the fixture and
+  three-way comparison grow to 1,940 comparisons across 268 forms. Independent
+  acceptance remains pending (#2227).
+
+- Move the XInput controller-state services to the runtime catalog. The named
+  state, vibration, capabilities, enable, keystroke, battery and audio-device
+  boundaries across the four XInput library surfaces are generated entries,
+  with the per-module export matrix expressed as per-module entries sharing
+  handlers; the undocumented ordinal-100 form stays handwritten. Eleven new
+  direct-invocation integration witnesses pin the connection gating, packet
+  numbering, enable-neutrality, guide-bit hiding, vibration sequencing,
+  capabilities shape, charge-evidence bands and no-headset results.
+
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+
 ### Changed
+- Moved the startup-information and command-line services (`GetStartupInfoA/W`, `GetCommandLineA/W`, `_get_narrow_winmain_command_line`, `_get_wide_winmain_command_line`) into the runtime catalog, extending the validated kernel32 API-set list with the documented processthreads l1-1-3 through l1-1-7, kernel32-legacy and downlevel versions the handwritten registry already aliased.
+
+- The x86 MFENCE, LFENCE and SFENCE forms now lower in the ARM64 DBT to one conservative inner-shareable data memory barrier each instead of using interpreter fallbacks. Guest state is unchanged under the current single-host-thread scheduler; this is preparation for future concurrent execution, not multi-thread TSO validation (#2183).
+
+- Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy
   behavior: nested `LoadLibrary`/`FreeLibrary` from inside TLS callbacks
@@ -14,14 +198,288 @@ exact revision and known limitations.
   blanket "loader-lock reentrancy unsupported" claim was wrong about
   merged behavior.
 
+- `docs/interfaces.md` now describes the implemented bounded
+  `CreateProcessA/W` re-execution contract instead of the obsolete blanket
+  refusal: deferred child execution, redirected standard handles,
+  `CREATE_UNICODE_ENVIRONMENT`, the 32,768-byte environment-block cap and
+  null-block inheritance (#1823).
 
 ### Added
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+- Added 1,024 runtime SOPC cases covering every bit index, ignored upper index bits and every single-bit difference in 64-bit comparisons. Both CPU interpreters and local Metal readback passed (#2112).
+- An original freestanding Peterson/futex mutex guest now stress-tests fine-grained critical-section interleaving, WaitOnAddress blocking, WakeByAddressSingle handoff, exact protected counter totals and thread cleanup through the cooperative scheduler at quanta 1, 64 and 1024. The evidence covers deterministic one-host-thread interleaving only, not host-parallel x86 TSO certification (#2202).
+- An original freestanding lock-free ring-buffer guest now stress-tests SPSC and MPMC once-only delivery, per-producer ordering and thread completion through the cooperative scheduler at quanta 1, 64 and 1024. The evidence covers deterministic one-host-thread interleaving only, not host-parallel x86 TSO certification (#2188).
+- Added bounded `MTLHeap` placement resource allocation and `MTLResidencySet` residency tracking (`HeapArena`, `HeapBuffer`, `HeapTexture`) in `xenora-metal` with guest virtual address range checking, deterministic drop-time coalescing, explicit refusal of sparse/managed/console-ABI requests, and native GPU tests in `crates/metal/tests/heap_resources.rs` (#2035).
+
+- The VOP3P packed forms now transport the `OP_SEL`/`OP_SEL_HI` half-selection
+  fields for the fourteen integer and five binary16 forms: each result half
+  reads the low or high 16-bit operand bits of each source as the encoding
+  selects, on both the integer and binary16 lowerings and both CPU references.
+  The unused SRC2 selection bits of two-source forms are ignored and
+  canonicalized. `CLAMP` is now accepted where the guide gives it a meaning:
+  the integer add, subtract and multiply-add forms saturate each selected half
+  to its signed or unsigned 16-bit range, and the binary16 forms clamp to
+  [0.0, 1.0] through the guide MIN/MAX rules; the other packed integer forms
+  still refuse it. The test matrices grow to 96 integer and 56 binary16 CPU
+  cases per interpreter with selection/clamp rejection cases, and a fourth
+  fixture exercises the fields in the LLVM three-way comparison, now 1,836
+  comparisons across 241 forms. Native Metal readback matched all cases on an
+  Apple M1 Max with API and shader validation enabled; independent acceptance
+  remains pending (#2185 follow-up).
+
+- The VOP3P family now includes the five packed FP16 forms `V_PK_FMA_F16`,
+  `V_PK_ADD_F16`, `V_PK_MUL_F16`, `V_PK_MIN_F16` and `V_PK_MAX_F16` (guide
+  12.10, printed pages 164-165), including the per-half NEG and NEG_HI source
+  modifiers. The decoder transports the negate masks only for these forms and
+  keeps refusing them on the integer forms. The compiler lowers each form to
+  integer-only MSL that unpacks each half, forms the exact result in 64-bit
+  integers and rounds once to binary16 on the pinned round-to-nearest-even and
+  allow-denormals modes (guide 6.4), so no Metal floating-point mode can change
+  the result. The production reference and the independent interpreter
+  evaluate exact binary16 models with different structures; NaN operands and
+  NaN results are refused by both. A fixture with negate modifiers, tracked
+  IR/MSL goldens, 31 known-answer cases per CPU interpreter, 38 controlled
+  rejections, six run-time domain refusals and 31 native Metal readbacks in 31
+  programs on an Apple M1 Max with API and shader validation enabled are
+  included. The five forms are recorded as decoded, lowered and LLVM
+  three-way checked (1,814 comparisons across 241 forms), with independent
+  acceptance still pending (#2185).
+
+- The VOP3P integer family now includes the six dot-product forms
+  `V_DOT2_I32_I16`, `V_DOT2_U32_U16`, `V_DOT4_I32_I8`, `V_DOT4_U32_U8`,
+  `V_DOT8_I32_I4` and `V_DOT8_U32_U4` (guide 12.10, printed pages 164-165).
+  Each form decodes with three VGPR sources and the default element-wise
+  encoding, lowers through a typed IR operation to integer-only MSL helper
+  kernels (masked lane extraction, unsigned sign extension, wrapping 32-bit
+  accumulation), and is evaluated by the production and independent CPU
+  references with different accumulation structures. A fixture, tracked
+  IR/MSL goldens, 30 known-answer cases per CPU interpreter and 39 controlled
+  rejections are included; native Metal readback matched all 30 cases in 30
+  programs on an Apple M1 Max with API and shader validation enabled. The
+  six forms are recorded as decoded, lowered and LLVM three-way checked, with
+  independent acceptance still pending (#2173).
+
+- The first VOP3P batch implements fourteen packed 16-bit integer forms end to
+  end: `V_PK_ADD_I16`/`U16`, `V_PK_SUB_I16`/`U16`, `V_PK_MIN_I16`/`U16`,
+  `V_PK_MAX_I16`/`U16`, `V_PK_MUL_LO_U16`, `V_PK_MAD_I16`/`U16`,
+  `V_PK_LSHLREV_B16`, `V_PK_LSHRREV_B16` and `V_PK_ASHRREV_I16`. The semantic
+  registry declares the family, the decoder accepts the default element-wise
+  VOP3P encoding with two VGPR sources (three for the multiply-add forms) and
+  refuses half swaps, CLAMP, NEG and non-VGPR sources, and the compiler lowers
+  each form to per-half MSL on explicit `ushort`/`uint` operations. The
+  production reference and the independent interpreter evaluate the guide
+  12.10 pseudocode with separate implementations. A fixture, tracked IR and
+  MSL goldens, 44 known-answer cases per CPU interpreter and 54 checked
+  rejections are included; native Metal readback matched all 44 cases in 34
+  fourteen forms are recorded as decoded, lowered and LLVM three-way checked,
+  with independent acceptance still pending (#2160).
+- A research-only RDNA 2 preparation pack for `v_dot2_f32_f16`, `v_cmpx_eq_u32`, `v_fma_f32`, `image_load`, basic DS access, multi-word MUBUF, bounded loops and DPP lane controls: original llvm-mc syntax fixtures, exact arithmetic and lane tables, open semantic questions, and trusted-MSL probes. No decoder, compiler, reference-execution or independent-acceptance support is claimed for these forms (#526, #190, #188, #1898).
+- The MSVCP140_2 special-math-function surface (`__std_smf_hypot3` and `__std_smf_hypot3f`) moved into the typed runtime-service catalog as implemented-status entries, the scaled three-argument norm traveling through the typed floating-point ABI exactly as before — the first catalog surface for the msvcp140_2 module.
+
+- An original Wave32 compute shader converts packed RGB565 colors to RGBA8. Both CPU interpreters and a local native Metal readback matched the expected bytes for all 65,536 colors, including dispatches ending in a partial wave. This is a synthetic shader test, not guest texture-format support or independent acceptance (#2146).
+- The MSVCP thread surface (`_Thrd_start`/`_Thrd_join`/`_Thrd_detach`/`_Thrd_exit`, the identification queries `_Thrd_equal`/`_Thrd_current`/`_Thrd_id`, and the scheduling cooperation `_Thrd_yield`/`_Thrd_sleep`/`_Thrd_abort`/`_Thrd_hardware_concurrency`) moved into the typed runtime-service catalog, the launch handoff and the cooperative-scheduler integration moving verbatim.
+
+- Public XTRE startup has regression coverage for provisioned DLLs. Original
+  guests verify export calls, attach and detach ordering, cleanup after a
+  nested attach refusal, fresh replay and final-reference unload (#2080).
+
+- Implemented the six remaining RDNA 2 SOPC forms (`s_bitcmp0_b32`, `s_bitcmp1_b32`, `s_bitcmp0_b64`, `s_bitcmp1_b64`, `s_cmp_eq_u64`, `s_cmp_lg_u64`) for normal general SGPRs and even SGPR pairs across `xenora-isa`, `xenora-decoder`, `xenora-shader`, `xenora-ref`, the independent validation interpreter, LLVM three-way checks, and native Metal readback (#2112).
+
+- Native ARM64 macOS now has an original bounded cross-queue timeline scheduler
+  in `xenora-metal`. Independent compute, render and copy/upload queues use one
+  `MTLSharedEvent` timeline per queue, monotonic dependency values, at most
+  eight waits per command buffer and at most sixteen incomplete submissions.
+  Normal retained-reference command buffers preserve resource lifetime, host
+  waits have explicit retryable timeouts, collected completions expose
+  correctness-gated host and optional GPU timing hooks, and abandoned work is
+  retired after terminal GPU status. Native validation tests cover exact
+  compute-copy-render-compute readback, resource lifetime, failure cases,
+  concurrent cross-queue stress and bounded retirement; this is a low-level
+  scheduling primitive, not guest graphics or a benchmark result (#2182).
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+- The compute and graphics MSL emitters now append only the binary16 helper
+  blocks an operation needs instead of a monolithic preamble: classification
+  and rounding, arithmetic, packed templates, conversions and integer-to-half
+  conversions are separate dependency groups, shared ones emitted once. On the
+  tracked fixtures this cuts the generated MSL by 55% for a conversion-only
+  shader, 24% for a packed binary16 shader and 2% for the translated f16
+  graphics pipeline; compiler tests pin the absence of unneeded helpers and
+  bound the fixture sizes. Local Metal command-line compile medians were
+  unchanged within noise, so no compile-time speedup is claimed (#2218).
+
+- The translated gfx1030 graphics stages now accept the default-field packed
+  integer forms (`V_PK_ADD`, `V_PK_SUB`, `V_PK_MIN`, `V_PK_MAX`,
+  `V_PK_MUL_LO_U16`, the shifts and multiply-adds) and the six integer dot
+  products. The graphics compiler reuses the compute path's packed expression
+  builders and dot helper kernels, keeps dword SSA slots with `as_type`, and
+  still refuses non-default selection/clamp fields at the instruction offset. A
+  new native render test turns a binary16 0.5 pair plus an integer 1024 pair
+  into 0x3c00 with `V_PK_ADD_I16` and accumulates a `V_DOT2_I32_I16` of packed
+  ones, exporting white. Independent acceptance remains pending (#2217).
+
+- The translated gfx1030 graphics stages now accept the VOP1 unary operations
+  the compute path implements (bitwise complement, bit reverse, bit scans,
+  binary32 rounding, integer/binary32 and half conversions) and the VOP2
+  integer/bitwise operations (add/subtract without carry, bitwise, shifts and
+  24-bit multiplies). The graphics compiler shares the compute expression
+  builders, keeping one semantic implementation and dword SSA slots with
+  `as_type` reinterpretation; binary32 arithmetic stays vertex-only and
+  non-default packed fields still fail at the instruction offset. A new native
+  render test flips a sign bit with XOR and converts an integer constant to
+  binary32 in the pixel stage, matching the expected 0/255/64/255 pixels.
+  Independent acceptance remains pending (#2214).
+
+- The translated gfx1030 vertex and pixel stages now accept the half-precision
+  conversions `V_CVT_F32_F16`, `V_CVT_F16_F32` and `V_CVT_OFF_F32_I4` and the
+  default-field packed forms `V_PK_ADD_F16`, `V_PK_MUL_F16`, `V_PK_MIN_F16`,
+  `V_PK_MAX_F16` and `V_PK_FMA_F16`. They lower through the same integer-only
+  binary16 helpers as the compute path, with values kept in float-typed SSA
+  slots and packed dwords reinterpreted with `as_type`; non-default selection,
+  clamp and negate fields fail at the instruction offset. A new native offscreen
+  render test drives an f16 color pipeline through both stages and checks the
+  packed half math against the exact model (77/77/77/255 in a 4x4 target).
+  Independent acceptance remains pending (#2213).
+
+- The VOP1 binary32/integer conversions now work end to end on Wave32:
+  `V_CVT_U32_F32` and `V_CVT_I32_F32` truncate toward zero, saturate
+  out-of-range values and infinity and convert NaN to zero as the guide states,
+  and `V_CVT_OFF_F32_I4` returns the exact printed 4-bit offset table from
+  -0.5 to +0.4375. All three lower to integer-only MSL helpers, the production
+  reference and the independent interpreter keep their own conversion code, and
+  a new fixture joins the LLVM three-way comparison (1,886 comparisons across
+  250 forms). The validation suite runs 61 CPU cases per interpreter (sixteen
+  binary32 pattern sweeps per integer form plus boundaries and the exhaustive
+  nibble table), 43 controlled rejections, and 61 native Metal readbacks in 61
+  programs on an Apple M1 Max with API and shader validation. Independent
+  acceptance remains pending (#2209).
+
+- The four VOP1 half-precision conversions now work end to end on Wave32:
+  `V_CVT_F32_F16` widens binary16 to binary32 exactly, `V_CVT_F16_F32` rounds
+  binary32 to binary16 once with round-to-nearest-even and allow-denormals
+  (creating subnormals and the IEEE overflow to infinity), and
+  `V_CVT_F16_U16`/`V_CVT_F16_I16` round 16-bit integers through the same kernel.
+  The batch also adds `V_CVT_U16_F16`/`V_CVT_I16_F16`, which truncate toward
+  zero and saturate to the 16-bit integer range with FP16 denormals accepted.
+  All six are integer-only in the compiler and in both CPU references, the
+  16-bit destination is zero-extended as a documented translator contract, and
+  NaN inputs are refused at run time. A new fixture joins the LLVM three-way
+  comparison (1,863 comparisons across 247 forms), exhaustive 16-bit sweeps and
+  boundary cases run on both CPU interpreters and on native Metal (108 cases in
+  108 programs on an Apple M1 Max with API and shader validation), and the
+  status and coverage tables list the new forms. Independent acceptance remains
+  pending (#2201).
+
+- The VOP3P packed forms now transport the `OP_SEL`/`OP_SEL_HI` half-selection
+  fields for the fourteen integer and five binary16 forms: each result half
+  reads the low or high 16-bit operand bits of each source as the encoding
+  selects, on both the integer and binary16 lowerings and both CPU references.
+  The unused SRC2 selection bits of two-source forms are ignored and
+  canonicalized. `CLAMP` is now accepted where the guide gives it a meaning:
+  the integer add, subtract and multiply-add forms saturate each selected half
+  to its signed or unsigned 16-bit range, and the binary16 forms clamp to
+  [0.0, 1.0] through the guide MIN/MAX rules; the other packed integer forms
+  still refuse it. The test matrices grow to 96 integer and 56 binary16 CPU
+  cases per interpreter with selection/clamp rejection cases, and a fourth
+  fixture exercises the fields in the LLVM three-way comparison, now 1,836
+  comparisons across 241 forms. Native Metal readback matched all cases on an
+  Apple M1 Max with API and shader validation enabled; independent acceptance
+  remains pending (#2185 follow-up).
+
+- The VOP3P family now includes the five packed FP16 forms `V_PK_FMA_F16`,
+  `V_PK_ADD_F16`, `V_PK_MUL_F16`, `V_PK_MIN_F16` and `V_PK_MAX_F16` (guide
+  12.10, printed pages 164-165), including the per-half NEG and NEG_HI source
+  modifiers. The decoder transports the negate masks only for these forms and
+  keeps refusing them on the integer forms. The compiler lowers each form to
+  integer-only MSL that unpacks each half, forms the exact result in 64-bit
+  integers and rounds once to binary16 on the pinned round-to-nearest-even and
+  allow-denormals modes (guide 6.4), so no Metal floating-point mode can change
+  the result. The production reference and the independent interpreter
+  evaluate exact binary16 models with different structures; NaN operands and
+  NaN results are refused by both. A fixture with negate modifiers, tracked
+  IR/MSL goldens, 31 known-answer cases per CPU interpreter, 38 controlled
+  rejections, six run-time domain refusals and 31 native Metal readbacks in 31
+  programs on an Apple M1 Max with API and shader validation enabled are
+  included. The five forms are recorded as decoded, lowered and LLVM
+  three-way checked (1,814 comparisons across 241 forms), with independent
+  acceptance still pending (#2185).
+
+- The VOP3P integer family now includes the six dot-product forms
+  `V_DOT2_I32_I16`, `V_DOT2_U32_U16`, `V_DOT4_I32_I8`, `V_DOT4_U32_U8`,
+  `V_DOT8_I32_I4` and `V_DOT8_U32_U4` (guide 12.10, printed pages 164-165).
+  Each form decodes with three VGPR sources and the default element-wise
+  encoding, lowers through a typed IR operation to integer-only MSL helper
+  kernels (masked lane extraction, unsigned sign extension, wrapping 32-bit
+  accumulation), and is evaluated by the production and independent CPU
+  references with different accumulation structures. A fixture, tracked
+  IR/MSL goldens, 30 known-answer cases per CPU interpreter and 39 controlled
+  rejections are included; native Metal readback matched all 30 cases in 30
+  programs on an Apple M1 Max with API and shader validation enabled. The
+  six forms are recorded as decoded, lowered and LLVM three-way checked, with
+  independent acceptance still pending (#2173).
+
+- The first VOP3P batch implements fourteen packed 16-bit integer forms end to
+  end: `V_PK_ADD_I16`/`U16`, `V_PK_SUB_I16`/`U16`, `V_PK_MIN_I16`/`U16`,
+  `V_PK_MAX_I16`/`U16`, `V_PK_MUL_LO_U16`, `V_PK_MAD_I16`/`U16`,
+  `V_PK_LSHLREV_B16`, `V_PK_LSHRREV_B16` and `V_PK_ASHRREV_I16`. The semantic
+  registry declares the family, the decoder accepts the default element-wise
+  VOP3P encoding with two VGPR sources (three for the multiply-add forms) and
+  refuses half swaps, CLAMP, NEG and non-VGPR sources, and the compiler lowers
+  each form to per-half MSL on explicit `ushort`/`uint` operations. The
+  production reference and the independent interpreter evaluate the guide
+  12.10 pseudocode with separate implementations. A fixture, tracked IR and
+  MSL goldens, 44 known-answer cases per CPU interpreter and 54 checked
+  rejections are included; native Metal readback matched all 44 cases in 34
+  programs on an Apple M1 Max with API and shader validation enabled. The
+  fourteen forms are recorded as decoded, lowered and LLVM three-way checked,
+  with independent acceptance still pending (#2160).
+- The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
+
+- The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.
+
+- The MSVCP istream integer extraction operators moved into the typed runtime-service catalog as nine implemented-status entries — the signed and unsigned forms across the documented widths plus the existing boolean form — with new integration conformance covering whitespace skipping, base detection, the auto-base zero corner, and the saturation-plus-failbit contract on overflow and empty input.
+
+- The MSVCP istream float and pointer extraction operators moved into the typed runtime-service catalog as four implemented-status entries — the float, double and long-double forms plus the void-pointer hexadecimal form — with new integration conformance covering decimal parsing, hexadecimal address reading and the failbit-on-empty contract.
+
+- The MSVCP classic ctype surface moved into the typed runtime-service catalog as three partial-status entries: the _Getctype structure answer with its freshly allocated table and canonical fallback, plus the _Tolower/_Toupper ASCII conversions with the locale-vector rejection quirk — with new integration conformance covering the table classification, conversion semantics and vector rejection.
+
+- The ucrtbase `_get_stream_buffer_pointers` service moved into the typed runtime-service catalog as a partial-status entry with its stdio API-set alias — the documented out-pointer triple for standard streams with the null-file EINVAL answer — with new integration conformance covering the field triple, null out-pointer skipping and the errno rejection.
+
+- Command lists can copy bytes between two buffers with `cmd_copy_buffer_region`.
+  The copy runs in command order when the list executes, so the draws recorded
+  around it observe the copied bytes. A copy between non-buffer resources, a
+  copy within one buffer, a copy into a guest-backed buffer and a copy whose
+  range leaves a buffer are refused, and a buffer a recording list copies to or
+  from cannot be destroyed until the list is closed. The command is not exposed
+  to guests yet. On an Apple M4, draws from copied buffers give the same pixels
+  on native Metal as on the reference (#2056).
+
+- A command list can now set one scissor rectangle with
+  `cmd_set_scissor_rect`, which limits every later draw in that list to the
+  pixels it covers. `left` and `top` are inclusive and `right` and `bottom`
+  are exclusive, as in D3D12, and the target bounds a rectangle that reaches
+  past it. A rectangle with `right < left` or `bottom < top` is refused with
+  `GraphicsError::InvalidScissorRect` and nothing is recorded. The rectangle
+  is replaced by a later one and stays in force for the draws that follow it,
+  including across a render-target bind. A list that sets no rectangle is not
+  clipped, which is a documented deviation from D3D12, where a rectangle is
+  required. On an Apple M4, native Metal writes the same pixel sets as the
+  reference for every case (#2050).
+
+- `_set_fmode` now binds from `ucrtbase.dll` and
+  `api-ms-win-crt-stdio-l1-1-0.dll` and writes the guest `_fmode` cell exposed
+  by `__p__fmode` for the documented `_O_TEXT`, `_O_BINARY` and `_O_WTEXT`
+  modes. Other values leave the cell unchanged, set `errno` to `EINVAL` and
+  return `EINVAL`; the invalid-parameter callback path remains unmodelled.
+  Local translated-service evidence only; no Windows, Xbox hardware, game
+  execution or independent-acceptance claim is made (#2041).
 
 - Exact static imports for the five existing bounded Universal CRT string
   handlers now resolve through `api-ms-win-crt-string-l1-1-0.dll`, and
   `lstrcmpW` also resolves through the obsolete core-string API-set spelling
   used by the inspected candidate. This adds aliases only; handler semantics
   and evidence scope are unchanged (#2037).
+
+- `msvcp140.dll` now binds the thirteen public Microsoft x64 `basic_ostream<wchar_t>` formatted insertion exports as partial-status services. Narrow and wide insertion share flags, precision, width and put-area handling; the wide path reads the two-byte fill and writes UTF-16 units. Sentry, virtual overflow, tied streams, unit buffering and C++ unwinding remain explicitly unsupported. Unit tests and an original compiled guest check the decorated imports, two-byte fill, digits, width reset, short writes and exact UTF-16 output. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made (#2036).
 
 - Circular-import fixture evidence: `fixtures/pe/cycle` links two modules
   into a true import cycle and locks the designed honest refusal — the
@@ -32,8 +490,68 @@ exact revision and known limitations.
   survival past the first free, full unload at zero
   (`refcount_runtime_fixture` CLI test).
 
+- Added a manual hosted C runtime integration fixture for R1. The verifier
+  builds two original guests, checks the sorted report on stdout and through
+  guest file export, and reports any missing runtime bindings (#2089).
 
 ### Added
+
+- The VOP2 binary16 arithmetic forms `V_ADD_F16`, `V_SUB_F16`,
+  `V_SUBREV_F16`, `V_MUL_F16`, `V_MIN_F16` and `V_MAX_F16` now work end to end
+  on Wave32: the low binary16 halves of SRC0 and VSRC1 are added, subtracted,
+  multiplied, minimized or maximized with the exact integer kernels and the
+  result is zero-extended into VDST. VSRC1 is a VGPR; SRC0 accepts a VGPR,
+  normal SGPR, vcc_lo or literal and refuses inline constants. Both CPU
+  references keep independent implementations; the f16 validation suite grows
+  to 104 CPU cases per interpreter (including 48 VOP2 cases) and 104 native
+  Metal programs, and the fixture and three-way comparison grow to 1,937
+  comparisons across 267 forms. Independent acceptance remains pending
+  (#2226).
+
+- The translated gfx1030 graphics stages now accept the binary16 rounding,
+  packed saturation, fract and frexp forms and the binary32 fract/frexp forms
+  through the same integer-only helper blocks as the compute path. A new pixel
+  fixture and native render test export `frexp_mant(0.3) = 0.6`, the free
+  exponent of 0.5 (zero), `fract(0.25) = 0.25` and alpha 1.0, matching the
+  expected 153/0/64/255 pixels; all 19 translated graphics tests pass on the
+  local Apple M1 Max with API and shader validation. Independent acceptance
+  remains pending (#2225).
+
+- The VOP1 binary32 forms `V_FRACT_F32`, `V_FREXP_MANT_F32` and
+  `V_FREXP_EXP_I32_F32` now work end to end on Wave32. The fractional part is
+  the exact residual `x - floor(x)` rounded once (negative magnitudes at or
+  below 2^-25 give 1.0), the mantissa normalizes the significand into
+  [0.5, 1) and passes zeros/infinities through, and the free exponent is the
+  normalized exponent as a two's-complement 32-bit value with zero for
+  zero/infinity/NaN. Both CPU references keep independent implementations; the
+  fixture and three-way comparison grow to 1,920 comparisons across 261 forms,
+  and the new suite runs 72 CPU cases per interpreter with 47 controlled
+  rejections and 72 native Metal programs on an Apple M1 Max. Independent
+  acceptance remains pending (#2223).
+
+- The VOP1 binary16 forms `V_FRACT_F16`, `V_FREXP_MANT_F16` and
+  `V_FREXP_EXP_I16_F16` now work end to end on Wave32. The fractional part is
+  the exact residual `x - floor(x)` rounded once (the DX rule, so negative
+  inputs give a positive fraction), the mantissa normalizes the significand
+  into [0.5, 1) and passes zeros/infinities through, and the free exponent is
+  the normalized exponent as low 16 two's-complement bits with zero for
+  zero/infinity/NaN. Both CPU references keep independent implementations; the
+  fixture and three-way comparison grow to 1,910 comparisons across 258 forms,
+  and the rounding suite reaches 173 CPU cases per interpreter with 103
+  controlled rejections and 173 native Metal programs on an Apple M1 Max.
+  Independent acceptance remains pending (#2221).
+
+- The VOP1 binary16 rounding forms `V_TRUNC_F16`, `V_FLOOR_F16`, `V_CEIL_F16`
+  and `V_RNDNE_F16` and the packed saturation `V_SAT_PK_U8_I16` now work end to
+  end on Wave32. The rounding forms evaluate the printed pseudocode with exact
+  integer arithmetic (integral results, sign-preserving zero, guard/half/sticky
+  ties) and the packed form clamps two signed 16-bit lanes to [-128, 127]. Both
+  CPU references keep independent implementations, a new fixture joins the
+  LLVM three-way comparison (1,904 comparisons across 255 forms), and the
+  validation suite runs 101 CPU cases per interpreter (exhaustive binary16
+  sweeps, boundaries, packed words) with 67 controlled rejections and 101
+  native Metal readbacks in 101 programs on an Apple M1 Max. Independent
+  acceptance remains pending (#2219).
 
 - Nested-reentrancy fixture evidence: `fixtures/pe/nestedunload` locks the
   nested `FreeLibrary`-inside-detach ordering guest-side through armed
@@ -41,8 +559,8 @@ exact revision and known limitations.
   non-registration of a nested attach refusal
   (`nested_reentrancy_fixture` CLI tests).
 
-
 ### Added
+- The MSVCP ios format-state surface moved into the typed runtime-service catalog as seven partial-status entries — flags/setf/unsetf mask arithmetic, precision/width replacements and the basic_ios fill character — with new direct-invocation integration conformance covering the documented previous-value contract and the explicit unmapped-object faults.
 - The MSVCP ios_base::Init machinery moved into the typed runtime-service catalog as partial-status entries: the initialization count cell and its function form, the cout/clog standard stream data exports, and the constructor/destructor pairs including the final-destruction flush of clog before cout — with the count and stream-slot state moving into the shared services state.
 - The MSVCP ostream insertion surface (the thirteen `operator<<` overloads for integral, floating-point and pointer values on narrow streams) moved into the typed runtime-service catalog as partial-status entries, the flags-and-precision formatting machinery moving verbatim.
 - The loadlib fixture now also proves guest services stay callable from inside the detach sequence: the provider's TLS detach callback and `DllMain` detach each issue a live `WriteConsoleA`/`GetStdHandle` call and fold the outcome into the armed ordering proof, so the exact exit-70 control covers service availability during unload (#2011).
@@ -50,8 +568,28 @@ exact revision and known limitations.
 - The four SSE prefetch hints (`PREFETCHNTA`, `PREFETCHT0`, `PREFETCHT1` and `PREFETCHT2`) now execute in the interpreter and ARM64 dynamic binary translator as explicit no-fault no-ops. Their ModRM address is decoded but never read. Register operands and LOCK are #UD as documented; Xenora's decoder also continues to refuse operand-size and repeat prefixes on forms that do not declare them. LLVM-assembled fixtures cover every digit, and deterministic dual-engine controls check an unmapped address, complete state preservation and the refused encodings. The SSE CPUID witness is now an unsupported MMX-state conversion rather than a prefetch hint, and the feature bit remains clear. Local Apple Silicon verification only; no hardware, Windows, Xbox, game-execution or independent-acceptance claim is made.
 
 ### Fixed
-- Strict workspace Clippy is unblocked on current `main`: now-unused module-name constants in the synchronization, condition-variable and thread-exit notification services were removed, fiber-slot allocation no longer borrows an already-borrowed index, and the two typed date/time catalog entry points document and narrowly allow their eight-argument Win64 signature. The runtime inventory was regenerated after the merged condition-variable catalog change. No test, tolerance, gate or runtime behavior changes.
+
+- The VOP3 registry dispatch test now checks binary16 arithmetic, ternary,
+  exponent scaling and packing alongside the forms it already covers.
+  Each declared form is checked for a unique selector (#2100).
+
+- The `lstrcmpW` catalog entry again carries its documented `api-ms-win-core-string-obsolete-l1-1-0.dll` alias beside the supported string set, repairing the resolution the migration to the catalog dropped — the witness `candidate_string_api_set_imports_resolve_to_existing_handlers` of `runtime_services` passes again, and the suite is fully green at 172 tests. The obsolete string API set joins the validated list as the documented carrier of the legacy lstr family.
+
+- The QA runtime-inventory parser now accepts typed-catalog data-export records and preserves their provider separately from function handlers, restoring the QA/release tooling tests on current `main` (#2148).
+- Strict Clippy passes the stream-buffer pointer service documentation after its catalog migration.
+
+- The hosted C++, graphics and textured fixture builders now select PE mode
+  when the native linker finder falls back to rust-lld (#2092).
+- The shared hosted Metal adapter used by the CLI and XTRE now installs the translated textured renderer alongside the flat renderer, sampling RGBA8 and BC1 guest textures with their bound point-sampler address modes. Acceptance's `frame/textured` and `frame/textured-indexed32` cases on the hosted adapter are no longer expected to fail with `NativeMetalRequired` (#1613).
+- The static loadlib fixture test now expects the `XenoraLibArm` export that the committed provider and negative-control DLLs already carry. The earlier expectation predated the detach-sequence fixture change and made `cargo test --locked --workspace` fail on current `main`; no runtime behavior, tolerance or gate changed.
+- Strict workspace Clippy is unblocked on current `main`: now-unused module-name constants in the synchronization, condition-variable and thread-exit notification services and the MSVCP insertion/`ios_base::Init` symbol-name tables were removed, fiber-slot allocation no longer borrows an already-borrowed index, and the two typed date/time catalog entry points document and narrowly allow their eight-argument Win64 signature. The runtime inventory was regenerated after the merged condition-variable catalog change. No test, tolerance, gate or runtime behavior changes.
+- The guest-memory resolver now derives the permission kind from the last word of the required-access string: descriptive spellings like "condition write" check write permission instead of falling through to the execute check, repairing the MSVCP condition-variable operations that faulted with spurious permission violations on non-executable heap memory.
+
 - Runtime module service binding now mirrors the startup path: resident dependencies are excluded by canonical name rather than closure position, forwarded and unnormalized service imports resolve through the terminal forwarder target and the graph-normalized spelling, and structurally unbindable import slots refuse the load before mutation instead of being written last-write-wins (#1957).
+- Runtime-load initialization planning now runs inside the rollback closure so planner errors restore the memory snapshot, and trampoline exposure is documented as deliberately non-transactional because nothing in rolled-back memory references it (#1967).
+- Runtime module catalog registrations are validated for the whole batch, including collisions between batch members, before the memory transaction, so a registration failure can no longer strand prepared memory or a partially published catalog (#1963).
+- A runtime-loaded batch whose `DllMain` answers FALSE no longer leaks or resurrects: the failed attach unwinds completely. Modules whose own attach already completed receive their detach sequences in reverse initialization order — Windows delivers `DLL_PROCESS_DETACH` for a failure-to-load unload — then every batch module leaves the dynamic catalog, its reference-count traces drop and its image memory and function table release exactly as the `FreeLibrary` unload path does, so a later load of the same name maps and initializes a fresh copy instead of returning the failed handle without initialization (#1961).
+
 - Microsoft x64 mutex services now check every guest field offset, validate the complete 80-byte object before reading or writing it, and reject recursion-count overflow or an unowned zero-count unlock instead of wrapping. `_Mtx_getconcrtcs` validates its object before returning the critical-section address, Microsoft condition-variable calls validate the complete object and check both condition and mutex offsets before use, thread-exit notifications check both guest offsets before use, and `XMemGetWorkingSetStatistics` validates the caller-supplied span before zeroing it. Deterministic robustness cases and unit controls cover all-ones and partially backed pointers; the complete `runtime_robustness` suite, strict Clippy and the audited runtime inventory passed locally. No Windows, Xbox hardware, game execution or independent-acceptance claim is made (#1932).
 - Count-bounded UCRT `strncpy_s` and `wcsncpy` copies now read no farther than their requested source range, so valid guest strings ending at a page boundary do not fault while preserving terminator and UTF-16 padding behavior.
 - Microsoft x64 formatted integer extraction now accepts a single zero when the stream selects its base automatically, rather than incorrectly setting `failbit`.
@@ -62,12 +600,26 @@ exact revision and known limitations.
 - The import registry records structured diagnostics for unresolved imports and for invoked explicit stubs. A diagnostic carries the exact requested module, symbol and name/ordinal kind, the owning image when known and the IAT RVA when observed through a PE table; a shareable log handle lets a caller inspect them after the registry is moved into startup. Normal unresolved-import rejection, memory validation, Win64 ABI checks and transactional binding are unchanged, and no return value is synthesized for an unsupported contract. `ModuleBindingPlan::missing_imports` exposes the same structured view for package images with the consuming module as owning image, separately from implemented-service coverage. Original compiled PE and DLL guests verify exact identities, ordinal/name distinction, owning image, explicit stub refusal and unchanged binding; local Apple Silicon verification only, with no Windows, Xbox, game-execution or independent-acceptance claim.
 - The MSVCP thread-exit notification surface (`_Cnd_register_at_thread_exit`, `_Cnd_unregister_at_thread_exit` and `_Cnd_do_broadcast_at_thread_exit`) moved into the typed runtime-service catalog as implemented-status entries, the registration bookkeeping and the exit drain moving verbatim.
 - The MSVCP condition-variable surface (`_Cnd_init` and its in-situ forms, `_Cnd_destroy`, the wait pair and the wake operations) moved into the typed runtime-service catalog as implemented-status entries, the cooperative parking and the deadline conversion moving verbatim.
+- The MSVCP mutex surface (`_Mtx_init` and its in-situ forms, `_Mtx_destroy`, the admission trio and the inspection accessors) moved into the typed runtime-service catalog as implemented-status entries, the SRW-backed admission and recursion accounting moving verbatim.
+
+- The MSVCP locking surface moved into the typed runtime-service catalog: the `_Mtx` critical-section quartet, the `_Lockit` guard family and legacy statics, the shared `_lock_locales` pair under every import spelling, and the `_Locinfo` lifetime — including mangled C++ export names. The hidden slot-array state moved into the shared services state, and the locale-lock api-set registration became an honest alias of the ucrtbase canonical.
+
+- The MSVCP time surface (`_Xtime_get_ticks`, the `_Xtime_diff_to_millis` pair, `xtime_get` and the `_Query_perf_counter`/`_Query_perf_frequency` performance counters) moved into the typed runtime-service catalog as implemented-status entries, the guest-clock arithmetic moving verbatim.
+
 - The eight thread-local and fiber-local storage services (the TLS core five including `TlsGetValue2`, plus `FlsAlloc`, `FlsGetValue` and `FlsSetValue`) moved from hand-written registration into the typed runtime-service catalog as canonical kernel32 entries with generated processthreads and fibers api-set aliases; `FlsFree` stays hand-written because invoking its guest cleanup callback is beyond the catalog’s current typed dispatch.
 - `FreeLibrary` now runs a dynamically loaded module's detach notifications before teardown: TLS callbacks then `DllMain`, each with the detach reason and ignored return values as on Windows, with catalog removal and memory release only after the sequence completes; the original loadlib fixtures prove the ordering from the guest side through an armed probe that survives the image release, and the positive control still exits exactly 70 (#1978).
+- `WerRegisterFile` moved from a duplicated hand-written registration into the typed runtime-service catalog as the first catalog entry with honest `stub` status: a canonical kernel32 service with a generated windows-error-reporting api-set alias, documenting its bounded fail-safe-success contract instead of registering the same no-op closure twice.
+
 - The kernel32 date and time picture services `GetDateFormatEx` and `GetTimeFormatEx` moved from hand-written registration on the datetime api-set into the typed runtime-service catalog as canonical kernel32 entries with generated aliases, clearing the first two structural-consistency findings the inventory detector reports.
+- The locale and geo probes `LocaleNameToLCID` and `GetUserDefaultGeoName` moved from hand-written registration on the localization api-sets into the typed runtime-service catalog as canonical kernel32 entries with generated aliases; the localization l1-2-3 api-set joins the kernel32 alias surface. The existing zero-count geo size-query and last-error limitations remain.
+
 - The runtime inventory now detects canonical registrations on API-set modules as structural-consistency findings: API sets are forwarders, so a service registered canonically on one is a migration candidate for the canonical host plus a generated alias. The first report lists the eighteen live candidates.
 - `FreeLibrary` unloads dynamically loaded modules whose count reaches zero: exactly the root handle the guest received is unpinned at load time, and its last release removes the module from the kernel32 dynamic catalog, releases the image memory regions together with the retained reservation span and the image's function table, and leaves the name free for a fresh load that initializes a fresh copy. The runtime-load-library boundary consumer verifies the full cycle — double load, first release still loaded, second release invisible, fresh reload re-running attach — through the real guest. Dependency modules of a multi-module batch keep their process-resident pin because inter-module reference tracking is not yet implemented; detach notifications (`DllMain(DLL_PROCESS_DETACH)` and TLS callbacks) remain a documented follow-up (#1946).
 - `kernel32.dll!lstrcmpW` and the public core-string API-set spelling compare bounded UTF-16 strings in code-unit order, with the en-US collation simplification documented explicitly. The datetime API set now binds `GetDateFormatEx` and `GetTimeFormatEx` with real bounded formatting: the documented numeric pictures, flags, quoted literals, backslash escapes and doubled quotes are rendered from the caller's `SYSTEMTIME`, while month and weekday names, unsupported locales, alternate calendars, invalid dates and unsupported fields fail with `ERROR_INVALID_PARAMETER`; sizing calls and short buffers follow the documented return and `ERROR_INSUFFICIENT_BUFFER` behavior. Original translated-guest tests cover exact strings, capacities, flags, quote escapes and refusals. Local Apple Silicon verification only; no Windows, Xbox, game-execution or independent-acceptance claim is made (#459, #1800).
+- The kernel32 synchronization services `WaitOnAddress`, `WakeByAddressSingle` and `WakeByAddressAll` moved from hand-written registration on the synch api-set into the typed runtime-service catalog as canonical kernel32 entries with generated api-set aliases, extending the generated dispatch coverage without behavior change. Regenerating the runtime inventory also corrected drift from merged msvcp140 work.
+- The CRT `nexttowardf` moved from a hand-written registration directly on the math api-set into the typed runtime-service catalog as a canonical ucrtbase entry with a generated alias, matching every other math primitive and proving the float-typed migration path.
+- The CRT spawn services `_spawnve` and `_wspawnve` moved from hand-written multi-module registration into the typed runtime-service catalog as canonical ucrtbase entries with generated msvcrt and process api-set aliases; the migration relaxed three state helpers from unnecessary `Arc` receivers to plain references, and `api-ms-win-crt-process-l1-1-0.dll` joined the documented ucrtbase api-set list.
+
 - An original Microsoft x64 package verifies function-local static
   initialization under the guest scheduler. One worker waits while the
   initializer throws, then retries with isolated EXE and DLL thread-local
@@ -80,6 +632,8 @@ exact revision and known limitations.
 - `scripts/audit/cpu_coverage_audit.py` reproduces the frozen PE-byte coverage summary from `cpu_coverage.csv`: it validates the CSV, groups unsupported slots by the probe's own mnemonic label, preserves the report's traversal-order first blocker, and optionally checks the static JSON summary. A synthetic fixture tests derived counts, grouping, first-blocker drift and malformed inputs; `docs/diagnostics/import-audit/cpu-coverage.md` explains the hand-off and evidence boundary. The tool does not decode new bytes, run a guest or change decoder code, and its static observations are not hardware, Windows, Xbox or game-compatibility evidence (#1912).
 - `msvcp140.dll` binds all 33 released Microsoft x64 `_Yarn` exports for the `char`, `wchar_t` and `unsigned short` specializations, resolving the startup import `??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z` (#1460). The two-field object is the public Microsoft STL definition: `_Myptr` at offset zero owns a `malloc`-sized copy and `_Nul` at offset eight is the embedded terminator. Default construction nulls the pointer and clears the terminator; `empty`/`_Empty` test the pointer, including the non-empty one-unit empty string; `c_str`/`_C_str` return the embedded terminator while empty. Pointer and copy assignment allocate through the guest process heap, free the replaced block before installing a distinct copy, and make self-assignment a no-op; `_Tidy` and destruction leave the object empty. A string longer than one million units, a null object and an unowned pointer stop explicitly instead of becoming silent no-ops. Original compiled ARM64-built x64 guests exercise every decorated export, and guest-level tests verify exact bytes, two-byte wide units, null assignment, destructor release, rejected double release, same-size reassignment without heap growth, and invalid-object and unowned-pointer controls. Local Apple Silicon verification only; no Microsoft binary, Windows, Xbox, game-execution or independent-acceptance claim is made.
 - `LoadLibraryA`/`LoadLibraryW` load modules from the closed-world provisioned store at runtime: the transitive in-store dependency closure is mapped, relocated, exception-registered, IAT-bound and TLS-prepared as one memory transaction inside the running guest, then each image registers in the kernel32 dynamic-module catalog and its TLS callbacks and `DllMain(DLL_PROCESS_ATTACH)` execute in dependency order as a bounded callback-task sequence on the calling thread. Service imports of dynamically loaded modules resolve through a snapshot of the registry's resolution keys and bind through the shared dynamic-trampoline table; explicit stubs and service data imports are refused before mutation, and any preparation failure restores the whole guest-memory snapshot. A zero `DllMain` result fails the load with `ERROR_DLL_INIT_FAILED` while the images stay process-resident, the documented deviation from Windows' failed-attach unwind. Already-loaded names add a reference and answer the same handle; `GetProcAddress` answers direct guest addresses for dynamic-module exports. The original `fixtures/pe/loadlib` consumer exits with status 70 only when the provider's TLS callback ran before its `DllMain`, the indirect export call triples its argument and the initialization markers are exact; the missing-export and attach-refusal controls fail at their distinct steps, and the runtime-load-library boundary fixture verifies service-import resolution inside a runtime-loaded module end to end. Delay-load imports, datafile loads, loader-lock reentrancy, detach notifications and unloading remain unsupported (#923).
+- D3D12 samplers accept the WRAP (1) and MIRROR (2) address modes beside CLAMP (3). `create_sampler` refuses the modes it does not implement, and the software reference samples with the mode the descriptor names instead of always clamping: the address mode is applied to the integer texel index `floor(coord × size)`, so wrap repeats the index with the period of the texture, mirror reflects it with the period of twice the texture size, and clamp stays `clamp(index, 0, size − 1)`. The native Metal sampler maps wrap to `Repeat` and mirror to `MirrorRepeat`; the translated image-sample path still accepts clamp addressing only. On an Apple M4, native Metal point-samples the same texel sequences as the reference for every mode on both axes (#1915).
+- D3D12 samplers accept the `MIRROR_ONCE` (5) address mode beside `WRAP` (1), `MIRROR` (2) and `CLAMP` (3), and `create_sampler` refuses only the remaining modes (0, `BORDER` (4) and values outside the enumeration). The software reference mirrors the texture coordinate once about zero and then clamps it, so the texel index is `floor(|coord| × size)` clamped to `0 … size − 1`. The native Metal sampler maps the mode to `MirrorClampToEdge`, and the translated image-sample path still accepts clamp addressing only. On an Apple M4, native Metal point-samples the same texel sequence as the reference on both axes (#2043).
 - `msvcp140_2.dll` binds the released Microsoft x64 `__std_smf_hypot3` and `__std_smf_hypot3f` three-argument norm through the typed floating-point ABI: arguments arrive in XMM0 through XMM2 and the result leaves in XMM0. The scaled evaluation divides by the maximum magnitude, so inputs near the double maximum stay finite instead of overflowing in the intermediate sum of squares and inputs near the minimum normal keep their precision instead of underflowing to zero; an infinity overrides even a NaN input as ISO C Annex F requires, and NaN inputs propagate quietened. The single-precision export evaluates in double precision. An original compiled C++ witness verifies exact Pythagorean triples in both precisions, signed zero, the infinity and NaN rules, and the extreme finite inputs, with last-place rounding following the host square root as documented in the inventory (#1848).
 - `msvcp140_2.dll` provides bounded single- and double-precision Hermite,
   Laguerre, associated Laguerre, Legendre and associated Legendre imports.
@@ -97,6 +651,8 @@ exact revision and known limitations.
 - An optional native ARM64 QEMU cross-check runs five original AMD64 add-with-carry cases in QEMU TCG, the interpreter and the dynamic binary translator. It checks registers, defined flags and guarded memory against AMD manual expectations and reports software-engine disagreements separately (#983).
 - `scripts/fuzz.sh cpu_engines` runs arbitrary x86-64 bytes on the interpreter and the ARM64 DBT from the same guest state: whole, split at a fuzzed budget, cold and warm. It stops at the first difference in exit, retired count, registers or guest memory. The input picks each general register from data-page pointers and boundary values, and can map the code page writable to exercise self-modifying code. Raw `SYSCALL`, which the DBT refuses by design, is checked against that contract. Local runs found two bugs: same-block self-modifying code (#1827) and a host panic in the VEX masked moves near the top of memory (#1845). Agreement between the engines is not agreement with x86 hardware (#1828).
 - An original hosted C report verifies UCRT decimal and hexadecimal conversion, binary scaling, and exact output through guest file streams. It checks malformed input, conversion and scaling overflow, and a successful fresh replay at two optimization levels (#1819).
+- The V1 `pushfq` case is promoted in place now that `PUSHFQ` and `POPFQ` execute, keeping the original oracle and running it on all four input sets (#1603).
+- `PUSHFQ` (`9c`) and `POPFQ` (`9d`) are decoded and executed in both the interpreter and the ARM64 DBT (#1603). The pushed word has the architecturally fixed bit 1 set, the six modelled status flags and DF in their defined positions, and zero for unmodelled system bits. `POPFQ` restores only the modelled flags and DF and ignores reserved or system bits. Intel defines `66 9C`/`66 9D` as 16-bit operand-size forms; this bounded implementation declares only the 64-bit forms and refuses that prefix explicitly instead of executing it as an unimplemented form. Unmapped stack accesses fault without changing state, and the DBT runs both instructions through the shared semantics with explicit fallback counters. Known-answer and dual-engine tests cover status round trips, reserved-bit reads, unmodelled-bit loads, operand-size refusals, memory faults and both linked and unlinked DBT routes. No Xbox hardware result, game execution or independent acceptance is claimed.
 - `scripts/controller-probe` records what macOS GameController reports for one physical controller, for checking Campaign F controller profiles (#942). Its virtual-pad self-test passes; no physical controller has been tested.
 - The ARM64 fixture-verification CI job now checks the generated x86 integer, vector, floating-point, AVX, AVX2, FMA and F16C fixture text against the existing public LLVM assembler output, closing the freshness gap outside the local x86 generator tests (#1814).
 - `msvcp140.dll` supports the Microsoft x64 narrow `basic_streambuf<char>` lifetime and buffer ranges: construction writes the measured 104-byte base object and default empty ranges through the six self-referential indirect range pointers, destruction releases the owned classic `locale` wrapper through the reference protocol, and the range accessors, setters, bump and availability helpers preserve caller-owned byte storage while updating only the documented cursors and counts. Base `uflow`, `xsgetn` and `xsputn` redispatch through the guest virtual table, and the remaining base virtuals answer the public default contract from a synthesized 15-slot table. Copying or swapping stream buffers, full public facade behavior, named locales and facet use remain outside this slice. An original freestanding compiled guest verifies compiler-generated base construction and deletion, empty and populated ranges, precise cursor movement, extraction and insertion across buffer boundaries, default virtual responses and the locale reference release; invalid-object and invalid-range control guests fault separately (#1367).
@@ -125,8 +681,6 @@ exact revision and known limitations.
   signed negative exit status bit-for-bit, the notification delivery and
   the failure answers at several scheduler quanta.
 
-
-
 ### Fixed
 - `LoadLibrary` could not load a second module concurrently and could not load at all after explicit-package startup: the layout planner received overlapping occupied intervals because committed image headers and sections lie inside their retained reservation span by design. Occupied intervals are now coalesced into their union, overlapping and adjacent spans merging, so the planner receives the non-overlapping view it requires. Regression evidence prepares two different provisioned modules into one address space while both stay loaded (#1953).
 
@@ -141,7 +695,6 @@ exact revision and known limitations.
   releasing the mutex one level per registration in insertion order. The
   drain runs automatically when a guest thread exits, which is how the C
   runtime delivers the notifications on Windows.
-
 
 ### Added
 - `msvcp140.dll` binds the eight Microsoft x64 condition-variable exports of the public STL `cond.cpp`: `_Cnd_init` allocates the 72-byte object in the guest heap while `_Cnd_init_in_situ` initializes caller storage, and every wait sleeps on the Win32 cell inside the object while releasing the SRW cell inside the mutex — exactly the primitive layer the compiled library uses, so STL and Win32 waiters share one queue and a Win32 `WakeAllConditionVariable` on the raw cell wakes an STL waiter. `_Cnd_wait` clears and restores the owner and count bookkeeping around the sleep, `_Cnd_timedwait` converts the absolute deadline through the `_Xtime_diff_to_millis2` millisecond rounding and answers `_Timedout` only when the deadline has actually passed, and a wait on a mutex the thread does not own meets the explicit runtime boundary. An original compiled C++ witness verifies heap and in-situ lifetimes, wake-one versus broadcast ordering, Win32 wake interoperability and expired deadlines, with the unowned-wait control guest (#1486).
@@ -158,7 +711,6 @@ exact revision and known limitations.
   original compiled witness exercises the full lifecycle at several
   scheduler quanta.
 
-
 ### Added
 
 - Microsoft STL thread compatibility exports `_Thrd_abort` and
@@ -169,7 +721,6 @@ exact revision and known limitations.
   original compiled witness matches the topology against the GetSystemInfo
   result and exercises the abrupt abort exit from the main thread and from
   a worker thread, verifying the trailing normal exit never runs.
-
 
 ### Added
 - Implement the exact Win64 Universal CRT `_expand` export and its CRT heap API-set alias on the shared process heap: growth never moves the block, refusal when a live neighbour prevents growth answers null with `errno` `ENOMEM` and leaves the allocation untouched, and a null block runs the documented invalid-parameter dispatch — terminating with `STATUS_INVALID_CRUNTIME_PARAMETER` by default or answering null with `errno` `EINVAL` when a returning handler is installed (#1756).
@@ -201,12 +752,10 @@ exact revision and known limitations.
 - `ucrtbase.dll` and the CRT math API set expose `atanf` and `cbrtf` for binary32 arctangent and cube root. Both use native math and preserve Xenora’s signed-zero and NaN behavior. The bindings are Partial because final-bit accuracy can differ from UCRT and guest floating-point exception and `_matherr` handling remain unsupported (#1691).
 - `ucrtbase.dll` and the CRT math API set expose binary32 `acosf` and `asinf`. Inputs beyond the closed interval from −1 to 1 return the default indefinite value and set the calling guest thread's `errno` to `EDOM`. Input NaNs retain their sign and payload and are quieted without raising the native invalid-operation flag. An original guest verifies that errors in a worker leave the parent thread's value intact. The bindings remain Partial for guest floating-point exceptions and `_matherr` (#1735).
 - `ucrtbase.dll` and the CRT math API set expose `_fdsign`, `_fdtest` and `_dtest`. The functions read the sign and classify IEEE floating-point values without modifying the guest inputs (#1661).
-- An original GNU C++ executable and DLL verify normal shutdown through their UCRT exit tables. The single-threaded package checks exact destructor order, one call per object, refusal with the DLL missing and a fresh replay (#1693).
 - V7 vertical acceptance soaks the V1 to V6 workloads, requiring identical results and bounded footprint, threads, descriptors and Metal allocation, with deliberate-leak controls. A local 200-iteration release run on Apple M4 passed; no independent acceptance.
 - `msvcp140.dll` resolves the exact public Microsoft x64 `basic_ostream<char>(basic_streambuf<char>*, bool)` constructor, its virtual destructor, the virtual-base destructor and the class vbtable data import (#1377). Compiled programs that create an ordinary `std::ostream` over their own stream buffer no longer stop with an unresolved-import error. When it builds the most derived object, the constructor installs a shared vbtable and a synthesized one-slot virtual table. When a derived class has already built the virtual base, it finds that base through the derived vbtable. `delete` dispatches through the virtual table and releases the CRT heap block. Original C++ guests compiled at -O1 and -O0 check automatic, heap, placement and derived objects, `write` and `flush`, storage reuse, locale and storage release, and construction in one DLL with deletion in another. Raw controls cover memory faults and the explicit refusals for standard-stream registration, array deletion and callback cleanup. Run-time type information on these objects, wide output streams and formatted insertion are not supported. Local Apple Silicon verification only: no Microsoft binaries, MSVC-built callers, Xbox execution or independent acceptance is claimed.
 - `vcruntime140.dll` resolves `strchr`, `strrchr` and `strstr` through the existing guest byte-string search services. An original PE checks exact imports, match positions, terminator searches and missing matches (#1630).
 - `vcruntime140.dll` exposes `wcsrchr` for guest UTF-16 strings. It returns the last matching code unit, including the terminator, and stops explicitly if the string has no terminator within the 1 MiB scan budget (#1644).
-- An opt-in persistent ARM64 DBT translation cache (#1567). Entries carry a versioned architecture, translator-configuration and guest-code identity; only emitter-proven portable blocks are stored. Lookups verify the full-file digest, entry digests, current host and guest source bytes, then re-derive the ARM64 words from the verified source and reject any mismatch before publishing machine code into write-protected executable memory, including a tampered file whose digests were recomputed. Updates are locked, synced and atomically renamed, interrupted temporary files are recovered, storage is bounded, and rejected entries produce an explicit `PersistentCacheRejected` stop rather than a silent fallback. `CacheBenchmarkSnapshot` and `DbtEngine::persistent_cache_snapshot` give cold/warm harnesses stable operation counters. No Microsoft binary agreement, Xbox hardware result, game execution or independent acceptance is claimed.
 - V6 vertical acceptance runs an original interactive scene for 64 inputs on the shared persistent-session ABI, on the software reference and native Metal, checking state and frames against a host model, replay, concurrent isolation, refused sessions and agreement with `xenora-pe-session`. It records that the software reference does not apply the top-left fill rule (#1631). Local Apple M4 verification only; no independent acceptance.
 - V4 vertical acceptance runs an original application through its whole XTRE lifecycle, from static compatibility report and relocation through configuration, workers, frames and teardown, with bad-configuration and refused-startup controls. The compiled input-through-`ReadFile` variant is a required successful case with the same lifecycle evidence (#1626). Local Apple M4 verification only; no independent acceptance.
 - C-locale `strftime` and `wcsftime` format the ISO week-based year, week number and weekday using `%G`, `%g`, `%V` and `%u`. The shared guest fixture checks dates that fall in the previous or next ISO year (#1620).
@@ -217,7 +766,6 @@ exact revision and known limitations.
 - V2 vertical acceptance runs an original C++ package of an executable and three DLLs through XTRE, checking static construction, static TLS, cross-module objects, initialization and teardown order against the dependency graph, and six refused packages with a clean rerun after each. Local Apple M4 verification only; no independent acceptance.
 - The legacy SSE reciprocal forms RCPPS, RCPSS, RSQRTPS and RSQRTSS execute in both CPU engines. Intel defines their results by a relative-error bound of at most `1.5 * 2^-12`, so the implementation uses round-to-nearest IEEE division and reciprocal square root: the answers stay inside that published bound but are not bit-identical to any x86 implementation. MXCSR rounding is ignored, no SIMD floating-point exception is raised, zero and denormal sources answer signed infinity, tiny results flush to signed zero, NaNs are quieted, and negative finite RSQRT sources other than `-0.0` answer the indefinite encoding (#1568). The VEX forms remain refused. The dedicated dual-engine fixture covers the register and memory forms against the published bound; the generic form-coverage test records those forms as covered there. No hardware, game or independent-acceptance claim is made.
 - `api-ms-win-core-processtopology-l1-1-0.dll` resolves `GetThreadGroupAffinity` and `SetThreadGroupAffinity` through the existing synthetic thread services. The guest sees group zero, and setting affinity accepts only the full simulated processor mask (#1611).
-- The runtime resolves `IsProcessorFeaturePresent` and the legacy `GetLogicalProcessorInformation` from the fixed guest CPUID and one-processor machine, and binds three core API-set imports to existing file handlers. Processor features never read Apple host capabilities; the topology query returns one NUMA node, one core and one package without cache records. Original guest tests cover CPUID-derived answers, buffer sizing, record layout and API-set aliases. Static import count only: no game execution, Windows comparison or independent acceptance is claimed (#459).
 - V5 vertical acceptance renders an original guest scene through XTRE on the software reference and native Metal and checks every frame against an independent pixel oracle, plus backend depth, blend and compute-to-texture scenes. It reports as blocked that draws replace each other (#1612), the hosted Metal adapter cannot run textured draws (#1613) and a device with a descriptor heap or root signature cannot be destroyed (#1614). Local Apple M4 verification only; no independent acceptance.
 - `tests/acceptance` adds the first vertical acceptance milestone (V1): an original x86-64 guest runs integer, control-flow, call, addressing, scalar, SSE2, AVX2, FMA, CPU-state and fault workloads on the interpreter and the DBT, checked against host-computed results, and writes JSON evidence records. It reports missing AVX2 256-bit forms (#1602) and `PUSHFQ` (#1603) as blocked. Local Apple Silicon verification only; no independent acceptance.
 - The single-byte Windows code pages: `MultiByteToWideChar`, `WideCharToMultiByte`, `IsValidCodePage` and `GetCPInfo` now serve the documented Windows-125x family, the ISO/IEC 8859 pages numbered 28591 through 28605, and ASCII (20127) beside the existing UTF-8, 1252 and 437, each against the documented public mapping table. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: `iconv` converts between UTF-8 and the ISO-8859/Windows-125x pages exactly, round-trips through Latin-1, and places the euro sign at 0xA4 in ISO-8859-15.
@@ -245,7 +793,6 @@ exact revision and known limitations.
 - The macOS Authored PE Session panel saves the verified inputs from a successful deterministic manual run as a replay plan that the app and command-line launcher can read (#1725).
 - The macOS Authored PE Session panel disables cancellation after the launcher confirms completion. It waits for a clean exit before offering the recorded replay plan from a manual session (#1752).
 - Xenora.app can configure explicit guest environment variables in Run Program and Authored PE Session. Each launch captures the selected variables, including empty values, and passes them to its bundled runner (#1667).
-- XTRE hosts can choose persistent inputs from the preceding validated frame in either clock mode. The callback can request a normal Stop or report an error. Original package tests cover frame feedback, repeatable replay and the 64-input boundary (#1682).
 
 - `msvcp140.dll` resolves the exact Microsoft x64 `basic_ios<char>` constructor, `init(streambuf*, bool)`, virtual destructor and the `ios_base` constructor/destructor for the bounded nonstandard stream lifecycle (#1294). Construction applies the public x64 member initializers; `init` sets the documented flags, precision, width and fill, stores the guest stream buffer, allocates a synthetic one-pointer locale token and sets `badbit` for a null buffer. Destruction releases that locale and refuses a standard-stream slot, sparse array or callback list instead of silently skipping owned state. Original freestanding guests and a compiler-built producer/consumer DLL package verify state queries, storage reuse, cross-DLL ownership, invalid pointers and explicit refusals on Apple Silicon. No Microsoft headers or binaries, wide streams, `cerr`, full locale semantics, C++ unwinding, Xbox execution or independent acceptance is claimed.
 - `msvcp140.dll` resolves the exact public Microsoft x64 `basic_iostream<char>(basic_streambuf<char>*)` constructor and virtual destructor (#1533). The implementation zeroes the `basic_istream` character count, initializes the single virtual `basic_ios` base once through the existing bounded `basic_ios::init`, leaves guest-owned virtual-table, vbtable and vtordisp words unchanged, and releases the synthetic locale on destruction with explicit refusals for standard-stream slots, sparse arrays and callbacks. Original compiler-built guests verify present and null buffers, every initialized field, storage reuse, locale ownership, invalid pointers and refusal paths on Apple Silicon; the service-level witness checks Win64 nonvolatile-register preservation. No Microsoft headers or binaries, wide streams, stream operations, full locale semantics, C++ unwinding, Xbox execution or independent acceptance is claimed.
@@ -298,7 +845,6 @@ exact revision and known limitations.
 - Guest graphics draws accumulate into the bound render target. Each backend draw now contributes only the pixels covered by its triangle, so earlier draws survive until an explicit `SetRenderTargets` clears the target; flat and textured draws use the same composition rule (#1612). The focused software-reference test checks two disjoint triangles, the stored target bytes and the clear reset. Local Apple Silicon verification only; no native Metal, game-execution or independent-acceptance claim is made.
 - `ldexp` sets guest `errno` to `ERANGE` when a finite input overflows to signed infinity. Original guest controls cover both signs and verify that exact finite results and preexisting infinities preserve `errno` (#1731).
 - Narrow CRT `scanf` stops at an incomplete fixed-width character field and returns the number of completed assignments. It leaves the incomplete field’s destination untouched (#1657).
-- The CRT `scanf` destination-width fixture uses the shared Apple Silicon tool check. Its builder accepts native `arm64e` Clang and uses the argument order required by Xcode 26.6's `lipo` (#1696).
 - Secure CRT `qsort_s` and `bsearch_s` dispatch the invalid-parameter handler for invalid arguments and report `EINVAL` when the handler returns. Invalid calls leave the array untouched and skip the comparator (#1633).
 - Spawned children receive their parent's environment. `_spawnve` and `_wspawnve` read the environment vector they are passed instead of dropping it, a null vector inherits the CRT environment copy `_putenv` maintains as the CRT contracts the spawn, and `_initialize_narrow_environment` seeds that copy from the process environment block at startup instead of pointing `_environ` at an empty table. Insertions and removals through `_putenv` rebuild the `_environ` table over the CRT-owned strings as the CRT rewrites its own, `getenv` resolves startup entries, and the environment is one coherent store across the CRT services. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: exported variables reach child shells in both resolution forms and at any nesting depth, `env` prints them, and `make` substitutes environment variables in recipes. Local verification only.
 - File times now follow the drive's clock: creation stamps the file, every write and truncation moves the write time, and `GetFileInformationByHandle` reports the tracked times instead of zeros. Measured end-to-end with the public mingw64 busybox binary on Apple Silicon: `find -newer` answers correctly, and make's incremental semantics work - a second `make` reports nothing to be done and editing a dependency rebuilds exactly the affected target.
@@ -307,7 +853,6 @@ exact revision and known limitations.
 - One-shot PE package runs report a fault in a detach callback even when the root program has already exited successfully. The startup report retains the entry-returned stage and includes the root exit status in the diagnostic. A run with a detach fault publishes no guest file export (#1769).
 - Documented how package consumers read entry and shutdown evidence, with commands to reproduce callback ordering and the one-shot export check (#1796).
 - The Ascension tracker preserves verified work during GitHub synchronization and excludes completed or superseded packages from remaining implementation counts (#1278).
-- The macOS inspector exports the compatibility report that was visible when Save opened and displays destination write errors so the export can be retried (#1697).
 - Guest file streams now set `feof` when `fgetws` encounters the end of input, including the text-mode `Ctrl+Z` marker. The hosted C fixture checks the indicator, exact-capacity reads, and reset after `clearerr` and seek (#1494).
 - Removed the obsolete CRT input helper left by the stdin redirection change so the loader builds with strict Clippy again (#1590).
 - Default bounded wide formatting reserves space for a terminator, reports insufficient capacity, and supports null-buffer sizing. Original guest controls distinguish the default, legacy and explicit sizing forms (#1748).
@@ -416,7 +961,6 @@ exact revision and known limitations.
 - The 256-bit form of VPMOVMSKB executes in both engines, concatenating every byte lane's sign bit across both 128-bit halves: the low half answers bits 0-15 of the general register and the high half bits 16-31. Fixtures cover both vector widths against the independent byte-array reference, a deterministic regression separates the halves' bit positions, and the AVX2 CPUID witness moves to the still-refused 256-bit VPBLENDVB. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
 - A machine-readable Operation Ascension campaign tracker under `docs/coordination/ascension-tracker.json`, with validated work-package fields for subsystem, priority, dependencies, owner, state, evidence class, issue, PR, test status and limitations. `scripts/audit/campaign_tracker.py --check` verifies the local schema; `--sync` reconciles PR and issue states through the installed GitHub CLI without changing ownership, evidence or limitations. `docs/README.md` links the tracker and commands. This is planning infrastructure only; it does not mark any implementation independently verified.
 
-
 - VPMASKMOVD and VPMASKMOVQ execute in both engines at 128 and 256 bits: lanes are loaded or stored only when the sign bit of their mask lane is set, masked lanes are never accessed, so fault suppression matches the manual. Validated against an independent byte-array reference in `tests/x86_avx2.rs`, including the memory write-back of masked stores.
 - Decode and execute the SSE3 horizontal and add-subtract float forms HADDPS, HSUBPS, HADDPD, HSUBPD, ADDSUBPS and ADDSUBPD and their AVX forms in both engines, validated against exact rational arithmetic in the independent reference, which composes them lane by lane across positions.
 
@@ -441,12 +985,7 @@ exact revision and known limitations.
 
 - The 256-bit form of VPBLENDVB executes in both engines: each byte lane is selected from the first or second source by the sign bit of the matching lane of the control register the immediate's high nibble names, independently in each 128-bit half. Fixtures cover register and memory sources with several control registers against the independent byte-array reference. The AVX2 CPUID witness moves to the gather instructions, which stay refused. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
 
-
-
 - VTESTPS and VTESTPD execute in both engines at both vector widths: the sign bit of each 32- or 64-bit lane decides ZF (no lane with both signs set) and CF (every set sign of the second source meets a set sign of the first), with the remaining flags cleared as the SDM orders. Fixtures compare the flags against an independent byte-array reference in both engines, including the all-zero and all-set edge patterns that decide the reductions. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
-
-
-
 
 - VMASKMOVPS and VMASKMOVPD execute in both engines at 128 and 256 bits: lanes are loaded or stored only when the sign bit of their mask lane is set, masked lanes are never accessed, so fault suppression matches the manual. Validated against an independent byte-array reference in `tests/x86_avx2.rs`, including the memory write-back of masked stores.
 
@@ -1285,7 +1824,6 @@ remains unsupported.
 - Added an arithmetic-right-shift (ASHR) entry to the synthetic fixture provenance manifest and extended the independent CPU oracle and known-answer suite with explicit checkpoints, a positive-value control, aliasing and malformed-stream coverage for `v_ashrrev_i32_e32`.
 - Added a correctness-gated benchmark harness that records stage timings, power source, and thermal state.
 - Repository contribution guidelines, issue forms, pull request checklist, community expectations and security reporting policy.
-
 
 - Added native ARM64 CI and repository audits for dependency direction, claims, and generated status. Expanded CI to check the standalone guest experiment, synthetic PE fixture bytes, and progress asset consistency.
 

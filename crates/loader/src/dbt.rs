@@ -1800,6 +1800,7 @@ pub fn is_native(insn: &Insn) -> bool {
         Op::Bt => scanned && insn.encoding == Encoding::RmReg,
         Op::Pop => insn.encoding == Encoding::OpReg,
         Op::Mov
+        | Op::Movbe
         | Op::Movzx
         | Op::Movsx
         | Op::Movsxd
@@ -1818,6 +1819,9 @@ pub fn is_native(insn: &Insn) -> bool {
         | Op::Prefetcht0
         | Op::Prefetcht1
         | Op::Prefetcht2
+        | Op::Lfence
+        | Op::Mfence
+        | Op::Sfence
         | Op::Hlt => true,
         Op::Movaps
         | Op::Movups
@@ -2570,6 +2574,12 @@ impl Emitter<'_> {
         let flags = live & insn.op.flags_written() != 0;
         match insn.op {
             Op::Nop | Op::Prefetchnta | Op::Prefetcht0 | Op::Prefetcht1 | Op::Prefetcht2 => {}
+            // x86 LFENCE/SFENCE differ in which access classes they order.
+            // A full inner-shareable ARM64 barrier is deliberately stronger
+            // than either and is the same barrier MFENCE needs. Keeping one
+            // conservative lowering avoids inventing per-instruction reordering
+            // rules before concurrent guest scheduling exists.
+            Op::Lfence | Op::Mfence | Op::Sfence => self.asm.dmb_ish(),
             _ if insn.op.is_vector() => self.vector(insn, completed),
             Op::Neg => {
                 self.load_rm(X10, insn, completed);
@@ -2607,6 +2617,23 @@ impl Emitter<'_> {
                     self.store_rm(insn, X10, completed);
                 }
             },
+            Op::Movbe => {
+                match insn.encoding {
+                    Encoding::RmReg => self.load_reg(X9, insn.reg),
+                    Encoding::RegRm => self.load_rm(X9, insn, completed),
+                    _ => unreachable!("MOVBE has only memory register forms"),
+                }
+                match insn.size {
+                    2 => self.asm.rev16_32(X10, X9),
+                    4 => self.asm.rev(X10, X9, false),
+                    _ => self.asm.rev(X10, X9, true),
+                }
+                match insn.encoding {
+                    Encoding::RmReg => self.store_rm(insn, X10, completed),
+                    Encoding::RegRm => self.store_reg(insn.reg, insn.size, X10),
+                    _ => unreachable!("MOVBE has only memory register forms"),
+                }
+            }
             Op::Movzx | Op::Movsx | Op::Movsxd => {
                 self.load_rm(X9, insn, completed);
                 match (insn.op, insn.rm_size) {
@@ -4153,6 +4180,35 @@ mod tests {
     }
 
     #[test]
+    fn fences_lower_to_inner_shareable_barriers_without_fallbacks() {
+        let code = [
+            0x0F, 0xAE, 0xF0, // mfence
+            0x0F, 0xAE, 0xE8, // lfence
+            0x0F, 0xAE, 0xF8, // sfence
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let before = cpu.clone();
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 4);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        let mut expected = before;
+        expected.rip = ENTRY + code.len() as u64;
+        assert_eq!(cpu, expected);
+        assert_eq!(
+            engine
+                .assembler
+                .instructions()
+                .iter()
+                .filter(|word| **word == 0xd5033bbf)
+                .count(),
+            3,
+            "each fence lowers to one DMB ISH"
+        );
+    }
+
+    #[test]
     fn faulting_push_leaves_rsp_and_guest_memory_unchanged() {
         // push rax with RSP aimed at an unmapped page. x86 raises the fault
         // without decrementing RSP or writing the stack.
@@ -4972,7 +5028,28 @@ mod tests {
         outcome(result, &memory)
     }
 
+    fn interpreted_with_cpu(
+        cpu: CpuState,
+        code: &[u8],
+        permissions: MemoryPermissions,
+        budget: usize,
+    ) -> Outcome {
+        let mut memory = link_memory(code, permissions);
+        let result = crate::cpu::Interpreter::new(cpu, &mut memory, budget).run();
+        outcome(result, &memory)
+    }
+
     fn translated(
+        code: &[u8],
+        permissions: MemoryPermissions,
+        budget: usize,
+        linking: bool,
+    ) -> (Outcome, DbtEngine) {
+        translated_with_cpu(link_cpu(), code, permissions, budget, linking)
+    }
+
+    fn translated_with_cpu(
+        cpu: CpuState,
         code: &[u8],
         permissions: MemoryPermissions,
         budget: usize,
@@ -4981,7 +5058,8 @@ mod tests {
         let mut memory = link_memory(code, permissions);
         let mut engine = DbtEngine::new(256 * 1024).unwrap();
         engine.set_block_linking(linking);
-        let result = engine.run(&mut link_cpu(), &mut memory, budget);
+        let mut cpu = cpu;
+        let result = engine.run(&mut cpu, &mut memory, budget);
         (outcome(result, &memory), engine)
     }
 
@@ -5031,6 +5109,61 @@ mod tests {
         // Followed links skip the dispatcher, so it entered native code far
         // fewer times than blocks ran.
         assert!(engine.metrics.dbt_dispatches < 20, "{:?}", engine.metrics);
+    }
+
+    #[test]
+    fn pushfq_and_popfq_run_on_the_dbt_shared_semantics() {
+        let mut cpu = link_cpu();
+        cpu.flags = RFlags {
+            cf: true,
+            pf: true,
+            af: false,
+            zf: true,
+            sf: false,
+            of: true,
+        };
+        cpu.df = true;
+
+        // PUSHFQ; POP RAX; HLT. Bit 1 and the six modelled status flags plus
+        // DF are visible in the pushed word; unmodelled bits read as zero.
+        let push_word = [0x9c, 0x58, 0xf4];
+        let expected =
+            interpreted_with_cpu(cpu.clone(), &push_word, MemoryPermissions::READ_EXECUTE, 8);
+        assert_eq!(expected.final_state.get(Register::Rax), 0xc47);
+        for linking in [false, true] {
+            let (got, engine) = translated_with_cpu(
+                cpu.clone(),
+                &push_word,
+                MemoryPermissions::READ_EXECUTE,
+                8,
+                linking,
+            );
+            assert_eq!(got, expected, "PUSHFQ with linking {linking}");
+            assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+        }
+
+        // PUSHFQ; POPFQ; HLT. The modelled status flags and DF round-trip, and
+        // neither the stack pointer nor any other guest register changes.
+        let round_trip = [0x9c, 0x9d, 0xf4];
+        let expected =
+            interpreted_with_cpu(cpu.clone(), &round_trip, MemoryPermissions::READ_EXECUTE, 8);
+        assert_eq!(expected.final_state.flags, cpu.flags);
+        assert_eq!(expected.final_state.df, cpu.df);
+        assert_eq!(
+            expected.final_state.get(Register::Rsp),
+            cpu.get(Register::Rsp)
+        );
+        for linking in [false, true] {
+            let (got, engine) = translated_with_cpu(
+                cpu.clone(),
+                &round_trip,
+                MemoryPermissions::READ_EXECUTE,
+                8,
+                linking,
+            );
+            assert_eq!(got, expected, "POPFQ with linking {linking}");
+            assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+        }
     }
 
     #[test]

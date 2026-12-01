@@ -66,6 +66,7 @@ dec = { writes = "zf sf of pf af", ref = "sdm DEC" }
 neg = { writes = "cf zf sf of pf af", ref = "sdm NEG" }
 not = { ref = "sdm NOT" }
 mov = { ref = "sdm MOV" }
+movbe = { ref = "sdm MOVBE" }
 movzx = { ref = "sdm MOVZX" }
 movsx = { ref = "sdm MOVSX/MOVSXD" }
 movsxd = { ref = "sdm MOVSX/MOVSXD" }
@@ -146,6 +147,15 @@ syscall = { terminator = true, ref = "sdm SYSCALL" }
 clc = { writes = "cf", ref = "sdm CLC" }
 stc = { writes = "cf", ref = "sdm STC" }
 cmc = { reads = "cf", writes = "cf", ref = "sdm CMC" }
+# In long mode PUSHFQ and POPFQ transfer the full 64-bit RFLAGS word. Only the
+# six status flags and DF are modelled; loads ignore all other bits and the
+# reserved bit 1 is always read as one (Intel SDM Vol. 2B PUSHF/PUSHFD/PUSHFQ
+# and POPF/POPFD/POPFQ). Intel defines the 66 prefix as the 16-bit operand-size
+# form. This bounded implementation declares only the 64-bit forms and refuses
+# that prefix explicitly rather than executing it as an unimplemented 16-bit
+# form.
+pushfq = { reads = "cf zf sf of pf af", ref = "sdm PUSHF/PUSHFD/PUSHFQ" }
+popfq = { writes = "cf zf sf of pf af", ref = "sdm POPF/POPFD/POPFQ" }
 # AH holds SF, ZF, AF, PF and CF; valid in 64-bit mode when CPUID
 # 8000_0001h ECX bit 0 is set.
 lahf = { reads = "cf zf sf pf af", ref = "sdm LAHF" }
@@ -779,6 +789,18 @@ enc = "none"
 size = "v"
 
 [[form]]
+op = "pushfq"
+opcode = 0x9C
+enc = "none"
+size = "q"
+
+[[form]]
+op = "popfq"
+opcode = 0x9D
+enc = "none"
+size = "q"
+
+[[form]]
 op = "sahf"
 opcode = 0x9E
 enc = "none"
@@ -1032,6 +1054,22 @@ enc = "rm_unread"
 size = "n"
 register_only = true
 rm = 3
+
+[[form]]
+op = "movbe"
+map = "0f38"
+opcode = 0xF0
+enc = "reg_rm"
+size = "v"
+memory_only = true
+
+[[form]]
+op = "movbe"
+map = "0f38"
+opcode = 0xF1
+enc = "rm_reg"
+size = "v"
+memory_only = true
 
 [[form]]
 op = "movzx"

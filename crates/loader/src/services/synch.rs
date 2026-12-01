@@ -568,7 +568,6 @@ fn write_slist(
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     register_critical_sections(registry, state);
     register_srw_and_conditions(registry, state);
-    register_address_waits(registry, state);
     register_init_once(registry, state);
     register_slist(registry, state);
     register_tls(registry, state);
@@ -893,65 +892,60 @@ pub(super) fn resume_sleep(
     })
 }
 
-fn register_address_waits(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let wait = Arc::clone(state);
-    registry.register_with_status(
-        SYNCH_API_2,
-        "WaitOnAddress",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let teb = cpu.gs_base;
-            if let Some(result) = resume_address_wait(&wait, teb) {
-                return result;
-            }
-            if !matches!(args.r8, 1 | 2 | 4 | 8) {
-                return wait.fail(teb, ERROR_INVALID_PARAMETER, 0);
-            }
-
-            let width = args.r8 as usize;
-            let mut value = [0; 8];
-            let mut compare = [0; 8];
-            memory
-                .read_bytes(args.rcx, &mut value[..width])
-                .map_err(fault)?;
-            memory
-                .read_bytes(args.rdx, &mut compare[..width])
-                .map_err(fault)?;
-            if value != compare {
-                return Ok(1);
-            }
-
-            let timeout = args.r9 as u32;
-            if timeout == 0 {
-                return wait.fail(teb, ERROR_TIMEOUT, 0);
-            }
-            if !wait.hooks.is_attached() {
-                return wait.fail(teb, ERROR_NOT_SUPPORTED, 0);
-            }
-
-            let mut table = wait.threads.lock().expect("guest thread table");
-            let pending = AddressWait {
-                address: args.rcx,
-                deadline: wait.deadline(timeout),
-                ticket: table.ticket(),
-                woken: false,
-            };
-            table.waits.insert(teb, Pending::Address(pending));
-            Err(ExitReason::GuestBlocked)
-        },
-    );
-    for (symbol, all) in [("WakeByAddressSingle", false), ("WakeByAddressAll", true)] {
-        let wake = Arc::clone(state);
-        registry.register_with_status(
-            SYNCH_API_2,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, _| {
-                wake.wake_address(args.rcx, all);
-                Ok(0)
-            },
-        );
+/// `WaitOnAddress`: TRUE when the address no longer holds the compared value,
+/// FALSE with the last error when the wait expires or never starts. The first
+/// entry of a resumed thread only completes the wait it parked in.
+pub(super) fn wait_on_address(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+    compare: u64,
+    size: u64,
+    timeout: u32,
+) -> Result<bool, ExitReason> {
+    if let Some(result) = resume_address_wait(state, teb) {
+        return result.map(|woken| woken == 1);
     }
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, false);
+    }
+
+    let width = size as usize;
+    let mut value = [0; 8];
+    let mut comparing = [0; 8];
+    memory
+        .read_bytes(address, &mut value[..width])
+        .map_err(fault)?;
+    memory
+        .read_bytes(compare, &mut comparing[..width])
+        .map_err(fault)?;
+    if value != comparing {
+        return Ok(true);
+    }
+
+    if timeout == 0 {
+        return state.fail(teb, ERROR_TIMEOUT, false);
+    }
+    if !state.hooks.is_attached() {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, false);
+    }
+
+    let mut table = state.threads.lock().expect("guest thread table");
+    let pending = AddressWait {
+        address,
+        deadline: state.deadline(timeout),
+        ticket: table.ticket(),
+        woken: false,
+    };
+    table.waits.insert(teb, Pending::Address(pending));
+    Err(ExitReason::GuestBlocked)
+}
+
+/// `WakeByAddressSingle` and `WakeByAddressAll`: wake one or every wait parked
+/// on the address. Waking never fails, as the contract documents.
+pub(super) fn wake_by_address(state: &ServicesState, address: u64, all: bool) {
+    state.wake_address(address, all);
 }
 
 fn resume_address_wait(state: &ServicesState, teb: u64) -> Option<Result<u64, ExitReason>> {

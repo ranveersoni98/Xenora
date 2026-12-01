@@ -1,0 +1,837 @@
+{
+  "535": {
+    "title": "System runtime: continue #312 on current main",
+    "head": "6a6b62cc37771918209b346687d9abfa5731e05e",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1792": {
+    "title": "acceptance: V5 shared-edge coverage, recording the Metal seam",
+    "head": "140bbb4153084142356d5f14086759c4b7d565e5",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "1942": {
+    "title": "Move the address-wait services into the typed runtime catalog",
+    "head": "e1c3bb3f2c7144fb57f431548c2bdbb4db161abb",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1944": {
+    "title": "Move nexttowardf into the typed runtime catalog",
+    "head": "58105076c8e5f098d8dd410dcf80c841e98734a1",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1949": {
+    "title": "Move the spawn services into the typed runtime catalog",
+    "head": "522272f1ab8a853f44aab527bb43f584864c2cc2",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "1962": {
+    "title": "loader: unwind failed runtime module attach instead of leaking",
+    "head": "3dbba4bb67e35ff15cfa822ca138174e14cb19f9",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1964": {
+    "title": "x86: promote AVX2 VEX.256 forms to 256-bit width",
+    "head": "076658431643f02ba69d06361a92ab0e839b98e1",
+    "status": "SKIPPED",
+    "reason": "own PR"
+  },
+  "1965": {
+    "title": "loader: validate runtime module registration before memory mutation",
+    "head": "a45ceec50a1d33e152b95946a6b531d08e032aa5",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1968": {
+    "title": "Move WerRegisterFile into the typed runtime catalog as an honest stub",
+    "head": "1b5f508e7c21a7853bb6c43b62264a3258da7b47",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "1969": {
+    "title": "loader: keep initialization planning inside the rollback contract",
+    "head": "79c12ec78577f88a26d20f413e6ef2e8ab252245",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1972": {
+    "title": "Cover and migrate the spawned-child collection services",
+    "head": "53ee3f8f83d26030db5b0b3877e7125ed2569b5d",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1973": {
+    "title": "loader: replicate runtime-loaded static TLS process-wide for new threads",
+    "head": "ae307c6b16086d2fa74b0511403d7575bdfd0d43",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1977": {
+    "title": "Move the slim reader/writer locks into the typed runtime catalog",
+    "head": "1d51bec47dc4a9dafc3430e687a50b9bad2700da",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1979": {
+    "title": "Move the condition variables into the typed runtime catalog",
+    "head": "9c5998d1e25373fb638d7e90e1f0a85bfdafc179",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1980": {
+    "title": "Move the critical sections into the typed runtime catalog",
+    "head": "f4842d22ba2ac5f9dc634e233f37ff3fa6602fde",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1987": {
+    "title": "Teach the typed runtime catalog callback tasks, migrate FlsFree",
+    "head": "f1a5157940d9b6c2be330d646cb08ef0e67b338b",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1988": {
+    "title": "Move the one-time initialization family into the typed catalog",
+    "head": "78d0d78797390576ece93dd9074a5ab561f12b73",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1989": {
+    "title": "Move the search-and-sort services into the typed catalog",
+    "head": "72c9899bf76b46de5cc3eb112ad064bb173da8de",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1990": {
+    "title": "loader: cascade module unload through batch dependency references",
+    "head": "c35609cc45402c34bf640194031ef4f1e5703cd9",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1991": {
+    "title": "Move the exit and initializer-table services into the typed catalog",
+    "head": "fb9dece750e8a1459796e44ef462a036158d2376",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "1999": {
+    "title": "Move the blocking waits into the typed runtime catalog",
+    "head": "bcfee2a2fa08575a14ee127511ce9f433bf040ff",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "2013": {
+    "title": "Move the MSVCP thread services into the typed runtime catalog",
+    "head": "bf1ebd778d7f049ffd293eee5d470343d7404665",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "2018": {
+    "title": "Move the MSVCP Yarn string helpers into the typed runtime catalog",
+    "head": "37c87480c3175deeb311a4ea67d2cb7ad43851a0",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "2019": {
+    "title": "Move the MSVCP140_2 math services into the typed runtime catalog",
+    "head": "49e4c205c3410104eb88b82a67e7f0b7100d82a9",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "2022": {
+    "title": "Move the MSVCP atomic-wait deadline services into the typed runtime catalog",
+    "head": "3ddad5cf7098df0d0ffda17039c4c809edf5542b",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2023": {
+    "title": "Move the MSVCP stream state services into the typed runtime catalog",
+    "head": "3103a4660b37003d8ce3022552b266498199a462",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2025": {
+    "title": "Move the MSVCP facet reference counting into the typed runtime catalog",
+    "head": "f77d6a0e5afac2b8232345fd0fdfc8a31b040a74",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "2031": {
+    "title": "Move the MSVCP ios lifecycle surface into the typed runtime catalog",
+    "head": "0597dcf6fdb7fc8fa40f608447d6e460131a984f",
+    "status": "SKIPPED",
+    "reason": "existing changes requested"
+  },
+  "2042": {
+    "title": "docs: classify frozen probe import gaps",
+    "head": "2d2e4b43a5e25e4d8b42954c531b34023e7e904f",
+    "status": "SKIPPED",
+    "reason": "own PR"
+  },
+  "2044": {
+    "title": "decoder: read DPP-modified sources on VOP1 and VOP2",
+    "head": "cd07f7a430914762197e68db251729690e256abb",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `cd07f7a43091` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `Native app build and smoke`. Include the failing cause and passing rerun evidence.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2044#pullrequestreview-6127673361"
+  },
+  "2058": {
+    "title": "loader: support circular import graphs in runtime module loading",
+    "head": "9af70de1951885c7add00ad28908a9197b5056e3",
+    "status": "SKIPPED",
+    "reason": "closed/draft/non-main"
+  },
+  "2060": {
+    "title": "Move the mechanical basic_streambuf surface to the runtime catalog",
+    "head": "beee078c129018c9887732a62bec3cffe0e33fa6",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `beee078c1290` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2060#pullrequestreview-6127675452"
+  },
+  "2067": {
+    "title": "loader: extend the depchain fixture with guest-observable cascade evidence",
+    "head": "5c98a043d948b6d02859b4fbd609187c8edbe80b",
+    "status": "SKIPPED",
+    "reason": "closed/draft/non-main"
+  },
+  "2069": {
+    "title": "Xenore: boot",
+    "head": "6622d9b01cd20fa7029ce352514e9039052076b8",
+    "status": "SKIPPED",
+    "reason": "closed/draft/non-main"
+  },
+  "2073": {
+    "title": "Move the CRT memory and string comparison family to the runtime catalog",
+    "head": "9bb03157d83420fcd3e56dad7f4b28de72544e7e",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `9bb03157d834` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2073#pullrequestreview-6127677645"
+  },
+  "2074": {
+    "title": "Move the integer conversion family to the runtime catalog",
+    "head": "25b56e34f76a81b087f9afa86128597cd4933b2a",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2075": {
+    "title": "graphics: clear a render target explicitly in command order",
+    "head": "c248fcba51e41f5d6b5819a3d3f9e0b968413acb",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2077": {
+    "title": "graphics: copy a whole resource in command order",
+    "head": "33a0a40cf80c4c1d2a01857254d692527b0b73b6",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `33a0a40cf80c` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2077#pullrequestreview-6127680529"
+  },
+  "2078": {
+    "title": "Move the errno accessors to the runtime catalog",
+    "head": "75897faa706a5f59b69b41c44986b3c293e4ea9b",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `75897faa706a` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `Native app build and smoke`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2078#pullrequestreview-6127682293"
+  },
+  "2081": {
+    "title": "Move the CRT string utilities to the runtime catalog",
+    "head": "937d779d963a3c9485acf02457c1295c2b0fd60e",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2082": {
+    "title": "Move the CRT heap allocation family to the runtime catalog",
+    "head": "8c730acdfd6a3580d7a21743e2f07a0023163135",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2083": {
+    "title": "Move the CRT directory forms and console keys to the runtime catalog",
+    "head": "1d0f729570838f8b8d8ca0a15821a1fa74b73bb7",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2084": {
+    "title": "Move the file-time conversions and unbiased time query to the runtime catalog",
+    "head": "beefdaaeefeebc64334bb7f92a28d781b4237156",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `beefdaaeefee` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `Native app build and smoke`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2084#pullrequestreview-6127685960"
+  },
+  "2086": {
+    "title": "Move the kernel32 machine and processor queries to the runtime catalog",
+    "head": "49bd77959ca73896c8b7ba2a02dc42eaa24b1457",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2087": {
+    "title": "test: verify provisioned DLLs through public XTRE startup",
+    "head": "61f57e55809ddbdd6f00d6c6b2833d55da86e17b",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `61f57e55809d` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2087#pullrequestreview-6127688320"
+  },
+  "2088": {
+    "title": "Move the public kernel32 heap services to the runtime catalog",
+    "head": "8105820b35060071453581122a09d78eb447883f",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `8105820b3506` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2088#pullrequestreview-6127690180"
+  },
+  "2090": {
+    "title": "test: publish the hosted CRT integration fixture for R1",
+    "head": "3a90e318d064944b233abbafb62416e8c0d1771d",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `3a90e318d064` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2090#pullrequestreview-6127692476"
+  },
+  "2091": {
+    "title": "Expand Wave32 RDNA2 shader coverage",
+    "head": "bea4a95d8539357594947e2f512267e0815a3933",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2094": {
+    "title": "test: select PE mode for the native Rust fixture linker fallback",
+    "head": "5bcc278a96eba04a1936b05d0da0396afbe22efd",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `5bcc278a96eb` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2094#pullrequestreview-6127694990"
+  },
+  "2097": {
+    "title": "Move the unnamed event services to the runtime catalog",
+    "head": "aec5bbb87e67c2776f44c171fd5d7244e0b0ba46",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `aec5bbb87e67` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `Native app build and smoke`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2097#pullrequestreview-6127696738"
+  },
+  "2098": {
+    "title": "Move the semaphore services to the runtime catalog",
+    "head": "ea1dd0ab56236a85e3cc516fe6c583dd6dccb6a8",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2099": {
+    "title": "graphics: sample with the BORDER address mode",
+    "head": "94960fb5b7df6c9e79b4bca6c32e6f064dbcdee9",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `94960fb5b7df` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2099#pullrequestreview-6127699074"
+  },
+  "2102": {
+    "title": "Move the mutex services to the runtime catalog",
+    "head": "466a31b83ea2168402105a233b5b62e3dd463f5c",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `466a31b83ea2` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2102#pullrequestreview-6127700940"
+  },
+  "2103": {
+    "title": "Move the singly-linked-list services to the runtime catalog",
+    "head": "0c8830272e895c114438d77e0bdd312d28e89277",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2104": {
+    "title": "Move the sleep services to the runtime catalog",
+    "head": "e9a73807ab719a3e0448b5cdc08cd99f44731945",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2105": {
+    "title": "graphics: draw flat triangle lists with a start vertex and stride",
+    "head": "4419dbf0005ed56a99db068273a9ee227710bcc0",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `4419dbf0005e` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2105#pullrequestreview-6127704070"
+  },
+  "2107": {
+    "title": "Move FlushProcessWriteBuffers to the runtime catalog",
+    "head": "e0590f038fcec94af613d4e2eeaeeebf619a6100",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `e0590f038fce` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2107#pullrequestreview-6127706100"
+  },
+  "2108": {
+    "title": "Move the advapi crypto and identity services to the runtime catalog",
+    "head": "d705df89669eb93249d64f30c5168911d704d9c8",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `d705df89669e` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `Native app build and smoke`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2108#pullrequestreview-6127707913"
+  },
+  "2109": {
+    "title": "Move the SAFER level services to the runtime catalog",
+    "head": "55675535717859fdbdf77dfd4791cb4e1129ee87",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2110": {
+    "title": "Move the CNG random-generation services to the runtime catalog",
+    "head": "c56582a0f6ac0fa42acb8df81d8040f877f5794d",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2111": {
+    "title": "Execute PUSHFQ and POPFQ in the x86 integer fixture",
+    "head": "3d8e5c58d9aa1fb4730782188dc932616efc24cd",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `3d8e5c58d9aa` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `description`. Include the failing cause and passing rerun evidence.\n- Check the PR description against the repository template and supply accurate implementation and test evidence.\n- Run the relevant decoder/interpreter/DBT regression and differential tests, including fault paths.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2111#pullrequestreview-6127710903"
+  },
+  "2113": {
+    "title": "Move the security-token services to the runtime catalog",
+    "head": "0810e57f6e5bb34c918b193fa786ced66440de4f",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2114": {
+    "title": "Move GetSecurityInfo to the runtime catalog, completing advapi32",
+    "head": "4b74b3325a584264a685f634e397bbf48064938a",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `4b74b3325a58` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2114#pullrequestreview-6127713290"
+  },
+  "2115": {
+    "title": "Move the file-API mode and type queries to the runtime catalog",
+    "head": "e8a90dfd6147d604d2d3023cc3a78fb357ec907a",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `e8a90dfd6147` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2115#pullrequestreview-6127715145"
+  },
+  "2116": {
+    "title": "Move the drive shape and handle-information services to the runtime catalog",
+    "head": "d7afebf457a4988421d52c3bbc10b33666e8b5be",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2117": {
+    "title": "Move the file-metadata queries to the runtime catalog",
+    "head": "e74a745a52b755a690ff465e4a22687a9a5d858e",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2118": {
+    "title": "Move the file-attribute services to the runtime catalog",
+    "head": "07c4f7f304fb25d775564c3c778a979e18e47afd",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2119": {
+    "title": "Move the file-time writing and search cleanup services to the runtime catalog",
+    "head": "2a0fb9fa95a48a1a8de1621ef94d72b6e40453c3",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `2a0fb9fa95a4` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2119#pullrequestreview-6127718749"
+  },
+  "2120": {
+    "title": "Move the file-mutation services to the runtime catalog",
+    "head": "5c34eb58e31752b182cad8d0f77489bb66d750ed",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2121": {
+    "title": "Move the copy and temporary-name services to the runtime catalog",
+    "head": "ed9d800e32d765731827fed8f4f35b04095ab94b",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2122": {
+    "title": "Move the byte-range lock services to the runtime catalog",
+    "head": "0d62a049b647edd71cb23fc8955c3f77ba7983f4",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2123": {
+    "title": "Move the file-position and pipe-peek services into the runtime catalog",
+    "head": "88a10eb3784851448ecf709401cc9843f6a72731",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2124": {
+    "title": "graphics: accept instanced flat draws",
+    "head": "05362eedce8e04bbc35609ef3eeb3a3645d7130f",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `05362eedce8e` (automated metadata/check review, not a line-by-line code review).\n\n- Synchronize with current `main` and resolve merge conflicts semantically; retain both independent changes and do not blindly choose either side.\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2124#pullrequestreview-6127722927"
+  },
+  "2126": {
+    "title": "Move the volume services into the runtime catalog",
+    "head": "7fae0505fa6d7cddf963f2c1828d8dbd96f5264f",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2127": {
+    "title": "Move the console screen-buffer services into the runtime catalog",
+    "head": "b92826a644904d4c90d120b1fa769884747fc255",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2128": {
+    "title": "Prepare RDNA2 execution-semantics research vectors",
+    "head": "fc4aa6d4d36c3dd10f7b738c2d76e4272bccf5e5",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `fc4aa6d4d36c` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2128#pullrequestreview-6127725965"
+  },
+  "2129": {
+    "title": "graphics: draw indexed triangle lists",
+    "head": "4043e6d2909d079ee9784cadec50b19adbe14df8",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2130": {
+    "title": "Move the console input and codepage services into the runtime catalog",
+    "head": "e6da8b440077ef31b55f4ffcffa40883c6231ec5",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2131": {
+    "title": "Move the thread-query services into the runtime catalog",
+    "head": "3e4d2f3679ebfbea45cd5a5158492fd09239eaf6",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2132": {
+    "title": "Move the process-query services into the runtime catalog",
+    "head": "b6a413e7aa1cce0ab267da83d4d1ad75cd6784b2",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2133": {
+    "title": "Move the toolhelp snapshot services into the runtime catalog",
+    "head": "2fed00ddee8738a8dad2cd854e0a923ffadaa038",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2135": {
+    "title": "Move the environment services into the runtime catalog",
+    "head": "1b223873316c85cd138dafbeaf8c101d3a3fbea9",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2136": {
+    "title": "Move the error-mode and debug services into the runtime catalog",
+    "head": "169b2960122233837632491d2de6be534131374e",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2137": {
+    "title": "Move the message formatting services into the runtime catalog",
+    "head": "57ef6bfe5736ddb1ef4f220529e415a7806af5ad",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2138": {
+    "title": "Implement the six remaining SOPC bit-test and 64-bit compare forms",
+    "head": "d0111e677314d3f6f3b4d20ae711f2fb7ebcdebe",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `d0111e677314` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2138#pullrequestreview-6127731997"
+  },
+  "2139": {
+    "title": "Move the cross-process unsupported services into the runtime catalog",
+    "head": "defa6d8c98e9fe4187da0c7cb22a6a31ea082071",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2140": {
+    "title": "Move the error-reporting tail into the runtime catalog",
+    "head": "880c8fb63efe9f0836ed49b7d781fcef720e5fe4",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2141": {
+    "title": "Move the file-mapping services into the runtime catalog",
+    "head": "a9fd7cd8fa273d6e9c067c26c4720ce5d0bdb26a",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2142": {
+    "title": "Move the thread query services into the runtime catalog",
+    "head": "0233a702d51ae66aeb9a7a48099d3de8903e7b4e",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2143": {
+    "title": "Move the full-path resolution services into the runtime catalog",
+    "head": "4b6d863f0b79bbf0f6677cbef90db90d07c6c541",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2144": {
+    "title": "Move the file information queries into the runtime catalog",
+    "head": "95eaca12bfbb4ab4b15e504f4ec04c74b0763e0b",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2145": {
+    "title": "Move the device control service into the runtime catalog",
+    "head": "283f6f22e0fbdd6bce2e57488313ffd3038958c8",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2147": {
+    "title": "GPU: exercise packed color conversion from RDNA2 to Metal",
+    "head": "39baf101f98faa4ed461a1e9b7c47b9fc95beb9d",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `39baf101f98f` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2147#pullrequestreview-6127737265"
+  },
+  "2149": {
+    "title": "Move the link creation services into the runtime catalog",
+    "head": "f05ba0389a77210ca11001657edb0e490b7d3d14",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2150": {
+    "title": "shader: implement Wave32 VOP3 full-width 32-bit multiplication",
+    "head": "c8b556cee6fa8b08acbb75e4e5a8e33dab8bf469",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2152": {
+    "title": "Move the find-files services into the runtime catalog",
+    "head": "0d3520151f0e1fe0069d287d30d843be787bfa46",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2153": {
+    "title": "metal: add bounded MTLHeap placement arena and MTLResidencySet ownership",
+    "head": "b88ea6b37c86b2ae5b298a8d3b735ae61ad05170",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2155": {
+    "title": "GPU: lower all Wave32 pixel sampling masks to one Metal sample",
+    "head": "21e0e05788f0082beaf70c645099a4ac73019b35",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2157": {
+    "title": "texture: add bounded RDNA 2 256B/4KB/64KB swizzle addressing and detiling",
+    "head": "10e52c96c2b403bedb9093037774befa645b4fe3",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `10e52c96c2b4` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2157#pullrequestreview-6127742003"
+  },
+  "2159": {
+    "title": "Move the CRT search services into the runtime catalog",
+    "head": "5d5bca58d193b8577a1d1b5b9230559527d073c8",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2161": {
+    "title": "Move the CRT fullpath service into the runtime catalog",
+    "head": "d14ce1dc573e6405407b01f68e146a35990ec0c7",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2162": {
+    "title": "metal: add bounded MTLBinaryArchive persistent compute pipeline cache",
+    "head": "270541cb47c7c343bcfad9365921a127ccabfb7d",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2164": {
+    "title": "metal: add bounded Apple Silicon UMA zero-copy buffer wrapper",
+    "head": "c31edd9fd27f2872fa7dd592bccff0d3e04d9f23",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2166": {
+    "title": "Move the file transfer services into the runtime catalog",
+    "head": "97e982dca1ca3f89ca7c8b47175f1767a0f1b670",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2167": {
+    "title": "Block only the guest thread in a waiting XAsyncGetStatus",
+    "head": "2017b6f74126a13988918ec16b6d303f0050fd0d",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `2017b6f74126` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `description`. Include the failing cause and passing rerun evidence.\n- Check the PR description against the repository template and supply accurate implementation and test evidence.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2167#pullrequestreview-6127746404"
+  },
+  "2168": {
+    "title": "Move the XNetworking queries into the runtime catalog",
+    "head": "8b8014015d3183fa315fdf0ce816a170d437b700",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2169": {
+    "title": "Move the console output transfer services into the runtime catalog",
+    "head": "74741f77b3b8333ebb06aad8d8aba76d70d3f146",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2170": {
+    "title": "Move the pointer encoding pair into the runtime catalog",
+    "head": "aa9f8f896c39efe892dcec2400e6f61ef1075aef",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2171": {
+    "title": "shader: implement the VOP3P packed arithmetic family",
+    "head": "aea6d571a7b33cc0b869cba28d59a7ce065bdd1a",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `aea6d571a7b3` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `description`. Include the failing cause and passing rerun evidence.\n- Check the PR description against the repository template and supply accurate implementation and test evidence.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2171#pullrequestreview-6127750154"
+  },
+  "2174": {
+    "title": "Restore the obsolete string API-set alias of lstrcmpW",
+    "head": "ff437754cc7e63c302abcfabfa2990c03ac60f22",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `ff437754cc7e` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2174#pullrequestreview-6127752244"
+  },
+  "2175": {
+    "title": "Move the CreateFile services into the runtime catalog",
+    "head": "1d32da7f83c18943931dee58f7dd297f74ff038c",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2176": {
+    "title": "graphics: draw textured triangle lists",
+    "head": "cbde8ce23ca0fd898912f988374b16de922976de",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `cbde8ce23ca0` (automated metadata/check review, not a line-by-line code review).\n\n- Synchronize with current `main` and resolve merge conflicts semantically; retain both independent changes and do not blindly choose either side.\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n- Run the relevant native Metal or shader/graphics fixtures on ARM64, and retain explicit unsupported-case checks and resource lifetime/bounds tests where applicable.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2176#pullrequestreview-6127754984"
+  },
+  "2177": {
+    "title": "Move the registry services into the runtime catalog",
+    "head": "eb69a8d55b82a6ccacccc847911930d5617cb128",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2184": {
+    "title": "Move the legacy CRT utility services into the runtime catalog",
+    "head": "bdc6d3242c5ab4f630aa5527e45e66d26d86abc7",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `bdc6d3242c5a` (automated metadata/check review, not a line-by-line code review).\n\n- Synchronize with current `main` and resolve merge conflicts semantically; retain both independent changes and do not blindly choose either side.\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `Native app build and smoke`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2184#pullrequestreview-6127757370"
+  },
+  "2186": {
+    "title": "Move the CRT rand pair and the creation mask into the runtime catalog",
+    "head": "cdad517b7d88e61d9cd0314a85da7e6bd5a37dc4",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `cdad517b7d88` (automated metadata/check review, not a line-by-line code review).\n\n- Synchronize with current `main` and resolve merge conflicts semantically; retain both independent changes and do not blindly choose either side.\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `Native app build and smoke`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2186#pullrequestreview-6127759427"
+  },
+  "2189": {
+    "title": "Move the single-precision CRT math primitives into the runtime catalog",
+    "head": "c5261ade0102947711f3229c2dc7facb111a7898",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2190": {
+    "title": "Move the probe string services into the runtime catalog",
+    "head": "bc2b98d166a858b320103f55fffe8fc6cdd703c2",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `bc2b98d166a8` (automated metadata/check review, not a line-by-line code review).\n\n- Synchronize with current `main` and resolve merge conflicts semantically; retain both independent changes and do not blindly choose either side.\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2190#pullrequestreview-6127761925"
+  },
+  "2191": {
+    "title": "metal: add bounded native presentation surfaces",
+    "head": "442a1b1879215d98a123c0b6e0fadb8aa8a5b8a2",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2192": {
+    "title": "Move the manual task fixture services into the runtime catalog",
+    "head": "8536f04c3065957396affd01a9826bab84fcbbb7",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `8536f04c3065` (automated metadata/check review, not a line-by-line code review).\n\n- Synchronize with current `main` and resolve merge conflicts semantically; retain both independent changes and do not blindly choose either side.\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2192#pullrequestreview-6127764482"
+  },
+  "2193": {
+    "title": "loader: stress lock-free rings through the guest scheduler",
+    "head": "60592978a66f83b0e29360db9f5493c3eac7ee5c",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `60592978a66f` (automated metadata/check review, not a line-by-line code review).\n\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Allow outstanding checks to complete on the updated head before requesting final review.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2193#pullrequestreview-6127766425"
+  },
+  "2195": {
+    "title": "Move the platform fixture services into the runtime catalog",
+    "head": "6d898ba2a69d6c1ba38458d94b6a62c1fba00cd1",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `6d898ba2a69d` (automated metadata/check review, not a line-by-line code review).\n\n- Synchronize with current `main` and resolve merge conflicts semantically; retain both independent changes and do not blindly choose either side.\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2195#pullrequestreview-6127768583"
+  },
+  "2196": {
+    "title": "Add bounded gfx1030 data-share subset",
+    "head": "d1454682c2c2c9e09ad6f2e1f79c06cb0587cbe2",
+    "status": "SKIPPED",
+    "reason": "closed/draft/non-main"
+  },
+  "2199": {
+    "title": "metal: add cross-queue shared-event timelines",
+    "head": "8a5fa81ad270e32455a278a50f6622cef971829f",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2200": {
+    "title": "loader: execute RDTSCP with the guest counter",
+    "head": "1d62975bec3bc24e9f4f6827417aea9c7439918b",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `1d62975bec3b` (automated metadata/check review, not a line-by-line code review).\n\n- Synchronize with current `main` and resolve merge conflicts semantically; retain both independent changes and do not blindly choose either side.\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`, `Native app build and smoke`. Include the failing cause and passing rerun evidence.\n- Run the relevant decoder/interpreter/DBT regression and differential tests, including fault paths.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2200#pullrequestreview-6127771435"
+  },
+  "2203": {
+    "title": "Move the winpthreads key and mutex services into the runtime catalog",
+    "head": "1ffeaba1cbdb8aa20eff790c58f4e70522498186",
+    "status": "POSTED",
+    "body": "<!-- xenora-backlog-review-v1 -->\nBacklog triage for head `1ffeaba1cbdb` (automated metadata/check review, not a line-by-line code review).\n\n- Synchronize with current `main` and resolve merge conflicts semantically; retain both independent changes and do not blindly choose either side.\n- Inspect and fix the failing current-head checks: `ARM64 CPU and build checks`. Include the failing cause and passing rerun evidence.\n- Reconcile complete service/data records in `crates/loader/runtime/services.txt`, preserving aliases, signatures, statuses and test witnesses. Regenerate rather than union the generated files. Run `cargo run --locked -p xenora-import-gen --bin xenora-runtime-gen -- generate`, then the same command with `--check`, and `python3 scripts/audit/runtime_inventory.py` followed by `python3 scripts/audit/runtime_inventory.py --check`.\n- Verify migrated handlers retain guest ABI, return/error behavior and rights/bounds checks; run the relevant runtime service and compiled guest regression tests.\n\nPlease update this existing PR rather than opening a duplicate, and reply with the verification results.",
+    "url": "https://github.com/ranveersoni98/Xenora/pull/2203#pullrequestreview-6127773313"
+  },
+  "2204": {
+    "title": "Add horizontal image research tools and document the graphics/shader fork",
+    "head": "fba8fb622c450c237e6f5dc46125a6c3f610e896",
+    "status": "SKIPPED",
+    "reason": "closed/draft/non-main"
+  },
+  "2205": {
+    "title": "Move the CRT memory-scan, environment and entropy services into the runtime catalog",
+    "head": "97fd6d7867ab312a22de3b65d1cf4ef2246f1990",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2206": {
+    "title": "shader: implement the VOP1 conversion family and graphics-stage half math",
+    "head": "75082b0c5c7e10b9f982dc60a253449d24c5d464",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2207": {
+    "title": "loader: stress Peterson and futex mutexes",
+    "head": "909216f0a57ab7558ffa031318968ffaaf48272f",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2208": {
+    "title": "Move the XTaskQueue handle-lifecycle services into the runtime catalog",
+    "head": "2903d1d6d1b1e1cb8faa894ce48dabb867656231",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2211": {
+    "title": "metal: detile tiled BC textures on GPU",
+    "head": "82ff4f977bc5150b4d726f1ad7b1166970b6ca06",
+    "status": "ALREADY REVIEWED",
+    "reason": "existing review or comment by your account"
+  },
+  "2212": {
+    "title": "Move the startup-information and command-line services into the runtime catalog",
+    "head": "a54148dd30f1db105df308c9c0d9e5ab6d43cc95",
+    "status": "NO ACTIONABLE BLOCKER",
+    "reason": "no known conflict or failed check"
+  },
+  "2215": {
+    "title": "Add bounded MUBUF multiword and atomic subset",
+    "head": "400e4005474471107f6e2895e714b6cc769947a4",
+    "status": "SKIPPED",
+    "reason": "closed/draft/non-main"
+  }
+}

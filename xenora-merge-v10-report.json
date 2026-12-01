@@ -1,0 +1,490 @@
+{
+  "2111": {
+    "status": "CI PENDING",
+    "detail": "repaired; check, description"
+  },
+  "2174": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2167": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, description"
+  },
+  "1962": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1965": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1969": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1973": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1990": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1987": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1942": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1944": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1949": {
+    "status": "WAITING",
+    "detail": "requires #1944 merged first"
+  },
+  "1964": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: crates/loader/src/x86_table.rs"
+  },
+  "2013": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "2023": {
+    "status": "CI PENDING",
+    "detail": "repaired; check, description"
+  },
+  "2031": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "2060": {
+    "status": "CI PENDING",
+    "detail": "repaired; check, description"
+  },
+  "2042": {
+    "status": "CI FAILED",
+    "detail": "ARM64 CPU and build checks"
+  },
+  "2087": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2090": {
+    "status": "CI FAILED",
+    "detail": "ARM64 CPU and build checks"
+  },
+  "2094": {
+    "status": "CI FAILED",
+    "detail": "ARM64 CPU and build checks"
+  },
+  "2105": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2157": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2171": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, check, description"
+  },
+  "535": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1792": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, tests/acceptance/src/lib.rs, tests/acceptance/src/main.rs"
+  },
+  "1968": {
+    "status": "HELD",
+    "detail": "This overlaps #2140 on WerRegisterFile. Please compare the alias, stub metadata and witnesses with #2140 and retain only any genuinely missing changes. Do not land duplicate registrations."
+  },
+  "1972": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1977": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1979": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1980": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1988": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1989": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1991": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "1999": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "2018": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "2019": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "2022": {
+    "status": "CI PENDING",
+    "detail": "repaired; no checks reported"
+  },
+  "2025": {
+    "status": "SKIPPED",
+    "detail": "changes requested"
+  },
+  "2044": {
+    "status": "CI FAILED",
+    "detail": "ARM64 CPU and build checks, Native app build and smoke"
+  },
+  "2058": {
+    "status": "SKIPPED",
+    "detail": "closed, draft or unexpected base"
+  },
+  "2067": {
+    "status": "SKIPPED",
+    "detail": "closed, draft or unexpected base"
+  },
+  "2069": {
+    "status": "SKIPPED",
+    "detail": "closed, draft or unexpected base"
+  },
+  "2073": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2074": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2075": {
+    "status": "CI PENDING",
+    "detail": "repaired; check, description"
+  },
+  "2077": {
+    "status": "CI PENDING",
+    "detail": "repaired; check, description"
+  },
+  "2078": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2081": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2082": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2083": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2084": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2086": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2088": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2091": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2097": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2098": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2099": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2102": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2103": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2104": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2107": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2108": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2109": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2110": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2113": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2114": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2115": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2116": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2117": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2118": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2119": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2120": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2121": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2122": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2123": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2124": {
+    "status": "WAITING",
+    "detail": "requires #2105 merged first"
+  },
+  "2126": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2127": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2128": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2129": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2130": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2131": {
+    "status": "HELD",
+    "detail": "This migrates four thread-query services also covered by #2142. Please compare the diffs and retain only unique changes, if any, rather than migrating the same services twice."
+  },
+  "2132": {
+    "status": "HELD",
+    "detail": "Please verify OpenProcess and ReadProcessMemory remain bounded to guest process state and enforce handle access rights, with a negative test that no host process memory can be accessed."
+  },
+  "2133": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2135": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2136": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2137": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2138": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2139": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2140": {
+    "status": "HELD",
+    "detail": "Please reconcile the WerRegisterFile overlap with #1968 before merging; preserve the validated API-set alias, honest stub classification and both error-reporting witnesses."
+  },
+  "2141": {
+    "status": "HELD",
+    "detail": "Please verify mapping ownership, bounds, permissions and unmap behavior; demonstrate that guest mapping never exposes unprovisioned host files or memory."
+  },
+  "2142": {
+    "status": "HELD",
+    "detail": "Please reconcile #2131 before landing this broader migration, preserve its existing rights and affinity coverage, and verify the SwitchToThread witness and generated inventory on current main."
+  },
+  "2143": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2144": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2145": {
+    "status": "HELD",
+    "detail": "Please verify unsupported control codes fail closed, buffer sizes are checked and no guest control request is forwarded to arbitrary host devices."
+  },
+  "2147": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2149": {
+    "status": "HELD",
+    "detail": "Please verify the link creation migration preserves the provisioned-root boundary, including symlink target traversal and hard-link attempts across the boundary, with negative tests."
+  },
+  "2150": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2152": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2153": {
+    "status": "HELD",
+    "detail": "Please verify allocation alignment, overflow rejection, resource ownership after arena release, and residency lifetime through asynchronous GPU completion. Include native Metal test results for the current head."
+  },
+  "2155": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, Native app build and smoke, Verify RDNA fixtures on ARM64, check, description"
+  },
+  "2159": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2161": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2162": {
+    "status": "CI PENDING",
+    "detail": "repaired; check, description"
+  },
+  "2164": {
+    "status": "HELD",
+    "detail": "Please verify that no command or retained Metal resource can outlive the host backing allocation, including error paths, and provide native coherence and bounds test evidence."
+  },
+  "2166": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2168": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2169": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2170": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2175": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2176": {
+    "status": "WAITING",
+    "detail": "requires #2124 merged first"
+  },
+  "2177": {
+    "status": "HELD",
+    "detail": "Please verify that all registry storage remains guest-local and that access rights, unsupported hives and buffer-size errors stay unchanged after migration."
+  },
+  "2184": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, crates/loader/src/services.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2186": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, crates/loader/src/services.rs, docs/runtime/services.md"
+  },
+  "2189": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, docs/runtime/services.md"
+  },
+  "2190": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, crates/loader/src/services.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2191": {
+    "status": "HELD",
+    "detail": "Please verify drawable acquisition/resize/shutdown with outstanding GPU work and minimized windows; keep native synthetic presentation separate from guest frame presentation in the status report."
+  },
+  "2192": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, crates/loader/src/services.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2193": {
+    "status": "CI PENDING",
+    "detail": "repaired; ARM64 CPU and build checks, check, description"
+  },
+  "2195": {
+    "status": "BLOCKED/ERROR",
+    "detail": "Manual conflict resolution needed: CHANGELOG.md, crates/loader/runtime/services.txt, crates/loader/src/runtime_table.rs, crates/loader/src/services.rs, docs/runtime/inventory.json, docs/runtime/inventory.md, docs/runtime/services.md"
+  },
+  "2196": {
+    "status": "SKIPPED",
+    "detail": "closed, draft or unexpected base"
+  }
+}

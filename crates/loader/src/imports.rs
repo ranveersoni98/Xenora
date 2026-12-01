@@ -1129,6 +1129,13 @@ impl ImportRegistry {
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
 
         let descriptor = &self.handlers[service_idx];
+        if std::env::var_os("XENORA_IMPORT_TRACE").is_some() {
+            eprintln!(
+                "[import-trace] rip={:#x} {}!{}",
+                rip, descriptor.module, descriptor.symbol
+            );
+        }
+
         if descriptor.status == ServiceStatus::Stub && descriptor.status_explicit {
             // Record the invocation without changing the call: the registered
             // handler still decides whether to refuse, and no return value is
@@ -1184,6 +1191,13 @@ impl ImportRegistry {
             return Ok(());
         }
         let value = (descriptor.handler)(&args, cpu, memory)?;
+        if std::env::var_os("XENORA_IMPORT_TRACE").is_some() {
+            eprintln!(
+                "[import-return] {}!{} value={:#x}",
+                descriptor.module, descriptor.symbol, value
+            );
+        }
+
         if Nonvolatile::of(cpu) != preserved {
             return Err(ExitReason::ServiceAbiViolation);
         }

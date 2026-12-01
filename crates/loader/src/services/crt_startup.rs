@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 const O_TEXT: u32 = 0x4000;
 /// `_O_BINARY` (fcntl.h), the other value `_fmode` honors.
 const O_BINARY: u32 = 0x8000;
+/// `_O_WTEXT`, the Unicode text mode `_set_fmode` also accepts.
+const O_WTEXT: u32 = 0x1_0000;
 /// `_ENABLE_PER_THREAD_LOCALE` and `_DISABLE_PER_THREAD_LOCALE` (locale.h).
 const ENABLE_PER_THREAD_LOCALE: i32 = 1;
 const DISABLE_PER_THREAD_LOCALE: i32 = 2;
@@ -150,6 +152,27 @@ impl CrtStartup {
             }
         };
         Ok(base + 4 * index)
+    }
+
+    /// `_set_fmode`: write one of the three modes its public page accepts to
+    /// the same guest `int` that `__p__fmode` exposes. `None` means the
+    /// caller supplied another value; the cell is neither allocated nor
+    /// changed in that case. The full invalid-parameter callback contract is
+    /// not implemented here.
+    pub(super) fn set_file_mode(
+        &mut self,
+        memory: &mut GuestMemory,
+        mode: i32,
+    ) -> Result<Option<()>, ExitReason> {
+        let mode = match u32::try_from(mode) {
+            Ok(mode) if matches!(mode, O_TEXT | O_BINARY | O_WTEXT) => mode,
+            _ => return Ok(None),
+        };
+        let address = self.file_mode_address(memory, 0)?;
+        memory
+            .write_u32(address, mode)
+            .map_err(ExitReason::MemoryFault)?;
+        Ok(Some(()))
     }
 
     /// Whether `_fmode` currently selects binary translation: the default

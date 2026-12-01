@@ -1435,10 +1435,14 @@ impl GuestMemory {
             if region.base > cursor {
                 break;
             }
+            // The permission kind is the last word of the required string:
+            // callers pass either the bare kind or a descriptive spelling
+            // like "condition write", which keeps the failure evidence
+            // precise without losing the permission check itself.
             let permitted = match required {
                 None => true,
-                Some("read") => region.permissions.read,
-                Some("write") => region.permissions.write,
+                Some(text) if text.ends_with("read") => region.permissions.read,
+                Some(text) if text.ends_with("write") => region.permissions.write,
                 Some(_) => region.permissions.execute,
             };
             if let (false, Some(required)) = (permitted, required) {
@@ -3499,10 +3503,14 @@ mod region_lookup_differential_tests {
             if region.base > cursor {
                 break;
             }
+            // The permission kind is the last word of the required string:
+            // callers pass either the bare kind or a descriptive spelling
+            // like "condition write", which keeps the failure evidence
+            // precise without losing the permission check itself.
             let permitted = match required {
                 None => true,
-                Some("read") => region.permissions.read,
-                Some("write") => region.permissions.write,
+                Some(text) if text.ends_with("read") => region.permissions.read,
+                Some(text) if text.ends_with("write") => region.permissions.write,
                 Some(_) => region.permissions.execute,
             };
             if let (false, Some(required)) = (permitted, required) {

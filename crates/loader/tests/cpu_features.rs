@@ -18,7 +18,8 @@
 
 use xenora_loader::cpu::{
     CPUID_BMI1, CPUID_CMOV, CPUID_CMPXCHG16B, CPUID_CX8, CPUID_LAHF_SAHF, CPUID_LONG_MODE,
-    CPUID_LZCNT, CPUID_POPCNT, CPUID_TSC, CpuState, ExitReason, Interpreter, RFlags, cpuid,
+    CPUID_LZCNT, CPUID_MOVBE, CPUID_POPCNT, CPUID_TSC, CpuState, ExitReason, Interpreter, RFlags,
+    cpuid,
 };
 use xenora_loader::dbt::DbtEngine;
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
@@ -78,10 +79,10 @@ fn every_leaf_returns_its_documented_values() {
     let leaves: &[(u32, u32, [u32; 4])] = &[
         // Highest basic leaf 7, and "Xeno", "uest", "ra g" as little-endian text.
         (0, 0, [7, 0x6F6E_6558, 0x7473_6575, 0x6720_6172]),
-        // CMPXCHG16B is ECX bit 13, POPCNT ECX bit 23, TSC EDX bit 4,
-        // CMPXCHG8B (CX8) EDX bit 8 and CMOV EDX bit 15. No signature.
-        (1, 0, [0, 0, 0x0080_2000, 0x0000_8110]),
-        (1, 0xFFFF_FFFF, [0, 0, 0x0080_2000, 0x0000_8110]),
+        // CMPXCHG16B is ECX bit 13, MOVBE ECX bit 22, POPCNT ECX bit 23,
+        // TSC EDX bit 4, CMPXCHG8B (CX8) EDX bit 8 and CMOV EDX bit 15. No signature.
+        (1, 0, [0, 0, 0x00C0_2000, 0x0000_8110]),
+        (1, 0xFFFF_FFFF, [0, 0, 0x00C0_2000, 0x0000_8110]),
         // Highest extended leaf.
         (0x8000_0000, 0, [0x8000_0001, 0, 0, 0]),
         // LAHF/SAHF is ECX bit 0, LZCNT ECX bit 5 and long mode EDX bit 29.
@@ -139,6 +140,7 @@ fn every_leaf_returns_its_documented_values() {
     assert_eq!(vendor, b"Xenora guest");
     assert_eq!(
         (
+            CPUID_MOVBE,
             CPUID_POPCNT,
             CPUID_CMOV,
             CPUID_TSC,
@@ -150,6 +152,7 @@ fn every_leaf_returns_its_documented_values() {
             CPUID_BMI1
         ),
         (
+            1 << 22,
             1 << 23,
             1 << 15,
             1 << 4,
@@ -207,6 +210,19 @@ fn reported_features_have_all_their_instructions_in_the_fixtures() {
             decodable(&format!("cmov{condition} {low}, {source}"));
             decodable(&format!("cmov{condition} {high}, {}", memory(bits)));
         }
+    }
+    // MOVBE is complete: one load and one store form, each memory-only, with
+    // 16-, 32- and 64-bit operand widths.
+    assert_ne!(cpuid(1, 0)[ECX] & CPUID_MOVBE, 0);
+    for (bits, low, _source, high) in sizes {
+        let store = match bits {
+            16 => "dx",
+            32 => "edx",
+            _ => "rdx",
+        };
+        decodable(&format!("movbe {low}, {}", memory(bits)));
+        decodable(&format!("movbe {high}, {}", memory(bits)));
+        decodable(&format!("movbe {}, {store}", memory(bits)));
     }
     for (feature, bit, name) in [
         (cpuid(1, 0)[ECX], CPUID_POPCNT, "popcnt"),
@@ -304,7 +320,6 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
             &[0xC4, 0xE3, 0x75, 0x44, 0xC2, 0x00],
         ), // reserved VEX.L=1 vpclmulqdq
         ("SSSE3", 1, ECX, 9, &[0x0F, 0x38, 0x00, 0xC1]), // pshufb mm0, mm1
-        ("MOVBE", 1, ECX, 22, &[0x0F, 0x38, 0xF0, 0x06]), // movbe eax, [rsi]
         // All six legacy forms and their VEX encodings now run; VEX.L=1 is
         // reserved for the AES round forms, so the 256-bit encoding is an
         // honest refused witness while the bit awaits acceptance.

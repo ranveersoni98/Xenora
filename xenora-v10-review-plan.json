@@ -1,0 +1,155 @@
+{
+  "1968": {
+    "title": "Move WerRegisterFile into the typed runtime catalog as an honest stub",
+    "head": "1b5f508e7c21a7853bb6c43b62264a3258da7b47",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks"
+    ],
+    "note": "This overlaps #2140 on WerRegisterFile. Please compare the alias, stub metadata and witnesses with #2140 and retain only any genuinely missing changes. Do not land duplicate registrations.",
+    "posting": "posted"
+  },
+  "2131": {
+    "title": "Move the thread-query services into the runtime catalog",
+    "head": "3e4d2f3679ebfbea45cd5a5158492fd09239eaf6",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks, Native app build and smoke"
+    ],
+    "note": "This migrates four thread-query services also covered by #2142. Please compare the diffs and retain only unique changes, if any, rather than migrating the same services twice.",
+    "posting": "posted"
+  },
+  "2132": {
+    "title": "Move the process-query services into the runtime catalog",
+    "head": "b6a413e7aa1cce0ab267da83d4d1ad75cd6784b2",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks"
+    ],
+    "note": "Please verify OpenProcess and ReadProcessMemory remain bounded to guest process state and enforce handle access rights, with a negative test that no host process memory can be accessed.",
+    "posting": "posted"
+  },
+  "2140": {
+    "title": "Move the error-reporting tail into the runtime catalog",
+    "head": "880c8fb63efe9f0836ed49b7d781fcef720e5fe4",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks, Native app build and smoke"
+    ],
+    "note": "Please reconcile the WerRegisterFile overlap with #1968 before merging; preserve the validated API-set alias, honest stub classification and both error-reporting witnesses.",
+    "posting": "posted"
+  },
+  "2141": {
+    "title": "Move the file-mapping services into the runtime catalog",
+    "head": "a9fd7cd8fa273d6e9c067c26c4720ce5d0bdb26a",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks, Native app build and smoke"
+    ],
+    "note": "Please verify mapping ownership, bounds, permissions and unmap behavior; demonstrate that guest mapping never exposes unprovisioned host files or memory.",
+    "posting": "posted"
+  },
+  "2142": {
+    "title": "Move the thread query services into the runtime catalog",
+    "head": "0233a702d51ae66aeb9a7a48099d3de8903e7b4e",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks, Native app build and smoke"
+    ],
+    "note": "Please reconcile #2131 before landing this broader migration, preserve its existing rights and affinity coverage, and verify the SwitchToThread witness and generated inventory on current main.",
+    "posting": "posted"
+  },
+  "2145": {
+    "title": "Move the device control service into the runtime catalog",
+    "head": "283f6f22e0fbdd6bce2e57488313ffd3038958c8",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks"
+    ],
+    "note": "Please verify unsupported control codes fail closed, buffer sizes are checked and no guest control request is forwarded to arbitrary host devices.",
+    "posting": "posted"
+  },
+  "2149": {
+    "title": "Move the link creation services into the runtime catalog",
+    "head": "f05ba0389a77210ca11001657edb0e490b7d3d14",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks"
+    ],
+    "note": "Please verify the link creation migration preserves the provisioned-root boundary, including symlink target traversal and hard-link attempts across the boundary, with negative tests.",
+    "posting": "posted"
+  },
+  "2153": {
+    "title": "metal: add bounded MTLHeap placement arena and MTLResidencySet ownership",
+    "head": "b88ea6b37c86b2ae5b298a8d3b735ae61ad05170",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks, Native app build and smoke"
+    ],
+    "note": "Please verify allocation alignment, overflow rejection, resource ownership after arena release, and residency lifetime through asynchronous GPU completion. Include native Metal test results for the current head.",
+    "posting": "posted"
+  },
+  "2164": {
+    "title": "metal: add bounded Apple Silicon UMA zero-copy buffer wrapper",
+    "head": "c31edd9fd27f2872fa7dd592bccff0d3e04d9f23",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks"
+    ],
+    "note": "Please verify that no command or retained Metal resource can outlive the host backing allocation, including error paths, and provide native coherence and bounds test evidence.",
+    "posting": "posted"
+  },
+  "2177": {
+    "title": "Move the registry services into the runtime catalog",
+    "head": "eb69a8d55b82a6ccacccc847911930d5617cb128",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks"
+    ],
+    "note": "Please verify that all registry storage remains guest-local and that access rights, unsupported hives and buffer-size errors stay unchanged after migration.",
+    "posting": "posted"
+  },
+  "2191": {
+    "title": "metal: add bounded native presentation surfaces",
+    "head": "442a1b1879215d98a123c0b6e0fadb8aa8a5b8a2",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks"
+    ],
+    "note": "Please verify drawable acquisition/resize/shutdown with outstanding GPU work and minimized windows; keep native synthetic presentation separate from guest frame presentation in the status report.",
+    "posting": "posted"
+  },
+  "2206": {
+    "title": "shader: implement the VOP1 conversion family and graphics-stage half math",
+    "head": "d576dfe87d62487826a8ed39b7bc0ae6fbf0bdb8",
+    "reasons": [
+      "TARGETED REVIEW",
+      "CI FAILED: ARM64 CPU and build checks, description"
+    ],
+    "note": "Please wait for #2171 to merge, then rebase and rerun independent conversion vectors, including NaN, infinities, subnormals and rounding boundaries, in compute and graphics stages.",
+    "posting": "posted"
+  },
+  "2211": {
+    "title": "metal: detile tiled BC textures on GPU",
+    "head": "82ff4f977bc5150b4d726f1ad7b1166970b6ca06",
+    "reasons": [
+      "TARGETED REVIEW",
+      "MERGE CONFLICT",
+      "CI FAILED: ARM64 CPU and build checks"
+    ],
+    "note": "Please wait for #2157 to merge, then regenerate the diff and rerun CPU-vs-GPU detiling comparisons for odd dimensions, mip tails, array layers and each supported BC format.",
+    "posting": "posted"
+  }
+}

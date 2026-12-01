@@ -13,11 +13,9 @@ use super::msvc_xtime::{Timespec64, diff_to_millis2, timespec64_get_sys};
 use super::threads::SrwMode;
 use super::{ServicesState, synch};
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::ImportRegistry;
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::Arc;
-
-const MODULE: &str = "msvcp140.dll";
 
 const MTX_TYPE: u64 = 0;
 const MTX_CRITICAL_SECTION: u64 = 8;
@@ -296,127 +294,129 @@ fn timedlock(
     Ok(THRD_SUCCESS)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_init_in_situ",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            init_in_situ(memory, args.rcx, args.rdx as u32)?;
-            Ok(0)
-        },
-    );
+pub(super) fn register(_registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {
+    // Every service in this module lives in the typed runtime-service
+    // catalog: the in-situ and allocating lifetime pairs, the admission
+    // operations and the inspection accessors.
+}
 
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_destroy_in_situ",
-        ServiceStatus::Implemented,
-        move |_, _, _| {
-            // Release semantics: the assert is debug-only, destruction is a no-op.
-            Ok(0)
-        },
-    );
+// ---- typed implementations, one per catalog handler ----
 
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_init",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            let out = args.rcx;
-            memory.write_u64(out, 0).map_err(fault)?;
-            let kind = args.rdx as u32;
-            let result = memory.map_heap_allocation(PROCESS_HEAP, MTX_SIZE);
-            let mtx = match result {
-                Ok(mtx) => mtx,
-                Err(_) => return Ok(THRD_NOMEM),
-            };
-            init_in_situ(memory, mtx, kind)?;
-            memory.write_u64(out, mtx).map_err(fault)?;
-            Ok(THRD_SUCCESS)
-        },
-    );
+/// `_Mtx_init_in_situ`: initialize the caller-owned storage with the kind
+/// the caller selects.
+pub(super) fn mtx_init_in_situ_typed(
+    memory: &mut GuestMemory,
+    mtx: u64,
+    kind: u32,
+) -> Result<u64, ExitReason> {
+    init_in_situ(memory, mtx, kind)?;
+    Ok(0)
+}
 
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_destroy",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            let mtx = args.rcx;
-            if mtx != 0 && !memory.release_heap_allocation(PROCESS_HEAP, mtx) {
-                return Err(fault(MemoryError::UnmappedAddress(mtx)));
-            }
-            Ok(0)
-        },
-    );
+/// `_Mtx_destroy_in_situ`: release semantics — the assert is debug-only and
+/// destruction is a no-op.
+pub(super) fn mtx_destroy_in_situ_typed() -> Result<u64, ExitReason> {
+    Ok(0)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_lock",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| lock(&s, memory, args.rcx, cpu.gs_base),
-    );
+/// `_Mtx_init`: allocate and initialize the object, answering the documented
+/// thread-error codes.
+pub(super) fn mtx_init_typed(
+    memory: &mut GuestMemory,
+    out: u64,
+    kind: u32,
+) -> Result<u64, ExitReason> {
+    memory.write_u64(out, 0).map_err(fault)?;
+    let result = memory.map_heap_allocation(PROCESS_HEAP, MTX_SIZE);
+    let mtx = match result {
+        Ok(mtx) => mtx,
+        Err(_) => return Ok(THRD_NOMEM),
+    };
+    init_in_situ(memory, mtx, kind)?;
+    memory.write_u64(out, mtx).map_err(fault)?;
+    Ok(THRD_SUCCESS)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_trylock",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| trylock(&s, memory, args.rcx, cpu.gs_base),
-    );
+/// `_Mtx_destroy`: release the object, faulting on storage the heap does not
+/// carry exactly as the handwritten service faulted.
+pub(super) fn mtx_destroy_typed(memory: &mut GuestMemory, mtx: u64) -> Result<u64, ExitReason> {
+    if mtx != 0 && !memory.release_heap_allocation(PROCESS_HEAP, mtx) {
+        return Err(fault(MemoryError::UnmappedAddress(mtx)));
+    }
+    Ok(0)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_timedlock",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| timedlock(&s, memory, args.rcx, cpu.gs_base, args.rdx),
-    );
+/// `_Mtx_lock`: exclusive admission, parking through the cooperative
+/// machinery when the mutex is contended.
+pub(super) fn mtx_lock_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    mtx: u64,
+) -> Result<u64, ExitReason> {
+    lock(state, memory, mtx, teb)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_unlock",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| {
-            let mtx = args.rcx;
-            let count = decrement_count(memory, mtx)?;
-            if count == 0 {
-                write_thread_id(memory, mtx, UNOWNED)?;
-                synch::release_srw(
-                    &s,
-                    memory,
-                    field_address(mtx, MTX_SRW_LOCK)?,
-                    cpu.gs_base,
-                    SrwMode::Exclusive,
-                )?;
-            }
-            Ok(THRD_SUCCESS)
-        },
-    );
+/// `_Mtx_trylock`: admission without parking, the busy answer documented.
+pub(super) fn mtx_trylock_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    mtx: u64,
+) -> Result<u64, ExitReason> {
+    trylock(state, memory, mtx, teb)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_current_owns",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| {
-            let mtx = args.rcx;
-            let owns = read_count(memory, mtx)? != 0
-                && read_thread_id(memory, mtx)? == s.thread_id_of(cpu.gs_base) as i32;
-            Ok(u64::from(owns))
-        },
-    );
+/// `_Mtx_timedlock`: admission with the deadline the caller computes.
+pub(super) fn mtx_timedlock_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    mtx: u64,
+    target: u64,
+) -> Result<u64, ExitReason> {
+    timedlock(state, memory, mtx, teb, target)
+}
 
-    registry.register_with_status(
-        MODULE,
-        "_Mtx_getconcrtcs",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            validate_object(memory, args.rcx, "read")?;
-            field_address(args.rcx, MTX_CRITICAL_SECTION)
-        },
-    );
+/// `_Mtx_unlock`: release one recursion level, freeing the mutex exactly
+/// when the count reaches zero.
+pub(super) fn mtx_unlock_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    mtx: u64,
+) -> Result<u64, ExitReason> {
+    let count = decrement_count(memory, mtx)?;
+    if count == 0 {
+        write_thread_id(memory, mtx, UNOWNED)?;
+        synch::release_srw(
+            state,
+            memory,
+            field_address(mtx, MTX_SRW_LOCK)?,
+            teb,
+            SrwMode::Exclusive,
+        )?;
+    }
+    Ok(THRD_SUCCESS)
+}
+
+/// `_Mtx_current_owns`: the documented ownership query.
+pub(super) fn mtx_current_owns_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    mtx: u64,
+) -> Result<u64, ExitReason> {
+    let owns = read_count(memory, mtx)? != 0
+        && read_thread_id(memory, mtx)? == state.thread_id_of(teb) as i32;
+    Ok(u64::from(owns))
+}
+
+/// `_Mtx_getconcrtcs`: the address of the critical-section storage inside
+/// the object, validated exactly as the handwritten service validated it.
+pub(super) fn mtx_getconcrtcs_typed(memory: &mut GuestMemory, mtx: u64) -> Result<u64, ExitReason> {
+    validate_object(memory, mtx, "read")?;
+    field_address(mtx, MTX_CRITICAL_SECTION)
 }
 
 #[cfg(test)]

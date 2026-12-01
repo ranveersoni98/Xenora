@@ -338,6 +338,41 @@ fn format_message(
     }
 }
 
+// ---- typed error-mode and debug services, one per catalog handler ----
+
+/// SetErrorMode exchanges the error mode exactly as documented, answering
+/// the previous one.
+pub(super) fn set_error_mode_typed(state: &ServicesState, mode: u64) -> Result<u64, ExitReason> {
+    Ok(u64::from(state.exchange_error_mode(mode as u32)))
+}
+
+/// IsDebuggerPresent answers false exactly as documented: no debugger is
+/// attached to a Xenora guest, so a program that changes its behavior under
+/// a debugger takes its non-debugged path, which is what a real machine
+/// without a debugger does.
+pub(super) fn is_debugger_present_typed() -> Result<u64, ExitReason> {
+    Ok(0)
+}
+
+/// OutputDebugString writes its string to the attached debugger, and the
+/// documentation is explicit that with no debugger attached the output goes
+/// nowhere. The text is still read so a bad pointer fails the way it would
+/// with a debugger attached.
+pub(super) fn output_debug_string_typed(
+    memory: &mut GuestMemory,
+    text: u64,
+    unit_size: usize,
+) -> Result<u64, ExitReason> {
+    if text != 0 {
+        // Probe one code unit in the entry point's encoding.
+        let mut unit = [0u8; 2];
+        memory
+            .read_bytes(text, &mut unit[..unit_size])
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(0)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     for (symbol, wide) in [("FormatMessageW", true), ("FormatMessageA", false)] {
         let service_state = Arc::clone(state);
@@ -370,13 +405,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // The error mode controls error dialogs that do not exist here; it is
     // stored and returned faithfully so programs that propagate it - a
     // parent passing it to a child, say - behave coherently.
-    let service_state = Arc::clone(state);
-    registry.register(KERNEL32, "SetErrorMode", move |args, _, memory| {
-        let mode = args.get(0, memory).map_err(ExitReason::MemoryFault)? as u32;
-        Ok(u64::from(service_state.exchange_error_mode(mode)))
-    });
 
-    for symbol in ["FormatMessageA", "FormatMessageW", "SetErrorMode"] {
+    for symbol in ["FormatMessageA", "FormatMessageW"] {
         registry.alias(ERRHANDLING_API, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
@@ -385,41 +415,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         KERNEL32,
         "FormatMessageA",
     );
-
-    // No debugger is attached to a Xenora guest, so the documented answer is
-    // the honest one: false. A program that changes its behavior under a
-    // debugger takes its non-debugged path, which is what a real machine
-    // without a debugger does.
-    registry.register(KERNEL32, "IsDebuggerPresent", move |_, _, _| Ok(0));
-
-    // OutputDebugString writes its string to the attached debugger, and the
-    // documentation is explicit that with no debugger attached the output
-    // goes nowhere. There is no debugger here, so the honest behavior is
-    // that the string has no observable effect. The text is still read so a
-    // bad pointer fails the way it would with a debugger attached.
-    for (symbol, unit_size) in [("OutputDebugStringA", 1), ("OutputDebugStringW", 2)] {
-        registry.register(KERNEL32, symbol, move |args, _, memory| {
-            let text = args.rcx;
-            if text != 0 {
-                // Probe one code unit in the entry point's encoding.
-                let mut unit = [0u8; 2];
-                memory
-                    .read_bytes(text, &mut unit[..unit_size])
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(0)
-        });
-    }
-
-    for symbol in [
-        "IsDebuggerPresent",
-        "OutputDebugStringA",
-        "OutputDebugStringW",
-    ] {
-        registry.alias(ERRHANDLING_API, KERNEL32, symbol);
-        registry.alias(DEBUG_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Implemented);
-    }
 
     registry.register_context_service(
         KERNEL32,

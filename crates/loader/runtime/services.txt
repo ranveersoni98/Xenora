@@ -6484,3 +6484,43 @@ service msvcrt.dll _getpid() -> u64
     test crt_getpid_matches_the_process_identity
     test legacy_time_pid_mask_and_random_services_run
 
+
+
+service kernel32.dll SetErrorMode(mode: u64) -> u64
+    handler set_error_mode
+    status partial
+    fails never: every mode value exchanges and answers the previous one, the stored value faithfully propagating to programs that pass it on, exactly as documented
+    ref errhandlingapi.h SetErrorMode
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    test runtime_errors::the_error_mode_exchanges_and_remembers
+
+
+service kernel32.dll IsDebuggerPresent() -> u64
+    handler is_debugger_present
+    status implemented
+    fails never: the answer is false because no debugger is attached to a Xenora guest, exactly as documented
+    ref debugapi.h IsDebuggerPresent
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    alias api-ms-win-core-debug-l1-1-0.dll
+    test runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width
+
+
+service kernel32.dll OutputDebugStringA(text: ptr) -> u64
+    handler output_debug_string_a
+    status implemented
+    fails never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached
+    ref debugapi.h OutputDebugStringA
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    alias api-ms-win-core-debug-l1-1-0.dll
+    test runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width
+
+
+service kernel32.dll OutputDebugStringW(text: ptr) -> u64
+    handler output_debug_string_w
+    status implemented
+    fails never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached
+    ref debugapi.h OutputDebugStringW
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    alias api-ms-win-core-debug-l1-1-0.dll
+    test runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width
+

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 776] = [
+pub static SERVICES: [ServiceMetadata; 780] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -8551,6 +8551,50 @@ pub static SERVICES: [ServiceMetadata; 776] = [
         reference: "process.h _getpid",
         tests: &["crt_getpid_matches_the_process_identity", "legacy_time_pid_mask_and_random_services_run"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetErrorMode",
+        parameters: &[Parameter { name: "mode", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll"],
+        failure: "never: every mode value exchanges and answers the previous one, the stored value faithfully propagating to programs that pass it on, exactly as documented",
+        reference: "errhandlingapi.h SetErrorMode",
+        tests: &["runtime_errors::the_error_mode_exchanges_and_remembers"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "IsDebuggerPresent",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll", "api-ms-win-core-debug-l1-1-0.dll"],
+        failure: "never: the answer is false because no debugger is attached to a Xenora guest, exactly as documented",
+        reference: "debugapi.h IsDebuggerPresent",
+        tests: &["runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "OutputDebugStringA",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll", "api-ms-win-core-debug-l1-1-0.dll"],
+        failure: "never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached",
+        reference: "debugapi.h OutputDebugStringA",
+        tests: &["runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "OutputDebugStringW",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll", "api-ms-win-core-debug-l1-1-0.dll"],
+        failure: "never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached",
+        reference: "debugapi.h OutputDebugStringW",
+        tests: &["runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -15361,6 +15405,37 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::getpid(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetErrorMode", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_error_mode(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "IsDebuggerPresent", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::is_debugger_present(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "OutputDebugStringA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::output_debug_string_a(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "OutputDebugStringW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::output_debug_string_w(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

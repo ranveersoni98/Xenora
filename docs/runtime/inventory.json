@@ -25269,7 +25269,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25279,7 +25279,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25289,7 +25289,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25299,7 +25299,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetDSoundAudioDeviceGuids"
@@ -25309,7 +25309,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25319,7 +25319,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25329,7 +25329,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25349,7 +25349,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25359,7 +25359,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetAudioDeviceIds"
@@ -25369,7 +25369,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25379,7 +25379,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25389,7 +25389,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25399,7 +25399,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25409,7 +25409,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25429,7 +25429,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25439,7 +25439,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetDSoundAudioDeviceGuids"
@@ -25449,7 +25449,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25459,7 +25459,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25469,7 +25469,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25479,7 +25479,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetAudioDeviceIds"
@@ -25489,7 +25489,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25499,7 +25499,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25509,7 +25509,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25519,7 +25519,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25529,7 +25529,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25664,13 +25664,13 @@
     "implemented": 320,
     "implicit_status_services": 76,
     "libraries": 35,
-    "manual_services": 962,
+    "manual_services": 937,
     "ordinal_aliases": 35,
     "partial": 1072,
     "structural_consistency_findings": 12,
     "stub": 0,
-    "typed_registry_entries": 430,
-    "typed_services": 430,
+    "typed_registry_entries": 455,
+    "typed_services": 455,
     "wanted_imports": null,
     "wanted_missing": null
   },

@@ -485,10 +485,30 @@ fn refuses_runtime_mask_memory_and_uninitialized_destinations() {
     scalar_arithmetic.extend(literal(5, 0));
     scalar_arithmetic.extend(store_v5());
 
-    let mut backward_runtime = setup;
+    let mut backward_runtime = setup.clone();
     backward_runtime.extend([0xbf88_ffff, RESTORE]);
     backward_runtime.extend(literal(5, 0));
     backward_runtime.extend(store_v5());
+
+    let mut backward_scc = setup.clone();
+    backward_scc.extend([0xbf84_ffff, RESTORE]);
+    backward_scc.extend(literal(5, 0));
+    backward_scc.extend(store_v5());
+
+    let mut backward_vcc = setup.clone();
+    backward_vcc.extend([0x7d88_0d01, 0xbf86_ffff, RESTORE]);
+    backward_vcc.extend(literal(5, 0));
+    backward_vcc.extend(store_v5());
+
+    let mut backward_else = setup.clone();
+    backward_else.extend([0xbf84_0001, 0xbf82_fffe, RESTORE]);
+    backward_else.extend(literal(5, 0));
+    backward_else.extend(store_v5());
+
+    let mut vcc_saveexec = setup;
+    vcc_saveexec.extend([0xbeea_3c6a, RESTORE]);
+    vcc_saveexec.extend(literal(5, 0));
+    vcc_saveexec.extend(store_v5());
 
     for code in [
         write_new_register,
@@ -496,6 +516,10 @@ fn refuses_runtime_mask_memory_and_uninitialized_destinations() {
         unsupported_saveexec,
         scalar_arithmetic,
         backward_runtime,
+        backward_scc,
+        backward_vcc,
+        backward_else,
+        vcc_saveexec,
     ] {
         let code = words(&code);
         assert!(compile(Architecture::Gfx1030, &code).is_err());

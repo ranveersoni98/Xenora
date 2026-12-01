@@ -3656,6 +3656,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 && region.fallthrough.is_none()
                 && offset + usize::from(instruction.byte_len) == region.end
             {
+                if target < region.end {
+                    return Err(error("runtime else requires a forward target"));
+                }
                 region.fallthrough = Some(registers);
                 registers = region.before;
                 region.end = target;

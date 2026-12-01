@@ -887,9 +887,9 @@ fn run_wave(
                     runtime_masks[start..start + usize::from(dwords)].fill(false);
                 }
                 Insn::VCmp { dst, .. } => {
-                    scalar_dynamic[usize::from(dst)] = runtime_exec || execution_mask != 0;
                     runtime_masks[usize::from(dst)] =
                         dst != 106 || runtime_exec || execution_mask != 0;
+                    scalar_dynamic[usize::from(dst)] = runtime_masks[usize::from(dst)];
                 }
                 Insn::VIntVcc(opcode, ..) if opcode != 1 => {
                     scalar_dynamic[106] = runtime_exec || execution_mask != 0;
@@ -943,7 +943,7 @@ fn run_wave(
                     if dst == 106 {
                         // VCC_HI has no known value after a VCC compare (contract 3).
                         sgpr[107] = None;
-                        vcc_lane_derived = execution_mask != 0;
+                        vcc_lane_derived = execution_mask != 0 || runtime_exec;
                     }
                     None
                 })
@@ -970,7 +970,7 @@ fn run_wave(
                     if opcode != 1 {
                         sgpr[106] = Some(mask);
                         sgpr[107] = None;
-                        vcc_lane_derived = execution_mask != 0;
+                        vcc_lane_derived = execution_mask != 0 || runtime_exec;
                     }
                     None
                 })
@@ -1100,15 +1100,39 @@ fn run_wave(
             Insn::SAlu(opcode, dst, a, b) => {
                 scalar_alu(&mut sgpr, &mut scc, (opcode, dst, a, b), offset).map(|()| None)
             }
-            Insn::BranchScc0(target) => scc
-                .ok_or_else(|| format!("{offset:#x}: uninitialized SCC"))
-                .and_then(|condition| {
-                    if condition {
-                        Ok(None)
-                    } else {
-                        index_of(program, target, offset).map(Some)
+            Insn::BranchScc0(target) => {
+                if mask_scc {
+                    if target <= offset {
+                        return Err(format!(
+                            "{offset:#x}: run-time branch requires a forward target"
+                        ));
                     }
-                }),
+                    runtime_branches.push(offset);
+                    let live = lanes.iter().find(|lane| lane.error.is_none()).unwrap();
+                    check_runtime_region(
+                        program,
+                        pc,
+                        target,
+                        live,
+                        &sgpr,
+                        if runtime_exec {
+                            u32::MAX
+                        } else {
+                            execution_mask
+                        },
+                        offset,
+                        true,
+                    )?;
+                }
+                scc.ok_or_else(|| format!("{offset:#x}: uninitialized SCC"))
+                    .and_then(|condition| {
+                        if condition {
+                            Ok(None)
+                        } else {
+                            index_of(program, target, offset).map(Some)
+                        }
+                    })
+            }
             Insn::BranchMask {
                 target,
                 register,
@@ -1135,6 +1159,7 @@ fn run_wave(
                             execution_mask
                         },
                         offset,
+                        false,
                     )
                     .and_then(|()| {
                         if takes(sgpr[register].unwrap()) {
@@ -2090,6 +2115,7 @@ fn binary32_relation(relation: u8, a: u32, b: u32) -> bool {
 
 /// Static acceptance of the region skipped by a runtime `s_cbranch_vccz`
 /// (contract 6), independent of lane data, EXEC and the branch outcome.
+#[allow(clippy::too_many_arguments)]
 fn check_runtime_region(
     program: &[(usize, Insn)],
     pc: usize,
@@ -2098,13 +2124,29 @@ fn check_runtime_region(
     sgpr: &[Option<u32>; 128],
     execution_mask: u32,
     offset: usize,
+    allow_else: bool,
 ) -> Result<(), String> {
     // Contract 6 forbids an outstanding load; a pending store is waited for later.
-    if lane.pending_read.is_some() {
+    if lane.pending_read.is_some() || lane.pending_ds.is_some() {
         return Err(format!("{offset:#x}: load outstanding at a runtime branch"));
     }
-    let end = index_of(program, target, offset)?;
+    let then_end = index_of(program, target, offset)?;
+    let mut end = then_end;
+    let mut else_marker = None;
+    if allow_else
+        && then_end > pc + 1
+        && let (at, Insn::Branch(else_end)) = program[then_end - 1]
+    {
+        if else_end < target {
+            return Err(format!("{at:#x}: runtime else requires a forward target"));
+        }
+        end = index_of(program, else_end, at)?;
+        else_marker = Some(at);
+    }
     for &(at, insn) in &program[pc + 1..end] {
+        if else_marker == Some(at) {
+            continue;
+        }
         // (destination, VGPR sources, SGPR source)
         let (dst, vgprs, scalar): (u8, Vec<u8>, Option<u8>) = match insn {
             Insn::VMov(dst, Src::Reg(reg)) => (dst, vec![reg], None),

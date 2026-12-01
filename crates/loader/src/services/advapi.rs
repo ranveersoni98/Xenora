@@ -407,82 +407,65 @@ pub(crate) struct SaferLevels {
     live: std::collections::BTreeMap<u64, u32>,
 }
 
-/// The security-descriptor query. The machine carries one identity, so the
-/// owner and group of every object are honestly the machine's user. Access
-/// control lists are a different matter: nothing in the machine models them,
-/// so a caller asking for a DACL, SACL or a full descriptor gets the honest
-/// refusal rather than an invented empty list - an empty DACL means "deny
-/// everyone", a null DACL means "allow everyone", and neither is true here.
-pub(super) fn register_security_query(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let query = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "GetSecurityInfo",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            use crate::memory::PROCESS_HEAP;
-            const OWNER_SECURITY_INFORMATION: u32 = 1;
-            const GROUP_SECURITY_INFORMATION: u32 = 2;
-            const DACL_SECURITY_INFORMATION: u32 = 4;
-            const SACL_SECURITY_INFORMATION: u32 = 8;
-            let handle = args.rcx;
-            let _object_type = args.rdx as u32;
-            let requested = args.r8 as u32;
-            let owner_out = args.r9;
-            let group_out = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let dacl_out = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-            let sacl_out = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-            let descriptor_out = args.get(7, memory).map_err(ExitReason::MemoryFault)?;
-            // GetSecurityInfo returns the error code itself, so a failure
-            // is the error, not zero.
-            let fail = |error: u32| query.fail(cpu.gs_base, error, error as u64);
-            if handle == 0 {
-                return fail(ERROR_INVALID_PARAMETER);
-            }
-            // Unknown bits are rejected; the DACL/SACL/descriptor shapes are
-            // refused because the machine models no access control lists.
-            let modelled = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
-            if requested & !(modelled | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION) != 0
-            {
-                return fail(ERROR_INVALID_PARAMETER);
-            }
-            if requested & (DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION) != 0
-                || descriptor_out != 0
-            {
-                return fail(ERROR_NOT_SUPPORTED);
-            }
-            if requested & OWNER_SECURITY_INFORMATION != 0 {
-                if owner_out == 0 {
-                    return fail(ERROR_INVALID_PARAMETER);
-                }
-                let sid = match memory.map_heap_allocation(PROCESS_HEAP, MACHINE_SID.len()) {
-                    Ok(base) => base,
-                    Err(_) => return fail(8), // ERROR_NOT_ENOUGH_MEMORY
-                };
-                if memory.write_bytes(sid, &MACHINE_SID).is_err()
-                    || memory.write_u64(owner_out, sid).is_err()
-                {
-                    return fail(ERROR_INVALID_PARAMETER);
-                }
-            }
-            if requested & GROUP_SECURITY_INFORMATION != 0 {
-                if group_out == 0 {
-                    return fail(ERROR_INVALID_PARAMETER);
-                }
-                let sid = match memory.map_heap_allocation(PROCESS_HEAP, MACHINE_SID.len()) {
-                    Ok(base) => base,
-                    Err(_) => return fail(8), // ERROR_NOT_ENOUGH_MEMORY
-                };
-                if memory.write_bytes(sid, &MACHINE_SID).is_err()
-                    || memory.write_u64(group_out, sid).is_err()
-                {
-                    return fail(ERROR_INVALID_PARAMETER);
-                }
-            }
-            let _ = (dacl_out, sacl_out);
-            Ok(0)
-        },
-    );
+// ---- typed security-descriptor query, one per catalog handler ----
+
+/// GetSecurityInfo answers the machine's one identity for the owner and
+/// group shapes exactly as documented, allocating the fixed SID copies from
+/// the process heap. The ACL shapes are honestly refused because the machine
+/// models no access control lists: an empty DACL means "deny everyone", a
+/// null DACL means "allow everyone", and neither is true here. The service
+/// answers the error code itself rather than zero on failure.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn get_security_info_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    requested: u64,
+    owner_out: u64,
+    group_out: u64,
+    _dacl_out: u64,
+    _sacl_out: u64,
+    descriptor_out: u64,
+) -> Result<u64, ExitReason> {
+    use crate::memory::PROCESS_HEAP;
+    const OWNER_SECURITY_INFORMATION: u32 = 1;
+    const GROUP_SECURITY_INFORMATION: u32 = 2;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    const SACL_SECURITY_INFORMATION: u32 = 8;
+    let requested = requested as u32;
+    let fail = |error: u32| state.fail(teb, error, error as u64);
+    if handle == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let modelled = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+    if requested & !(modelled | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION) != 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    if requested & (DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION) != 0
+        || descriptor_out != 0
+    {
+        return fail(ERROR_NOT_SUPPORTED);
+    }
+    for (bit, out) in [
+        (OWNER_SECURITY_INFORMATION, owner_out),
+        (GROUP_SECURITY_INFORMATION, group_out),
+    ] {
+        if requested & bit == 0 {
+            continue;
+        }
+        if out == 0 {
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+        let sid = match memory.map_heap_allocation(PROCESS_HEAP, MACHINE_SID.len()) {
+            Ok(base) => base,
+            Err(_) => return fail(8), // ERROR_NOT_ENOUGH_MEMORY
+        };
+        if memory.write_bytes(sid, &MACHINE_SID).is_err() || memory.write_u64(out, sid).is_err() {
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+    }
+    Ok(0)
 }
 
 // ---- typed SAFER level services, one per catalog handler ----
@@ -933,7 +916,7 @@ fn security_info_answers_the_one_identity_and_refuses_acls() {
 
     let mut registry = ImportRegistry::new();
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-    register_security_query(&mut registry, &state);
+    super::super::register_standard_services(&mut registry, state.clone());
     let mut memory = GuestMemory::new();
     memory
         .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)

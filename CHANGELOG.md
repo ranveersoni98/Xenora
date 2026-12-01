@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- `ucrtbase.dll` now generates the working-directory forms `_getcwd` and `_chdir` from the typed runtime-service catalog with their legacy `msvcrt.dll` aliases, and `msvcrt.dll` gains the console key inputs `_getch` and `_getche` as catalog services, with a new integration witness in `crates/loader/tests/crt_conio.rs` (#2083).
+
 - `ucrtbase.dll` now generates the three errno accessors from the typed runtime-service catalog: `_errno`, `_set_errno` and `_get_errno`, each resolving through the runtime API set and the legacy `msvcrt.dll` spelling (#2078).
 
 - `ucrtbase.dll` now generates the twelve integer parse services from the typed runtime-service catalog: `strtol`, `strtoul`, `wcstol`, `wcstoul`, `strtoll`, `strtoull`, `wcstoll`, `wcstoull` and the legacy underscore spellings `_strtoi64`, `_strtoui64`, `_wcstoi64`, `_wcstoui64`, each resolving through the convert API set and the legacy `msvcrt.dll` spelling (#2074).

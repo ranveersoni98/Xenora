@@ -6167,4 +6167,60 @@ pub(crate) mod handlers {
     pub fn yarn_empty_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
         super::msvc_yarn::yarn_empty_narrow_typed(context.memory, object)
     }
+
+    pub fn basic_ios_clear(context: &mut ServiceContext<'_>, ios: u64, bits: u32) -> Outcome<u64> {
+        super::msvc_stl::basic_ios_clear_typed(context.memory, ios, bits)
+    }
+
+    pub fn ios_fail(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_fail_typed(context.memory, ios)
+    }
+
+    pub fn ios_exceptions_set(
+        context: &mut ServiceContext<'_>,
+        ios: u64,
+        mask: u32,
+    ) -> Outcome<u64> {
+        super::msvc_stl::ios_exceptions_set_typed(context.memory, ios, mask)
+    }
+
+    pub fn ios_base_clear(context: &mut ServiceContext<'_>, ios: u64, bits: u32) -> Outcome<u64> {
+        super::msvc_stl::ios_base_clear_typed(context.memory, ios, bits)
+    }
+
+    pub fn ios_good(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_good_typed(context.memory, ios)
+    }
+
+    pub fn basic_ios_setstate(
+        context: &mut ServiceContext<'_>,
+        ios: u64,
+        bits: u32,
+    ) -> Outcome<u64> {
+        super::msvc_stl::basic_ios_setstate_typed(context.memory, ios, bits)
+    }
+
+    pub fn ios_exceptions_get(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_exceptions_get_typed(context.memory, ios)
+    }
+
+    pub fn ios_bad(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_bad_typed(context.memory, ios)
+    }
+
+    pub fn ios_rdstate(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_rdstate_typed(context.memory, ios)
+    }
+
+    pub fn ios_base_setstate(
+        context: &mut ServiceContext<'_>,
+        ios: u64,
+        bits: u32,
+    ) -> Outcome<u64> {
+        super::msvc_stl::ios_base_setstate_typed(context.memory, ios, bits)
+    }
+
+    pub fn ios_eof(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_eof_typed(context.memory, ios)
+    }
 }

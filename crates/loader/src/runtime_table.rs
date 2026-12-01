@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 763] = [
+pub static SERVICES: [ServiceMetadata; 769] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -8408,6 +8408,72 @@ pub static SERVICES: [ServiceMetadata; 763] = [
         reference: "string.h strnicmp",
         tests: &["runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases"],
     },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "memchr",
+        parameters: &[Parameter { name: "start", kind: "ptr" }, Parameter { name: "byte", kind: "u32" }, Parameter { name: "count", kind: "u64" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-private-l1-1-0.dll", "api-ms-win-crt-string-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never; the byte absent within count answers zero",
+        reference: "Microsoft Learn, memchr — the address of the first matching byte",
+        tests: &["legacy_function_imports_run_the_same_services"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "strchr",
+        parameters: &[Parameter { name: "start", kind: "ptr" }, Parameter { name: "character", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-private-l1-1-0.dll", "api-ms-win-crt-string-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never; the terminator itself matches, as the documentation requires",
+        reference: "Microsoft Learn, strchr — the address of the first matching character including the terminator",
+        tests: &["legacy_function_imports_run_the_same_services"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "getenv",
+        parameters: &[Parameter { name: "name", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-environment-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never; undefined, empty and null names answer zero",
+        reference: "Microsoft Learn, getenv — the CRT keeps its own environment copy separate from the kernel32 block",
+        tests: &["guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_putenv",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-environment-l1-1-0.dll", "msvcrt.dll"],
+        failure: "-1 with errno EINVAL for a missing equals sign or an empty name; insertion copies the string into CRT-owned memory and rebuilds the _environ table",
+        reference: "Microsoft Learn, _putenv — NAME= removes; the CRT owns inserted strings",
+        tests: &["guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "getenv_s",
+        parameters: &[Parameter { name: "size_at", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "buffer_size", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-environment-l1-1-0.dll", "msvcrt.dll"],
+        failure: "EINVAL for a null size or name pointer; ERANGE honestly when the buffer cannot hold the value; undefined is the documented empty answer",
+        reference: "Microsoft Learn, getenv_s — reports the needed size and copies while the buffer holds it",
+        tests: &["runtime_crt_utils::getenv_s_answers_the_documented_empty"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "rand_s",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll"],
+        failure: "EINVAL for a null pointer with errno set, as when the invalid-parameter handler returns; an entropy failure zeroes the output before reporting EIO",
+        reference: "Microsoft Learn, rand_s — operating-system cryptographic randomness independent of srand",
+        tests: &["runtime_crt_utils::rand_s_draws_os_entropy_and_refuses_null"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -15110,6 +15176,60 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::crt_strnicmp(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "memchr", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::memchr_impl(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "strchr", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::strchr_impl(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "getenv", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::getenv_impl(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_putenv", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::putenv_impl(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "getenv_s", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::getenv_s_impl(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "rand_s", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rand_s_impl(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

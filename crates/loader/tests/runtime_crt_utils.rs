@@ -25,6 +25,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (UCRT, "_ultoa"),
     (UCRT, "_itoa_s"),
     (UCRT, "getenv_s"),
+    (UCRT, "rand_s"),
     (UCRT, "_errno"),
     (UCRT, "strcpy"),
     (UCRT, "strncpy"),
@@ -225,4 +226,21 @@ fn getenv_s_answers_the_documented_empty() {
     );
     assert_eq!(guest.u64_at(BUFFER), 0);
     assert_eq!(guest.memory.read_u8(BUFFER + 8).unwrap(), 0);
+}
+
+#[test]
+fn rand_s_draws_os_entropy_and_refuses_null() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+
+    // A null output pointer is EINVAL with errno set, as the CRT documents
+    // when the invalid-parameter handler returns.
+    assert_eq!(guest.call("rand_s", &[0]), 22);
+    assert_eq!(errno(&mut guest), 22);
+
+    // Real entropy: full words, and two draws differ.
+    assert_eq!(guest.call("rand_s", &[SCRATCH]), 0);
+    assert_eq!(guest.call("rand_s", &[SCRATCH + 8]), 0);
+    let first = guest.u32_at(SCRATCH);
+    let second = guest.u32_at(SCRATCH + 8);
+    assert_ne!(first, second);
 }

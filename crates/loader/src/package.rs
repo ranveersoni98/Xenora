@@ -722,7 +722,7 @@ pub fn run_package_startup_with_entry_observer(
         .map_err(PackageStartupError::InitializationPlan)?;
     let order = initialization_order(&init_plan)?;
 
-    let mut engine = DbtEngine::new(1024 * 1024).map_err(PackageStartupError::Jit)?;
+    let mut engine = DbtEngine::new_hosted().map_err(PackageStartupError::Jit)?;
     engine.set_import_registry(imports);
     let mut cpu = CpuState::new(0, layout.stack_top);
     cpu.gs_base = teb_base;
@@ -1355,7 +1355,7 @@ fn run_detach(
     let registry = engine
         .take_import_registry()
         .ok_or_else(|| "package cleanup has no import registry".to_owned())?;
-    let mut cleanup = DbtEngine::new(1024 * 1024)
+    let mut cleanup = DbtEngine::new_hosted()
         .map_err(|error| format!("could not create the package cleanup executor: {error}"))?;
     cleanup.set_import_registry(registry);
     let mut cpu = CpuState::new(0, stack_top);

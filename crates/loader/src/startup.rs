@@ -16,7 +16,6 @@ use crate::{
 pub(crate) const STACK_SIZE: usize = 64 * 1024;
 const STACK_ALLOCATION_GRANULARITY: u64 = 64 * 1024;
 const MAX_HOSTED_STACK_RESERVE: u64 = 8 * 1024 * 1024;
-const JIT_CAPACITY: usize = 1024 * 1024;
 const RETURN_SENTINEL_PAGE_SIZE: usize = 0x1000;
 /// The TEB is placed this far above the TLS base and spans two 4 KiB pages.
 const TEB_OFFSET: u64 = 0x10000;
@@ -367,7 +366,7 @@ fn run_startup_with(
         MemoryPermissions::NO_ACCESS,
     )?;
 
-    let mut engine = DbtEngine::new(JIT_CAPACITY)?;
+    let mut engine = DbtEngine::new_hosted()?;
     engine.set_import_registry(imports);
 
     #[cfg(test)]

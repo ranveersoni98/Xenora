@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 822 |
+| Services with a declared ABI | 831 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 807 |
-| Unique handler implementations | 737 |
+| Generated adapters | 816 |
+| Unique handler implementations | 746 |
 | Implemented | 196 |
-| Partial | 622 |
+| Partial | 631 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 822 |
-| API-set aliases (not services) | 674 |
+| Conformance-tested through guest dispatch | 831 |
+| API-set aliases (not services) | 690 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -841,3 +841,12 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!HeapFree` | `(handle: ptr, flags: u64, address: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign heap, ERROR_NOT_SUPPORTED for unsupported flags and ERROR_INVALID_ADDRESS for a foreign block, exactly as documented |
 | `kernel32.dll!GlobalAlloc` | `(flags: u64, size: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for flags beyond the accepted legacy set and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented |
 | `kernel32.dll!GlobalFree` | `(handle: ptr) -> u64` | partial | the handle with ERROR_INVALID_HANDLE for a foreign block, answering zero for the null handle exactly as documented |
+| `kernel32.dll!FlsFree` | `(index: u32) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot |
+| `ucrtbase.dll!qsort` | `(base: ptr, count: u64, width: u64, compare: ptr) -> void` | partial | never of its own: a null comparison shape matches the legacy CRT behaviour |
+| `ucrtbase.dll!qsort_s` | `(base: ptr, count: u64, width: u64, compare: ptr, context: ptr) -> void` | partial | via invalid-parameter handler with errno EINVAL when parameters are invalid |
+| `ucrtbase.dll!bsearch` | `(key: ptr, base: ptr, count: u64, width: u64, compare: ptr) -> ptr` | partial | never of its own: missing elements answer null |
+| `ucrtbase.dll!bsearch_s` | `(key: ptr, base: ptr, count: u64, width: u64, compare: ptr, context: ptr) -> ptr` | partial | via invalid-parameter handler returning null with errno EINVAL when parameters are invalid |
+| `ucrtbase.dll!_cexit` | `() -> void` | partial | never of its own: a failing exit function is the guest's own fault |
+| `ucrtbase.dll!exit` | `(status: u32) -> void` | partial | never of its own; the service does not return at all |
+| `ucrtbase.dll!_initterm` | `(first: ptr, last: ptr) -> void` | partial | never of its own: initializer failures are ignored, exactly as the non-e contract documents |
+| `ucrtbase.dll!_initterm_e` | `(first: ptr, last: ptr) -> u32` | partial | with the failing initializer's answer, stopping the walk at the first failure |

@@ -6565,3 +6565,126 @@ service advapi32.dll GetUserNameA(buffer: ptr, size: ptr) -> u64
     ref advapi32.h GetUserNameA
     test runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit
 
+
+
+service xenora_fixture.dll OpenFixturePlatform() -> u64
+    handler open_fixture_platform
+    status implemented
+    fails ERROR_INVALID_STATE when the platform is already open
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
+
+
+service xenora_fixture.dll CloseFixturePlatform() -> u64
+    handler close_fixture_platform
+    status implemented
+    fails ERROR_INVALID_STATE when the platform is not open
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
+
+
+service xenora_fixture.dll GetFixtureApplicationId() -> u64
+    handler get_fixture_application_id
+    status implemented
+    fails ERROR_INVALID_STATE while the platform is closed
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
+
+
+service xenora_fixture.dll SetFixtureSetting(key: u64, value: u64) -> u64
+    handler set_fixture_setting
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_ENOUGH_MEMORY when the table is full
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
+
+
+service xenora_fixture.dll GetFixtureSetting(key: u64, output: ptr) -> u64
+    handler get_fixture_setting
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_FOUND for an unknown key, ERROR_NOACCESS for an unwritable pointer
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
+
+
+service xenora_fixture.dll GetFixturePlatformCapabilities() -> u64
+    handler get_fixture_platform_capabilities
+    status implemented
+    fails ERROR_INVALID_STATE while closed
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries
+
+
+service xenora_fixture.dll GetFixtureSaveQuota(output: ptr) -> u64
+    handler get_fixture_save_quota
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
+
+
+service xenora_fixture.dll WriteFixtureSave(slot: u64, source: ptr, size: u64) -> u64
+    handler write_fixture_save
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero slot or an out-of-range size, ERROR_DISK_FULL over the slot or byte quota, ERROR_NOACCESS for an unreadable source
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
+    test runtime_platform_saves::save_sizes_follow_replacement_and_survive_reopening_the_platform
+
+
+service xenora_fixture.dll GetFixtureSaveSize(slot: u64) -> u64
+    handler get_fixture_save_size
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
+    test runtime_platform_saves::save_sizes_follow_replacement_and_survive_reopening_the_platform
+
+
+service xenora_fixture.dll ReadFixtureSave(slot: u64, output: ptr, capacity: u64) -> u64
+    handler read_fixture_save
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot, ERROR_INSUFFICIENT_BUFFER for a short buffer, ERROR_NOACCESS for an unwritable one
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
+
+
+service xenora_fixture.dll DeleteFixtureSave(slot: u64) -> u64
+    handler delete_fixture_save
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data
+
+
+service xenora_fixture.dll CreateFixtureProfile() -> u64
+    handler create_fixture_profile
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_NOT_ENOUGH_MEMORY at the profile bound
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_profile_changes_are_delivered_in_order
+
+
+service xenora_fixture.dll SelectFixtureProfile(next: u64) -> u64
+    handler select_fixture_profile
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for a profile that does not exist, ERROR_NOT_ENOUGH_MEMORY when the change queue is full
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_profile_changes_are_delivered_in_order
+
+
+service xenora_fixture.dll GetSelectedFixtureProfile() -> u64
+    handler get_selected_fixture_profile
+    status implemented
+    fails ERROR_INVALID_STATE while closed
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_profile_changes_are_delivered_in_order
+
+
+service xenora_fixture.dll PollFixtureProfileChange(output: ptr) -> u64
+    handler poll_fixture_profile_change
+    status implemented
+    fails ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record; zero when no change is queued
+    ref xenora fixture — the process-local platform contract
+    test runtime_x15::guest_platform_profile_changes_are_delivered_in_order
+

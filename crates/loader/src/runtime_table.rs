@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 800] = [
+pub static SERVICES: [ServiceMetadata; 802] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -8815,6 +8815,28 @@ pub static SERVICES: [ServiceMetadata; 800] = [
         reference: "xenora fixture — the process-local platform contract",
         tests: &["runtime_x15::guest_platform_profile_changes_are_delivered_in_order"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "EncodePointer",
+        parameters: &[Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never",
+        reference: "winbase.h EncodePointer",
+        tests: &["runtime_services::pointer_encoding_services_round_trip_through_bound_imports"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "DecodePointer",
+        parameters: &[Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never",
+        reference: "winbase.h DecodePointer",
+        tests: &["runtime_services::pointer_encoding_services_round_trip_through_bound_imports"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -15824,6 +15846,22 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::poll_fixture_profile_change(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "EncodePointer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::encode_pointer(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "DecodePointer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::decode_pointer(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

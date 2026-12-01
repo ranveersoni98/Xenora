@@ -1654,6 +1654,16 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// EncodePointer answers the reversibly encoded form of the process cookie.
+    pub fn encode_pointer(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {
+        Ok(super::pointer::encode_pointer_typed(context.state, value))
+    }
+
+    /// DecodePointer reverses the encoding of the process cookie.
+    pub fn decode_pointer(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {
+        Ok(super::pointer::decode_pointer_typed(context.state, value))
+    }
+
     /// OpenFixturePlatform: flip the lifecycle flag open.
     pub fn open_fixture_platform(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::platform_fixture::set_fixture_platform_active(context.state, context.teb, true)

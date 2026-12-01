@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 800 |
+| Services with a declared ABI | 802 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 785 |
-| Unique handler implementations | 715 |
+| Generated adapters | 787 |
+| Unique handler implementations | 717 |
 | Implemented | 196 |
-| Partial | 600 |
+| Partial | 602 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 799 |
+| Conformance-tested through guest dispatch | 801 |
 | API-set aliases (not services) | 654 |
 | Independently accepted | 0 |
 
@@ -819,3 +819,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xenora_fixture.dll!SelectFixtureProfile` | `(next: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for a profile that does not exist, ERROR_NOT_ENOUGH_MEMORY when the change queue is full |
 | `xenora_fixture.dll!GetSelectedFixtureProfile` | `() -> u64` | implemented | ERROR_INVALID_STATE while closed |
 | `xenora_fixture.dll!PollFixtureProfileChange` | `(output: ptr) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record; zero when no change is queued |
+| `kernel32.dll!EncodePointer` | `(value: u64) -> u64` | partial | never |
+| `kernel32.dll!DecodePointer` | `(value: u64) -> u64` | partial | never |

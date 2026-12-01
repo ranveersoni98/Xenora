@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 457 |
+| Services with a declared ABI | 462 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 442 |
-| Unique handler implementations | 398 |
+| Generated adapters | 447 |
+| Unique handler implementations | 402 |
 | Implemented | 141 |
-| Partial | 316 |
+| Partial | 321 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 457 |
-| API-set aliases (not services) | 401 |
+| Conformance-tested through guest dispatch | 462 |
+| API-set aliases (not services) | 409 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -468,10 +468,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!SetFilePointer` | `(handle: ptr, low: u64, high: ptr, method: u64) -> u64` | partial | with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_INVALID_PARAMETER for an unknown method and ERROR_NEGATIVE_SEEK for a negative result, answering the documented low word of -1 with the last error telling it apart from a real position |
-| `kernel32.dll!SetFilePointerEx` | `(handle: ptr, distance: u64, output: ptr, method: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, ERROR_INVALID_PARAMETER for an unknown method or an overflowing result, ERROR_NEGATIVE_SEEK for a negative result and ERROR_NOACCESS for an unwritable output, exactly as documented |
-| `kernel32.dll!SetEndOfFile` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write access and ERROR_DISK_FULL beyond the drive budget, exactly as documented |
-| `kernel32.dll!PeekNamedPipe` | `(handle: ptr, buffer: ptr, buffer_size: u64, copied_out: ptr, total_out: ptr, left_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented |
+| `kernel32.dll!CreateConsoleScreenBuffer` | `(access: u64, share: u64, security: ptr, flags: u64, reserved: ptr) -> u64` | partial | with the invalid handle value: ERROR_INVALID_PARAMETER for security attributes, a type other than CONSOLE_TEXTMODE_BUFFER or a nonzero reserved parameter, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented |
+| `kernel32.dll!GetConsoleScreenBufferInfo` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented |
+| `kernel32.dll!SetConsoleCursorPosition` | `(handle: ptr, position: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
+| `kernel32.dll!SetConsoleTextAttribute` | `(handle: ptr, attribute: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented |
+| `kernel32.dll!SetConsoleScreenBufferSize` | `(handle: ptr, size: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a zero dimension, exactly as documented |
+| `kernel32.dll!SetConsoleActiveScreenBuffer` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer, exactly as documented |
+| `kernel32.dll!FillConsoleOutputCharacterA` | `(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
+| `kernel32.dll!FillConsoleOutputCharacterW` | `(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
+| `kernel32.dll!FillConsoleOutputAttribute` | `(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

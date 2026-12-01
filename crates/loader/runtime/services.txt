@@ -3830,39 +3830,82 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The file-position and pipe-peek services of kernel32. The memory drive
-# tracks positions honestly per handle, truncation and growth behave exactly
-# as a filesystem does within the byte budget, and the pipe peek never takes
-# what it reports.
+# The console screen-buffer services of kernel32. The grid is honest cell
+# memory: creations hand out fresh buffers, the info pack reports the grid
+# exactly, cursor and attribute writes land, resizes reshape, and the fills
+# walk the grid staying inside it.
 
-service kernel32.dll SetFilePointer(handle: ptr, low: u64, high: ptr, method: u64) -> u64
-    handler set_file_pointer
+service kernel32.dll CreateConsoleScreenBuffer(access: u64, share: u64, security: ptr, flags: u64, reserved: ptr) -> u64
+    handler create_console_screen_buffer
     status partial
-    fails with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_INVALID_PARAMETER for an unknown method and ERROR_NEGATIVE_SEEK for a negative result, answering the documented low word of -1 with the last error telling it apart from a real position
-    ref fileapi.h SetFilePointer
-    alias api-ms-win-core-file-l1-1-0.dll
-    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+    fails with the invalid handle value: ERROR_INVALID_PARAMETER for security attributes, a type other than CONSOLE_TEXTMODE_BUFFER or a nonzero reserved parameter, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented
+    ref consoleapi.h CreateConsoleScreenBuffer
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
 
-service kernel32.dll SetFilePointerEx(handle: ptr, distance: u64, output: ptr, method: u64) -> u64
-    handler set_file_pointer_ex
+service kernel32.dll GetConsoleScreenBufferInfo(handle: ptr, output: ptr) -> u64
+    handler get_console_screen_buffer_info
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, ERROR_INVALID_PARAMETER for an unknown method or an overflowing result, ERROR_NEGATIVE_SEEK for a negative result and ERROR_NOACCESS for an unwritable output, exactly as documented
-    ref fileapi.h SetFilePointerEx
-    test runtime_x15::test_guest_synthetic_file_io_through_iat
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented
+    ref consoleapi.h GetConsoleScreenBufferInfo
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
 
-service kernel32.dll SetEndOfFile(handle: ptr) -> u64
-    handler set_end_of_file
+service kernel32.dll SetConsoleCursorPosition(handle: ptr, position: u64) -> u64
+    handler set_console_cursor_position
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write access and ERROR_DISK_FULL beyond the drive budget, exactly as documented
-    ref fileapi.h SetEndOfFile
-    test runtime_x15::test_guest_synthetic_file_io_through_iat
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented
+    ref consoleapi.h SetConsoleCursorPosition
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
 
-service kernel32.dll PeekNamedPipe(handle: ptr, buffer: ptr, buffer_size: u64, copied_out: ptr, total_out: ptr, left_out: ptr) -> u64
-    handler peek_named_pipe
+service kernel32.dll SetConsoleTextAttribute(handle: ptr, attribute: u64) -> u64
+    handler set_console_text_attribute
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented
-    ref namedpipeapi.h PeekNamedPipe
-    test runtime_pipes::peek_reports_without_taking
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented
+    ref consoleapi.h SetConsoleTextAttribute
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
+
+service kernel32.dll SetConsoleScreenBufferSize(handle: ptr, size: u64) -> u64
+    handler set_console_screen_buffer_size
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a zero dimension, exactly as documented
+    ref consoleapi.h SetConsoleScreenBufferSize
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
+
+service kernel32.dll SetConsoleActiveScreenBuffer(handle: ptr) -> u64
+    handler set_console_active_screen_buffer
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer, exactly as documented
+    ref consoleapi.h SetConsoleActiveScreenBuffer
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute
+
+service kernel32.dll FillConsoleOutputCharacterA(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64
+    handler fill_console_output_character
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented
+    ref consoleapi.h FillConsoleOutputCharacterA
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid
+
+service kernel32.dll FillConsoleOutputCharacterW(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64
+    handler fill_console_output_character
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented
+    ref consoleapi.h FillConsoleOutputCharacterW
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid
+
+service kernel32.dll FillConsoleOutputAttribute(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64
+    handler fill_console_output_attribute
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented
+    ref consoleapi.h FillConsoleOutputAttribute
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid
 
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
@@ -3899,6 +3942,35 @@ service kernel32.dll WakeByAddressAll(address: ptr) -> void
 # process: there is no loader for a child and no kernel to schedule it, so
 # the child runs synchronously inside the call. Only the program's own image
 # can run; anything else is honestly ENOENT.
+
+service kernel32.dll SetFilePointer(handle: ptr, low: u64, high: ptr, method: u64) -> u64
+    handler set_file_pointer
+    status partial
+    fails with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_INVALID_PARAMETER for an unknown method and ERROR_NEGATIVE_SEEK for a negative result, answering the documented low word of -1 with the last error telling it apart from a real position
+    ref fileapi.h SetFilePointer
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll SetFilePointerEx(handle: ptr, distance: u64, output: ptr, method: u64) -> u64
+    handler set_file_pointer_ex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, ERROR_INVALID_PARAMETER for an unknown method or an overflowing result, ERROR_NEGATIVE_SEEK for a negative result and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref fileapi.h SetFilePointerEx
+    test runtime_x15::test_guest_synthetic_file_io_through_iat
+
+service kernel32.dll SetEndOfFile(handle: ptr) -> u64
+    handler set_end_of_file
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write access and ERROR_DISK_FULL beyond the drive budget, exactly as documented
+    ref fileapi.h SetEndOfFile
+    test runtime_x15::test_guest_synthetic_file_io_through_iat
+
+service kernel32.dll PeekNamedPipe(handle: ptr, buffer: ptr, buffer_size: u64, copied_out: ptr, total_out: ptr, left_out: ptr) -> u64
+    handler peek_named_pipe
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented
+    ref namedpipeapi.h PeekNamedPipe
+    test runtime_pipes::peek_reports_without_taking
 
 service kernel32.dll LockFile(handle: ptr, offset_low: u64, offset_high: u64, length_low: u64, length_high: u64) -> u64
     handler lock_file

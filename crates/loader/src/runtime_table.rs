@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 956] = [
+pub static SERVICES: [ServiceMetadata; 957] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10532,6 +10532,17 @@ pub static SERVICES: [ServiceMetadata; 956] = [
         reference: "corecrt_io.h _findclose",
         tests: &["runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends"],
     },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_fullpath",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-filesystem-l1-1-0.dll"],
+        failure: "null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated or the output cannot be written in this model; unreadable guest input can fault",
+        reference: "stdlib.h _fullpath",
+        tests: &["runtime_crtfullpath::the_crt_fullpath_resolves_with_the_errno_contract"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -18976,6 +18987,16 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::crt_findclose(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_fullpath", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_fullpath(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

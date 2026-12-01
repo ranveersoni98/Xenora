@@ -4236,6 +4236,17 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// _fullpath resolves the narrow CRT form with the errno contract.
+    pub fn crt_fullpath(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        input: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_fullpath_typed(context.state, teb, context.memory, buffer, input, size)
+    }
+
     /// _findfirst64i32 opens the CRT search snapshot in the mingw layout.
     pub fn crt_findfirst(
         context: &mut ServiceContext<'_>,

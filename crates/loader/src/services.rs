@@ -1633,7 +1633,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         "XMemMapPhysicalPages",
         "XMemMapPhysicalPagesScatter",
         "XMemTransferMemory",
-        "XMemVirtualAlloc",
     ] {
         registry.register_with_status(
             "xmem.dll",
@@ -1642,6 +1641,30 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             |_args, _cpu, _mem| Err(ExitReason::IllegalInstruction(0xFE)),
         );
     }
+
+    // Bounded reservation-only subset: no physical backing or alias mapping.
+    // Attribute samples are opaque; refuse all unestablished combinations.
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemVirtualAlloc",
+        ServiceStatus::Partial,
+        |a, _, m| {
+            let fifth = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
+            if a.rcx != 0
+                || a.r8 as u32 != 0x20402000
+                || !matches!((a.r9 as u32, fifth), (0x21, 4) | (3, 0x801))
+            {
+                return Err(ExitReason::IllegalInstruction(0xFE));
+            }
+            Ok(m.wave48_reserve_gpu_va(0, a.rdx).unwrap_or(0))
+        },
+    );
+    registry.register_with_status(
+        "xenora_d3d12_xs_fixture.dll",
+        "ReleaseSparseReservation",
+        ServiceStatus::Partial,
+        |a, _, m| Ok(u64::from(m.wave48_release_gpu_va(a.rcx))),
+    );
 
     // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)
     // Prototype graphics device creation for original integration fixtures.

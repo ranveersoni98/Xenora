@@ -4244,3 +4244,58 @@ fn wave47_bink_framebuffer_and_callbacks() {
     assert_eq!(g.call("SubmitExternalPcm", &[samples, 1, 2, 48000]), 0);
     assert_eq!(g.call("OpenCallbackMemory", &[src, 72]), 0);
 }
+
+#[test]
+fn wave48_gpu_configuration_and_sparse_reservation() {
+    const D: &str = "d3d12_xs.dll";
+    const X: &str = "xmem.dll";
+    const F: &str = "xenora_d3d12_xs_fixture.dll";
+    let mut g = Guest::new(
+        &[
+            (D, "D3D12ConfigureVirtualMemoryX"),
+            (X, "XMemVirtualAlloc"),
+            (F, "ReleaseSparseReservation"),
+        ],
+        &[],
+    );
+    let p = SCRATCH;
+    let mut cfg = [0u8; 40];
+    cfg[4..8].copy_from_slice(&4u32.to_le_bytes());
+    cfg[32..].fill(0x5a);
+    g.memory.write_bytes(p, &cfg).unwrap();
+    let size = 24u64 << 30;
+    assert_eq!(
+        g.call("XMemVirtualAlloc", &[0, size, 0x20402000, 0x21, 4]),
+        0
+    );
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[p]), 0);
+    let low = g.u64_at(p + 16);
+    let high = g.u64_at(p + 24);
+    assert_eq!(low, 0x10_0000_0000);
+    assert_eq!(high, 0x20_0000_0000 - 1);
+    assert_eq!(g.u64_at(p), 4u64 << 32);
+    assert_eq!(g.u64_at(p + 32), 0x5a5a5a5a5a5a5a5a);
+    let a = g.call("XMemVirtualAlloc", &[0, size, 0x20402000, 0x21, 4]);
+    let b = g.call("XMemVirtualAlloc", &[0, size, 0x20402000, 3, 0x801]);
+    assert_eq!(a, low);
+    assert_eq!(b, a + size);
+    assert!(g.memory.read_u64(a).is_err());
+    assert!(g.memory.read_u64(b).is_err());
+    assert_eq!(
+        g.call("XMemVirtualAlloc", &[0, size, 0x20402000, 3, 0x801]),
+        0
+    );
+    g.memory.write_u32(p + 4, 3).unwrap();
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[p]), 0x800700aa);
+    assert_eq!(g.u64_at(p + 16), low);
+    assert_eq!(g.u64_at(p + 24), high);
+    assert_eq!(g.call("ReleaseSparseReservation", &[a + 65536]), 0);
+    assert_eq!(g.call("ReleaseSparseReservation", &[a]), 1);
+    assert_eq!(g.call("ReleaseSparseReservation", &[a]), 0);
+    assert_eq!(
+        g.call("XMemVirtualAlloc", &[0, size, 0x20402000, 0x21, 4]),
+        a
+    );
+    assert_eq!(g.call("ReleaseSparseReservation", &[a]), 1);
+    assert_eq!(g.call("ReleaseSparseReservation", &[b]), 1);
+}

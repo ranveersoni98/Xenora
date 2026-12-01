@@ -187,6 +187,8 @@ pub struct GuestMemory {
     /// spans; the records themselves cost no per-byte backing and exist so
     /// later allocations cannot reuse the uncommitted holes.
     module_reservations: Vec<(u64, u64)>,
+    wave48_sparse: Vec<(u64, u64)>,
+    wave48_gpu_count: Option<u32>,
     private_heaps: std::collections::BTreeSet<u64>,
     private_heap_serial: u64,
     // Stable errno pointers indexed by the guest thread's TEB address.
@@ -300,6 +302,7 @@ impl GuestMemory {
             && self
                 .module_reservations
                 .iter()
+                .chain(self.wave48_sparse.iter())
                 .any(|&(reservation_base, reservation_end)| {
                     reservation_base <= base && base < reservation_end
                 });
@@ -350,6 +353,7 @@ impl GuestMemory {
     fn reservation_overlaps(&self, base: u64, end: u64) -> bool {
         self.module_reservations
             .iter()
+            .chain(self.wave48_sparse.iter())
             .any(|&(reservation_base, reservation_end)| {
                 base < reservation_end && reservation_base < end
             })
@@ -399,6 +403,83 @@ impl GuestMemory {
             .retain(|region| !(base <= region.base && region.base < end));
         self.function_tables
             .retain(|table| table.image_base() != base);
+        true
+    }
+
+    /// Configure a synthetic, guest-only GPU VA aperture. No host pointer,
+    /// Metal resource, physical page or CPU/GPU alias is created here.
+    pub(crate) fn wave48_configure_gpu_va(&mut self, count: u32) -> Result<(u64, u64), u32> {
+        if !matches!(count, 3 | 4) {
+            return Err(0x80004001);
+        }
+        if self.wave48_gpu_count.is_some_and(|old| old != count) {
+            return Err(0x800700aa);
+        }
+        self.wave48_gpu_count = Some(count);
+        // A deliberately bounded software address domain below 40 bits.
+        // These are guest VAs, not Metal GPU addresses or host allocations.
+        Ok((0x10_0000_0000, 0x20_0000_0000 - 1))
+    }
+
+    /// Reserve a half-open span without committing any backing bytes.
+    /// Uses the same collision authority as module and heap placement.
+    pub(crate) fn wave48_reserve_gpu_va(
+        &mut self,
+        requested: u64,
+        size: u64,
+    ) -> Result<u64, MemoryError> {
+        const LOW: u64 = 0x10_0000_0000;
+        const END: u64 = 0x20_0000_0000;
+        const ALIGN: u64 = 0x1_0000;
+        let max = match self.wave48_gpu_count {
+            Some(3) => 16u64 << 30,
+            Some(4) => 24u64 << 30,
+            _ => return Err(MemoryError::AllocationFailed),
+        };
+        if size == 0 || size % ALIGN != 0 || size > max || self.wave48_sparse.len() >= 32 {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let intervals = self.occupied_intervals();
+        let base = if requested != 0 {
+            if requested % ALIGN != 0 || requested < LOW {
+                return Err(MemoryError::AllocationFailed);
+            }
+            requested
+        } else {
+            let mut candidate = LOW;
+            for (lo, hi) in intervals.iter().copied() {
+                let stop = candidate.checked_add(size).ok_or(MemoryError::Overflow)?;
+                if stop <= lo {
+                    break;
+                }
+                if candidate < hi {
+                    candidate = hi
+                        .checked_next_multiple_of(ALIGN)
+                        .ok_or(MemoryError::Overflow)?;
+                }
+            }
+            candidate
+        };
+        let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
+        if base < LOW
+            || end > END
+            || self.first_region_overlap(base, end).is_some()
+            || self.reservation_overlaps(base, end)
+        {
+            return Err(MemoryError::OverlappingRegion { base, size });
+        }
+        self.wave48_sparse.push((base, end));
+        self.wave48_sparse.sort_unstable();
+        Ok(base)
+    }
+
+    /// Explicit fixture-only teardown of an uncommitted reservation. Do not
+    /// conflate the as-yet-unverified native free contract with this operation.
+    pub(crate) fn wave48_release_gpu_va(&mut self, base: u64) -> bool {
+        let Some(i) = self.wave48_sparse.iter().position(|&(lo, _)| lo == base) else {
+            return false;
+        };
+        self.wave48_sparse.remove(i);
         true
     }
 
@@ -581,12 +662,24 @@ impl GuestMemory {
             .ok_or(MemoryError::Overflow)?;
         let mut region_index = 0;
         let mut reservation_index = 0;
+        let combined;
+        let reservations = if self.wave48_sparse.is_empty() {
+            self.module_reservations.as_slice()
+        } else {
+            combined = {
+                let mut all = self.module_reservations.clone();
+                all.extend_from_slice(&self.wave48_sparse);
+                all.sort_unstable();
+                all
+            };
+            combined.as_slice()
+        };
         loop {
             let region = self
                 .regions
                 .get(region_index)
                 .map(|region| (region.base, region.base + region.data.len() as u64));
-            let reservation = self.module_reservations.get(reservation_index).copied();
+            let reservation = reservations.get(reservation_index).copied();
             let Some((interval_base, interval_end)) = (match (region, reservation) {
                 (Some(region), Some(reservation)) => Some(if region.0 <= reservation.0 {
                     region
@@ -656,6 +749,7 @@ impl GuestMemory {
         let reservation_boundary = self
             .module_reservations
             .iter()
+            .chain(self.wave48_sparse.iter())
             .filter_map(|&(reservation_base, reservation_end)| {
                 if reservation_base <= base && base < reservation_end {
                     Some(base)
@@ -1401,6 +1495,50 @@ mod tests {
             Ok(moved)
         );
         assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, moved), Some(1));
+    }
+
+    #[test]
+    fn wave48_sparse_reservations_are_uncommitted_and_exclusive() {
+        let mut m = GuestMemory::new();
+        let size = 24u64 << 30;
+        assert!(m.wave48_reserve_gpu_va(0, size).is_err());
+        let (low, high) = m.wave48_configure_gpu_va(4).unwrap();
+        let before = m.usage();
+        let a = m.wave48_reserve_gpu_va(0, size).unwrap();
+        let b = m.wave48_reserve_gpu_va(0, size).unwrap();
+        assert_eq!(a, low);
+        assert_eq!(b, a + size);
+        assert!(b + size - 1 <= high);
+        assert_eq!(m.usage(), before);
+        assert!(m.read_u8(a).is_err());
+        assert!(
+            m.map_region(a, 65536, MemoryPermissions::READ_WRITE)
+                .is_err()
+        );
+        assert!(m.reserve_module_image_span(a, a + 65536).is_err());
+        assert!(m.wave48_reserve_gpu_va(a, 65536).is_err());
+        assert!(m.wave48_reserve_gpu_va(0, size).is_err());
+        assert!(m.wave48_configure_gpu_va(3).is_err());
+        assert!(!m.wave48_release_gpu_va(a + 65536));
+        assert!(m.wave48_release_gpu_va(a));
+        assert!(!m.wave48_release_gpu_va(a));
+        assert_eq!(m.wave48_reserve_gpu_va(0, size), Ok(a));
+        assert_eq!(m.usage(), before);
+    }
+    #[test]
+    fn wave48_sparse_validation_and_static_collision() {
+        let mut m = GuestMemory::new();
+        assert!(m.wave48_configure_gpu_va(2).is_err());
+        let (low, _) = m.wave48_configure_gpu_va(3).unwrap();
+        m.map_region(low, 65536, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(m.wave48_reserve_gpu_va(0, 0).is_err());
+        assert!(m.wave48_reserve_gpu_va(0, 1).is_err());
+        assert!(m.wave48_reserve_gpu_va(0, 24u64 << 30).is_err());
+        assert!(m.wave48_reserve_gpu_va(low, 65536).is_err());
+        assert_eq!(m.wave48_reserve_gpu_va(0, 65536), Ok(low + 65536));
+        assert_eq!(m.wave48_configure_gpu_va(3).unwrap().0, low);
+        assert!(m.wave48_reserve_gpu_va(u64::MAX - 65535, 65536).is_err());
     }
 
     #[test]
@@ -2965,6 +3103,7 @@ impl GuestMemory {
             .map(|region| (region.base, region.base + region.data.len() as u64))
             .collect();
         intervals.extend_from_slice(&self.module_reservations);
+        intervals.extend_from_slice(&self.wave48_sparse);
         intervals.sort_unstable();
         // Coalesce overlapping and adjacent intervals into their union.
         // Committed module headers and sections lie inside their retained

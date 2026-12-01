@@ -3,6 +3,7 @@
 //! Bounded synthetic C: drive with no host filesystem mapping.
 
 use super::crt_files::{EEXIST, ENOENT, ENOSPC};
+use super::iocp::FileCompletion;
 use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
     ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_LOCKED, ERROR_NOT_SUPPORTED, GuestObject,
@@ -15,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FILE_API: &str = "api-ms-win-core-file-l1-1-0.dll";
-const FILE_API_2: &str = "api-ms-win-core-file-l2-1-0.dll";
 const CRT_FILESYSTEM_API: &str = "api-ms-win-crt-filesystem-l1-1-0.dll";
 const INVALID_HANDLE: u64 = u64::MAX;
 const READ: u32 = 0x8000_0000;
@@ -37,6 +37,8 @@ const MAX_FILES: usize = 256;
 const MAX_DIRECTORIES: usize = 256;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFER: usize = 1024 * 1024;
+/// FILE_FLAG_OVERLAPPED in CreateFile's flags-and-attributes argument.
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
 #[derive(Clone)]
 pub(super) struct OpenFile {
@@ -46,6 +48,11 @@ pub(super) struct OpenFile {
     open_access: u32,
     pub(super) access: u32,
     share: u32,
+    // Whether this open instance was created for overlapped I/O. Association
+    // is permanent once made and cloned with a duplicated handle, matching the
+    // shared file object the duplicated Win32 handles name.
+    pub(super) overlapped: bool,
+    pub(super) completion: Option<FileCompletion>,
     // A directory opens only through the backup-semantics flag and supports
     // no read or write: the handle exists so callers can prove the entry is
     // a directory and close it again, which is all the win32 opendir chain
@@ -71,6 +78,8 @@ impl OpenFile {
             open_access: access,
             access,
             share: 0,
+            overlapped: false,
+            completion: None,
             directory: false,
             reparse: false,
         }
@@ -820,6 +829,71 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed file-mode and type-query services, one per catalog handler ----
+
+/// AreFileApisANSI answers the selected file API mode exactly as documented.
+pub(super) fn are_file_apis_ansi_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    Ok(u64::from(state.file_apis_use_ansi()))
+}
+
+/// SetFileApisToANSI selects the ANSI mode exactly as documented.
+pub(super) fn set_file_apis_to_ansi_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    state.set_file_apis_ansi(true);
+    Ok(0)
+}
+
+/// SetFileApisToOEM selects the OEM mode exactly as documented.
+pub(super) fn set_file_apis_to_oem_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    state.set_file_apis_ansi(false);
+    Ok(0)
+}
+
+/// IsDBCSLeadByteEx answers 0: the machine carries no double-byte codepage.
+pub(super) fn is_dbcs_lead_byte_ex_typed() -> Result<u64, ExitReason> {
+    Ok(0)
+}
+
+/// LocalFileTimeToFileTime is the bounded UTC identity: the machine models
+/// no timezone database, so local time is UTC exactly as documented for a
+/// machine in the UTC zone.
+pub(super) fn local_filetime_to_filetime_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    input: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let Some(value) = read_filetime(memory, input) else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    };
+    if output != 0 && memory.write_u64(output, value).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+/// GetFileType answers the documented type of the handle: the console
+/// handles are character devices whether or not a mode was ever queried, a
+/// NUL file is a character device, and a handle the file API does not know
+/// has no type.
+pub(super) fn get_file_type_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    if matches!(handle, 0x101..=0x103) {
+        return Ok(2); // FILE_TYPE_CHAR
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) if is_nul_path(&file.path) => Ok(2), // FILE_TYPE_CHAR
+        Some(GuestObject::File(_)) => Ok(1),                               // FILE_TYPE_DISK
+        Some(GuestObject::Pipe { .. }) => Ok(3),                           // FILE_TYPE_PIPE
+        Some(_) => Ok(0),                                                  // FILE_TYPE_UNKNOWN
+        None => state.fail(teb, ERROR_INVALID_HANDLE, 0),
+    }
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -832,13 +906,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         // flag bit the machine models, and it matters only for directories.
         let backup_semantics = flags & 0x0200_0000 != 0;
         let open_reparse = flags & 0x0020_0000 != 0;
+        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
         if args.r9 != 0
             // BACKUP_SEMANTICS and OPEN_REPARSE_POINT are accepted beside
             // the zero and normal attribute flags: on a file the first is a
             // no-op on Windows itself, the machine models no backup
             // privilege, and directories refuse on their own path below.
             || template != 0
-            || !matches!(flags & !0x0220_0000, 0 | 0x80)
+            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
             || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
             || share & !3 != 0
         {
@@ -880,6 +955,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: false,
                     reparse: false,
                 }),
@@ -917,6 +994,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: false,
                     reparse: true,
                 }),
@@ -946,6 +1025,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: true,
                     reparse: false,
                 }),
@@ -997,6 +1078,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 open_access: access,
                 access,
                 share,
+                overlapped,
+                completion: None,
                 directory: false,
                 reparse: false,
             }),
@@ -1015,9 +1098,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         // flag bit the machine models, and it matters only for directories.
         let backup_semantics = flags & 0x0200_0000 != 0;
         let open_reparse = flags & 0x0020_0000 != 0;
+        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
         if args.r9 != 0
             || template != 0
-            || !matches!(flags & !0x0220_0000, 0 | 0x80)
+            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
             || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
             || share & !3 != 0
         {
@@ -1058,6 +1142,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: false,
                     reparse: false,
                 }),
@@ -1085,6 +1171,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         open_access: access,
                         access,
                         share,
+                        overlapped,
+                        completion: None,
                         directory: false,
                         reparse: true,
                     }),
@@ -1115,6 +1203,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: true,
                     reparse: false,
                 }),
@@ -1166,6 +1256,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 open_access: access,
                 access,
                 share,
+                overlapped,
+                completion: None,
                 directory: false,
                 reparse: false,
             }),
@@ -1174,264 +1266,26 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     });
 
     let create = Arc::clone(state);
-    registry.register(KERNEL32, "CreateDirectoryW", move |args, cpu, memory| {
-        if args.rdx != 0 {
-            return create.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let Some(path) =
-            kernel32_path_w(&create, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return create.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = create.objects.lock().expect("guest object state");
-        match create_directory(&mut objects, &path) {
-            Ok(()) => Ok(1),
-            Err(error) => create.fail(cpu.gs_base, error, 0),
-        }
-    });
 
     let create_a = Arc::clone(state);
-    registry.register(KERNEL32, "CreateDirectoryA", move |args, cpu, memory| {
-        if args.rdx != 0 {
-            return create_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let Some(path) =
-            kernel32_path_a(&create_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return create_a.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = create_a.objects.lock().expect("guest object state");
-        match create_directory(&mut objects, &path) {
-            Ok(()) => Ok(1),
-            Err(error) => create_a.fail(cpu.gs_base, error, 0),
-        }
-    });
 
     let remove = Arc::clone(state);
-    registry.register(KERNEL32, "RemoveDirectoryW", move |args, cpu, memory| {
-        let Some(path) =
-            kernel32_path_w(&remove, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return remove.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = remove.objects.lock().expect("guest object state");
-        match remove_directory(&mut objects, &path) {
-            Ok(()) => Ok(1),
-            Err(error) => remove.fail(cpu.gs_base, error, 0),
-        }
-    });
 
     let remove_a = Arc::clone(state);
-    registry.register(KERNEL32, "RemoveDirectoryA", move |args, cpu, memory| {
-        let Some(path) =
-            kernel32_path_a(&remove_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return remove_a.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = remove_a.objects.lock().expect("guest object state");
-        match remove_directory(&mut objects, &path) {
-            Ok(()) => Ok(1),
-            Err(error) => remove_a.fail(cpu.gs_base, error, 0),
-        }
-    });
 
     let delete = Arc::clone(state);
-    registry.register(KERNEL32, "DeleteFileW", move |args, cpu, memory| {
-        let Some(path) = guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-            return delete.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = delete.objects.lock().expect("guest object state");
-        if objects.directories.contains(&path) {
-            return delete.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let parent = parent(&path);
-        if !parent.is_empty() && !objects.directories.contains(parent) {
-            return delete.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-        }
-        if objects
-            .handles
-            .values()
-            .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
-        {
-            return delete.fail(cpu.gs_base, SHARING_VIOLATION, 0);
-        }
-        if !objects.drive_remove(&path) {
-            return delete.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-        }
-        Ok(1)
-    });
 
     let attributes = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileAttributesW", move |args, cpu, memory| {
-        const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
-        let Some(path) =
-            kernel32_path_w(&attributes, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return attributes.fail(cpu.gs_base, INVALID_NAME, INVALID_ATTRIBUTES);
-        };
-        let objects = attributes.objects.lock().expect("guest object state");
-        if objects.directories.contains(&path) {
-            return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
-        }
-        if objects.symlinks.contains_key(&path) {
-            // FILE_ATTRIBUTE_REPARSE_POINT over the normal bits, exactly as
-            // the link answers on Windows - and what busybox-w32's own
-            // is_symlink reads to tell the link from the file.
-            return Ok(0x80 | 0x400);
-        }
-        if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
-            return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
-        }
-        let parent = parent(&path);
-        let error = if parent.is_empty() || objects.directories.contains(parent) {
-            FILE_NOT_FOUND
-        } else {
-            PATH_NOT_FOUND
-        };
-        attributes.fail(cpu.gs_base, error, INVALID_ATTRIBUTES)
-    });
 
     let attributes_a = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileAttributesA", move |args, cpu, memory| {
-        const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
-        let Some(path) =
-            kernel32_path_a(&attributes_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return attributes_a.fail(cpu.gs_base, INVALID_NAME, INVALID_ATTRIBUTES);
-        };
-        let objects = attributes_a.objects.lock().expect("guest object state");
-        if objects.directories.contains(&path) {
-            return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
-        }
-        if objects.symlinks.contains_key(&path) {
-            // FILE_ATTRIBUTE_REPARSE_POINT over the normal bits, exactly as
-            // the link answers on Windows - and what busybox-w32's own
-            // is_symlink reads to tell the link from the file.
-            return Ok(0x80 | 0x400);
-        }
-        if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
-            return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
-        }
-        let parent = parent(&path);
-        let error = if parent.is_empty() || objects.directories.contains(parent) {
-            FILE_NOT_FOUND
-        } else {
-            PATH_NOT_FOUND
-        };
-        attributes_a.fail(cpu.gs_base, error, INVALID_ATTRIBUTES)
-    });
 
     let rename = Arc::clone(state);
-    registry.register(KERNEL32, "MoveFileW", move |args, cpu, memory| {
-        let Some(source) =
-            kernel32_path_w(&rename, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(target) =
-            kernel32_path_w(&rename, memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = rename.objects.lock().expect("guest object state");
-        match move_file(&mut objects, &source, &target) {
-            Ok(()) => Ok(1),
-            Err(error) => rename.fail(cpu.gs_base, error, 0),
-        }
-    });
 
     let rename_a = Arc::clone(state);
-    registry.register(KERNEL32, "MoveFileA", move |args, cpu, memory| {
-        let Some(source) =
-            kernel32_path_a(&rename_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_a.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(target) =
-            kernel32_path_a(&rename_a, memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_a.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = rename_a.objects.lock().expect("guest object state");
-        match move_file(&mut objects, &source, &target) {
-            Ok(()) => Ok(1),
-            Err(error) => rename_a.fail(cpu.gs_base, error, 0),
-        }
-    });
 
     let rename_ex = Arc::clone(state);
-    registry.register(KERNEL32, "MoveFileExA", move |args, cpu, memory| {
-        // MOVEFILE_DELAY_UNTIL_REBOOT is meaningless without a boot to wait
-        // for; the copy-across-volumes flag is inert with the one drive.
-        const REPLACE_EXISTING: u64 = 1;
-        const DELAY_UNTIL_REBOOT: u64 = 4;
-        if args.r8 & DELAY_UNTIL_REBOOT != 0 {
-            return rename_ex.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        // Both names resolve against the working directory, exactly as the
-        // kernel32 file services resolve them on Windows: busybox-w32's own
-        // mingw_rename falls back to MoveFileEx with what the user typed,
-        // without the CRT's own absolutizing, and sed -i depends on it.
-        let Some(raw_source) =
-            read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(raw_target) =
-            read_guest_path_a(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(source) = resolve_bare_path(&rename_ex, &raw_source) else {
-            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(target) = resolve_bare_path(&rename_ex, &raw_target) else {
-            return rename_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = rename_ex.objects.lock().expect("guest object state");
-        if args.r8 & REPLACE_EXISTING != 0 {
-            objects.drive_remove(&target);
-        }
-        match move_file(&mut objects, &source, &target) {
-            Ok(()) => Ok(1),
-            Err(error) => rename_ex.fail(cpu.gs_base, error, 0),
-        }
-    });
 
     let rename_ex_w = Arc::clone(state);
-    registry.register(KERNEL32, "MoveFileExW", move |args, cpu, memory| {
-        // MOVEFILE_DELAY_UNTIL_REBOOT is meaningless without a boot to wait
-        // for; the copy-across-volumes flag is inert with the one drive.
-        const REPLACE_EXISTING: u64 = 1;
-        const DELAY_UNTIL_REBOOT: u64 = 4;
-        if args.r8 & DELAY_UNTIL_REBOOT != 0 {
-            return rename_ex_w.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let Some(raw_source) =
-            read_guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(raw_target) =
-            read_guest_path(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(source) = resolve_bare_path(&rename_ex_w, &raw_source) else {
-            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let Some(target) = resolve_bare_path(&rename_ex_w, &raw_target) else {
-            return rename_ex_w.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut objects = rename_ex_w.objects.lock().expect("guest object state");
-        if args.r8 & REPLACE_EXISTING != 0 {
-            objects.drive_remove(&target);
-        }
-        match move_file(&mut objects, &source, &target) {
-            Ok(()) => Ok(1),
-            Err(error) => rename_ex_w.fail(cpu.gs_base, error, 0),
-        }
-    });
 
     // The volume enumeration walks the machine's one volume, then ends.
     for (symbol, wide) in [("FindFirstVolumeW", true), ("FindFirstVolumeA", false)] {
@@ -1473,15 +1327,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     }
 
     let volume_close = Arc::clone(state);
-    registry.register(KERNEL32, "FindVolumeClose", move |args, cpu, memory| {
-        let _ = memory;
-        let mut objects = volume_close.objects.lock().expect("guest object state");
-        if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
-            return volume_close.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        objects.handles.remove(&args.rcx);
-        Ok(1)
-    });
 
     // The volume information is fixed: one label, one serial, the hosted
     // filesystem's limits.
@@ -1815,47 +1660,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     }
 
     let find_close = Arc::clone(state);
-    registry.register(KERNEL32, "FindClose", move |args, cpu, _| {
-        let mut objects = find_close.objects.lock().expect("guest object state");
-        if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
-            return find_close.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        objects.handles.remove(&args.rcx);
-        Ok(1)
-    });
 
     let size = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileSizeEx", move |args, cpu, memory| {
-        let objects = size.objects.lock().expect("guest object state");
-        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-            return size.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        let bytes = objects
-            .files
-            .get(&file.path)
-            .expect("open file exists")
-            .len();
-        if args.rdx == 0 || memory.write_u64(args.rdx, bytes as u64).is_err() {
-            return size.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        Ok(1)
-    });
-
-    // Record the selected file API mode. Narrow paths use UTF-8 in both modes.
-    let ansi_query = Arc::clone(state);
-    registry.register(KERNEL32, "AreFileApisANSI", move |_, _, _| {
-        Ok(u64::from(ansi_query.file_apis_use_ansi()))
-    });
-    let ansi_set = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileApisToANSI", move |_, _, _| {
-        ansi_set.set_file_apis_ansi(true);
-        Ok(0)
-    });
-    let oem_set = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileApisToOEM", move |_, _, _| {
-        oem_set.set_file_apis_ansi(false);
-        Ok(0)
-    });
 
     // Free space of the confined synthetic volume: the drive's byte budget
     // and the bytes its files hold, in clusters of one 4096-byte sector.
@@ -1908,88 +1714,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     }
 
     let seek = Arc::clone(state);
-    registry.register(KERNEL32, "SetFilePointerEx", move |args, cpu, memory| {
-        let mut objects = seek.objects.lock().expect("guest object state");
-        let super::ObjectState { handles, files, .. } = &mut *objects;
-        let Some(GuestObject::File(file)) = handles.get_mut(&args.rcx) else {
-            return seek.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.access & (READ | WRITE) == 0 {
-            return seek.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let origin = match args.r9 as u32 {
-            0 => None,
-            1 => Some(file.position.load(Ordering::Relaxed)),
-            2 => Some(files.get(&file.path).expect("open file exists").len() as u64),
-            _ => return seek.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0),
-        };
-        let position = match origin {
-            None => args.rdx,
-            Some(origin) => {
-                let distance = args.rdx as i64;
-                if distance.is_negative() && distance.unsigned_abs() > origin {
-                    return seek.fail(cpu.gs_base, NEGATIVE_SEEK, 0);
-                }
-                let Some(position) = origin.checked_add_signed(distance) else {
-                    return seek.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-                };
-                position
-            }
-        };
-        if args.r8 != 0 && memory.write_u64(args.r8, position).is_err() {
-            return seek.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        file.position.store(position, Ordering::Relaxed);
-        Ok(1)
-    });
 
     let truncate = Arc::clone(state);
-    registry.register(KERNEL32, "SetEndOfFile", move |args, cpu, _| {
-        let now = truncate
-            .objects
-            .lock()
-            .expect("guest object state")
-            .stamp_now();
-        let mut objects = truncate.objects.lock().expect("guest object state");
-        let super::ObjectState {
-            handles,
-            files,
-            file_times,
-            hardlinks,
-            ..
-        } = &mut *objects;
-        let Some(GuestObject::File(file)) = handles.get(&args.rcx) else {
-            return truncate.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.access & WRITE == 0 {
-            return truncate.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let position = file.position.load(Ordering::Relaxed);
-        if position > MAX_BYTES as u64 {
-            return truncate.fail(cpu.gs_base, DISK_FULL, 0);
-        }
-        let used = files.values().map(Vec::len).sum::<usize>();
-        let data = files.get_mut(&file.path).expect("open file exists");
-        let length = position as usize;
-        let growth = length.saturating_sub(data.len());
-        if growth > MAX_BYTES - used {
-            return truncate.fail(cpu.gs_base, DISK_FULL, 0);
-        }
-        data.try_reserve_exact(growth)
-            .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
-        if length < data.len() {
-            data.truncate(length);
-            data.shrink_to_fit();
-        } else {
-            data.resize(length, 0);
-        }
-        let canonical = hardlinks
-            .get(&file.path)
-            .map_or(file.path.as_str(), String::as_str);
-        let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
-        times[2] = now;
-        Ok(1)
-    });
 
     // GetFullPathName resolves a relative name against the synthetic root
     // and answers the `c:\` form, in either width. There is no current
@@ -2101,85 +1827,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // drive keeps no attribute state yet, so setting normal succeeds and
     // anything else is refused rather than silently dropped.
     let set_attributes = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileAttributesW", move |args, cpu, memory| {
-        let Some(path) =
-            kernel32_path_w(&set_attributes, memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return set_attributes.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        if args.rdx != 0x80 && args.rdx != 0x20 {
-            return set_attributes.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let objects = set_attributes.objects.lock().expect("guest object state");
-        if !objects.files.contains_key(&path)
-            && !objects.hardlinks.contains_key(&path)
-            && !objects.directories.contains(&path)
-        {
-            return set_attributes.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-        }
-        Ok(1)
-    });
 
     let set_attributes_a = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileAttributesA", move |args, cpu, memory| {
-        let Some(path) = kernel32_path_a(&set_attributes_a, memory, args.rcx)
-            .map_err(ExitReason::MemoryFault)?
-        else {
-            return set_attributes_a.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        if args.rdx != 0x80 && args.rdx != 0x20 {
-            return set_attributes_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let objects = set_attributes_a.objects.lock().expect("guest object state");
-        if !objects.files.contains_key(&path)
-            && !objects.hardlinks.contains_key(&path)
-            && !objects.directories.contains(&path)
-        {
-            return set_attributes_a.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-        }
-        Ok(1)
-    });
 
     // SetFilePointer: the 32-bit distance plus the high word in/out, the
     // pre-Ex form. Its error answer is u32::MAX with NO_ERROR ambiguity the
     // page documents; the guest reads GetLastError to disambiguate.
     let pointer = Arc::clone(state);
-    registry.register(KERNEL32, "SetFilePointer", move |args, cpu, memory| {
-        let objects = pointer.objects.lock().expect("guest object state");
-        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-            return pointer.fail(cpu.gs_base, ERROR_INVALID_HANDLE, u32::MAX as u64);
-        };
-        let low = args.rdx as u32;
-        let high_in = if args.r8 == 0 {
-            0i32
-        } else {
-            memory.read_u32(args.r8).unwrap_or(0) as i32
-        };
-        let distance = ((high_in as i64) << 32) | (low as i64 & 0xFFFF_FFFF);
-        let position = file.position.load(Ordering::Relaxed) as i64;
-        let length = objects
-            .files
-            .get(&file.path)
-            .map(|data| data.len() as i64)
-            .unwrap_or(0);
-        let base = match args.r9 as u32 {
-            0 => 0,
-            1 => position,
-            2 => length,
-            _ => return pointer.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, u32::MAX as u64),
-        };
-        let Some(new_position) = base.checked_add(distance) else {
-            return pointer.fail(cpu.gs_base, NEGATIVE_SEEK, u32::MAX as u64);
-        };
-        if new_position < 0 {
-            return pointer.fail(cpu.gs_base, NEGATIVE_SEEK, u32::MAX as u64);
-        }
-        file.position.store(new_position as u64, Ordering::Relaxed);
-        if args.r8 != 0 {
-            let _ = memory.write_u32(args.r8, (new_position >> 32) as u32);
-        }
-        Ok(new_position as u64 & 0xFFFF_FFFF)
-    });
 
     // GetTempFileNameA: a unique name of the `xxxTMP` form in the given
     // directory, in the narrow width the survey measured. The counter makes
@@ -2238,9 +1892,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     for (symbol, writing) in [("ReadFile", false), ("WriteFile", true)] {
         let state = Arc::clone(state);
         registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            if args.get(4, memory).map_err(ExitReason::MemoryFault)? != 0 {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
+            let overlapped = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
             let count = args.r8 as u32 as usize;
             if count > MAX_TRANSFER {
                 return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
@@ -2256,6 +1908,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
             };
             if let Some((pipe_state, is_write_end)) = pipe_end {
+                if overlapped != 0 {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
                 if writing != is_write_end {
                     return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
                 }
@@ -2310,6 +1965,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return Ok(1);
             }
             if !writing && args.rcx == state.standard_input_handle() {
+                if overlapped != 0 {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
                 // The standard input handle reads the captured input bytes,
                 // exactly as on Windows when input is redirected: the CRT
                 // streams and the handle layer name the same device.
@@ -2353,7 +2011,44 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 // again, never to read or write through.
                 return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
             }
-            if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
+            let overlapped_transfer = if overlapped == 0 {
+                if file.overlapped {
+                    // An overlapped file object needs a unique OVERLAPPED for
+                    // every transfer: the explicit offset is the operation's
+                    // only position.
+                    return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+                }
+                None
+            } else {
+                if !file.overlapped {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
+                let Some(completion) = file.completion.clone() else {
+                    // This first layer has no pending operation table, event
+                    // signaling or GetOverlappedResult. IOCP association is
+                    // therefore required before an overlapped transfer starts.
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                };
+                let offsets = overlapped
+                    .checked_add(16)
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                let event = overlapped
+                    .checked_add(24)
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                if memory.read_u64(event).map_err(ExitReason::MemoryFault)? != 0 {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
+                if !super::iocp::completion_has_capacity(&completion.port) {
+                    return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
+                }
+                Some((
+                    memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?,
+                    completion,
+                ))
+            };
+            if (args.r9 == 0 && overlapped_transfer.is_none())
+                || (args.r9 != 0 && memory.check_write(args.r9, 4).is_err())
+            {
                 return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
             }
 
@@ -2373,7 +2068,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 0
             };
             let data = files.get_mut(&file.path).expect("open file exists");
-            let position = file.position.load(Ordering::Relaxed);
+            let position = overlapped_transfer.as_ref().map_or_else(
+                || file.position.load(Ordering::Relaxed),
+                |(offset, _)| *offset,
+            );
             let transferred = if writing {
                 if count == 0 {
                     0
@@ -2419,11 +2117,23 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
                 transferred
             };
-            memory
-                .write_u32(args.r9, transferred as u32)
-                .map_err(ExitReason::MemoryFault)?;
-            file.position
-                .store(position + transferred as u64, Ordering::Relaxed);
+            if args.r9 != 0 {
+                memory
+                    .write_u32(args.r9, transferred as u32)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+            if let Some((_, completion)) = overlapped_transfer {
+                super::iocp::queue_file_completion(
+                    &state,
+                    &completion.port,
+                    transferred as u32,
+                    completion.key,
+                    overlapped,
+                );
+            } else {
+                file.position
+                    .store(position + transferred as u64, Ordering::Relaxed);
+            }
             Ok(1)
         });
     }
@@ -2431,69 +2141,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // The Ex forms take their 64-bit offset from the two DWORDs after
     // the Internal fields of the x64 OVERLAPPED. UnlockFileEx has no flags,
     // so its length and pointer arguments appear one place earlier.
-    for (symbol, unlock, length_arg) in [("LockFileEx", false, 3), ("UnlockFileEx", true, 2)] {
-        let lock_state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let handle = args.rcx;
-            let mut objects = lock_state.objects.lock().expect("guest object state");
-            let path = match objects.handles.get(&handle) {
-                Some(GuestObject::File(file)) if file.access & (READ | WRITE) != 0 => {
-                    file.path.clone()
-                }
-                Some(GuestObject::File(_)) => {
-                    return lock_state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-                }
-                _ => return lock_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-            };
-            let overlapped = args
-                .get(length_arg + 2, memory)
-                .map_err(ExitReason::MemoryFault)?;
-            let offsets = overlapped
-                .checked_add(16)
-                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-            let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
-            let length = u64::from(
-                args.get(length_arg + 1, memory)
-                    .map_err(ExitReason::MemoryFault)? as u32,
-            ) << 32
-                | u64::from(
-                    args.get(length_arg, memory)
-                        .map_err(ExitReason::MemoryFault)? as u32,
-                );
-            let exclusive = !unlock && args.rdx & 2 != 0;
-            let ranges = objects.locks.entry(path).or_default();
-            match update_range_lock(ranges, handle, offset, length, exclusive, unlock) {
-                Ok(()) => Ok(1),
-                Err(error) => lock_state.fail(cpu.gs_base, error, 0),
-            }
-        });
-    }
-
-    for (symbol, unlock) in [("LockFile", false), ("UnlockFile", true)] {
-        let lock_state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let handle = args.rcx;
-            let mut objects = lock_state.objects.lock().expect("guest object state");
-            let path = match objects.handles.get(&handle) {
-                Some(GuestObject::File(file)) if file.access & (READ | WRITE) != 0 => {
-                    file.path.clone()
-                }
-                Some(GuestObject::File(_)) => {
-                    return lock_state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-                }
-                _ => return lock_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-            };
-            let offset = (args.r8 as u32 as u64) << 32 | args.rdx as u32 as u64;
-            let length = (args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32 as u64)
-                << 32
-                | args.r9 as u32 as u64;
-            let ranges = objects.locks.entry(path).or_default();
-            match update_range_lock(ranges, handle, offset, length, true, unlock) {
-                Ok(()) => Ok(1),
-                Err(error) => lock_state.fail(cpu.gs_base, error, 0),
-            }
-        });
-    }
 
     // The CRT file-system services the runtime library links against
     // `ucrtbase.dll`. `_fullpath` is GetFullPathName of the narrow form with
@@ -2626,139 +2273,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     }
 
     let peek = Arc::clone(state);
-    registry.register(KERNEL32, "PeekNamedPipe", move |args, cpu, memory| {
-        // The pipe is never copied out through the data argument here: the
-        // hosted caller peeks to know how much there is, not to take it early.
-        let pipe_end = {
-            let objects = peek.objects.lock().expect("guest object state");
-            match objects.handles.get(&args.rcx) {
-                Some(GuestObject::Pipe { state, write }) => Some((Arc::clone(state), *write)),
-                Some(_) => None,
-                None => return peek.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-            }
-        };
-        let Some((pipe_state, is_write_end)) = pipe_end else {
-            return peek.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if is_write_end {
-            return peek.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let pipe = pipe_state.lock().expect("pipe state");
-        // An empty pipe reports broken once no write can arrive: the write
-        // end closed, or it is open only in processes that stay suspended
-        // while this one runs - the synchronous process world means the
-        // block a reader would enter here can never lift. A process polling
-        // a pipe it writes itself later in the same run is the documented
-        // approximation, as the pipe reads are.
-        if pipe.buffer.is_empty() {
-            drop(pipe);
-            return peek.fail(cpu.gs_base, 109, 0); // ERROR_BROKEN_PIPE
-        }
-        let available = pipe.buffer.len() as u32;
-        // lpBytesRead is the number of bytes copied into the caller's buffer:
-        // nothing leaves the pipe, the copy is a look at the front bytes.
-        let copied = if args.rdx != 0 && args.r8 != 0 {
-            let take = (args.r8 as u32).min(available) as usize;
-            let bytes: Vec<u8> = pipe.buffer.iter().take(take).copied().collect();
-            if memory.write_bytes(args.rdx, &bytes).is_err() {
-                return peek.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            take as u32
-        } else {
-            0
-        };
-        if args.r9 != 0 {
-            memory
-                .write_u32(args.r9, copied)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        let total = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-        if total != 0 {
-            memory
-                .write_u32(total, available)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        let left = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-        if left != 0 {
-            memory.write_u32(left, 0).map_err(ExitReason::MemoryFault)?;
-        }
-        Ok(1)
-    });
 
     // The drive the hosted machine has: one fixed disk, letter C, large and
     // empty enough that the exact numbers do not matter to a correct program.
-    registry.register(KERNEL32, "GetLogicalDrives", |_, _, _| Ok(1 << 2));
-    for symbol in ["GetDriveTypeA", "GetDriveTypeW"] {
-        registry.register(KERNEL32, symbol, |_, _, _| {
-            // Whatever the path, the machine's drives are the one fixed disk:
-            // DRIVE_FIXED is 3.
-            Ok(3)
-        });
-    }
-    for symbol in ["GetDiskFreeSpaceExA", "GetDiskFreeSpaceExW"] {
-        let space = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            // The three output counts are 64-bit integers the caller reads as
-            // ULARGE_INTEGER: free to the user, total, free in total. A memory
-            // drive of one gigabyte with no quota difference.
-            let gig = 1u64 << 30;
-            // The three outputs are the register parameters rdx, r8 and r9:
-            // free to the caller, total bytes, total free bytes.
-            for pointer in [args.rdx, args.r8, args.r9] {
-                if pointer == 0 {
-                    continue;
-                }
-                if memory.check_write(pointer, 8).is_err() {
-                    return space.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                memory
-                    .write_u64(pointer, gig)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            if args.rdx == 0 && args.r8 == 0 && args.r9 == 0 {
-                return space.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            Ok(1)
-        });
-    }
-
-    let info = Arc::clone(state);
-    registry.register(KERNEL32, "SetHandleInformation", move |args, cpu, _| {
-        // The inheritance and protect-from-close flags are accepted and not
-        // stored: there is no child process to inherit into, and closing is
-        // the guest's own choice. What the call can still do is refuse an
-        // unknown handle, as documented.
-        let objects = info.objects.lock().expect("guest object state");
-        if objects.handles.contains_key(&args.rcx) {
-            Ok(1)
-        } else {
-            info.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0)
-        }
-    });
 
     let size = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileSize", move |args, cpu, memory| {
-        let objects = size.objects.lock().expect("guest object state");
-        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-            // The documented failure value is 0xFFFFFFFF, like a 4 GiB low
-            // word: the last error tells the two apart.
-            return size.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0xFFFF_FFFF);
-        };
-        let length = objects
-            .files
-            .get(&file.path)
-            .map(Vec::len)
-            .unwrap_or_default() as u64;
-        if args.rdx != 0 {
-            if memory.check_write(args.rdx, 4).is_err() {
-                return size.fail(cpu.gs_base, ERROR_NOACCESS, 0xFFFF_FFFF);
-            }
-            memory
-                .write_u32(args.rdx, (length >> 32) as u32)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        Ok(length & 0xFFFF_FFFF)
-    });
 
     let compressed = Arc::clone(state);
     registry.register(
@@ -2794,135 +2313,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     );
 
     let flush = Arc::clone(state);
-    registry.register(KERNEL32, "FlushFileBuffers", move |args, cpu, _| {
-        let objects = flush.objects.lock().expect("guest object state");
-        let file = match objects.handles.get(&args.rcx) {
-            Some(GuestObject::File(file)) => file,
-            _ => return flush.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-        };
-        if file.access & WRITE == 0 {
-            return flush.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        // The drive is memory: a write has nowhere further to be flushed to.
-        Ok(1)
-    });
-
-    let types = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileType", move |args, cpu, _| {
-        // The console handles answer FILE_TYPE_CHAR whether or not a mode was
-        // ever queried, as a real console does.
-        if matches!(args.rcx, 0x101..=0x103) {
-            return Ok(2); // FILE_TYPE_CHAR
-        }
-        let objects = types.objects.lock().expect("guest object state");
-        match objects.handles.get(&args.rcx) {
-            Some(GuestObject::File(file)) if is_nul_path(&file.path) => Ok(2), // FILE_TYPE_CHAR
-            Some(GuestObject::File(_)) => Ok(1),                               // FILE_TYPE_DISK
-            Some(GuestObject::Pipe { .. }) => Ok(3),                           // FILE_TYPE_PIPE
-            Some(_) => {
-                // A handle that is not a file has no type the file API knows.
-                Ok(0) // FILE_TYPE_UNKNOWN
-            }
-            None => types
-                .fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0u32)
-                .map(|_: u32| 0),
-        }
-    });
 
     // GetFileAttributesEx packs the attributes with the times and size.
     // The drive tracks no times: they answer the Unix epoch, a fixed valid
     // time rather than an invented one.
-    for (symbol, narrow) in [
-        ("GetFileAttributesExW", false),
-        ("GetFileAttributesExA", true),
-    ] {
-        let attributes_ex = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            // Only GetFileExInfoStandard (0) exists.
-            if args.rdx != 0 {
-                return attributes_ex.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            let Some(raw) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return attributes_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(path) = resolve_bare_path(&attributes_ex, &raw) else {
-                return attributes_ex.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            if args.r8 == 0 {
-                return attributes_ex.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            let objects = attributes_ex.objects.lock().expect("guest object state");
-            let (attributes, size) = if path.is_empty() || objects.directories.contains(&path) {
-                // The empty key is the volume root, which always is a directory.
-                (0x10u32, 0u64)
-            } else if objects.symlinks.contains_key(&path) {
-                // The reparse point answers itself here, exactly as
-                // GetFileAttributesEx reports the link rather than the
-                // target on Windows.
-                (0x80u32 | 0x400, 0u64)
-            } else if let Some(content) = objects.files.get(
-                objects
-                    .hardlinks
-                    .get(&path)
-                    .map_or(path.as_str(), String::as_str),
-            ) {
-                (0x80u32, content.len() as u64)
-            } else {
-                let parent = parent(&path);
-                let error = if parent.is_empty() || objects.directories.contains(parent) {
-                    FILE_NOT_FOUND
-                } else {
-                    PATH_NOT_FOUND
-                };
-                return attributes_ex.fail(cpu.gs_base, error, 0);
-            };
-            memory
-                .write_u32(args.r8, attributes)
-                .map_err(ExitReason::MemoryFault)?;
-            // Three FILETIMEs - creation, access, write - the times the
-            // drive tracks for the file, or the fixed Unix epoch for one it
-            // does not know.
-            let times_key = objects
-                .hardlinks
-                .get(&path)
-                .map_or(path.as_str(), String::as_str);
-            let times = objects
-                .file_times
-                .get(times_key)
-                .copied()
-                .unwrap_or(EPOCH_FILETIME3);
-            for (slot, offset) in [4u64, 12, 20].into_iter().enumerate() {
-                memory
-                    .write_u64(args.r8 + offset, times[slot])
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            memory
-                .write_u32(args.r8 + 28, (size >> 32) as u32)
-                .map_err(ExitReason::MemoryFault)?;
-            memory
-                .write_u32(args.r8 + 32, size as u32)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        });
-    }
-
-    // IsDBCSLeadByteEx: every code page the machine serves - UTF-8 and the
-    // documented Western pages 1252/437 - is either single-byte or UTF-8,
-    // neither of which has DBCS lead bytes. False is the correct answer for
-    // every byte, not a stub.
-    let lead_byte = Arc::clone(state);
-    registry.register(KERNEL32, "IsDBCSLeadByteEx", move |args, cpu, memory| {
-        let _ = memory;
-        let _ = args;
-        let _ = cpu;
-        let _ = &lead_byte;
-        Ok(0)
-    });
 
     // SetFileTime writes the times the drive now tracks: each non-null
     // FILETIME pointer replaces its slot of the file's creation, access and
@@ -2930,92 +2324,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // injected clock for the one process, machinery the machine does not
     // have.
     let set_file_time = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileTime", move |args, cpu, memory| {
-        let mut objects = set_file_time.objects.lock().expect("guest object state");
-        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-            return set_file_time.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
-            return set_file_time.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        let path = file.path.clone();
-        let times_key = objects
-            .hardlinks
-            .get(&path)
-            .map_or(path.as_str(), String::as_str)
-            .to_owned();
-        let mut times = objects
-            .file_times
-            .get(&times_key)
-            .copied()
-            .unwrap_or(EPOCH_FILETIME3);
-        let mut read_error = false;
-        for (index, pointer) in [args.rdx, args.r8, args.r9].into_iter().enumerate() {
-            if pointer == 0 {
-                continue;
-            }
-            match memory.read_u64(pointer) {
-                Ok(value) => times[index] = value,
-                Err(_) => read_error = true,
-            }
-        }
-        if read_error {
-            return set_file_time.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        objects.file_times.insert(times_key, times);
-        drop(objects);
-        Ok(1)
-    });
 
     let get_file_time = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileTime", move |args, cpu, memory| {
-        let objects = get_file_time.objects.lock().expect("guest object state");
-        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-            return get_file_time.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        let path = file.path.clone();
-        let times_key = objects
-            .hardlinks
-            .get(&path)
-            .map_or(path.as_str(), String::as_str)
-            .to_owned();
-        let times = objects
-            .file_times
-            .get(&times_key)
-            .copied()
-            .unwrap_or(EPOCH_FILETIME3);
-        drop(objects);
-        for (index, pointer) in [args.rdx, args.r8, args.r9].into_iter().enumerate() {
-            if pointer != 0 && memory.write_u64(pointer, times[index]).is_err() {
-                return get_file_time.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-        }
-        Ok(1)
-    });
 
     registry.alias(FILE_API, KERNEL32, "GetFileTime");
     let set_system_time = Arc::clone(state);
-    registry.register(KERNEL32, "SetSystemTime", move |args, cpu, memory| {
-        let _ = (args, memory);
-        set_system_time.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
-    });
-
-    // LocalFileTimeToFileTime: bounded UTC identity (no timezone DB modeled).
-    let local_ft = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "LocalFileTimeToFileTime",
-        move |args, cpu, memory| {
-            let Some(value) = read_filetime(memory, args.rcx) else {
-                return local_ft.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            };
-            if args.rdx != 0 && memory.write_u64(args.rdx, value).is_err() {
-                return local_ft.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            Ok(1)
-        },
-    );
-    registry.alias(FILE_API, KERNEL32, "LocalFileTimeToFileTime");
 
     // DeviceIoControl needs device drivers the machine does not have -
     // except the one control code the file system itself answers:
@@ -3024,59 +2337,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // buffer of Windows lays it out, which is the entire readlink chain of
     // a mingw guest.
     let device_control = Arc::clone(state);
-    registry.register(KERNEL32, "DeviceIoControl", move |args, cpu, memory| {
-        let objects = device_control.objects.lock().expect("guest object state");
-        let Some(object) = objects.handles.get(&args.rcx) else {
-            return device_control.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if args.rdx as u32 != 0x0009_00a8 {
-            return device_control.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let GuestObject::File(file) = object else {
-            return device_control.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        };
-        if !file.reparse {
-            return device_control.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        let Some(target) = objects.drive_readlink(&file.path) else {
-            return device_control.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-        };
-        let out = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-        let capacity = args.get(5, memory).map_err(ExitReason::MemoryFault)? as usize;
-        let returned = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-        // The substitute and print names sit in the path buffer back to
-        // back, both in the target text exactly as the link was written:
-        // offset 0 for the substitute, the substitute length for the print.
-        let wide: Vec<u16> = target.encode_utf16().collect();
-        let name_bytes = wide.len() * 2;
-        let total = 20 + name_bytes * 2;
-        if out == 0 || capacity < total {
-            return device_control.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        let mut block = vec![0u8; total];
-        block[0..4].copy_from_slice(&0xa000_000cu32.to_le_bytes()); // IO_REPARSE_TAG_SYMLINK
-        block[4..6].copy_from_slice(&((total - 8) as u16).to_le_bytes());
-        block[8..10].copy_from_slice(&0u16.to_le_bytes()); // substitute offset
-        block[10..12].copy_from_slice(&(name_bytes as u16).to_le_bytes());
-        block[12..14].copy_from_slice(&(name_bytes as u16).to_le_bytes()); // print offset
-        block[14..16].copy_from_slice(&(name_bytes as u16).to_le_bytes());
-        let relative = u32::from(!target.starts_with('\\'));
-        block[16..20].copy_from_slice(&relative.to_le_bytes());
-        for (index, unit) in wide.iter().enumerate() {
-            block[20 + index * 2..22 + index * 2].copy_from_slice(&unit.to_le_bytes());
-            block[20 + name_bytes + index * 2..22 + name_bytes + index * 2]
-                .copy_from_slice(&unit.to_le_bytes());
-        }
-        memory
-            .write_bytes(out, &block)
-            .map_err(ExitReason::MemoryFault)?;
-        if returned != 0 {
-            memory
-                .write_bytes(returned, &(total as u32).to_le_bytes())
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        Ok(1)
-    });
 
     for symbol in [
         "CreateFileW",
@@ -3133,15 +2393,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "GetFileAttributesExW",
         "GetFileAttributesExA",
         "UnlockFile",
-        "IsDBCSLeadByteEx",
         "SetFileTime",
-        "SetSystemTime",
         "DeviceIoControl",
     ] {
         registry.alias(FILE_API, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
-    registry.alias(FILE_API_2, KERNEL32, "MoveFileExW");
 }
 
 /// The shared state of one anonymous pipe: the bytes written and not yet read,
@@ -3933,4 +3190,844 @@ mod tests {
         drive.drive_mkdir("u").expect("first mkdir");
         assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
     }
+}
+
+pub(super) fn get_drive_type_typed() -> Result<u64, ExitReason> {
+    Ok(3)
+}
+
+pub(super) fn get_disk_free_space_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    free_to_user: u64,
+    total: u64,
+    total_free: u64,
+) -> Result<u64, ExitReason> {
+    let gig = 1u64 << 30;
+    for pointer in [free_to_user, total, total_free] {
+        if pointer == 0 {
+            continue;
+        }
+        if memory.check_write(pointer, 8).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        memory
+            .write_u64(pointer, gig)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if free_to_user == 0 && total == 0 && total_free == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_logical_drives_typed() -> Result<u64, ExitReason> {
+    Ok(1 << 2)
+}
+
+pub(super) fn set_handle_information_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    if objects.handles.contains_key(&handle) {
+        Ok(1)
+    } else {
+        state.fail(teb, ERROR_INVALID_HANDLE, 0)
+    }
+}
+
+pub(super) fn get_file_size_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    high_out: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0xFFFF_FFFF);
+    };
+    let length = objects
+        .files
+        .get(&file.path)
+        .map(Vec::len)
+        .unwrap_or_default() as u64;
+    if high_out != 0 {
+        if memory.check_write(high_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
+        }
+        memory
+            .write_u32(high_out, (length >> 32) as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(length & 0xFFFF_FFFF)
+}
+
+pub(super) fn get_file_size_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let bytes = objects
+        .files
+        .get(&file.path)
+        .expect("open file exists")
+        .len();
+    if output == 0 || memory.write_u64(output, bytes as u64).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn flush_file_buffers_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let file = match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) => file,
+        _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+    };
+    if file.access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation_out: u64,
+    access_out: u64,
+    write_out: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let path = file.path.clone();
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str)
+        .to_owned();
+    let times = objects
+        .file_times
+        .get(&times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    drop(objects);
+    for (index, pointer) in [creation_out, access_out, write_out]
+        .into_iter()
+        .enumerate()
+    {
+        if pointer != 0 && memory.write_u64(pointer, times[index]).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_attributes_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    class: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if class != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw) = reader(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(path) = resolve_bare_path(state, &raw) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if output == 0 {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let (attributes, size) = if path.is_empty() || objects.directories.contains(&path) {
+        (0x10u32, 0u64)
+    } else if objects.symlinks.contains_key(&path) {
+        (0x80u32 | 0x400, 0u64)
+    } else if let Some(content) = objects.files.get(
+        objects
+            .hardlinks
+            .get(&path)
+            .map_or(path.as_str(), String::as_str),
+    ) {
+        (0x80u32, content.len() as u64)
+    } else {
+        let parent = parent(&path);
+        let error = if parent.is_empty() || objects.directories.contains(parent) {
+            FILE_NOT_FOUND
+        } else {
+            PATH_NOT_FOUND
+        };
+        return state.fail(teb, error, 0);
+    };
+    memory
+        .write_u32(output, attributes)
+        .map_err(ExitReason::MemoryFault)?;
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str);
+    let times = objects
+        .file_times
+        .get(times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    for (slot, offset) in [4u64, 12, 20].into_iter().enumerate() {
+        memory
+            .write_u64(output + offset, times[slot])
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    memory
+        .write_u32(output + 28, (size >> 32) as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(output + 32, size as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn set_file_attributes_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    attributes: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if attributes != 0x80 && attributes != 0x20 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    if !objects.files.contains_key(&path)
+        && !objects.hardlinks.contains_key(&path)
+        && !objects.directories.contains(&path)
+    {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_attributes_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_ATTRIBUTES);
+    };
+    let objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&path) {
+        return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
+    }
+    if objects.symlinks.contains_key(&path) {
+        return Ok(0x80 | 0x400); // normal bits under FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
+        return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
+    }
+    let parent = parent(&path);
+    let error = if parent.is_empty() || objects.directories.contains(parent) {
+        FILE_NOT_FOUND
+    } else {
+        PATH_NOT_FOUND
+    };
+    state.fail(teb, error, INVALID_ATTRIBUTES)
+}
+
+pub(super) fn set_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation: u64,
+    access: u64,
+    write: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let path = file.path.clone();
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str)
+        .to_owned();
+    let mut times = objects
+        .file_times
+        .get(&times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    let mut read_error = false;
+    for (index, pointer) in [creation, access, write].into_iter().enumerate() {
+        if pointer == 0 {
+            continue;
+        }
+        match memory.read_u64(pointer) {
+            Ok(value) => times[index] = value,
+            Err(_) => read_error = true,
+        }
+    }
+    if read_error {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    objects.file_times.insert(times_key, times);
+    drop(objects);
+    Ok(1)
+}
+
+pub(super) fn set_system_time_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+pub(super) fn find_close_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    objects.handles.remove(&handle);
+    Ok(1)
+}
+
+pub(super) fn create_directory_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    security: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if security != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match create_directory(&mut objects, &path) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn move_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    flags: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    const REPLACE_EXISTING: u64 = 1;
+    const DELAY_UNTIL_REBOOT: u64 = 4;
+    if flags & DELAY_UNTIL_REBOOT != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw_source) = reader(memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(source) = resolve_bare_path(state, &raw_source) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = resolve_bare_path(state, &raw_target) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if flags & REPLACE_EXISTING != 0 {
+        objects.drive_remove(&target);
+    }
+    match move_file(&mut objects, &source, &target) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn move_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(source) = reader(state, memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = reader(state, memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match move_file(&mut objects, &source, &target) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn remove_directory_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match remove_directory(&mut objects, &path) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn delete_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = guest_path(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&path) {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let parent = parent(&path);
+    if !parent.is_empty() && !objects.directories.contains(parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    if objects
+        .handles
+        .values()
+        .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
+    {
+        return state.fail(teb, SHARING_VIOLATION, 0);
+    }
+    if !objects.drive_remove(&path) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn lock_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    flags: u64,
+    length_low: u64,
+    length_high: u64,
+    overlapped: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offsets = overlapped
+        .checked_add(16)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let exclusive = flags & 2 != 0;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, exclusive, false) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn unlock_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    length_low: u64,
+    length_high: u64,
+    overlapped: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offsets = overlapped
+        .checked_add(16)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, false, true) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn lock_file_plain_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    offset_low: u64,
+    offset_high: u64,
+    length_low: u64,
+    length_high: u64,
+    unlock: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offset = (offset_high as u32 as u64) << 32 | offset_low as u32 as u64;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, true, unlock) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+fn range_lock_validate(objects: &super::ObjectState, handle: u64) -> Result<String, u32> {
+    match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) if file.access & (READ | WRITE) != 0 => Ok(file.path.clone()),
+        Some(GuestObject::File(_)) => Err(ERROR_ACCESS_DENIED),
+        _ => Err(ERROR_INVALID_HANDLE),
+    }
+}
+
+pub(super) fn set_file_pointer_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    low: u64,
+    high_ptr: u64,
+    method: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, u32::MAX as u64);
+    };
+    let low = low as u32;
+    let high_in = if high_ptr == 0 {
+        0i32
+    } else {
+        memory.read_u32(high_ptr).unwrap_or(0) as i32
+    };
+    let distance = ((high_in as i64) << 32) | (low as i64 & 0xFFFF_FFFF);
+    let position = file.position.load(Ordering::Relaxed) as i64;
+    let length = objects
+        .files
+        .get(&file.path)
+        .map(|data| data.len() as i64)
+        .unwrap_or(0);
+    let base = match method as u32 {
+        0 => 0,
+        1 => position,
+        2 => length,
+        _ => return state.fail(teb, ERROR_INVALID_PARAMETER, u32::MAX as u64),
+    };
+    let Some(new_position) = base.checked_add(distance) else {
+        return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
+    };
+    if new_position < 0 {
+        return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
+    }
+    file.position.store(new_position as u64, Ordering::Relaxed);
+    if high_ptr != 0 {
+        let _ = memory.write_u32(high_ptr, (new_position >> 32) as u32);
+    }
+    Ok(new_position as u64 & 0xFFFF_FFFF)
+}
+
+pub(super) fn peek_named_pipe_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    buffer: u64,
+    buffer_size: u64,
+    copied_out: u64,
+    total_out: u64,
+    left_out: u64,
+) -> Result<u64, ExitReason> {
+    let pipe_end = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::Pipe { state, write }) => Some((Arc::clone(state), *write)),
+            Some(_) => None,
+            None => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    let Some((pipe_state, is_write_end)) = pipe_end else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if is_write_end {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let pipe = pipe_state.lock().expect("pipe state");
+    if pipe.buffer.is_empty() {
+        drop(pipe);
+        return state.fail(teb, 109, 0); // ERROR_BROKEN_PIPE
+    }
+    let available = pipe.buffer.len() as u32;
+    let copied = if buffer != 0 && buffer_size != 0 {
+        let take = (buffer_size as u32).min(available) as usize;
+        let bytes: Vec<u8> = pipe.buffer.iter().take(take).copied().collect();
+        if memory.write_bytes(buffer, &bytes).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        take as u32
+    } else {
+        0
+    };
+    if copied_out != 0 {
+        memory
+            .write_u32(copied_out, copied)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if total_out != 0 {
+        memory
+            .write_u32(total_out, available)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if left_out != 0 {
+        memory
+            .write_u32(left_out, 0)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
+pub(super) fn set_end_of_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let now = state
+        .objects
+        .lock()
+        .expect("guest object state")
+        .stamp_now();
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState {
+        handles,
+        files,
+        file_times,
+        hardlinks,
+        ..
+    } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let position = file.position.load(Ordering::Relaxed);
+    if position > MAX_BYTES as u64 {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    let used = files.values().map(Vec::len).sum::<usize>();
+    let data = files.get_mut(&file.path).expect("open file exists");
+    let length = position as usize;
+    let growth = length.saturating_sub(data.len());
+    if growth > MAX_BYTES - used {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    data.try_reserve_exact(growth)
+        .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
+    if length < data.len() {
+        data.truncate(length);
+        data.shrink_to_fit();
+    } else {
+        data.resize(length, 0);
+    }
+    let canonical = hardlinks
+        .get(&file.path)
+        .map_or(file.path.as_str(), String::as_str);
+    let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
+    times[2] = now;
+    Ok(1)
+}
+
+pub(super) fn set_file_pointer_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    distance: u64,
+    output: u64,
+    method: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState { handles, files, .. } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.access & (READ | WRITE) == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let origin = match method as u32 {
+        0 => None,
+        1 => Some(file.position.load(Ordering::Relaxed)),
+        2 => Some(files.get(&file.path).expect("open file exists").len() as u64),
+        _ => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
+    };
+    let position = match origin {
+        None => distance,
+        Some(origin) => {
+            let distance = distance as i64;
+            if distance.is_negative() && distance.unsigned_abs() > origin {
+                return state.fail(teb, NEGATIVE_SEEK, 0);
+            }
+            let Some(position) = origin.checked_add_signed(distance) else {
+                return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+            };
+            position
+        }
+    };
+    if output != 0 && memory.write_u64(output, position).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    file.position.store(position, Ordering::Relaxed);
+    Ok(1)
+}
+
+pub(super) fn device_io_control_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    code: u64,
+    out: u64,
+    capacity: u64,
+    returned: u64,
+) -> Result<u64, ExitReason> {
+    let target = {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(object) = objects.handles.get(&handle) else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        if code as u32 != 0x0009_00a8 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        let GuestObject::File(file) = object else {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        };
+        if !file.reparse {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        let Some(target) = objects.drive_readlink(&file.path) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0);
+        };
+        target.to_owned()
+    };
+    let capacity = capacity as usize;
+    // The substitute and print names sit in the path buffer back to back,
+    // both in the target text exactly as the link was written: offset 0
+    // for the substitute, the substitute length for the print.
+    let wide: Vec<u16> = target.encode_utf16().collect();
+    let name_bytes = wide.len() * 2;
+    let total = 20 + name_bytes * 2;
+    if out == 0 || capacity < total {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut block = vec![0u8; total];
+    block[0..4].copy_from_slice(&0xa000_000cu32.to_le_bytes()); // IO_REPARSE_TAG_SYMLINK
+    block[4..6].copy_from_slice(&((total - 8) as u16).to_le_bytes());
+    block[8..10].copy_from_slice(&0u16.to_le_bytes()); // substitute offset
+    block[10..12].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+    block[12..14].copy_from_slice(&(name_bytes as u16).to_le_bytes()); // print offset
+    block[14..16].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+    let relative = u32::from(!target.starts_with('\\'));
+    block[16..20].copy_from_slice(&relative.to_le_bytes());
+    for (index, unit) in wide.iter().enumerate() {
+        block[20 + index * 2..22 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        block[20 + name_bytes + index * 2..22 + name_bytes + index * 2]
+            .copy_from_slice(&unit.to_le_bytes());
+    }
+    memory
+        .write_bytes(out, &block)
+        .map_err(ExitReason::MemoryFault)?;
+    if returned != 0 {
+        memory
+            .write_bytes(returned, &(total as u32).to_le_bytes())
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
 }

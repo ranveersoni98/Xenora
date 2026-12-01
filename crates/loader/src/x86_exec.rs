@@ -207,6 +207,35 @@ fn result_flags(flags: &mut RFlags, value: u64, size: u8) {
     flags.pf = (value as u8).count_ones().is_multiple_of(2);
 }
 
+/// Bits of RFLAGS the guest CPU models, plus the architecturally fixed bit 1.
+/// Interrupt, privilege, resume and other system flags are not modelled and
+/// are always read as zero (Intel SDM Vol. 2B PUSHF/PUSHFD/PUSHFQ).
+fn rflags_word(cpu: &CpuState) -> u64 {
+    let f = cpu.flags;
+    (1 << 1)
+        | u64::from(f.cf)
+        | u64::from(f.pf) << 2
+        | u64::from(f.af) << 4
+        | u64::from(f.zf) << 6
+        | u64::from(f.sf) << 7
+        | u64::from(cpu.df) << 10
+        | u64::from(f.of) << 11
+}
+
+/// Restore only the modelled flags from a popped RFLAGS word. Bit 1 is fixed
+/// and unmodelled system bits do not change guest state.
+fn load_rflags(cpu: &mut CpuState, value: u64) {
+    cpu.flags = RFlags {
+        cf: value & (1 << 0) != 0,
+        pf: value & (1 << 2) != 0,
+        af: value & (1 << 4) != 0,
+        zf: value & (1 << 6) != 0,
+        sf: value & (1 << 7) != 0,
+        of: value & (1 << 11) != 0,
+    };
+    cpu.df = value & (1 << 10) != 0;
+}
+
 /// `a + b + carry` with every arithmetic flag.
 fn add(a: u64, b: u64, carry: bool, size: u8) -> (u64, RFlags) {
     let wide = u128::from(a) + u128::from(b) + u128::from(carry);
@@ -462,6 +491,20 @@ pub fn execute(
             Encoding::OpRegImm => write_reg(cpu, insn.reg, size, insn.imm),
             _ => write_rm(cpu, memory, insn, insn.imm & mask(size))?,
         },
+        Op::Movbe => {
+            let shift = 64 - 8 * u32::from(size);
+            match insn.encoding {
+                Encoding::RmReg => {
+                    let value = read_reg(cpu, insn.reg, size).swap_bytes() >> shift;
+                    write_rm(cpu, memory, insn, value)?;
+                }
+                Encoding::RegRm => {
+                    let value = read_rm(cpu, memory, insn)?.swap_bytes() >> shift;
+                    write_reg(cpu, insn.reg, size, value);
+                }
+                _ => unreachable!("MOVBE has only memory register forms"),
+            }
+        }
         // A non-temporal store is an ordinary store: there is no cache to bypass.
         Op::Movnti => write_rm(cpu, memory, insn, read_reg(cpu, insn.reg, size))?,
         Op::Movzx => {
@@ -911,6 +954,16 @@ pub fn execute(
                 return Err(fault);
             }
         }
+        Op::Pushfq => {
+            let value = rflags_word(cpu);
+            push(cpu, memory, value)?;
+        }
+        Op::Popfq => {
+            let value = read_mem(memory, cpu.gpr[RSP], 8)?;
+            // Commit neither RFLAGS nor RSP until the whole read succeeds.
+            load_rflags(cpu, value);
+            cpu.gpr[RSP] = cpu.gpr[RSP].wrapping_add(8);
+        }
         Op::Leave => {
             let frame = cpu.gpr[RBP];
             cpu.gpr[RBP] = read_mem(memory, frame, 8)?;
@@ -994,16 +1047,23 @@ pub fn execute(
                 cpu.gpr[register] = u64::from(value);
             }
         }
-        Op::Rdtsc => {
+        Op::Rdtsc | Op::Rdtscp => {
             // EDX takes the high 32 bits of the counter and EAX the low 32,
             // and bits 63:32 of RAX and RDX are cleared. No flag changes
-            // (Intel SDM Vol. 2B, "RDTSC"). The counter is the guest's own
-            // (`GuestMemory::time_stamp_counter`), never a host timer, so both
-            // engines read the same sequence. CR4.TSD is not modelled; RDTSC
-            // behaves as with that flag clear, at any privilege level.
+            // (Intel SDM Vol. 2B, "RDTSC" and "RDTSCP"). The counter is the
+            // guest's own (`GuestMemory::time_stamp_counter`), never a host
+            // timer, so both engines read the same sequence. CR4.TSD is not
+            // modelled; both instructions behave as with that flag clear.
             let value = memory.read_time_stamp_counter();
             cpu.gpr[RAX] = value & 0xFFFF_FFFF;
             cpu.gpr[RDX] = value >> 32;
+            if insn.op == Op::Rdtscp {
+                // RDTSCP also returns IA32_TSC_AUX in ECX. Xenora is the
+                // privileged environment and fixes that synthetic value to zero;
+                // with no MSR write interface, every read is zero and bits
+                // 63:32 of RCX are cleared.
+                cpu.gpr[RCX] = 0;
+            }
         }
         Op::Movs | Op::Stos | Op::Lods | Op::Scas | Op::Cmps => {
             // One element per execution. A repeated form with elements left

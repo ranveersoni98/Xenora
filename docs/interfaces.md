@@ -328,28 +328,46 @@ kernel32 dynamic-module catalog — process-resident and pinned, since
 unloading does not exist — and then the initializers run as a bounded
 callback-task sequence on the calling thread: TLS callbacks first, then
 `DllMain(DLL_PROCESS_ATTACH)`, in dependency order. A zero `DllMain` result
-fails the load with `ERROR_DLL_INIT_FAILED`; the mapped images stay resident,
-which is the documented deviation from Windows' failed-attach unwind.
+fails the load with `ERROR_DLL_INIT_FAILED` and unwinds the batch completely:
+modules whose own attach already completed receive their detach sequences in
+reverse initialization order — Windows delivers `DLL_PROCESS_DETACH` for a
+failure-to-load unload — then every module leaves the catalog, its reference
+traces drop and its image memory releases. The refusing module itself never
+initialized, so it is not detached. A later load of the same name maps and
+initializes a fresh copy. Static TLS indexes are never reused.
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
+Static TLS templates of a runtime-loaded batch join the process-wide
+replication list when the batch publishes, so workers created afterwards
+initialize correct static TLS storage for the runtime-loaded modules; the
+templates leave the list when the module unloads or its attach fails, so
+new threads never write into released image memory. Threads already running
+when the module loads keep their existing TLS arrays — only the loading
+thread is initialized, a documented deviation from Windows, which copies
+the templates into every live thread.
 `FreeLibrary` unloads a dynamically loaded module when its count reaches
 zero and it is neither pinned nor resident. The module's detach sequence
 runs first on the calling thread: its TLS callbacks and then its `DllMain`,
 each with the detach reason, their return values ignored as on Windows. Only
 when the sequence completes does the teardown run — the catalog entry is
 removed and the image memory releases together with the retained reservation
-span and the image's function table. Exactly the root handle the guest
-received is unpinned at load time; dependency modules of a batch keep their
-process-resident pin until inter-module reference tracking exists and never
-detach. Nested service calls from inside TLS callbacks and `DllMain` execute
-with correct Windows nesting order: a nested `LoadLibrary` completes the
-inner module's full initialization before the calling attach resumes,
-and a nested `FreeLibrary` completes the inner detach before the calling
-detach resumes — both locked by guest-observable fixture evidence.
-True loader-lock serialization is not meaningful in the cooperative
-single-threaded executor, and circular import graphs are refused before
-mutation as documented above. Detach during process teardown, delay-load
-imports, `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES`
-remain unsupported. Sharing one already-resident dependency
+span and the image's function table. Batch modules carry no
+process-resident pin: one count is the batch's own reference, matching
+Windows per-load counting. A root unload cascades in reverse topological
+order — each member's batch reference drops once, members reaching zero run
+their own detach sequence and unload in turn, and a member the guest
+separately loaded keeps its extra count and stays resident. The closure is
+batch-private because resident-dependency sharing is refused before
+mutation, so the cascade is exactly the batch list. Nested service calls
+from inside TLS callbacks and `DllMain` execute with correct Windows
+nesting order: a nested `LoadLibrary` completes the inner module's full
+initialization before the calling attach resumes, and a nested
+`FreeLibrary` completes the inner detach before the calling detach resumes
+— both locked by guest-observable fixture evidence. True loader-lock
+serialization is not meaningful in the cooperative single-threaded
+executor, and circular import graphs are refused before mutation as
+documented above. Detach during process teardown, delay-load imports,
+`LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES` remain
+unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects
@@ -598,6 +616,32 @@ slots and virtual-base layout were inspected using Clang with those headers.
 The original synthetic-layout guests test callbacks, failure state and refusal
 paths with a guest-provided stream object. The bounded `std::cout` object below
 uses the CRT stream directly; neither validates general iostream ABI.
+
+### Microsoft wide formatted ostream insertion (#2036)
+
+The standard registry also binds the thirteen public Microsoft x64
+`basic_ostream<wchar_t, char_traits<wchar_t>>` formatted `operator<<` exports
+for the integral, floating-point and pointer value families. They share the
+narrow formatting implementation's guest `ios_base` flags, precision, width,
+fill and stream-buffer put area. The wide specialization reads the two-byte
+fill member and writes every fill, sign, prefix and digit unit as UTF-16 code
+units. Formatting follows the public Microsoft STL
+[ostream](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/__msvc_ostream.hpp)
+and [ios](https://github.com/microsoft/STL/blob/0cabaf3c7e0a73fe3040aabce40cd8833e80392b/stl/inc/ios)
+sources at the pinned commit, copyright Microsoft Corporation, Apache-2.0 WITH
+LLVM-exception.
+
+These entries remain `Partial`: they format directly into the guest put area
+and set `badbit` on a short write, but they do not implement sentry or
+unit-buffer construction, virtual overflow through `sputc`, tied-stream
+flushing, locale-dependent grouping or C++ exception unwinding. Those cases
+are not silently reported as successful. An original compiled guest declares
+the stream layout without vendor headers or binaries and checks the exact
+decorated imports, two-byte fill and digits, width reset and UTF-16 output;
+service unit tests cover both specializations, buffer exhaustion and the
+reported status. This is local Apple Silicon evidence only: no Microsoft
+headers or binaries, Windows or Xbox execution, game execution or independent
+acceptance is claimed.
 
 ### Microsoft locale facet primitives (#1163)
 
@@ -918,9 +962,9 @@ whole milliseconds since the synthetic runtime was created. The 32-bit value
 wraps at 2³² milliseconds. Both use the monotonic clock and are available
 through Kernel32 and the system-information API set.
 
-RDTSC does not read this clock. It reads a separate guest time-stamp counter
-that counts RDTSC executions and does not advance with time. The
-[instruction registry](cpu/instruction-registry.md#guest-time-stamp-counter-and-rdtsc)
+RDTSC and RDTSCP do not read this clock. They read a separate guest time-stamp
+counter that counts their executions and does not advance with time. The
+[instruction registry](cpu/instruction-registry.md#guest-time-stamp-counter-rdtsc-and-rdtscp)
 specifies that counter.
 
 See Microsoft's documentation for
@@ -1093,7 +1137,6 @@ The same modules expose `memset`, `memcpy`, `memmove`, and `memcmp` for spans
 up to 1 MiB. Each nonempty span must be fully mapped with the required permissions.
 A span may cross adjacent guest regions. Writes validate the full destination before changing
 bytes, and moves preserve the original source bytes when ranges overlap.
-
 
 The registry also provides the small CRT utilities of the survey under UCRT,
 the CRT string, convert and environment API sets and - for the copying forms
@@ -2106,7 +2149,7 @@ initialization use `api-ms-win-core-synch-l1-2-0`; SLists use
 
 ### C runtime startup configuration
 
-A C program's startup code configures the C runtime before `main`. Nine
+A C program's startup code configures the C runtime before `main`. Ten
 services record what it sets and return what their public documentation says.
 The startup settings are declared in the typed registry
 (`docs/runtime/services.md`). Each has the scope shown below.
@@ -2118,6 +2161,7 @@ The startup settings are declared in the typed registry
 | `_configthreadlocale(request)` | the setting before the call (1 enabled, 2 disabled; a program starts disabled); -1 and `errno` `EINVAL` unless the request is 0, 1 or 2 | There is no locale |
 | `__setusermatherr(handler)` | nothing | The handler is never called |
 | `_set_invalid_parameter_handler(handler)` | the previous global handler, null at first | The two explicit invalid-parameter entry points use the global handler. Thread-local overrides are unavailable |
+| `_set_fmode(mode)` | zero after writing the guest `_fmode` cell for `_O_TEXT`, `_O_BINARY` or `_O_WTEXT`; `EINVAL` with `errno` `EINVAL` for any other mode | The invalid-parameter callback and Unicode translation behavior are not modelled |
 | `__p__fmode()`, `__p__commode()` | the address of the guest `int` `_fmode` (initially `_O_TEXT`, `0x4000`, as documented) or `_commode` (initially 0; its documentation gives no initial value) | Nothing reads either until stdio exists |
 | `signal(sig, handler)` | the previous handler, `SIG_DFL` at first. Unsupported signal numbers return `SIG_ERR` and set `errno` to `EINVAL` | One table serves the process. The executable SEH filter delivers the two signals below |
 | `SetUnhandledExceptionFilter(filter)` | the previous filter, null at first | Called at the end of an unhandled search (see "Structured exceptions and CPU faults"); no debugger or error-mode handling |
@@ -2174,6 +2218,53 @@ BC1 RGBA texture. A fixed Metal compute kernel reads each texel and returns
 row-major RGBA8 words. The texture path uses authored MSL and takes its
 input from the host fixture.
 
+### Bounded RDNA 2 2D surface tiling (`xenora_texture::tiling`)
+
+`SwizzleMode` (`Linear`, `Micro256BS`, `Block4KBS`, `Block64KBS`, `Block64KBZ`),
+`ElementLayout` (`1`, `2`, `4`, `8`, or `16` bytes per element, including
+compressed BC1/BC4 and BC2/BC3/BC5/BC6H/BC7 block sizes), and
+`TiledSurfaceLayout` model single-subresource 2D software swizzle addressing:
+
+- Tile extents partition the log2 tile byte size (`8`, `12`, or `16`) minus
+  `log2(element_bytes)` into `x_bits = ceil(elem_bits / 2)` and
+  `y_bits = floor(elem_bits / 2)`, with macro-tiles laid out row-major and
+  intra-tile offsets using bit-interleaved Morton order (`x` LSB first for
+  `*_S`, `y` LSB first for `Block64KBZ`).
+- `detile_to_linear` and `tile_from_linear` validate non-zero dimensions,
+  checked byte-count arithmetic, and exact backing slice lengths, and zero edge
+  padding when packing partial macro-tiles.
+- `TiledSurfaceDesc::pipe_bank_xor` requires `0`: hardware pipe/bank XOR seeds
+  and `GB_ADDR_CONFIG` fuse permutations remain unimplemented and fail
+  explicitly with `TextureError::InvalidLayout`.
+
+### Bounded RDNA 2 tiled BC arrays and Metal GPU detiling
+
+`TiledBcTextureLayout` composes the single-surface tiling model into a bounded
+BC texture array. Layers are contiguous, mip levels are contiguous inside each
+layer, and every mip is tiled independently as compressed blocks. This covers
+BC1/BC4 (8-byte blocks) and BC2/BC3/BC5/BC6H/BC7 (16-byte blocks). Hardware
+mip-tail packing, non-zero pipe/bank XOR seeds, depth/stencil tiling, and other
+swizzle forms remain outside the contract. `TiledBcUpload::linearize_cpu` is
+the separate CPU comparison path for one subresource.
+
+`NativeCompute::detile_tiled_bc` performs the transform in Metal compute. One
+command buffer contains one bounded dispatch per mip/layer. The trusted MSL
+kernel reconstructs the same macro-tile and Morton element address for each
+compressed block and copies its 8 or 16 bytes into a tightly packed linear
+output. Tile padding is never copied. The pipeline accepts base dimensions up
+to 4096 texels per axis, at most 64 subresources, 16,384 compressed blocks in
+total and 64 MiB in either the tiled or linear payload. Values outside those
+bounds fail before encoding.
+
+`NativeCompute::upload_tiled_bc` allocates a native compressed 2D texture or
+2D texture array with the same logical dimensions, mip count and layer count,
+then uploads every GPU-detiled subresource. The upload currently uses Metal's
+validated compressed-texture `replaceRegion` path from the shared compute
+output after the detile command has completed; it is not a private-storage,
+blit-only or zero-copy upload pipeline. This interface is a synthetic host
+resource bridge. It does not define or interpret a console texture resource
+format.
+
 ## Persistent guest graphics resources (X9)
 
 A separate fixed-base PE32+ test profile exposes `xenora_resource`. RCX
@@ -2222,10 +2313,21 @@ registers 0–3 and buffer 1 supplies colors to registers 4–7. The pixel
 stage can consume parameter zero through matching, adjacent interpolation
 phase pairs. This maps to center-perspective interpolation in Metal.
 The vertex stage supports a bounded set of 32-bit floating-point add and
-multiply forms. The graphics ABI also supports register and finite
-literal moves. Unsupported stage instructions or export combinations
-fail explicitly. The Xbox graphics ABI, hardware-specific floating-point
-modes, image instructions, and additional varyings remain unsupported.
+multiply forms. Both stages support the VOP1 unary operations whose semantics
+the compute path implements (the bitwise complement, bit reverse, bit scans,
+binary32 rounding to an integral value, the binary32/integer and half-precision
+conversions) and the VOP2 integer and bitwise operations, all lowered through
+the same expression builders as the compute path with values kept in dword SSA
+slots and reinterpreted with `as_type`. Both stages also support the
+default-field packed binary16 forms `V_PK_ADD_F16`, `V_PK_MUL_F16`,
+`V_PK_MIN_F16`, `V_PK_MAX_F16` and `V_PK_FMA_F16`, plus the default-field
+packed integer forms and the six integer dot products, all lowered through the
+compute path's packed expression builders and dot helper kernels. The graphics
+ABI also supports register and finite literal moves. Non-default selection, clamp or
+negate fields, binary32 arithmetic in the pixel stage and unsupported stage
+instructions or export combinations fail explicitly. The
+Xbox graphics ABI, hardware-specific floating-point modes, image instructions,
+and additional varyings remain unsupported.
 
 ## Graphics draw and blend contracts
 
@@ -2244,6 +2346,20 @@ independently from the public Metal blend equations.
 `NativeCompute::render_depth` draws up to 16 triangles in order with an
 optional `Depth32Float` attachment, a chosen clear depth and a per-draw depth
 compare function. Colour and the stored depth are both read back.
+
+`NativeCompute::render_graphics_pass` is the bounded native primitive prepared
+for the guest constant-buffer and multi-target ABI. Trusted MSL may read up to
+four constant buffers in each of the vertex and fragment stages; vertex
+constant slots 1 through 4 are available because slot 0 carries positions,
+while fragment slots 0 through 3 are available. A pass writes one through four
+simultaneous color targets, each `RGBA8Unorm` or `RGBA16Float`, optionally with
+a stored `Depth32Float` attachment. Dimensions are bounded by 1920×1080 and a
+pass accepts at most 16 triangle draws. Color bytes are read back tightly
+packed; RGBA16Float readback preserves the exact binary16 channel bits. Stored
+depth is read back with a grid-stride compute dispatch, so depth readback is
+not limited to the older 4096-word fixture dispatch. This is a trusted-MSL
+primitive only: constant-buffer descriptors, guest command ordering and upload
+or readback rings are not yet exposed to guest code.
 
 These passes are checked on the GPU with Metal validation against expectations
 derived independently from the public semantics; synthetic fixtures only.
@@ -2311,11 +2427,16 @@ no-CRT C++ fixture exercises the compiler-emitted guard calls and all three
 services directly, and the hosted C++ fixture now uses the default thread-safe
 initialization.
 
-Microsoft x64 C++ EH3 is implemented for synchronous scalar throws: typed
-by-value and reference catches plus `catch(...)` can cross images, with
-non-scalar, nested, rethrow and consolidation cases explicitly refused. GNU
-C++ exception propagation is not implemented, so GNU C++ guests are still
-built with `-fno-exceptions`.
+Microsoft x64 C++ EH3 is implemented for synchronous scalar throws and a
+bounded ordinary class-object subset. Scalar by-value and reference catches
+plus `catch(...)` can cross images. A simple non-inherited class object can
+be caught by const reference or, when its metadata records trivial copying,
+by value: the catch parameter copy is destroyed by the compiler catch funclet
+and the original exception object is destroyed after the handler returns.
+Copy-constructor metadata, inherited or virtual-base shapes, nested, rethrow
+and consolidation cases remain explicit refusals. GNU C++ exception
+propagation is not implemented, so GNU C++ guests are still built with
+`-fno-exceptions`.
 
 ## Guest graphics command path
 
@@ -2343,6 +2464,23 @@ must be closed before it is destroyed. A refusal is an explicit error.
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
 
+### Command list buffer copies
+
+A command list can copy bytes between two buffers. The copy runs in command
+order when the list executes, so the draws recorded around it observe the
+copied bytes: a draw recorded before the copy reads the old bytes and a draw
+recorded after it reads the new ones.
+
+| Command | Effect |
+| --- | --- |
+| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Texture copies, copies into guest memory and a guest export are not provided. |
+
+The handles are checked again when the list executes, so a resource destroyed
+after the recording fails the copy with `GraphicsError::InvalidResourceHandle`.
+Only buffer-to-buffer copies exist: there are no texture copies and no copy
+into guest memory, and the command has no guest export yet, so it is not
+reachable from `xenora_graphics.dll`.
+
 ### Guest texture binding (descriptor tables)
 
 `GraphicsContext` lets a guest command list sample one texture in the pixel
@@ -2361,7 +2499,7 @@ run.
 | `create_descriptor_heap` | Shader-visible `CBV_SRV_UAV` (0) or `SAMPLER` (1) heaps of 1–64 descriptors. RTV, DSV and CPU-only heaps are unsupported. |
 | `create_committed_texture2d` | One level of `R8G8B8A8_UNORM` (28) or `BC1_UNORM` (71), 1–64 texels per side. BC1 sizes must be multiples of four. Rows are linear: 4 bytes per texel, or 8 bytes per 4×4 block. Xbox tiling is not handled. |
 | `create_shader_resource_view` | A `Texture2D` view of mip 0 of a single-level, single-slice 2D texture, in the resource's own format. |
-| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), clamp addressing on U, V and W, no LOD bias and a minimum LOD of 0. |
+| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), wrap, mirror, mirror-once or clamp addressing on U, V and W, no LOD bias and a minimum LOD of 0. Every other address mode, including `BORDER` (4), is refused. |
 | `create_root_signature` | Exactly two pixel-visibility descriptor tables, in either order: one with a single SRV range for `t0`, and one with a single sampler range for `s0` (one descriptor each, space 0). Root constants, root descriptors, CBV and UAV ranges, extra tables or ranges and static samplers are unsupported. |
 | `cmd_set_descriptor_heaps` | At most one heap of each type. |
 | `cmd_set_graphics_root_descriptor_table` | The base must be a GPU handle to a slot of the bound heap of the table's type. The slot must hold a descriptor when a draw reads it. Changing the heaps or binding a different root signature clears every table. Setting the same heaps or the same root signature again keeps them. |
@@ -2378,17 +2516,47 @@ least 32. Textured indexed draws are unsupported.
 
 The native backend receives a `TexturedDraw` with the bound level and must
 bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` arguments of
-the translated `image_sample_lz` pixel stage. `NativeCompute::render_rgba8_sampled_bc1`
-binds a BC1 level natively for that purpose. The software reference has no
+the translated `image_sample_lz` pixel stage. The shared hosted Metal adapter
+installs that renderer for both the CLI and XTRE: it uploads RGBA8 levels with
+`NativeCompute::render_rgba8_sampled` and BC1 levels with
+`NativeCompute::render_rgba8_sampled_bc1`, using the guest's point-sampler address modes (clamp, wrap, mirror or mirror-once). The software reference has no
 clipping or depth test. A pixel is covered when its centre lies inside or on
 an edge of the triangle. The texture coordinate is interpolated affinely, so
-`w = 1` is required, and point sampled with
-`min(floor(clamp(u, 0, 1) × width), width − 1)`. It decodes BC1 with the
-spec-exact `xenora_texture::decode_bc1`. Apple's hardware rounds BC1's two
+`w = 1` is required, and point sampled with the sampler's address mode applied
+to the texel index `floor(coord × size)`, where `size` is the texture width
+along U and its height along V: wrap repeats the index with the period of the
+texture, mirror reflects it with the period of twice the texture size, and
+clamp limits it to `0 … size − 1`. Mirror-once takes the absolute value of
+the coordinate, so the index is `floor(|coord| × size)`, and then applies the
+same clamp. An unsupported sampler is refused instead of being sampled as if
+it were clamped. It decodes BC1 with the spec-exact
+`xenora_texture::decode_bc1`. Apple's hardware rounds BC1's two
 interpolated palette entries differently (171/84 against 170/85, measured
 on an M5 Pro), so the tests use endpoint colours only. Pipeline
 state objects do not exist yet, so the backend, not the guest, chooses the
 pixel shader. These entry points are not yet wired to guest imports.
+
+### Scissor rectangles
+
+A command list can set one scissor rectangle, which limits every later draw
+in that list to the pixels it covers. The rectangle follows the public D3D12
+rules: `left` and `top` are inclusive and `right` and `bottom` are exclusive,
+so a pixel `(x, y)` of the target is written only when
+`left <= x < right` and `top <= y < bottom`. Coordinates are signed and may
+fall outside the target, which then bounds the rectangle; a rectangle with
+`right == left` or `bottom == top` is empty and writes nothing.
+
+| Command | Behaviour |
+| --- | --- |
+| `cmd_set_viewport` | Sets the width and height of the area a draw covers. Both are from 1 through 4096. |
+| `cmd_set_scissor_rect` | Sets the one rectangle a draw is clipped to, with the inclusive and exclusive bounds described above. A rectangle with `right < left` or `bottom < top` is refused with `GraphicsError::InvalidScissorRect` and nothing is recorded. |
+
+One rectangle is in force at a time: a later rectangle replaces the earlier
+one, and the rectangle stays in force for the draws that follow it,
+including across a render-target bind. A list that sets no rectangle is not
+clipped at all. That is a deliberate deviation from D3D12, which requires a
+rectangle to be set before a draw. No guest export sets a rectangle yet, so
+the command list API is the only way to set one.
 
 ## Bounded GPU workload resource budget
 
@@ -2483,11 +2651,30 @@ that every backend performs every check in the same place.
   too large to own is compiled but not cached; source validation still applies.
   This is a compute cache only. No render-pipeline cache, cross-process cache
   or persisted shader artifact is part of this contract.
+- Native offscreen triangle, blend, indexed and depth fixture passes accept
+  at most 4096 output pixels. The newer constant-buffer/multi-target graphics
+  pass is instead bounded by dimensions of 1920×1080, four color targets and
+  16 draws. Blend and depth passes accept at most 16 draws. Indexed passes
+  accept at most 1024 vertices and 4096 indices, and reject index or resolved
+  vertex ranges that leave their buffers. These are bounded fixture paths, not
+  a general Direct3D implementation.
 - Native offscreen render passes accept at most 4096 output pixels. Blend and
   depth passes accept at most 16 draws. Indexed passes accept at most 1024
   vertices and 4096 indices, and reject index or resolved vertex ranges that
   leave their buffers. These are bounded fixture paths, not a general
   Direct3D implementation.
+- Placement `MTLHeap` arenas (`xenora_metal::HeapArena`) allocate at most
+  64 MiB (`MAX_HEAP_BYTES`) and 1,024 concurrent resources
+  (`MAX_HEAP_ALLOCATIONS`) using `MTLHeapType::Placement` in `Shared` or
+  `Private` storage. Every `MTLBuffer` and `MTLTexture` uses device-reported
+  `heapBufferSizeAndAlign` / `heapTextureSizeAndAlign` intervals, binds a
+  nonzero 4-byte-aligned non-overlapping caller `GuestGpuAddress` (never treated
+  as a host pointer), attaches the heap to a committed `MTLResidencySet` used
+  via `MTLCommandBuffer::useResidencySet:`, frees and coalesces intervals
+  deterministically on drop while rejecting use-after-release, and explicitly
+  refuses sparse/automatic heaps, `Managed`/`Memoryless` storage, console-ABI
+  memory contracts, and Metal runtimes lacking residency sets. Verified locally on
+  Apple Silicon only; no Xbox, DRM, or game execution is claimed.
 
 ### Texture staging and transfer limits
 
@@ -2643,10 +2830,25 @@ table, a real file fails honestly with ERROR_NOT_SUPPORTED rather than
 serving content writes could not reach. `MapViewOfFile` allocates the
 zero-filled view fresh pages document; views from offsets or at chosen
 addresses are not modelled. `UnmapViewOfFile` releases the view.
-`CreateProcessA/W` fail honestly with ERROR_NOT_SUPPORTED and zero the
-process information structure, because the guest is the only process.
-This is implemented behaviour verified through the unit tests. Nothing
-here was compared with Windows or with an Xbox console.
+
+`CreateProcessA/W` support one bounded re-execution shape. The child image
+must name the retained root executable; another image fails honestly rather
+than inventing a second program. The call captures the command line, selected
+standard handles and environment, returns process and thread handles, and
+does not run the child immediately. Execution is deferred until the parent
+waits on the child or consumes a pipe it feeds. `STARTF_USESTDHANDLES`
+selects redirected standard handles; otherwise the parent's defaults are
+used. `CREATE_UNICODE_ENVIRONMENT` selects UTF-16 for an explicit
+environment block independently of the narrow or wide entry point, while a
+narrow block is used when the flag is clear. An explicit block replaces the
+child's inherited environment; a null block pointer preserves inheritance.
+Xenora reads at most 32,768 bytes of that block, including terminators, and
+rejects an unterminated or oversized block. The original portable guests in
+`crates/loader/tests/guest_createprocess.rs` and
+`crates/xtre/tests/self_spawn.rs` verify redirected pipes, child status,
+explicit environment selection and null-block inheritance. This remains a
+synthetic process model, not general Windows process creation. Nothing here
+was compared with Windows or with an Xbox console.
 
 ## XNetworking connectivity, statistics, configuration and preferred-port queries
 
@@ -2719,8 +2921,10 @@ line. A selected storage scope is published to the guest as the
 `XENORA_STORAGE_SCOPE` environment variable; it remains a logical name and is
 never converted to a host path. A selected `Metal` backend installs the
 existing `xenora::hosted_graphics::install_metal` adapter before launch and
-fails session creation if no native device is available; `Reference` selects
-the deterministic software rasterizer. `RuntimeSession::state()` exposes that
+fails session creation if no native device is available. That adapter installs
+both flat and translated textured renderers, so guest texture sampling uses the
+same production path as the CLI. `Reference` selects the deterministic software
+rasterizer. `RuntimeSession::state()` exposes that
 same state to host integrations.
 `RuntimeSession::launch(self)` or the convenience function `run(config)`
 register standard services, optionally register `register_synthetic_lifecycle`,
@@ -2827,3 +3031,72 @@ the runtime owner's lane. The XTRE fixture uses valid guest pointers and does
 not mask that defect. No Xbox startup, hardware execution, authenticated SDK
 material, commercial title, independent acceptance or game compatibility is
 claimed.
+### Native cross-queue shared-event timelines (#2182)
+
+`NativeCompute::new_timeline_scheduler` creates an original `MetalTimeline`
+with separate compute, render and copy/upload command queues on the same native
+Metal device. Each queue owns one `MTLSharedEvent`. Successful submissions
+signal monotonically increasing nonzero values beginning at one; a submission
+may wait on as many as eight dependency values already issued by the same
+scheduler. The scheduler serializes reservation and commit order within each
+queue and also makes each command wait for the preceding value on its own
+shared event, so a later scalar signal cannot falsely satisfy a wait for
+earlier overlapping work, while different queues may still progress
+concurrently. At most sixteen committed or
+reserved command buffers may be incomplete. Foreign scheduler
+dependencies, zero or reserved values, excess dependencies and exceeding the
+in-flight bound are explicit validation errors.
+
+The encode callback receives a normal retained-reference `MTLCommandBuffer`,
+encodes its own trusted commands and must not commit it. Xenora encodes the
+requested event waits before the callback and the queue-timeline signal after
+it, then performs the single commit. Metal therefore retains command resources
+until execution completes; dropping a source buffer after submission is valid.
+The callback is trusted low-level Metal encoding, not a guest command language,
+shader compiler, resource-state model or display-composition contract.
+
+`MetalTimelineSubmission` exposes the queue and monotonic value and produces a
+dependency token for later submissions. `wait` uses a bounded one-second host
+wait. `wait_timeout` accepts a shorter explicit budget, is retryable after a
+timeout, and collects a terminal result exactly once. Collected results include
+queue, value, host round-trip time, wait time and an optional Metal GPU timestamp
+span when the runtime publishes usable timestamps. These are correctness-gated
+hooks for controlled benchmarks, not benchmark results or evidence of display
+presentation. Completed-value queries read the shared events directly. Dropping
+a token before completion does not cancel GPU work; the entry is abandoned and
+retired when terminal, bounding resource lifetime without hiding errors from a
+caller that still owns a token.
+
+The native tests use trusted authored integer kernels, a buffer copy and a small
+RGBA8 render target. They check an asynchronous compute -> copy/upload -> render
+-> compute chain by exact CPU readback, retryable timeout behavior, validation
+failures, the sixteen-command bound, retained-resource lifetime, and concurrent
+cross-queue stress retirement under Metal API/GPU validation. They are synthetic
+local verification only. They do not implement Xbox graphics fences, guest
+presentation, a command-list scheduler, game execution, independent acceptance
+or a performance claim.
+## Apple Silicon UMA zero-copy buffers (`xenora_metal::uma`)
+
+`UmaSharedBuffer` wraps 16 KiB VM-page-aligned host memory directly as a
+`StorageModeShared` `MTLBuffer` via
+`newBufferWithBytesNoCopy:length:options:deallocator:` (`deallocator = nil`):
+
+- Requires `MTLDevice::hasUnifiedMemory()`, non-zero size within
+  `MAX_UMA_BUFFER_BYTES` (`64 MiB`), and exact multiples of
+  `APPLE_VM_PAGE_SIZE` (`16 KiB`) for `allocate_exact_pages`.
+- Owns both the `Retained<MTLBuffer>` (dropped first) and the host
+  `PageAlignedBacking` allocation (freed second) so Metal never outlives the
+  mapped host pages.
+- `NativeCompute::dispatch_uma_words` enforces bounds and executes synchronously
+  with `waitUntilCompleted` so host and GPU accesses are cleanly ordered without
+  staging copies or readback blits. Asynchronous guest-timeline pipelining and
+  arbitrary caller-owned raw pointer borrowing remain outside this interface.
+
+## Persistent compute pipeline binary archives (`xenora_metal::archive`)
+
+`PipelineBinaryArchive` wraps Apple `MTLBinaryArchive` with bounded host persistence:
+
+- File hygiene: rejects empty paths, symlinks at the target path, non-regular files, and archives exceeding `MAX_ARCHIVE_BYTES` (`64 MiB`), and writes via an atomic sibling temporary file rename (`serializeToURL_error` + `fs::rename`).
+- Validation isolation: archives record whether `MTL_SHADER_VALIDATION=1` was active when opened or created, and `NativeCompute::attach_binary_archive` / `prepare_compute_pipeline` fail explicitly if the attached archive does not match the active validation state.
+- Scope: accelerates compute pipeline builds on `NativeCompute` (`create_binary_archive`, `open_binary_archive`, `attach_binary_archive`, `save_binary_archive`, `detach_binary_archive`, `binary_archive_stats`). Render pipelines, dynamic libraries, and unkeyed cross-validation archive sharing are outside this interface.
+

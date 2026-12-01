@@ -14,12 +14,6 @@ use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::{Arc, Mutex};
 
 const MODULE: &str = "msvcp140.dll";
-const COUNT_DATA: &str = "?_Init_cnt@Init@ios_base@std@@0HA";
-const COUNT: &str = "?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ";
-const CTOR: &str = "?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z";
-const DTOR: &str = "?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z";
-const PUBLIC_CTOR: &str = "??0Init@ios_base@std@@QEAA@XZ";
-const PUBLIC_DTOR: &str = "??1Init@ios_base@std@@QEAA@XZ";
 const COUT: &str = "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A";
 const CLOG: &str = "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A";
 const STANDARD_OSTREAMS: [(u32, &str); 2] = [(1, COUT), (2, CLOG)];
@@ -48,99 +42,12 @@ fn count_address(slot: &mut Option<u64>, memory: &mut GuestMemory) -> Result<u64
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let standard_ostreams = Arc::clone(&state.msvc_standard_ostreams);
 
-    // Microsoft x64 locale::facet has a 32-bit reference count at offset 8.
-    // Both calls share a lock so their guest-memory update is indivisible.
-    let facet_lock = Arc::new(Mutex::new(()));
-    for (symbol, increment) in [
-        ("?_Incref@facet@locale@std@@UEAAXXZ", true),
-        ("?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", false),
-    ] {
-        let lock = Arc::clone(&facet_lock);
-        registry.register_with_status(
-            MODULE,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                let _guard = lock.lock().expect("Microsoft facet reference count");
-                let address = field(args.rcx, 8)?;
-                let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
-                let next = if increment {
-                    previous.wrapping_add(1)
-                } else {
-                    previous.wrapping_sub(1)
-                };
-                memory
-                    .write_u32(address, next)
-                    .map_err(ExitReason::MemoryFault)?;
-                Ok(if !increment && next == 0 { args.rcx } else { 0 })
-            },
-        );
-    }
-    registry.register_with_status(
-        MODULE,
-        "?do_widen@?$ctype@D@std@@MEBADD@Z",
-        ServiceStatus::Partial,
-        |args, _, _| Ok(args.rdx & 0xff),
-    );
     register_ostream_flush(registry, state, Arc::clone(&standard_ostreams));
     register_ostream_write(registry, state, Arc::clone(&standard_ostreams));
     register_ostream_put(registry);
     register_istream_input(registry);
-    register_stream_state(registry);
     // x64 ios_base stores its iostate after the vptr and _Stdstr. These
     // accessors inspect only that field; construction remains unsupported.
-    for (symbol, mask, raw) in [
-        ("?rdstate@ios_base@std@@QEBAHXZ", 0_u32, true),
-        ("?good@ios_base@std@@QEBA_NXZ", 0, false),
-        ("?eof@ios_base@std@@QEBA_NXZ", 1, false),
-        ("?fail@ios_base@std@@QEBA_NXZ", 6, false),
-        ("?bad@ios_base@std@@QEBA_NXZ", 4, false),
-    ] {
-        registry.register_with_status(
-            MODULE,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                let address = args
-                    .rcx
-                    .checked_add(16)
-                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-                let state = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
-                Ok(if raw {
-                    u64::from(state)
-                } else if mask == 0 {
-                    u64::from(state == 0)
-                } else {
-                    u64::from(state & mask != 0)
-                })
-            },
-        );
-    }
-    // Microsoft STL ulocale.cpp defines one zero-initialized locale::id per
-    // specialization. Each is a distinct pointer-sized guest object.
-    for symbol in [
-        "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A",
-        "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A",
-        "?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A",
-        "?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A",
-    ] {
-        let address = Mutex::new(None);
-        registry.register_data(
-            "msvcp140_codecvt_ids.dll",
-            symbol,
-            ServiceStatus::Partial,
-            move |memory| {
-                let mut slot = address.lock().expect("Microsoft codecvt id");
-                if let Some(existing) = *slot {
-                    return Ok(existing);
-                }
-                let value = memory.map_heap_allocation(PROCESS_HEAP, 8)?;
-                memory.write_u64(value, 0)?;
-                *slot = Some(value);
-                Ok(value)
-            },
-        );
-    }
 }
 
 /// Resolve a synthesized guest ostream to its CRT standard file index.
@@ -222,43 +129,6 @@ pub(super) fn register_vcruntime_memory(registry: &mut ImportRegistry) {
     }
 }
 
-/// Microsoft STL atomic-wait deadline arithmetic, using the same guest clock
-/// as GetTickCount64. This does not implement atomic waiting or notification.
-pub(super) fn register_atomic_deadlines(
-    registry: &mut ImportRegistry,
-    state: &Arc<super::ServicesState>,
-) {
-    const ATOMIC: &str = "msvcp140_atomic_wait.dll";
-    let clock = Arc::clone(state);
-    registry.register_with_status(
-        ATOMIC,
-        "__std_atomic_wait_get_deadline",
-        ServiceStatus::Partial,
-        move |args, _, _| {
-            Ok(if args.rcx == u64::MAX {
-                u64::MAX
-            } else {
-                clock.uptime_millis().wrapping_add(args.rcx)
-            })
-        },
-    );
-    let clock = Arc::clone(state);
-    registry.register_with_status(
-        ATOMIC,
-        "__std_atomic_wait_get_remaining_timeout",
-        ServiceStatus::Partial,
-        move |args, _, _| {
-            if args.rcx == u64::MAX {
-                return Ok(u64::from(u32::MAX));
-            }
-            Ok(args
-                .rcx
-                .saturating_sub(clock.uptime_millis())
-                .min(864_000_000))
-        },
-    );
-}
-
 const OSTREAM_FLUSH: &str = "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ";
 
 // Exact signed iostate imports for the narrow stream state surface (#1561).
@@ -270,14 +140,6 @@ const OSTREAM_FLUSH: &str = "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@
 // basic_ios::clear merges badbit for a null buffer before delegating, and the
 // exceptions setter re-clears the current state so an intersecting mask
 // throws. Throwing is the explicit runtime limit pending ios_base::failure.
-const IOS_BASE_CLEAR: &str = "?clear@ios_base@std@@QEAAXH@Z";
-const IOS_BASE_CLEAR_RERAISE: &str = "?clear@ios_base@std@@QEAAXH_N@Z";
-const IOS_BASE_SETSTATE: &str = "?setstate@ios_base@std@@QEAAXH@Z";
-const IOS_BASE_SETSTATE_RERAISE: &str = "?setstate@ios_base@std@@QEAAXH_N@Z";
-const IOS_BASE_EXCEPT_GET: &str = "?exceptions@ios_base@std@@QEBAHXZ";
-const IOS_BASE_EXCEPT_SET: &str = "?exceptions@ios_base@std@@QEAAXH@Z";
-const BASIC_IOS_CLEAR: &str = "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z";
-const BASIC_IOS_SETSTATE: &str = "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z";
 
 fn field(base: u64, offset: u64) -> Result<u64, ExitReason> {
     base.checked_add(offset)
@@ -345,61 +207,6 @@ fn read_state(memory: &GuestMemory, ios: u64) -> Result<u32, ExitReason> {
     memory
         .read_u32(field(ios, 16)?)
         .map_err(ExitReason::MemoryFault)
-}
-
-fn register_stream_state(registry: &mut ImportRegistry) {
-    // ios_base::clear replaces; the two-parameter form only adds the reraise
-    // request, which shares the explicit limit with the throw path.
-    for (sym, merge, buffer_badbit) in [
-        (IOS_BASE_CLEAR, false, false),
-        (IOS_BASE_CLEAR_RERAISE, false, false),
-        (IOS_BASE_SETSTATE, true, false),
-        (IOS_BASE_SETSTATE_RERAISE, true, false),
-        (BASIC_IOS_CLEAR, false, true),
-        (BASIC_IOS_SETSTATE, true, true),
-    ] {
-        registry.register_with_status(
-            MODULE,
-            sym,
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                let ios = args.rcx;
-                let bits = args.rdx as u32;
-                let next = if merge {
-                    read_state(memory, ios)? | bits
-                } else {
-                    bits
-                };
-                replace_state(memory, ios, next, buffer_badbit)?;
-                Ok(0)
-            },
-        );
-    }
-    registry.register_with_status(
-        MODULE,
-        IOS_BASE_EXCEPT_GET,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            memory
-                .read_u32(field(args.rcx, 20)?)
-                .map(u64::from)
-                .map_err(ExitReason::MemoryFault)
-        },
-    );
-    registry.register_with_status(
-        MODULE,
-        IOS_BASE_EXCEPT_SET,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            let ios = args.rcx;
-            memory
-                .write_u32(field(ios, 20)?, args.rdx as u32 & 0x17)
-                .map_err(ExitReason::MemoryFault)?;
-            let current = read_state(memory, ios)?;
-            replace_state(memory, ios, current, false)?;
-            Ok(0)
-        },
-    );
 }
 
 enum FlushPhase {
@@ -1119,36 +926,32 @@ fn register_ostream_write(
 
 /// Expose the standard UCRT streams' live, unbuffered pointer fields. Opened
 /// file streams still use a different representation and stop explicitly.
-pub(super) fn register_stream_buffer_pointers(
-    registry: &mut ImportRegistry,
-    state: &Arc<super::ServicesState>,
-) {
-    let state = Arc::clone(state);
-    registry.register_with_status(
-        "ucrtbase.dll",
-        "_get_stream_buffer_pointers",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            if args.rcx == 0 {
-                super::crt::set_errno(memory, cpu.gs_base, super::crt::EINVAL)?;
-                return Ok(u64::from(super::crt::EINVAL));
-            }
-            let fields = state.crt_streams().standard_buffer_fields(args.rcx)?;
-            for (out, value) in [args.rdx, args.r8, args.r9].into_iter().zip(fields) {
-                if out != 0 {
-                    memory
-                        .write_u64(out, value)
-                        .map_err(ExitReason::MemoryFault)?;
-                }
-            }
-            Ok(0)
-        },
-    );
-    registry.alias(
-        "api-ms-win-crt-stdio-l1-1-0.dll",
-        "ucrtbase.dll",
-        "_get_stream_buffer_pointers",
-    );
+///
+/// `_get_stream_buffer_pointers`: the documented out-pointer triple for a
+/// standard stream, with the null-file errno answer exactly as the
+/// handwritten body did.
+pub(super) fn get_stream_buffer_pointers_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    file: u64,
+    out_a: u64,
+    out_b: u64,
+    out_c: u64,
+) -> Result<u64, ExitReason> {
+    if file == 0 {
+        super::crt::set_errno(memory, teb, super::crt::EINVAL)?;
+        return Ok(u64::from(super::crt::EINVAL));
+    }
+    let fields = state.crt_streams().standard_buffer_fields(file)?;
+    for (out, value) in [out_a, out_b, out_c].into_iter().zip(fields) {
+        if out != 0 {
+            memory
+                .write_u64(out, value)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+    }
+    Ok(0)
 }
 
 // ---- typed implementations, one per catalog handler ----
@@ -1286,4 +1089,172 @@ pub(super) fn init_dtor_typed(
         }
     }
     Ok(0)
+}
+
+// ---- typed implementations, one per catalog handler ----
+
+/// rdstate: the raw state bits.
+pub(super) fn ios_rdstate_typed(memory: &mut GuestMemory, ios: u64) -> Result<u64, ExitReason> {
+    Ok(u64::from(read_state(memory, ios)?))
+}
+
+/// good: no state bits set.
+pub(super) fn ios_good_typed(memory: &mut GuestMemory, ios: u64) -> Result<u64, ExitReason> {
+    Ok(u64::from(read_state(memory, ios)? == 0))
+}
+
+/// eof: the end-of-file bit.
+pub(super) fn ios_eof_typed(memory: &mut GuestMemory, ios: u64) -> Result<u64, ExitReason> {
+    Ok(u64::from(read_state(memory, ios)? & 1 != 0))
+}
+
+/// fail: either failure bit.
+pub(super) fn ios_fail_typed(memory: &mut GuestMemory, ios: u64) -> Result<u64, ExitReason> {
+    Ok(u64::from(read_state(memory, ios)? & 6 != 0))
+}
+
+/// bad: the bad bit.
+pub(super) fn ios_bad_typed(memory: &mut GuestMemory, ios: u64) -> Result<u64, ExitReason> {
+    Ok(u64::from(read_state(memory, ios)? & 4 != 0))
+}
+
+/// clear/setstate shared mechanics: replace or merge the state bits,
+/// mirroring the badbit into the buffer where the family requires it.
+fn ios_state_replace(
+    memory: &mut GuestMemory,
+    ios: u64,
+    bits: u32,
+    merge: bool,
+    buffer_badbit: bool,
+) -> Result<u64, ExitReason> {
+    let next = if merge {
+        read_state(memory, ios)? | bits
+    } else {
+        bits
+    };
+    replace_state(memory, ios, next, buffer_badbit)?;
+    Ok(0)
+}
+
+/// ios_base::clear, both spellings: replace the state.
+pub(super) fn ios_base_clear_typed(
+    memory: &mut GuestMemory,
+    ios: u64,
+    bits: u32,
+) -> Result<u64, ExitReason> {
+    ios_state_replace(memory, ios, bits, false, false)
+}
+
+/// ios_base::setstate, both spellings: merge into the state.
+pub(super) fn ios_base_setstate_typed(
+    memory: &mut GuestMemory,
+    ios: u64,
+    bits: u32,
+) -> Result<u64, ExitReason> {
+    ios_state_replace(memory, ios, bits, true, false)
+}
+
+/// basic_ios::clear: replace the state, mirroring into the buffer.
+pub(super) fn basic_ios_clear_typed(
+    memory: &mut GuestMemory,
+    ios: u64,
+    bits: u32,
+) -> Result<u64, ExitReason> {
+    ios_state_replace(memory, ios, bits, false, true)
+}
+
+/// basic_ios::setstate: merge into the state, mirroring into the buffer.
+pub(super) fn basic_ios_setstate_typed(
+    memory: &mut GuestMemory,
+    ios: u64,
+    bits: u32,
+) -> Result<u64, ExitReason> {
+    ios_state_replace(memory, ios, bits, true, true)
+}
+
+/// ios_base::exceptions getter: the exception mask.
+pub(super) fn ios_exceptions_get_typed(
+    memory: &mut GuestMemory,
+    ios: u64,
+) -> Result<u64, ExitReason> {
+    memory
+        .read_u32(field(ios, 20)?)
+        .map(u64::from)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// ios_base::exceptions setter: replace the mask and re-evaluate the state,
+/// exactly as the documented contract raises when bits agree.
+pub(super) fn ios_exceptions_set_typed(
+    memory: &mut GuestMemory,
+    ios: u64,
+    mask: u32,
+) -> Result<u64, ExitReason> {
+    memory
+        .write_u32(field(ios, 20)?, mask & 0x17)
+        .map_err(ExitReason::MemoryFault)?;
+    let current = read_state(memory, ios)?;
+    replace_state(memory, ios, current, false)?;
+    Ok(0)
+}
+
+pub(super) fn facet_decref_typed(memory: &mut GuestMemory, facet: u64) -> Result<u64, ExitReason> {
+    let _guard = facet_lock()
+        .lock()
+        .expect("Microsoft facet reference count");
+    let address = field(facet, 8)?;
+    let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    let next = previous.wrapping_sub(1);
+    memory
+        .write_u32(address, next)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(if next == 0 { facet } else { 0 })
+}
+
+pub(super) fn facet_incref_typed(memory: &mut GuestMemory, facet: u64) -> Result<u64, ExitReason> {
+    let _guard = facet_lock()
+        .lock()
+        .expect("Microsoft facet reference count");
+    let address = field(facet, 8)?;
+    let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(address, previous.wrapping_add(1))
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(0)
+}
+
+pub(super) fn ctype_do_widen_typed(narrow: u64) -> Result<u64, ExitReason> {
+    Ok(narrow & 0xff)
+}
+
+fn facet_lock() -> &'static Arc<Mutex<()>> {
+    static LOCK: std::sync::OnceLock<Arc<Mutex<()>>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(Mutex::new(())))
+}
+
+/// `__std_atomic_wait_get_deadline`: the uptime deadline for a relative
+/// timeout, the infinite sentinel passing through unchanged.
+pub(super) fn atomic_wait_get_deadline_typed(
+    state: &ServicesState,
+    timeout: u64,
+) -> Result<u64, ExitReason> {
+    Ok(if timeout == u64::MAX {
+        u64::MAX
+    } else {
+        state.uptime_millis().wrapping_add(timeout)
+    })
+}
+
+/// `__std_atomic_wait_get_remaining_timeout`: the remaining milliseconds to
+/// a deadline, clamped exactly as the documented contract clamps.
+pub(super) fn atomic_wait_get_remaining_timeout_typed(
+    state: &ServicesState,
+    deadline: u64,
+) -> Result<u64, ExitReason> {
+    if deadline == u64::MAX {
+        return Ok(u64::from(u32::MAX));
+    }
+    Ok(deadline
+        .saturating_sub(state.uptime_millis())
+        .min(864_000_000))
 }

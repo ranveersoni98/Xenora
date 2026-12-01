@@ -327,7 +327,7 @@
       "canonical_symbol": "GenerateConsoleCtrlEvent",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "GenerateConsoleCtrlEvent"
     },
     {
@@ -377,7 +377,7 @@
       "canonical_symbol": "ReadConsoleInputA",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "ReadConsoleInputA"
     },
     {
@@ -387,7 +387,7 @@
       "canonical_symbol": "ReadConsoleInputW",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "ReadConsoleInputW"
     },
     {
@@ -997,7 +997,7 @@
       "canonical_symbol": "GetFileTime",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "GetFileTime"
     },
     {
@@ -1107,7 +1107,7 @@
       "canonical_symbol": "IsDBCSLeadByteEx",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "partial",
+      "status": "implemented",
       "symbol": "IsDBCSLeadByteEx"
     },
     {
@@ -1117,7 +1117,7 @@
       "canonical_symbol": "LocalFileTimeToFileTime",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "LocalFileTimeToFileTime"
     },
     {
@@ -1224,6 +1224,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetFileAttributesA",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetFileAttributesA"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "SetFileAttributesW",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
@@ -1267,7 +1277,7 @@
       "canonical_symbol": "SetSystemTime",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "partial",
+      "status": "implemented",
       "symbol": "SetSystemTime"
     },
     {
@@ -1307,7 +1317,7 @@
       "canonical_symbol": "MoveFileExW",
       "kind": "name",
       "library": "api-ms-win-core-file-l2-1-0.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "MoveFileExW"
     },
     {
@@ -1609,6 +1619,46 @@
       "library": "api-ms-win-core-interlocked-l1-1-0.dll",
       "status": "partial",
       "symbol": "QueryDepthSList"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateIoCompletionPort",
+      "kind": "name",
+      "library": "api-ms-win-core-io-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateIoCompletionPort"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetQueuedCompletionStatus",
+      "kind": "name",
+      "library": "api-ms-win-core-io-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetQueuedCompletionStatus"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetQueuedCompletionStatusEx",
+      "kind": "name",
+      "library": "api-ms-win-core-io-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetQueuedCompletionStatusEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "PostQueuedCompletionStatus",
+      "kind": "name",
+      "library": "api-ms-win-core-io-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "PostQueuedCompletionStatus"
     },
     {
       "api_set": true,
@@ -2784,6 +2834,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "LocaleNameToLCID",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "LocaleNameToLCID"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetUserDefaultGeoName",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-3.dll",
+      "status": "partial",
+      "symbol": "GetUserDefaultGeoName"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "CreateFileMappingA",
       "kind": "name",
       "library": "api-ms-win-core-memory-l1-1-0.dll",
@@ -3733,16 +3803,6 @@
     {
       "api_set": true,
       "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
-      "canonical_symbol": "QueryUnbiasedInterruptTime",
-      "kind": "name",
-      "library": "api-ms-win-core-realtime-l1-1-0.dll",
-      "status": "partial",
-      "symbol": "QueryUnbiasedInterruptTime"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
       "canonical_library": "advapi32.dll",
       "canonical_symbol": "RegCloseKey",
       "kind": "name",
@@ -4464,11 +4524,41 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitOnAddress",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WaitOnAddress"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "WakeAllConditionVariable",
       "kind": "name",
       "library": "api-ms-win-core-synch-l1-2-0.dll",
       "status": "partial",
       "symbol": "WakeAllConditionVariable"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WakeByAddressAll",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WakeByAddressAll"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WakeByAddressSingle",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WakeByAddressSingle"
     },
     {
       "api_set": true,
@@ -4964,26 +5054,6 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
-      "canonical_symbol": "FileTimeToSystemTime",
-      "kind": "name",
-      "library": "api-ms-win-core-timezone-l1-1-0.dll",
-      "status": "partial",
-      "symbol": "FileTimeToSystemTime"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
-      "canonical_symbol": "SystemTimeToFileTime",
-      "kind": "name",
-      "library": "api-ms-win-core-timezone-l1-1-0.dll",
-      "status": "partial",
-      "symbol": "SystemTimeToFileTime"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetVersionExA",
       "kind": "name",
       "library": "api-ms-win-core-version-l1-1-0.dll",
@@ -4999,6 +5069,16 @@
       "library": "api-ms-win-core-version-l1-1-0.dll",
       "status": "partial",
       "symbol": "GetVersionExW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WerRegisterFile",
+      "kind": "name",
+      "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+      "status": "stub",
+      "symbol": "WerRegisterFile"
     },
     {
       "api_set": true,
@@ -5624,6 +5704,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_lock_locales",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_lock_locales"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_unlock_locales",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_unlock_locales"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "localeconv",
       "kind": "name",
       "library": "api-ms-win-crt-locale-l1-1-0.dll",
@@ -6174,6 +6274,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "nexttowardf",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "nexttowardf"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "pow",
       "kind": "name",
       "library": "api-ms-win-crt-math-l1-1-0.dll",
@@ -6489,6 +6599,36 @@
       "library": "api-ms-win-crt-private-l1-1-0.dll",
       "status": "partial",
       "symbol": "strrchr"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_cwait",
+      "kind": "name",
+      "library": "api-ms-win-crt-process-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_cwait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_spawnve",
+      "kind": "name",
+      "library": "api-ms-win-crt-process-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_spawnve"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_wspawnve",
+      "kind": "name",
+      "library": "api-ms-win-crt-process-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_wspawnve"
     },
     {
       "api_set": true,
@@ -7189,6 +7329,16 @@
       "library": "api-ms-win-crt-stdio-l1-1-0.dll",
       "status": "implemented",
       "symbol": "_read"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_set_fmode",
+      "kind": "name",
+      "library": "api-ms-win-crt-stdio-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_set_fmode"
     },
     {
       "api_set": true,
@@ -9114,6 +9264,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_cwait",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "_cwait"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_dup",
       "kind": "name",
       "library": "msvcrt.dll",
@@ -9429,6 +9589,16 @@
       "library": "msvcrt.dll",
       "status": "partial",
       "symbol": "_setmode"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_spawnve",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "_spawnve"
     },
     {
       "api_set": false,
@@ -10267,7 +10437,7 @@
       "canonical_symbol": "strspn",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "strspn"
     },
     {
@@ -10277,7 +10447,7 @@
       "canonical_symbol": "strstr",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "strstr"
     },
     {
@@ -10687,7 +10857,7 @@
       "canonical_symbol": "strstr",
       "kind": "name",
       "library": "vcruntime140.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "strstr"
     },
     {
@@ -11046,20 +11216,6 @@
     "api_set_canonical_services": [
       {
         "kind": "name",
-        "library": "api-ms-win-core-localization-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "LocaleNameToLCID"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-localization-l1-2-3.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "GetUserDefaultGeoName"
-      },
-      {
-        "kind": "name",
         "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
         "source": "manual",
         "status": "partial",
@@ -11085,76 +11241,6 @@
         "source": "manual",
         "status": "partial",
         "symbol": "UnregisterAppConstrainedChangeNotification"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-synch-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WaitOnAddress"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-synch-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WakeByAddressAll"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-synch-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WakeByAddressSingle"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WerRegisterFile"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-locale-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_lock_locales"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-locale-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_unlock_locales"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-math-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "nexttowardf"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-process-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_cwait"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-process-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_spawnve"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-process-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_wspawnve"
       }
     ],
     "conflicting_resolution_keys": [],
@@ -11230,55 +11316,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetDiskFreeSpaceExA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetDriveTypeA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetDriveTypeW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetFileSize"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetFileTime"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetLogicalDrives"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetProcessTimes"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetTickCount"
       },
       {
@@ -11293,42 +11330,7 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "IsWow64Process"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "LocalFileTimeToFileTime"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "MapViewOfFileEx"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "MoveFileExA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "MoveFileExW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "PeekNamedPipe"
       },
       {
         "kind": "name",
@@ -11374,52 +11376,10 @@
       },
       {
         "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "SetFileAttributesA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "SetHandleInformation"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "__iob_func"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_getpid"
-      },
-      {
-        "kind": "name",
         "library": "msvcrt.dll",
         "source": "manual",
         "status": "implemented",
         "symbol": "_onexit"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_time64"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_tzset"
       },
       {
         "kind": "name",
@@ -11514,20 +11474,6 @@
       },
       {
         "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "strspn"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "strstr"
-      },
-      {
-        "kind": "name",
         "library": "ws2_32.dll",
         "source": "manual",
         "status": "implemented",
@@ -11580,27 +11526,6 @@
         "library": "xenora_fixture.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "CloseFixturePlatform"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "CreateFixtureProfile"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DeleteFixtureSave"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "DispatchFixtureBackground"
       },
       {
@@ -11622,91 +11547,7 @@
         "library": "xenora_fixture.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetFixtureApplicationId"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetFixturePlatformCapabilities"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetFixtureSaveQuota"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetFixtureSaveSize"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetFixtureSetting"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "GetSelectedFixtureProfile"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "OpenFixturePlatform"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "PollFixtureProfileChange"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "ReadFixtureSave"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "SelectFixtureProfile"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "SetFixtureSetting"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "SubmitFixtureTask"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "WriteFixtureSave"
       }
     ],
     "source_mismatches": [],
@@ -11721,7 +11562,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "AccessCheck"
@@ -11731,7 +11572,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CheckTokenMembership"
@@ -11741,7 +11582,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CryptAcquireContextA"
@@ -11751,7 +11592,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CryptGenRandom"
@@ -11761,7 +11602,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CryptReleaseContext"
@@ -11771,7 +11612,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DuplicateToken"
@@ -11781,7 +11622,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "EqualSid"
@@ -11791,7 +11632,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSecurityInfo"
@@ -11801,7 +11642,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetTokenInformation"
@@ -11811,7 +11652,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetUserNameA"
@@ -11821,7 +11662,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenProcessToken"
@@ -11911,7 +11752,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SaferCloseLevel"
@@ -11921,7 +11762,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SaferComputeTokenFromLevel"
@@ -11931,7 +11772,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SaferCreateLevel"
@@ -11941,7 +11782,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "SetTokenInformation"
@@ -11951,30 +11792,10 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SystemFunction036"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-localization-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "LocaleNameToLCID"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-localization-l1-2-3.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "GetUserDefaultGeoName"
     },
     {
       "data_import": false,
@@ -12015,106 +11836,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "UnregisterAppConstrainedChangeNotification"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-synch-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WaitOnAddress"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-synch-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WakeByAddressAll"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-synch-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WakeByAddressSingle"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WerRegisterFile"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-locale-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_lock_locales"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-locale-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_unlock_locales"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-math-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "nexttowardf"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-process-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_cwait"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-process-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_spawnve"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-process-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_wspawnve"
     },
     {
       "data_import": false,
@@ -12291,7 +12012,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "AcquireSRWLockExclusive"
@@ -12301,7 +12022,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "AcquireSRWLockShared"
@@ -12311,7 +12032,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "AreFileApisANSI"
@@ -12401,7 +12122,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateConsoleScreenBuffer"
@@ -12411,7 +12132,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateDirectoryA"
@@ -12421,7 +12142,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateDirectoryW"
@@ -12431,7 +12152,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateEventA"
@@ -12441,7 +12162,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateEventExA"
@@ -12451,7 +12172,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateEventExW"
@@ -12461,7 +12182,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateEventW"
@@ -12534,6 +12255,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CreateIoCompletionPort"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateMutexA"
     },
     {
@@ -12541,7 +12272,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexExA"
@@ -12551,7 +12282,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexExW"
@@ -12561,7 +12292,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexW"
@@ -12621,7 +12352,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreA"
@@ -12631,7 +12362,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreExA"
@@ -12641,7 +12372,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreExW"
@@ -12651,7 +12382,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreW"
@@ -12741,7 +12472,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DecodePointer"
@@ -12751,7 +12482,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DeleteCriticalSection"
@@ -12761,7 +12492,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DeleteFileW"
@@ -12771,7 +12502,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DeviceIoControl"
@@ -12791,7 +12522,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "EncodePointer"
@@ -12801,7 +12532,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "EnterCriticalSection"
@@ -12861,7 +12592,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FileTimeToSystemTime"
@@ -12871,7 +12602,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FillConsoleOutputAttribute"
@@ -12881,7 +12612,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FillConsoleOutputCharacterA"
@@ -12891,7 +12622,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FillConsoleOutputCharacterW"
@@ -12901,7 +12632,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindClose"
@@ -13011,7 +12742,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindVolumeClose"
@@ -13031,7 +12762,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlsFree"
@@ -13061,7 +12792,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlushFileBuffers"
@@ -13141,8 +12872,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "GenerateConsoleCtrlEvent"
     },
@@ -13161,7 +12892,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetActiveProcessorCount"
@@ -13181,7 +12912,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineA"
@@ -13191,7 +12922,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineW"
@@ -13211,7 +12942,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetComputerNameA"
@@ -13221,7 +12952,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetComputerNameW"
@@ -13261,7 +12992,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetConsoleScreenBufferInfo"
@@ -13321,7 +13052,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCurrentProcessorNumber"
@@ -13351,7 +13082,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCurrentThreadStackLimits"
@@ -13381,9 +13112,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetDiskFreeSpaceExA"
     },
     {
@@ -13391,7 +13122,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetDiskFreeSpaceExW"
@@ -13411,9 +13142,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetDriveTypeA"
     },
     {
@@ -13421,9 +13152,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetDriveTypeW"
     },
     {
@@ -13501,7 +13232,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileAttributesA"
@@ -13511,7 +13242,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileAttributesExA"
@@ -13521,7 +13252,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileAttributesExW"
@@ -13531,7 +13262,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileAttributesW"
@@ -13551,9 +13282,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetFileSize"
     },
     {
@@ -13561,7 +13292,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileSizeEx"
@@ -13571,9 +13302,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetFileTime"
     },
     {
@@ -13581,7 +13312,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileType"
@@ -13621,7 +13352,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetLocalTime"
@@ -13661,9 +13392,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetLogicalDrives"
     },
     {
@@ -13671,7 +13402,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetLogicalProcessorInformation"
@@ -13681,7 +13412,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetLogicalProcessorInformationEx"
@@ -13751,7 +13482,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetNativeSystemInfo"
@@ -13761,7 +13492,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetNumberOfConsoleInputEvents"
@@ -13791,7 +13522,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcessAffinityMask"
@@ -13801,7 +13532,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcessHeap"
@@ -13821,7 +13552,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcessIdOfThread"
@@ -13841,9 +13572,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetProcessTimes"
     },
     {
@@ -13854,7 +13585,7 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
-      "symbol": "GetStartupInfoA"
+      "symbol": "GetQueuedCompletionStatus"
     },
     {
       "data_import": false,
@@ -13862,6 +13593,26 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetQueuedCompletionStatusEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetStartupInfoA"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoW"
@@ -13901,7 +13652,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSystemDirectoryA"
@@ -13911,7 +13662,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSystemInfo"
@@ -13921,7 +13672,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSystemTime"
@@ -13941,7 +13692,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSystemTimePreciseAsFileTime"
@@ -13961,7 +13712,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetThreadGroupAffinity"
@@ -14024,6 +13775,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "GetUserDefaultGeoName"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetUserDefaultLCID"
     },
     {
@@ -14051,7 +13812,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVersionExA"
@@ -14061,7 +13822,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVersionExW"
@@ -14131,7 +13892,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetWindowsDirectoryA"
@@ -14141,7 +13902,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GlobalAlloc"
@@ -14151,7 +13912,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GlobalFree"
@@ -14161,7 +13922,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GlobalMemoryStatusEx"
@@ -14171,7 +13932,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapAlloc"
@@ -14181,7 +13942,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapCompact"
@@ -14191,7 +13952,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapCreate"
@@ -14201,7 +13962,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapDestroy"
@@ -14211,7 +13972,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapFree"
@@ -14221,7 +13982,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapReAlloc"
@@ -14231,7 +13992,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapSize"
@@ -14241,7 +14002,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapValidate"
@@ -14251,7 +14012,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitOnceBeginInitialize"
@@ -14261,7 +14022,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitOnceComplete"
@@ -14271,7 +14032,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitOnceExecuteOnce"
@@ -14281,7 +14042,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitOnceInitialize"
@@ -14291,7 +14052,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeConditionVariable"
@@ -14301,7 +14062,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeCriticalSection"
@@ -14311,7 +14072,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeCriticalSectionAndSpinCount"
@@ -14321,7 +14082,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeCriticalSectionEx"
@@ -14331,7 +14092,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeSListHead"
@@ -14341,7 +14102,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeSRWLock"
@@ -14351,7 +14112,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InterlockedFlushSList"
@@ -14361,7 +14122,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InterlockedPopEntrySList"
@@ -14371,7 +14132,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InterlockedPushEntrySList"
@@ -14381,8 +14142,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "implemented",
       "status_explicit": true,
       "symbol": "IsDBCSLeadByteEx"
     },
@@ -14391,7 +14152,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "IsDebuggerPresent"
@@ -14401,7 +14162,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "IsProcessorFeaturePresent"
@@ -14421,9 +14182,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "IsWow64Process"
     },
     {
@@ -14451,7 +14212,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LeaveCriticalSection"
@@ -14511,9 +14272,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "LocalFileTimeToFileTime"
     },
     {
@@ -14591,7 +14352,17 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LocaleNameToLCID"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LockFile"
@@ -14601,7 +14372,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LockFileEx"
@@ -14631,7 +14402,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "MoveFileA"
@@ -14641,9 +14412,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "MoveFileExA"
     },
     {
@@ -14651,9 +14422,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "MoveFileExW"
     },
     {
@@ -14661,7 +14432,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "MoveFileW"
@@ -14681,7 +14452,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenProcess"
@@ -14691,7 +14462,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenSemaphoreA"
@@ -14701,7 +14472,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenSemaphoreW"
@@ -14721,7 +14492,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "OutputDebugStringA"
@@ -14731,7 +14502,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "OutputDebugStringW"
@@ -14741,7 +14512,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "PeekConsoleInputA"
@@ -14751,7 +14522,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "PeekConsoleInputW"
@@ -14761,10 +14532,20 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "PeekNamedPipe"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PostQueuedCompletionStatus"
     },
     {
       "data_import": false,
@@ -14811,7 +14592,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "QueryDepthSList"
@@ -14841,7 +14622,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "QueryUnbiasedInterruptTime"
@@ -14871,8 +14652,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "ReadConsoleInputA"
     },
@@ -14881,8 +14662,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "ReadConsoleInputW"
     },
@@ -14931,7 +14712,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReadProcessMemory"
@@ -14941,7 +14722,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseMutex"
@@ -14951,7 +14732,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseSRWLockExclusive"
@@ -14961,7 +14742,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseSRWLockShared"
@@ -14971,7 +14752,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseSemaphore"
@@ -14981,7 +14762,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RemoveDirectoryA"
@@ -14991,7 +14772,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RemoveDirectoryW"
@@ -15001,7 +14782,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ResetEvent"
@@ -15081,7 +14862,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleActiveScreenBuffer"
@@ -15091,7 +14872,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleCP"
@@ -15101,7 +14882,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleCtrlHandler"
@@ -15111,7 +14892,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleCursorPosition"
@@ -15131,7 +14912,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleOutputCP"
@@ -15141,7 +14922,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleScreenBufferSize"
@@ -15151,7 +14932,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleTextAttribute"
@@ -15181,7 +14962,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetCriticalSectionSpinCount"
@@ -15191,7 +14972,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEndOfFile"
@@ -15221,7 +15002,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetErrorMode"
@@ -15231,7 +15012,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEvent"
@@ -15241,7 +15022,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileApisToANSI"
@@ -15251,7 +15032,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileApisToOEM"
@@ -15261,9 +15042,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "SetFileAttributesA"
     },
     {
@@ -15271,7 +15052,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileAttributesW"
@@ -15281,7 +15062,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFilePointer"
@@ -15291,7 +15072,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFilePointerEx"
@@ -15301,7 +15082,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileTime"
@@ -15311,9 +15092,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "SetHandleInformation"
     },
     {
@@ -15351,8 +15132,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "implemented",
       "status_explicit": true,
       "symbol": "SetSystemTime"
     },
@@ -15361,7 +15142,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetThreadAffinityMask"
@@ -15371,7 +15152,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetThreadGroupAffinity"
@@ -15421,7 +15202,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SignalObjectAndWait"
@@ -15441,7 +15222,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SleepConditionVariableCS"
@@ -15451,7 +15232,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SleepConditionVariableSRW"
@@ -15501,7 +15282,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SystemTimeToFileTime"
@@ -15581,7 +15362,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TryAcquireSRWLockExclusive"
@@ -15591,7 +15372,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TryAcquireSRWLockShared"
@@ -15601,7 +15382,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TryEnterCriticalSection"
@@ -15621,7 +15402,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "UnlockFile"
@@ -15631,7 +15412,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "UnlockFileEx"
@@ -15701,7 +15482,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForMultipleObjects"
@@ -15711,7 +15492,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForMultipleObjectsEx"
@@ -15721,7 +15502,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForSingleObject"
@@ -15731,7 +15512,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForSingleObjectEx"
@@ -15771,7 +15552,17 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WaitOnAddress"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WakeAllConditionVariable"
@@ -15781,7 +15572,27 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WakeByAddressAll"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WakeByAddressSingle"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WakeConditionVariable"
@@ -15791,8 +15602,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "WerRegisterFile"
     },
@@ -16191,7 +16002,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$_Yarn@D@std@@QEAA@AEBV01@@Z"
@@ -16201,7 +16012,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$_Yarn@D@std@@QEAA@PEBD@Z"
@@ -16211,7 +16022,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$_Yarn@D@std@@QEAA@XZ"
@@ -16221,7 +16032,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$_Yarn@G@std@@QEAA@AEBV01@@Z"
@@ -16231,7 +16042,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$_Yarn@G@std@@QEAA@PEBG@Z"
@@ -16241,7 +16052,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$_Yarn@G@std@@QEAA@XZ"
@@ -16251,7 +16062,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$_Yarn@_W@std@@QEAA@AEBV01@@Z"
@@ -16261,7 +16072,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$_Yarn@_W@std@@QEAA@PEB_W@Z"
@@ -16271,7 +16082,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$_Yarn@_W@std@@QEAA@XZ"
@@ -16361,7 +16172,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ"
@@ -16381,7 +16192,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0_Locinfo@std@@QEAA@HPEBD@Z"
@@ -16391,7 +16202,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0_Lockit@std@@QEAA@H@Z"
@@ -16401,7 +16212,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??0_Lockit@std@@QEAA@XZ"
@@ -16421,7 +16232,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1?$_Yarn@D@std@@QEAA@XZ"
@@ -16431,7 +16242,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1?$_Yarn@G@std@@QEAA@XZ"
@@ -16441,7 +16252,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1?$_Yarn@_W@std@@QEAA@XZ"
@@ -16531,7 +16342,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ"
@@ -16551,7 +16362,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1_Locinfo@std@@QEAA@XZ"
@@ -16561,7 +16372,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??1_Lockit@std@@QEAA@XZ"
@@ -16581,7 +16392,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??4?$_Yarn@D@std@@QEAAAEAV01@AEBV01@@Z"
@@ -16591,7 +16402,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z"
@@ -16601,7 +16412,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??4?$_Yarn@G@std@@QEAAAEAV01@AEBV01@@Z"
@@ -16611,7 +16422,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??4?$_Yarn@G@std@@QEAAAEAV01@PEBG@Z"
@@ -16621,7 +16432,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??4?$_Yarn@_W@std@@QEAAAEAV01@AEBV01@@Z"
@@ -16631,7 +16442,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "??4?$_Yarn@_W@std@@QEAAAEAV01@PEB_W@Z"
@@ -16641,7 +16452,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z"
@@ -16651,7 +16462,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z"
@@ -16661,7 +16472,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z"
@@ -16671,7 +16482,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z"
@@ -16681,7 +16492,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAJ@Z"
@@ -16691,7 +16502,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAK@Z"
@@ -16701,7 +16512,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z"
@@ -16711,7 +16522,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z"
@@ -16721,7 +16532,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAO@Z"
@@ -16731,7 +16542,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAPEAX@Z"
@@ -16741,7 +16552,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z"
@@ -16751,7 +16562,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z"
@@ -16761,7 +16572,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_N@Z"
@@ -16991,7 +16802,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_C_str@?$_Yarn@D@std@@QEBAPEBDXZ"
@@ -17001,7 +16812,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_C_str@?$_Yarn@G@std@@QEBAPEBGXZ"
@@ -17011,7 +16822,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_C_str@?$_Yarn@_W@std@@QEBAPEB_WXZ"
@@ -17021,7 +16832,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ"
@@ -17031,7 +16842,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Empty@?$_Yarn@D@std@@QEBA_NXZ"
@@ -17041,7 +16852,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Empty@?$_Yarn@G@std@@QEBA_NXZ"
@@ -17051,7 +16862,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Empty@?$_Yarn@_W@std@@QEBA_NXZ"
@@ -17061,7 +16872,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z"
@@ -17081,7 +16892,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ"
@@ -17091,7 +16902,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ"
@@ -17101,7 +16912,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ"
@@ -17111,7 +16922,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Gnpreinc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ"
@@ -17121,7 +16932,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Incref@facet@locale@std@@UEAAXXZ"
@@ -17131,7 +16942,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Index@ios_base@std@@0HA"
@@ -17141,7 +16952,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z"
@@ -17151,7 +16962,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ"
@@ -17231,7 +17042,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"
@@ -17241,7 +17052,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ"
@@ -17251,7 +17062,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_ctor@_Lockit@std@@SAXH@Z"
@@ -17261,7 +17072,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z"
@@ -17271,7 +17082,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z"
@@ -17281,7 +17092,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_dtor@_Lockit@std@@SAXH@Z"
@@ -17291,7 +17102,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z"
@@ -17321,7 +17132,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ"
@@ -17331,7 +17142,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ"
@@ -17341,7 +17152,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ"
@@ -17361,7 +17172,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Tidy@?$_Yarn@D@std@@AEAAXXZ"
@@ -17371,7 +17182,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Tidy@?$_Yarn@G@std@@AEAAXXZ"
@@ -17381,7 +17192,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Tidy@?$_Yarn@_W@std@@AEAAXXZ"
@@ -17391,7 +17202,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"
@@ -17401,7 +17212,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ"
@@ -17411,7 +17222,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?bad@ios_base@std@@QEBA_NXZ"
@@ -17421,7 +17232,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ"
@@ -17431,7 +17242,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?c_str@?$_Yarn@G@std@@QEBAPEBGXZ"
@@ -17441,7 +17252,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?c_str@?$_Yarn@_W@std@@QEBAPEB_WXZ"
@@ -17461,7 +17272,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z"
@@ -17471,7 +17282,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?clear@ios_base@std@@QEAAXH@Z"
@@ -17481,7 +17292,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?clear@ios_base@std@@QEAAXH_N@Z"
@@ -17511,7 +17322,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?do_widen@?$ctype@D@std@@MEBADD@Z"
@@ -17521,7 +17332,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"
@@ -17531,7 +17342,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"
@@ -17541,7 +17352,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?empty@?$_Yarn@D@std@@QEBA_NXZ"
@@ -17551,7 +17362,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?empty@?$_Yarn@G@std@@QEBA_NXZ"
@@ -17561,7 +17372,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?empty@?$_Yarn@_W@std@@QEBA_NXZ"
@@ -17571,7 +17382,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?eof@ios_base@std@@QEBA_NXZ"
@@ -17581,7 +17392,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"
@@ -17591,7 +17402,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?exceptions@ios_base@std@@QEAAXH@Z"
@@ -17601,7 +17412,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?exceptions@ios_base@std@@QEBAHXZ"
@@ -17611,7 +17422,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?fail@ios_base@std@@QEBA_NXZ"
@@ -17621,7 +17432,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z"
@@ -17631,7 +17442,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?flags@ios_base@std@@QEAAHH@Z"
@@ -17651,7 +17462,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z"
@@ -17681,7 +17492,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ"
@@ -17691,7 +17502,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?good@ios_base@std@@QEBA_NXZ"
@@ -17701,7 +17512,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"
@@ -17711,7 +17522,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z"
@@ -17721,7 +17532,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z"
@@ -17741,7 +17552,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?iword@ios_base@std@@QEAAAEAJH@Z"
@@ -17751,7 +17562,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z"
@@ -17761,7 +17572,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z"
@@ -17771,7 +17582,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"
@@ -17781,7 +17592,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z"
@@ -17801,7 +17612,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"
@@ -17811,7 +17622,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?precision@ios_base@std@@QEAA_J_J@Z"
@@ -17831,7 +17642,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?pword@ios_base@std@@QEAAAEAPEAXH@Z"
@@ -17861,7 +17672,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?rdstate@ios_base@std@@QEBAHXZ"
@@ -17881,7 +17692,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z"
@@ -17891,7 +17702,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z"
@@ -17911,7 +17722,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z"
@@ -17921,7 +17732,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z"
@@ -17931,7 +17742,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setf@ios_base@std@@QEAAHH@Z"
@@ -17941,7 +17752,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setf@ios_base@std@@QEAAHHH@Z"
@@ -17951,7 +17762,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z"
@@ -17961,7 +17772,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z"
@@ -17971,7 +17782,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z"
@@ -17981,7 +17792,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z"
@@ -17991,7 +17802,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setstate@ios_base@std@@QEAAXH@Z"
@@ -18001,7 +17812,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?setstate@ios_base@std@@QEAAXH_N@Z"
@@ -18021,7 +17832,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ"
@@ -18031,7 +17842,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ"
@@ -18051,7 +17862,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z"
@@ -18061,7 +17872,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ"
@@ -18071,7 +17882,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ"
@@ -18091,7 +17902,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ"
@@ -18101,7 +17912,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ"
@@ -18111,7 +17922,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?unsetf@ios_base@std@@QEAAXH@Z"
@@ -18121,7 +17932,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?width@ios_base@std@@QEAA_J_J@Z"
@@ -18141,7 +17952,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?xalloc@ios_base@std@@SAHXZ"
@@ -18161,7 +17972,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z"
@@ -18181,7 +17992,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z"
@@ -18301,7 +18112,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Getctype"
@@ -18311,7 +18122,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_current_owns"
@@ -18321,7 +18132,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_destroy"
@@ -18331,7 +18142,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_destroy_in_situ"
@@ -18341,7 +18152,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_getconcrtcs"
@@ -18351,7 +18162,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_init"
@@ -18361,7 +18172,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_init_in_situ"
@@ -18371,7 +18182,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_lock"
@@ -18381,7 +18192,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_timedlock"
@@ -18391,7 +18202,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_trylock"
@@ -18401,7 +18212,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Mtx_unlock"
@@ -18411,7 +18222,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Mtxdst"
@@ -18421,7 +18232,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Mtxinit"
@@ -18431,7 +18242,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Mtxlock"
@@ -18441,7 +18252,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Mtxunlock"
@@ -18451,7 +18262,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Query_perf_counter"
@@ -18461,7 +18272,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Query_perf_frequency"
@@ -18471,7 +18282,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Thrd_abort"
@@ -18491,7 +18302,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_current"
@@ -18501,7 +18312,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_detach"
@@ -18511,7 +18322,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_equal"
@@ -18521,7 +18332,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_exit"
@@ -18531,7 +18342,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Thrd_hardware_concurrency"
@@ -18541,7 +18352,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_id"
@@ -18551,7 +18362,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_join"
@@ -18561,7 +18372,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_sleep"
@@ -18571,7 +18382,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_start"
@@ -18581,7 +18392,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_yield"
@@ -18591,7 +18402,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Tolower"
@@ -18601,7 +18412,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Toupper"
@@ -18611,7 +18422,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Xtime_diff_to_millis"
@@ -18621,7 +18432,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Xtime_diff_to_millis2"
@@ -18631,7 +18442,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Xtime_get_ticks"
@@ -18641,7 +18452,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_lock_locales"
@@ -18651,7 +18462,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_unlock_locales"
@@ -18661,7 +18472,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "xtime_get"
@@ -18731,7 +18542,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_2.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "__std_smf_hypot3"
@@ -18741,7 +18552,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_2.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "__std_smf_hypot3f"
@@ -18791,7 +18602,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_atomic_wait.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "__std_atomic_wait_get_deadline"
@@ -18801,7 +18612,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_atomic_wait.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "__std_atomic_wait_get_remaining_timeout"
@@ -18811,7 +18622,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18821,7 +18632,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18831,7 +18642,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18841,7 +18652,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_codecvt_ids.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A"
@@ -18901,9 +18712,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "__iob_func"
     },
     {
@@ -18957,16 +18768,6 @@
       "symbol": "_commode"
     },
     {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "msvcrt.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_cwait"
-    },
-    {
       "data_import": true,
       "family": "c-runtime",
       "kind": "name",
@@ -19011,9 +18812,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "_getpid"
     },
     {
@@ -19041,19 +18842,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_spawnve"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "_time64"
     },
     {
@@ -19071,9 +18862,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "_tzset"
     },
     {
@@ -19251,7 +19042,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "waitpid"
@@ -19471,7 +19262,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_cexit"
@@ -19581,7 +19372,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_cwait"
@@ -19831,7 +19622,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_narrow_winmain_command_line"
@@ -19851,7 +19642,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_stream_buffer_pointers"
@@ -19861,7 +19652,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_wide_winmain_command_line"
@@ -19911,7 +19702,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_i64toa"
@@ -19941,7 +19732,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_initterm"
@@ -19951,7 +19742,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_initterm_e"
@@ -19991,7 +19782,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_itoa"
@@ -20001,7 +19792,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_itoa_s"
@@ -20041,7 +19832,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_lock_locales"
@@ -20081,7 +19872,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_ltoa"
@@ -20101,7 +19892,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_mkgmtime64"
@@ -20171,7 +19962,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_putenv"
@@ -20244,6 +20035,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "_set_fmode"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_set_invalid_parameter_handler"
     },
     {
@@ -20281,7 +20082,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_spawnve"
@@ -20301,7 +20102,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_stricmp"
@@ -20311,7 +20112,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_strlwr"
@@ -20321,7 +20122,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_strnicmp"
@@ -20331,7 +20132,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_strrev"
@@ -20361,7 +20162,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_strupr"
@@ -20381,7 +20182,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_time64"
@@ -20391,7 +20192,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_ui64toa"
@@ -20401,7 +20202,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_ultoa"
@@ -20431,7 +20232,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_unlock_locales"
@@ -20471,7 +20272,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_wcsicoll"
@@ -20541,7 +20342,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_wspawnve"
@@ -20711,7 +20512,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "atoll"
@@ -20721,7 +20522,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "bsearch"
@@ -20731,7 +20532,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "bsearch_s"
@@ -20741,7 +20542,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "calloc"
@@ -20901,7 +20702,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "exit"
@@ -21221,7 +21022,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "free"
@@ -21291,7 +21092,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "getenv"
@@ -21301,7 +21102,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "getenv_s"
@@ -21671,7 +21472,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "malloc"
@@ -21731,7 +21532,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "memchr"
@@ -21741,7 +21542,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "memcmp"
@@ -21751,7 +21552,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "memcpy"
@@ -21761,7 +21562,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "memcpy_s"
@@ -21771,7 +21572,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "memmove"
@@ -21781,7 +21582,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "memmove_s"
@@ -21791,7 +21592,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "memset"
@@ -21845,6 +21646,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "nextafterf"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "nexttowardf"
     },
     {
       "data_import": false,
@@ -21921,7 +21732,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "qsort"
@@ -21931,7 +21742,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "qsort_s"
@@ -21951,7 +21762,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "rand_s"
@@ -21961,7 +21772,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "realloc"
@@ -22151,7 +21962,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strcat"
@@ -22161,7 +21972,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "strcat_s"
@@ -22171,7 +21982,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "strchr"
@@ -22181,7 +21992,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strcmp"
@@ -22191,7 +22002,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strcoll"
@@ -22201,7 +22012,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strcpy"
@@ -22211,7 +22022,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "strcpy_s"
@@ -22221,7 +22032,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strcspn"
@@ -22251,7 +22062,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strlen"
@@ -22261,7 +22072,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strncat"
@@ -22271,7 +22082,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strncmp"
@@ -22281,7 +22092,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strncpy"
@@ -22291,7 +22102,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "strncpy_s"
@@ -22301,7 +22112,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strnlen"
@@ -22311,7 +22122,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strpbrk"
@@ -22321,7 +22132,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strrchr"
@@ -22331,9 +22142,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "strspn"
     },
     {
@@ -22341,9 +22152,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "strstr"
     },
     {
@@ -22361,7 +22172,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "strtof"
@@ -22371,7 +22182,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strtok"
@@ -22381,7 +22192,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "strtok_s"
@@ -22431,7 +22242,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strxfrm"
@@ -22581,7 +22392,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "wcscat_s"
@@ -22591,7 +22402,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcscmp"
@@ -22601,7 +22412,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcscoll"
@@ -22631,7 +22442,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcslen"
@@ -22651,7 +22462,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcsncmp"
@@ -22661,7 +22472,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "wcsncpy"
@@ -22671,7 +22482,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcsnlen"
@@ -22741,7 +22552,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcsxfrm"
@@ -22961,7 +22772,7 @@
       "family": "other",
       "kind": "name",
       "library": "vcruntime140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcsrchr"
@@ -23841,9 +23652,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "CloseFixturePlatform"
     },
     {
@@ -23851,9 +23662,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "CreateFixtureProfile"
     },
     {
@@ -23871,9 +23682,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DeleteFixtureSave"
     },
     {
@@ -23911,9 +23722,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "GetFixtureApplicationId"
     },
     {
@@ -23921,9 +23732,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "GetFixturePlatformCapabilities"
     },
     {
@@ -23931,9 +23742,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "GetFixtureSaveQuota"
     },
     {
@@ -23941,9 +23752,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "GetFixtureSaveSize"
     },
     {
@@ -23951,9 +23762,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "GetFixtureSetting"
     },
     {
@@ -23961,9 +23772,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "GetSelectedFixtureProfile"
     },
     {
@@ -23971,9 +23782,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "OpenFixturePlatform"
     },
     {
@@ -23981,9 +23792,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "PollFixtureProfileChange"
     },
     {
@@ -23991,9 +23802,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "ReadFixtureSave"
     },
     {
@@ -24001,9 +23812,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "SelectFixtureProfile"
     },
     {
@@ -24011,9 +23822,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "SetFixtureSetting"
     },
     {
@@ -24041,9 +23852,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "WriteFixtureSave"
     },
     {
@@ -24981,7 +24792,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XNetworkingGetConnectivityHint"
@@ -24991,7 +24802,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XNetworkingQueryConfigurationSetting"
@@ -25001,7 +24812,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XNetworkingQueryPreferredLocalUdpMultiplayerPort"
@@ -25011,7 +24822,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XNetworkingQueryStatistics"
@@ -25021,8 +24832,8 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "implemented",
       "status_explicit": true,
       "symbol": "XTaskQueueCloseHandle"
     },
@@ -25031,7 +24842,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XTaskQueueCreate"
@@ -25041,7 +24852,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XTaskQueueCreateComposite"
@@ -25061,7 +24872,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XTaskQueueDuplicateHandle"
@@ -25071,7 +24882,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XTaskQueueGetCurrentProcessTaskQueue"
@@ -25081,7 +24892,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XTaskQueueGetPort"
@@ -25091,7 +24902,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XTaskQueueSetCurrentProcessTaskQueue"
@@ -25131,7 +24942,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25141,7 +24952,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25151,7 +24962,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25161,7 +24972,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetDSoundAudioDeviceGuids"
@@ -25171,7 +24982,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25181,7 +24992,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25191,7 +25002,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25211,7 +25022,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25221,7 +25032,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetAudioDeviceIds"
@@ -25231,7 +25042,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25241,7 +25052,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25251,7 +25062,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25261,7 +25072,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25271,7 +25082,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25291,7 +25102,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25301,7 +25112,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetDSoundAudioDeviceGuids"
@@ -25311,7 +25122,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25321,7 +25132,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25331,7 +25142,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25341,7 +25152,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetAudioDeviceIds"
@@ -25351,7 +25162,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25361,7 +25172,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25371,7 +25182,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25381,7 +25192,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25391,7 +25202,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25518,21 +25329,21 @@
     }
   ],
   "summary": {
-    "aliases": 1104,
-    "api_set_aliases": 889,
-    "canonical_services": 1380,
+    "aliases": 1121,
+    "api_set_aliases": 904,
+    "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 322,
-    "implicit_status_services": 78,
-    "libraries": 38,
-    "manual_services": 1026,
+    "implemented": 309,
+    "implicit_status_services": 43,
+    "libraries": 31,
+    "manual_services": 528,
     "ordinal_aliases": 35,
-    "partial": 1058,
-    "structural_consistency_findings": 16,
-    "stub": 0,
-    "typed_registry_entries": 354,
-    "typed_services": 354,
+    "partial": 1064,
+    "structural_consistency_findings": 4,
+    "stub": 4,
+    "typed_registry_entries": 849,
+    "typed_services": 849,
     "wanted_imports": null,
     "wanted_missing": null
   },

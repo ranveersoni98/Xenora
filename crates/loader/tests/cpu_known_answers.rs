@@ -639,6 +639,25 @@ cmc: f=CZ => f=cpaZso
   9c 00c0 9d
   SDM 2B PUSHF; 2B POPF
 pushfq_popfq_status_round_trip: rax=40 f=CPAZS => rax=80 f=CPAZSo
+@ pushfq; pop rax
+  9c 58
+  SDM 2B PUSHF; 2B POP
+pushfq_pushes_reserved_bit_and_status: rsp=S f=CPAZSo => rax=00000000000000d7 rsp=S f=*
+pushfq_pushes_of_bit: rsp=S f=O => rax=0000000000000802 rsp=S f=*
+@ push rax; popfq
+  50 9d
+  SDM 2B PUSH; 2B POPF
+popfq_restores_every_modelled_flag: rsp=S rax=00000000000008d7 f= => rsp=S f=CPAZSO
+popfq_clears_every_modelled_flag: rsp=S rax=0000000000000002 f=CPAZSO => rsp=S f=cpazso
+popfq_ignores_unmodelled_bits: rsp=S rax=ffffffffffff08d7 f= => rsp=S f=CPAZSO
+@ .byte 0x66,0x9c
+  669c
+  SDM 2B PUSHF/PUSHFD/PUSHFQ
+operand_size_pushfq_is_refused: rsp=S f=C => ! UD
+@ .byte 0x66,0x9d
+  669d
+  SDM 2B POPF/POPFD/POPFQ
+operand_size_popfq_is_refused: rsp=S f=C => ! UD
 ";
 
 const SHIFT_ROTATE: &str = r"
@@ -1718,6 +1737,14 @@ push_unmapped_keeps_rsp: rsp=U+8 => ! PFW U
   !58
   SDM 3A 7.5
 pop_unmapped_keeps_rsp: rsp=U => ! PFR U
+@ pushfq
+  !9c
+  SDM 3A 7.5
+pushfq_unmapped_keeps_rsp: rsp=U+8 => ! PFW U
+@ popfq
+  !9d
+  SDM 3A 7.5
+popfq_unmapped_keeps_rsp: rsp=U => ! PFR U
 @ pop qword ptr [rdi]
   !8f07
   SDM 3A 7.5; 2B POP
@@ -3063,7 +3090,8 @@ const UNSUPPORTED: &[(&str, usize)] = &[
     ("enter_leave_round_trip", 0),
     ("movddup_movsldup_movshdup", 0),
     ("push16_moves_rsp_by_two", 0),
-    ("pushfq_popfq_status_round_trip", 0),
+    ("operand_size_pushfq_is_refused", 0),
+    ("operand_size_popfq_is_refused", 0),
     ("rep_movsb_addr32_uses_32bit_registers", 1),
 ];
 

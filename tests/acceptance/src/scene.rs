@@ -3,10 +3,11 @@
 //! V5: the original scene guest through XTRE and the guest graphics services.
 //!
 //! The guest in `fixtures/pe/acceptance-scene` runs under three runtime
-//! configurations: the software reference, the Metal adapter XTRE installs,
-//! and that adapter plus a textured adapter installed by this harness. The
-//! last is not a shipped path; it isolates the guest command path and the
-//! translated sampling shader from the adapter's missing textured renderer.
+//! configurations: the software reference, the shipped Metal adapter XTRE
+//! installs, and that adapter plus a separate textured adapter installed by
+//! this harness. The last remains an independent control for the guest command
+//! path and the translated sampling shader; the shipped adapter now installs
+//! its own textured renderer.
 
 use xenora_xtre::{ApplicationConfig, GraphicsBackend, RuntimeSession, StartupReport};
 
@@ -32,7 +33,6 @@ const E_INVALIDARG: u32 = 0x8007_0057;
 const E_ACCESSDENIED: u32 = 0x8007_0005;
 const RED: Rgba = [255, 0, 0, 255];
 
-pub const TEXTURED_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1613";
 pub const DEVICE_ISSUE: &str = "https://github.com/ranveersoni98/Xenora/issues/1614";
 
 /// The refused calls, with the HRESULT the guest graphics contract assigns.
@@ -253,16 +253,11 @@ const FRAME_NAMES: [&str; FRAMES] = [
     "flat-after-refusals",
 ];
 
-/// The tracked blocker that predicts a frame's failure on `config`.
-fn blocker(config: Config, frame: usize) -> Option<Blocker> {
-    match (config, frame) {
-        (Config::MetalHosted, 2 | 3) => Some(Blocker {
-            issue: TEXTURED_ISSUE,
-            class: FailureClass::UnsupportedContract,
-            signature: "execute returned 0x80004005",
-        }),
-        _ => None,
-    }
+/// The tracked blockers that still predict a frame's failure on `config`.
+/// The hosted Metal textured-renderer blocker (#1613) is resolved; no frame
+/// currently carries an expected failure.
+fn blocker(_config: Config, _frame: usize) -> Option<Blocker> {
+    None
 }
 
 fn frame_failure(config: Config, n: usize, frame: &Frame, expected: &[u8]) -> Option<Failure> {

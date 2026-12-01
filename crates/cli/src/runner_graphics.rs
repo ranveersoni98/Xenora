@@ -6,9 +6,16 @@ use std::error::Error;
 use std::sync::Arc;
 
 use xenora_loader::ServicesState;
-use xenora_loader::graphics::{FenceOperation, GraphicsBackendId, GraphicsError, NativeFence};
+use xenora_loader::graphics::{
+    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+    D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation,
+    GraphicsBackendId, GraphicsError, NativeFence, TextureFormat, TexturedDraw,
+};
 use xenora_metal::NativeCompute;
+use xenora_metal::sampler::MetalSampler;
+use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
 use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
+use xenora_texture::{AddressMode, Bc1Upload, Bc1UploadDesc, SamplerDesc};
 
 #[derive(Clone, Copy)]
 pub enum Backend {
@@ -49,16 +56,35 @@ pub fn compile_rgba_shader() -> Result<String, Box<dyn Error>> {
     .msl)
 }
 
+/// Pixel stage that interpolates parameter 0 and samples `tex0` through
+/// `samp0`: the translated `image_sample_lz` pair used by guest texture
+/// binding. The vertex stage is the repository's varying fixture.
+const IMAGE_SAMPLE_LZ_PS: &[u8] = &[
+    0x00, 0x00, 0x08, 0xc8, 0x01, 0x00, 0x09, 0xc8, 0x00, 0x01, 0x0c, 0xc8, 0x01, 0x01, 0x0d, 0xc8,
+    0x08, 0x0f, 0x9c, 0xf0, 0x02, 0x04, 0x40, 0x00, 0x0f, 0x18, 0x00, 0xf8, 0x04, 0x05, 0x06, 0x07,
+    0x00, 0x00, 0x81, 0xbf,
+];
+
+pub fn compile_sampled_shader() -> Result<String, Box<dyn Error>> {
+    Ok(compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../fixtures/rdna2/x9-varying-vs.bin"),
+        IMAGE_SAMPLE_LZ_PS,
+    )?
+    .msl)
+}
+
 pub fn install_metal(state: &ServicesState) -> Result<(), Box<dyn Error>> {
-    let msl = compile_rgba_shader()?;
+    let flat_msl = compile_rgba_shader()?;
+    let sampled_msl = compile_sampled_shader()?;
     let gpu = Arc::new(NativeCompute::new()?);
-    let renderer = Arc::clone(&gpu);
     let mut graphics = state
         .graphics
         .lock()
         .map_err(|_| "the hosted graphics context is poisoned")?;
+    let fence_gpu = Arc::clone(&gpu);
     graphics.set_native_fence_factory(move |initial| {
-        let fence = gpu.new_render_fence(initial).map_err(backend_error)?;
+        let fence = fence_gpu.new_render_fence(initial).map_err(backend_error)?;
         let adapter: NativeFence = Box::new(move |operation| {
             match operation {
                 FenceOperation::CompletedValue => fence.completed_value(),
@@ -70,10 +96,11 @@ pub fn install_metal(state: &ServicesState) -> Result<(), Box<dyn Error>> {
         });
         Ok(adapter)
     })?;
+    let flat_gpu = Arc::clone(&gpu);
     graphics.set_metal_backend(move |vertices, (width, height), clear| {
-        renderer
+        flat_gpu
             .render_rgba8(
-                &msl,
+                &flat_msl,
                 [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
                 vertices,
                 &[[0.0; 4]; 3],
@@ -82,7 +109,77 @@ pub fn install_metal(state: &ServicesState) -> Result<(), Box<dyn Error>> {
             )
             .map_err(backend_error)
     });
+    let sampled_gpu = Arc::clone(&gpu);
+    graphics
+        .set_metal_textured_backend(move |draw| render_sampled(&sampled_gpu, &sampled_msl, draw));
     Ok(())
+}
+
+/// Submit one guest textured draw through the production Metal device.
+fn render_sampled(
+    gpu: &NativeCompute,
+    msl: &str,
+    draw: &TexturedDraw<'_>,
+) -> Result<Vec<u8>, GraphicsError> {
+    let address = |mode| match mode {
+        D3D12_TEXTURE_ADDRESS_MODE_CLAMP => Ok(AddressMode::ClampToEdge),
+        D3D12_TEXTURE_ADDRESS_MODE_WRAP => Ok(AddressMode::Wrap),
+        D3D12_TEXTURE_ADDRESS_MODE_MIRROR => Ok(AddressMode::Mirror),
+        D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => Ok(AddressMode::MirrorOnce),
+        _ => Err(GraphicsError::Unsupported("sampler address mode")),
+    };
+    let mut sampler_desc = SamplerDesc::nearest_clamp();
+    sampler_desc.address_u = address(draw.sampler.address_u)?;
+    sampler_desc.address_v = address(draw.sampler.address_v)?;
+    let sampler = MetalSampler::new(gpu.device(), sampler_desc).map_err(backend_error)?;
+    let entries = [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT];
+    let extent = [draw.viewport.0, draw.viewport.1];
+    let width = draw.texture.width as usize;
+    let height = draw.texture.height as usize;
+    match draw.texture.format {
+        TextureFormat::Rgba8Unorm => {
+            let desc = Rgba8TextureDesc::new(width, height, 1).map_err(backend_error)?;
+            let level = Rgba8MipLevel::new_packed(0, width, height, draw.texture.bytes);
+            let texture =
+                MetalRgba8Texture::upload(gpu.device(), desc, &[level]).map_err(backend_error)?;
+            gpu.render_rgba8_sampled(
+                msl,
+                entries,
+                &draw.positions,
+                &draw.texcoords,
+                extent,
+                draw.clear_color,
+                Some((&texture, &sampler)),
+            )
+            .map_err(backend_error)
+        }
+        TextureFormat::Bc1Unorm => {
+            let row_pitch = width.div_ceil(4) * 8;
+            let desc = Bc1UploadDesc {
+                width,
+                height,
+                mips: 1,
+                layers: 1,
+                format: 1,
+                usage: 1,
+                row_pitch,
+                slice_pitch: row_pitch * height.div_ceil(4),
+            };
+            let upload = Bc1Upload::new(draw.texture.bytes, desc)
+                .map_err(|error| GraphicsError::BackendError(format!("BC1 upload: {error:?}")))?;
+            gpu.render_rgba8_sampled_bc1(
+                msl,
+                entries,
+                &draw.positions,
+                &draw.texcoords,
+                extent,
+                draw.clear_color,
+                &upload,
+                &sampler,
+            )
+            .map_err(backend_error)
+        }
+    }
 }
 
 fn backend_error(error: impl std::fmt::Display) -> GraphicsError {
@@ -107,4 +204,61 @@ pub fn trace(state: &ServicesState) {
         "trace graphics backend={backend} frames={} last_draws={} width={} height={}",
         frame.frame_index, frame.draw_count, frame.width, frame.height,
     );
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+    use xenora_loader::graphics::{SamplerDesc as GuestSampler, TextureView};
+
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn hosted_sampler_honours_address_modes_on_both_axes() {
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let msl = compile_sampled_shader().expect("translated shader");
+        let rgba = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
+        for vertical in [false, true] {
+            for (mode, coordinate, expected) in [
+                (D3D12_TEXTURE_ADDRESS_MODE_CLAMP, -0.375, 10),
+                (D3D12_TEXTURE_ADDRESS_MODE_WRAP, -0.375, 30),
+                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR, -0.375, 20),
+                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, -0.375, 20),
+                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, -1.375, 40),
+            ] {
+                let mut guest_sampler = GuestSampler::point_clamp();
+                if vertical {
+                    guest_sampler.address_v = mode;
+                } else {
+                    guest_sampler.address_u = mode;
+                }
+                let coord = if vertical {
+                    [0.5, coordinate, 0.0, 0.0]
+                } else {
+                    [coordinate, 0.5, 0.0, 0.0]
+                };
+                let draw = TexturedDraw {
+                    positions: [
+                        [-1.0, 1.0, 0.5, 1.0],
+                        [3.0, 1.0, 0.5, 1.0],
+                        [-1.0, -3.0, 0.5, 1.0],
+                    ],
+                    texcoords: [coord; 3],
+                    viewport: (1, 1),
+                    clear_color: [0, 0, 255, 255],
+                    texture: TextureView {
+                        format: TextureFormat::Rgba8Unorm,
+                        width: if vertical { 1 } else { 4 },
+                        height: if vertical { 4 } else { 1 },
+                        bytes: &rgba,
+                    },
+                    sampler: guest_sampler,
+                };
+                assert_eq!(
+                    render_sampled(&gpu, &msl, &draw).unwrap(),
+                    [expected, 0, 0, 255],
+                    "mode {mode}, vertical {vertical}"
+                );
+            }
+        }
+    }
 }

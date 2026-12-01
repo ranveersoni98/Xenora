@@ -16,8 +16,6 @@ use std::sync::Arc;
 
 const SYSINFO_API: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
 const SYSINFO_API_2: &str = "api-ms-win-core-sysinfo-l1-2-0.dll";
-const GEO_API: &str = "api-ms-win-core-localization-l1-2-3.dll";
-const LOCALE_API_2: &str = "api-ms-win-core-localization-l1-2-0.dll";
 const TIMEZONE_API: &str = "api-ms-win-core-timezone-l1-1-0.dll";
 const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
 const SYNCH_API_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
@@ -296,98 +294,71 @@ fn write_directory(
     Ok(bytes.len() as u64)
 }
 
+// ---- typed time services, one per catalog handler ----
+
+/// FileTimeToSystemTime decomposes the file time into the system-time
+/// fields, failing with ERROR_INVALID_PARAMETER for a value out of range
+/// exactly as documented.
+pub(super) fn filetime_to_system_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    filetime_address: u64,
+    system_time_address: u64,
+) -> Result<u64, ExitReason> {
+    let filetime = memory
+        .read_u64(filetime_address)
+        .map_err(ExitReason::MemoryFault)?;
+    let Some(time) = filetime_to_system_time(filetime) else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    };
+    memory
+        .write_bytes(system_time_address, &time.to_bytes())
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// SystemTimeToFileTime composes the file time from the system-time fields,
+/// failing with ERROR_INVALID_PARAMETER for fields out of range exactly as
+/// documented.
+pub(super) fn system_time_to_filetime_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    system_time_address: u64,
+    filetime_address: u64,
+) -> Result<u64, ExitReason> {
+    let mut bytes = [0; 16];
+    memory
+        .read_bytes(system_time_address, &mut bytes)
+        .map_err(ExitReason::MemoryFault)?;
+    let Some(filetime) = system_time_to_filetime(SystemTime::from_bytes(bytes)) else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    };
+    memory
+        .write_u64(filetime_address, filetime)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// QueryUnbiasedInterruptTime answers the elapsed unbiased interrupt time in
+/// 100-nanosecond units exactly as documented.
+pub(super) fn query_unbiased_interrupt_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    let elapsed = state
+        .clock
+        .performance_count()
+        .saturating_sub(state.clock_origin);
+    memory
+        .write_u64(out, elapsed)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for symbol in ["GetSystemInfo", "GetNativeSystemInfo"] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, _, mem| {
-            write_system_info(&s, mem, args.rcx)?;
-            Ok(0)
-        });
-    }
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "GlobalMemoryStatusEx", move |args, cpu, mem| {
-        let address = args.rcx;
-        if mem.read_u32(address).map_err(fault)? != MEMORYSTATUSEX_SIZE {
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        let (mapped, virtual_bytes, heap_bytes) = mem.usage();
-        // Guest physical memory is the virtual-allocation and heap budgets;
-        // there is no paging file.
-        let total = 2 * DYNAMIC_BUDGET;
-        let used = (virtual_bytes + heap_bytes).min(total);
-        let total_virtual = MAXIMUM_APPLICATION_ADDRESS - MINIMUM_APPLICATION_ADDRESS + 1;
-        let mut status = [0u8; 64];
-        status[0..4].copy_from_slice(&MEMORYSTATUSEX_SIZE.to_le_bytes());
-        status[4..8].copy_from_slice(&((used * 100 / total) as u32).to_le_bytes());
-        for (offset, value) in [
-            (8, total),
-            (16, total - used),
-            (24, total),
-            (32, total - used),
-            (40, total_virtual),
-            (48, total_virtual.saturating_sub(mapped)),
-        ] {
-            status[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        mem.write_bytes(address, &status).map_err(fault)?;
-        Ok(1)
-    });
-
-    // The guest time zone is UTC, so local time equals system time.
-    for symbol in ["GetSystemTime", "GetLocalTime"] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, _, mem| {
-            let time = filetime_to_system_time(s.clock.now_filetime())
-                .ok_or(ExitReason::IllegalInstruction(0xFE))?;
-            mem.write_bytes(args.rcx, &time.to_bytes()).map_err(fault)?;
-            Ok(0)
-        });
-    }
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetSystemTimePreciseAsFileTime",
-        move |args, _, mem| {
-            mem.write_u64(args.rcx, s.clock.now_filetime())
-                .map_err(fault)?;
-            Ok(0)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "FileTimeToSystemTime", move |args, cpu, mem| {
-        let filetime = mem.read_u64(args.rcx).map_err(fault)?;
-        let Some(time) = filetime_to_system_time(filetime) else {
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        };
-        mem.write_bytes(args.rdx, &time.to_bytes()).map_err(fault)?;
-        Ok(1)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "SystemTimeToFileTime", move |args, cpu, mem| {
-        let mut bytes = [0; 16];
-        mem.read_bytes(args.rcx, &mut bytes).map_err(fault)?;
-        let Some(filetime) = system_time_to_filetime(SystemTime::from_bytes(bytes)) else {
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        };
-        mem.write_u64(args.rdx, filetime).map_err(fault)?;
-        Ok(1)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "QueryUnbiasedInterruptTime",
-        move |args, _, mem| {
-            let elapsed = s.clock.performance_count().saturating_sub(s.clock_origin);
-            mem.write_u64(args.rcx, elapsed).map_err(fault)?;
-            Ok(1)
-        },
-    );
-
     // No APCs can be queued, so an alertable SleepEx always runs to completion
     // and returns zero rather than WAIT_IO_COMPLETION.
     for symbol in ["Sleep", "SleepEx"] {
@@ -406,323 +377,54 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    // The directories of the simulated installation, coherent with the
-    // synthetic drive's one-root layout, documented in docs/interfaces.md.
-    for (symbol, path) in [
-        ("GetWindowsDirectoryA", "c:\\windows"),
-        ("GetSystemDirectoryA", "c:\\windows\\system32"),
-    ] {
-        registry.register(KERNEL32, symbol, move |args, _, mem| {
-            let fault = ExitReason::MemoryFault;
-            let buffer = args.get(0, mem).map_err(fault)?;
-            let capacity = args.get(1, mem).map_err(fault)?;
-            if buffer == 0 {
-                return Ok(0);
-            }
-            write_directory(mem, buffer, capacity, path).map_err(fault)
-        });
-    }
-
-    // GetVersionEx describes the machine the guest is told it runs on: a
-    // Windows 10 era NT system, coherent with the GDK-era programs the
-    // runtime hosts. It is simulated, not measured, and documented.
-    for (symbol, wide) in [("GetVersionExW", true), ("GetVersionExA", false)] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            let fault = ExitReason::MemoryFault;
-            let address = args.rcx;
-            let declared = mem.read_u32(address).map_err(fault)?;
-            let unit = if wide { 2u32 } else { 1 };
-            let core_size = 20 + 128 * unit;
-            let ex_size = core_size + 8;
-            if declared != core_size && declared != ex_size {
-                return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            mem.write_u32(address + 4, 10).map_err(fault)?;
-            mem.write_u32(address + 8, 0).map_err(fault)?;
-            mem.write_u32(address + 12, 19041).map_err(fault)?;
-            mem.write_u32(address + 16, WIN32_NT_PLATFORM)
-                .map_err(fault)?;
-            // No service pack: the string is empty throughout.
-            let pack = address + 20;
-            for index in 0..128u64 {
-                if wide {
-                    mem.write_u16(pack + 2 * index, 0).map_err(fault)?;
-                } else {
-                    mem.write_u8(pack + index, 0).map_err(fault)?;
-                }
-            }
-            if declared == ex_size {
-                let ex = address + u64::from(core_size);
-                mem.write_u16(ex, 0).map_err(fault)?;
-                mem.write_u16(ex + 2, 0).map_err(fault)?;
-                mem.write_u16(ex + 4, 0).map_err(fault)?;
-                // VER_NT_WORKSTATION: a client system.
-                mem.write_u8(ex + 6, 1).map_err(fault)?;
-                mem.write_u8(ex + 7, 0).map_err(fault)?;
-            }
-            Ok(1)
-        });
-    }
-
-    // The computer name of the simulated machine.
-    for (symbol, wide) in [("GetComputerNameW", true), ("GetComputerNameA", false)] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            let fault = ExitReason::MemoryFault;
-            let buffer = args.rcx;
-            let size_at = args.rdx;
-            if buffer == 0 || size_at == 0 {
-                return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let name = "XENORA";
-            let units = name.len() as u32 + 1;
-            let capacity = mem.read_u32(size_at).map_err(fault)?;
-            if capacity < units {
-                mem.write_u32(size_at, units).map_err(fault)?;
-                return s.fail(cpu.gs_base, ERROR_BUFFER_OVERFLOW, 0);
-            }
-            if wide {
-                for (index, unit) in name.encode_utf16().chain([0]).enumerate() {
-                    mem.write_u16(buffer + 2 * index as u64, unit)
-                        .map_err(fault)?;
-                }
-            } else {
-                mem.write_bytes(buffer, name.as_bytes()).map_err(fault)?;
-                mem.write_u8(buffer + name.len() as u64, 0).map_err(fault)?;
-            }
-            // The out count excludes the terminator.
-            mem.write_u32(size_at, name.len() as u32).map_err(fault)?;
-            Ok(1)
-        });
-    }
-
-    // The guest scheduler assigns every runnable thread to virtual processor 0.
-    registry.register(KERNEL32, "GetCurrentProcessorNumber", |_, _, _| Ok(0));
-    registry.set_status(
-        KERNEL32,
-        "GetCurrentProcessorNumber",
-        crate::imports::ServiceStatus::Partial,
-    );
-
-    // Processors and affinity: one processor in one group, coherent with
-    // the count GetSystemInfo reports for the simulated machine.
-    registry.register(KERNEL32, "GetActiveProcessorCount", |args, _, mem| {
-        let group = args.get(0, mem).map_err(ExitReason::MemoryFault)? as u32;
-        if group == 0 || group == ALL_PROCESSOR_GROUPS {
-            Ok(1)
-        } else {
-            Ok(0)
-        }
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "GetProcessAffinityMask", move |args, cpu, mem| {
-        let fault = ExitReason::MemoryFault;
-        if args.rcx != u64::MAX {
-            // Only the current process exists.
-            return s.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        mem.write_u64(args.rdx, 1).map_err(fault)?;
-        mem.write_u64(args.r8, 1).map_err(fault)?;
-        Ok(1)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "SetThreadAffinityMask", move |args, cpu, _mem| {
-        let mask = args.rdx;
-        if mask == 0 || mask & !1 != 0 {
-            // Zero is invalid, and bits outside the one processor never
-            // overlap the process affinity mask.
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        // The previous mask is one: the only processor there is.
-        Ok(1)
-    });
-
-    // IsProcessorFeaturePresent reports only what the guest CPUID table
-    // advertises. It never reads the Apple host: Apple Silicon is not an
-    // x86-64 processor and its features are not guest features. Constants
-    // are the PF_* values in the public processthreadsapi.h documentation.
-    registry.register(KERNEL32, "IsProcessorFeaturePresent", |args, _, _| {
-        let present = match args.rcx as u32 {
-            // PF_COMPARE_EXCHANGE_DOUBLE, PF_RDTSC and
-            // PF_COMPARE_EXCHANGE128 map to CPUID leaf 1.
-            2 => CPUID_CX8 != 0,
-            8 => CPUID_TSC != 0,
-            14 => CPUID_CMPXCHG16B != 0,
-            // The synthetic CPUID deliberately withholds SSE, SSE2 and
-            // every later SIMD feature, even where individual instructions
-            // exist. Those features are not reported as complete.
-            _ => false,
-        };
-        Ok(u64::from(present))
-    });
-
-    // The legacy topology query returns every relationship in one array;
-    // unlike the Ex form it has no relationship selector. The simulated
-    // machine has one NUMA node, one core and one package. Cache records
-    // are omitted because the fixed CPUID table publishes no cache data.
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetLogicalProcessorInformation",
-        move |args, cpu, mem| {
-            let fault = ExitReason::MemoryFault;
-            let buffer = args.rcx;
-            let size_at = args.rdx;
-            if size_at == 0 {
-                return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let needed = 3 * LEGACY_PROCESSOR_ENTRY_SIZE;
-            let capacity = u64::from(mem.read_u32(size_at).map_err(fault)?);
-            mem.write_u32(size_at, needed as u32).map_err(fault)?;
-            if capacity < needed {
-                return s.fail(cpu.gs_base, ERROR_INSUFFICIENT_BUFFER, 0);
-            }
-            for (index, relationship) in [
-                RELATION_NUMA_NODE,
-                RELATION_PROCESSOR_CORE,
-                RELATION_PROCESSOR_PACKAGE,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let at = buffer + index as u64 * LEGACY_PROCESSOR_ENTRY_SIZE;
-                mem.write_u64(at, 1).map_err(fault)?; // processor mask
-                mem.write_u32(at + 8, relationship).map_err(fault)?;
-                // The union's active member starts at offset 16. SMT is
-                // off for the single core; the NUMA node is node zero.
-                match relationship {
-                    RELATION_PROCESSOR_CORE => mem.write_bytes(at + 16, &[0]).map_err(fault)?,
-                    RELATION_NUMA_NODE => mem.write_u32(at + 16, 0).map_err(fault)?,
-                    _ => {}
-                }
-            }
-            Ok(1)
-        },
-    );
-
-    // The processor topology: one core in one package. Numa nodes, cache
-    // and group relationships are not modeled yet; asking for them alone
-    // answers zero entries, documented in docs/interfaces.md.
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetLogicalProcessorInformationEx",
-        move |args, cpu, mem| {
-            let fault = ExitReason::MemoryFault;
-            let relation = args.rcx as u32;
-            let buffer = args.rdx;
-            let size_at = args.r8;
-            if size_at == 0 {
-                return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let want_core = relation == RELATION_PROCESSOR_CORE || relation == RELATION_ALL;
-            let want_package = relation == RELATION_PROCESSOR_PACKAGE || relation == RELATION_ALL;
-            let count = u64::from(want_core) + u64::from(want_package);
-            let needed = count * PROCESSOR_ENTRY_SIZE;
-            let capacity = u64::from(mem.read_u32(size_at).map_err(fault)?);
-            mem.write_u32(size_at, needed as u32).map_err(fault)?;
-            if capacity < needed {
-                if needed == 0 {
-                    return Ok(1);
-                }
-                return s.fail(cpu.gs_base, ERROR_INSUFFICIENT_BUFFER, 0);
-            }
-            let mut at = buffer;
-            for relationship in [
-                want_core.then_some(RELATION_PROCESSOR_CORE),
-                want_package.then_some(RELATION_PROCESSOR_PACKAGE),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                mem.write_u32(at, relationship).map_err(fault)?;
-                mem.write_u32(at + 4, PROCESSOR_ENTRY_SIZE as u32)
-                    .map_err(fault)?;
-                // flags and efficiency class zero, twenty reserved bytes zero.
-                mem.write_u16(at + 30, 1).map_err(fault)?; // one group affinity
-                mem.write_u64(at + 32, 1).map_err(fault)?; // mask: processor 0
-                mem.write_u16(at + 40, 0).map_err(fault)?; // group zero
-                at += PROCESSOR_ENTRY_SIZE;
-            }
-            Ok(1)
-        },
-    );
-
-    for (symbol, api_set) in [
-        ("GetSystemInfo", SYSINFO_API),
-        ("GetNativeSystemInfo", SYSINFO_API_2),
-        ("GlobalMemoryStatusEx", SYSINFO_API),
-        ("GetSystemTime", SYSINFO_API),
-        ("GetLocalTime", SYSINFO_API),
-        ("GetSystemTimePreciseAsFileTime", SYSINFO_API_2),
-        ("FileTimeToSystemTime", TIMEZONE_API),
-        ("SystemTimeToFileTime", TIMEZONE_API),
-        ("QueryUnbiasedInterruptTime", REALTIME_API),
-        ("Sleep", SYNCH_API_2),
-        ("SleepEx", SYNCH_API),
-        ("GetWindowsDirectoryA", SYSINFO_API),
-        ("GetSystemDirectoryA", SYSINFO_API),
-        ("GetVersionExW", VERSION_API),
-        ("GetVersionExA", VERSION_API),
-        ("GetComputerNameW", SYSINFO_API),
-        ("GetComputerNameA", SYSINFO_API),
-        ("GetActiveProcessorCount", SYSINFO_API),
-        ("GetProcessAffinityMask", SYSINFO_API),
-        ("SetThreadAffinityMask", SYSINFO_API),
-        ("GetLogicalProcessorInformation", SYSINFO_API),
-        ("GetLogicalProcessorInformationEx", SYSINFO_API),
-        ("IsProcessorFeaturePresent", PROCESS_THREADS_API_1),
-    ] {
+    for (symbol, api_set) in [("Sleep", SYNCH_API_2), ("SleepEx", SYNCH_API)] {
         registry.alias(api_set, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
+}
 
-    // Bounded locale/geo probes for probe 220445; only en-US/US modeled.
-    registry.register_with_status(
-        LOCALE_API_2,
-        "LocaleNameToLCID",
-        ServiceStatus::Partial,
-        move |args, _cpu, memory| {
-            let ptr = args.rcx;
-            if ptr == 0 {
-                return Ok(u64::from(super::locale::EN_US));
-            }
-            let mut units = Vec::new();
-            for i in 0..64u64 {
-                let u = memory
-                    .read_u16(ptr + i * 2)
-                    .map_err(ExitReason::MemoryFault)?;
-                if u == 0 {
-                    break;
-                }
-                units.push(u);
-            }
-            let name = String::from_utf16_lossy(&units);
-            Ok(u64::from(super::locale::locale_name_to_lcid(&name)))
-        },
-    );
-    registry.register_with_status(
-        GEO_API,
-        "GetUserDefaultGeoName",
-        ServiceStatus::Partial,
-        move |args, _cpu, memory| {
-            let buf = args.rcx;
-            let len = args.rdx as usize;
-            let name: Vec<u16> = "US".encode_utf16().chain([0]).collect();
-            if len < name.len() {
-                return Ok(0);
-            }
-            for (i, u) in name.iter().enumerate() {
-                memory
-                    .write_u16(buf + (i as u64) * 2, *u)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(name.len() as u64)
-        },
-    );
+/// `LocaleNameToLCID`: the locale identifier of the wide-string name. Only the
+/// en-US locale is modeled, as the module documentation bounds the probe;
+/// a null name is the user default, which is that one locale.
+pub(super) fn locale_name_to_lcid_service(
+    memory: &mut crate::memory::GuestMemory,
+    name: u64,
+) -> Result<u32, ExitReason> {
+    if name == 0 {
+        return Ok(super::locale::EN_US);
+    }
+    let mut units = Vec::new();
+    for i in 0..64u64 {
+        let u = memory
+            .read_u16(name + i * 2)
+            .map_err(ExitReason::MemoryFault)?;
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    let text = String::from_utf16_lossy(&units);
+    Ok(super::locale::locale_name_to_lcid(&text))
+}
+
+/// `GetUserDefaultGeoName`: the two-letter geo name of the one modeled region,
+/// returning three on success or zero when the count is below three. A zero
+/// count does not perform the Windows size query; last error is not set.
+pub(super) fn get_user_default_geo_name(
+    memory: &mut crate::memory::GuestMemory,
+    buffer: u64,
+    count: i32,
+) -> Result<i32, ExitReason> {
+    let name: Vec<u16> = "US".encode_utf16().chain([0]).collect();
+    if count < name.len() as i32 {
+        return Ok(0);
+    }
+    for (i, u) in name.iter().enumerate() {
+        memory
+            .write_u16(buffer + (i as u64) * 2, *u)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(name.len() as i32)
 }
 
 #[cfg(test)]
@@ -746,4 +448,335 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(host.physical_memory.unwrap() >= 1 << 30);
     }
+}
+
+pub(super) fn get_computer_name_w_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    buffer: u64,
+    size_at: u64,
+) -> Result<u64, ExitReason> {
+    get_computer_name_impl(state, memory, teb, buffer, size_at, true)
+}
+
+pub(super) fn is_processor_feature_present_typed(feature: u64) -> Result<u64, ExitReason> {
+    let present = match feature as u32 {
+        // PF_COMPARE_EXCHANGE_DOUBLE, PF_RDTSC and
+        // PF_COMPARE_EXCHANGE128 map to CPUID leaf 1.
+        2 => CPUID_CX8 != 0,
+        8 => CPUID_TSC != 0,
+        14 => CPUID_CMPXCHG16B != 0,
+        // The synthetic CPUID deliberately withholds SSE, SSE2 and
+        // every later SIMD feature, even where individual instructions
+        // exist. Those features are not reported as complete.
+        _ => false,
+    };
+    Ok(u64::from(present))
+}
+
+pub(super) fn get_system_info_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    write_system_info(state, memory, out)?;
+    Ok(0)
+}
+
+pub(super) fn get_system_time_precise_as_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    memory
+        .write_u64(out, state.clock.now_filetime())
+        .map_err(fault)?;
+    Ok(0)
+}
+
+pub(super) fn get_system_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    let time = filetime_to_system_time(state.clock.now_filetime())
+        .ok_or(ExitReason::IllegalInstruction(0xFE))?;
+    memory.write_bytes(out, &time.to_bytes()).map_err(fault)?;
+    Ok(0)
+}
+
+pub(super) fn get_current_processor_number_typed() -> Result<u64, ExitReason> {
+    Ok(0)
+}
+
+pub(super) fn set_thread_affinity_mask_typed(
+    state: &ServicesState,
+    teb: u64,
+    mask: u64,
+) -> Result<u64, ExitReason> {
+    if mask == 0 || mask & !1 != 0 {
+        // Zero is invalid, and bits outside the one processor never
+        // overlap the process affinity mask.
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    // The previous mask is one: the only processor there is.
+    Ok(1)
+}
+
+pub(super) fn global_memory_status_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<u64, ExitReason> {
+    if memory.read_u32(address).map_err(fault)? != MEMORYSTATUSEX_SIZE {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let (mapped, virtual_bytes, heap_bytes) = memory.usage();
+    let total = 2 * DYNAMIC_BUDGET;
+    let used = (virtual_bytes + heap_bytes).min(total);
+    let total_virtual = MAXIMUM_APPLICATION_ADDRESS - MINIMUM_APPLICATION_ADDRESS + 1;
+    let mut status = [0u8; 64];
+    status[0..4].copy_from_slice(&MEMORYSTATUSEX_SIZE.to_le_bytes());
+    status[4..8].copy_from_slice(&((used * 100 / total) as u32).to_le_bytes());
+    for (offset, value) in [
+        (8, total),
+        (16, total - used),
+        (24, total),
+        (32, total - used),
+        (40, total_virtual),
+        (48, total_virtual.saturating_sub(mapped)),
+    ] {
+        status[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    memory.write_bytes(address, &status).map_err(fault)?;
+    Ok(1)
+}
+
+pub(super) fn get_version_ex_a_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<u64, ExitReason> {
+    get_version_ex_impl(state, memory, teb, address, false)
+}
+
+pub(super) fn get_computer_name_a_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    buffer: u64,
+    size_at: u64,
+) -> Result<u64, ExitReason> {
+    get_computer_name_impl(state, memory, teb, buffer, size_at, false)
+}
+
+pub(super) fn get_process_affinity_mask_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    process: u64,
+    process_mask: u64,
+    system_mask: u64,
+) -> Result<u64, ExitReason> {
+    if process != u64::MAX {
+        // Only the current process exists.
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    memory.write_u64(process_mask, 1).map_err(fault)?;
+    memory.write_u64(system_mask, 1).map_err(fault)?;
+    Ok(1)
+}
+
+pub(super) fn get_windows_directory_typed(
+    memory: &mut GuestMemory,
+    buffer: u64,
+    capacity: u64,
+    path: &str,
+) -> Result<u64, ExitReason> {
+    if buffer == 0 {
+        return Ok(0);
+    }
+    write_directory(memory, buffer, capacity, path).map_err(fault)
+}
+
+pub(super) fn get_active_processor_count_typed(group: u64) -> Result<u64, ExitReason> {
+    let group = group as u32;
+    if group == 0 || group == ALL_PROCESSOR_GROUPS {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
+}
+
+pub(super) fn get_version_ex_w_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<u64, ExitReason> {
+    get_version_ex_impl(state, memory, teb, address, true)
+}
+
+pub(super) fn get_logical_processor_information_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    relation: u64,
+    buffer: u64,
+    size_at: u64,
+) -> Result<u64, ExitReason> {
+    let relation = relation as u32;
+    if size_at == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let want_core = relation == RELATION_PROCESSOR_CORE || relation == RELATION_ALL;
+    let want_package = relation == RELATION_PROCESSOR_PACKAGE || relation == RELATION_ALL;
+    let count = u64::from(want_core) + u64::from(want_package);
+    let needed = count * PROCESSOR_ENTRY_SIZE;
+    let capacity = u64::from(memory.read_u32(size_at).map_err(fault)?);
+    memory.write_u32(size_at, needed as u32).map_err(fault)?;
+    if capacity < needed {
+        if needed == 0 {
+            return Ok(1);
+        }
+        return state.fail(teb, ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    let mut at = buffer;
+    for relationship in [
+        want_core.then_some(RELATION_PROCESSOR_CORE),
+        want_package.then_some(RELATION_PROCESSOR_PACKAGE),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        memory.write_u32(at, relationship).map_err(fault)?;
+        memory
+            .write_u32(at + 4, PROCESSOR_ENTRY_SIZE as u32)
+            .map_err(fault)?;
+        // flags and efficiency class zero, twenty reserved bytes zero.
+        memory.write_u16(at + 30, 1).map_err(fault)?; // one group affinity
+        memory.write_u64(at + 32, 1).map_err(fault)?; // mask: processor 0
+        memory.write_u16(at + 40, 0).map_err(fault)?; // group zero
+        at += PROCESSOR_ENTRY_SIZE;
+    }
+    Ok(1)
+}
+
+pub(super) fn get_logical_processor_information_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    buffer: u64,
+    size_at: u64,
+) -> Result<u64, ExitReason> {
+    if size_at == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let needed = 3 * LEGACY_PROCESSOR_ENTRY_SIZE;
+    let capacity = u64::from(memory.read_u32(size_at).map_err(fault)?);
+    memory.write_u32(size_at, needed as u32).map_err(fault)?;
+    if capacity < needed {
+        return state.fail(teb, ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    for (index, relationship) in [
+        RELATION_NUMA_NODE,
+        RELATION_PROCESSOR_CORE,
+        RELATION_PROCESSOR_PACKAGE,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = buffer + index as u64 * LEGACY_PROCESSOR_ENTRY_SIZE;
+        memory.write_u64(at, 1).map_err(fault)?; // processor mask
+        memory.write_u32(at + 8, relationship).map_err(fault)?;
+        // The union's active member starts at offset 16. SMT is
+        // off for the single core; the NUMA node is node zero.
+        match relationship {
+            RELATION_PROCESSOR_CORE => memory.write_bytes(at + 16, &[0]).map_err(fault)?,
+            RELATION_NUMA_NODE => memory.write_u32(at + 16, 0).map_err(fault)?,
+            _ => {}
+        }
+    }
+    Ok(1)
+}
+
+fn get_computer_name_impl(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    buffer: u64,
+    size_at: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    if buffer == 0 || size_at == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let name = "XENORA";
+    let units = name.len() as u32 + 1;
+    let capacity = memory.read_u32(size_at).map_err(fault)?;
+    if capacity < units {
+        memory.write_u32(size_at, units).map_err(fault)?;
+        return state.fail(teb, ERROR_BUFFER_OVERFLOW, 0);
+    }
+    if wide {
+        for (index, unit) in name.encode_utf16().chain([0]).enumerate() {
+            memory
+                .write_u16(buffer + 2 * index as u64, unit)
+                .map_err(fault)?;
+        }
+    } else {
+        memory.write_bytes(buffer, name.as_bytes()).map_err(fault)?;
+        memory
+            .write_u8(buffer + name.len() as u64, 0)
+            .map_err(fault)?;
+    }
+    // The out count excludes the terminator.
+    memory
+        .write_u32(size_at, name.len() as u32)
+        .map_err(fault)?;
+    Ok(1)
+}
+
+fn get_version_ex_impl(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let declared = memory.read_u32(address).map_err(fault)?;
+    let unit = if wide { 2u32 } else { 1 };
+    let core_size = 20 + 128 * unit;
+    let ex_size = core_size + 8;
+    if declared != core_size && declared != ex_size {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    memory.write_u32(address + 4, 10).map_err(fault)?;
+    memory.write_u32(address + 8, 0).map_err(fault)?;
+    memory.write_u32(address + 12, 19041).map_err(fault)?;
+    memory
+        .write_u32(address + 16, WIN32_NT_PLATFORM)
+        .map_err(fault)?;
+    // No service pack: the string is empty throughout.
+    let pack = address + 20;
+    for index in 0..128u64 {
+        if wide {
+            memory.write_u16(pack + 2 * index, 0).map_err(fault)?;
+        } else {
+            memory.write_u8(pack + index, 0).map_err(fault)?;
+        }
+    }
+    if declared == ex_size {
+        let ex = address + u64::from(core_size);
+        memory.write_u16(ex, 0).map_err(fault)?;
+        memory.write_u16(ex + 2, 0).map_err(fault)?;
+        memory.write_u16(ex + 4, 0).map_err(fault)?;
+        // VER_NT_WORKSTATION: a client system.
+        memory.write_u8(ex + 6, 1).map_err(fault)?;
+        memory.write_u8(ex + 7, 0).map_err(fault)?;
+    }
+    Ok(1)
 }

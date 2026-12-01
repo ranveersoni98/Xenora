@@ -161,6 +161,7 @@ dependencies = [
  "xenora-metal",
  "xenora-ref",
  "xenora-shader",
+ "xenora-texture",
 ]
 
 [[package]]

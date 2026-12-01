@@ -60,10 +60,7 @@ fn the_expected_frames_are_distinct() {
 fn the_scene_matches_the_oracle_on_the_hosted_metal_adapter() {
     let records = scene::run_config(Config::MetalHosted);
     assert_gate(&records);
-    assert_eq!(
-        blocked(&records),
-        ["frame/textured", "frame/textured-indexed32", "session"]
-    );
+    assert_eq!(blocked(&records), ["session"]);
 }
 
 #[test]

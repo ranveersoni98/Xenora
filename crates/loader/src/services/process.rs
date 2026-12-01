@@ -352,6 +352,128 @@ fn create_process(
     Ok(1)
 }
 
+// ---- typed process-query services, one per catalog handler ----
+
+/// OpenProcess opens the machine's processes exactly as documented: its one
+/// process and its spawned children; any other id does not exist.
+pub(super) fn open_process_typed(
+    state: &ServicesState,
+    teb: u64,
+    pid: u64,
+) -> Result<u64, ExitReason> {
+    let pid = pid as u32;
+    let mut objects = state.objects.lock().expect("guest object state");
+    let child = objects
+        .child_processes
+        .get(&pid)
+        .and_then(|process| process.upgrade());
+    let Some(handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    if pid == 0x4100 {
+        objects.insert_handle(handle, GuestObject::Process);
+        return Ok(handle);
+    }
+    if let Some(process) = child {
+        objects.insert_handle(handle, GuestObject::ChildProcess(process));
+        return Ok(handle);
+    }
+    state.fail(teb, ERROR_INVALID_PARAMETER, 0)
+}
+
+/// ReadProcessMemory on the machine's one process is the guest memory
+/// itself exactly as documented: the copy is exact and bounded by the guest
+/// address space.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_process_memory_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    source: u64,
+    dest: u64,
+    count: u64,
+    read_out: u64,
+) -> Result<u64, ExitReason> {
+    {
+        let objects = state.objects.lock().expect("guest object state");
+        if !matches!(objects.handles.get(&handle), Some(GuestObject::Process)) {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        }
+    }
+    let mut bytes = Vec::new();
+    for index in 0..count {
+        let byte = memory
+            .read_u8(source + index)
+            .map_err(ExitReason::MemoryFault)?;
+        bytes.push(byte);
+    }
+    if dest == 0 {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    memory
+        .write_bytes(dest, &bytes)
+        .map_err(ExitReason::MemoryFault)?;
+    if read_out != 0 {
+        memory
+            .write_u64(read_out, count)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
+/// IsWow64Process answers zero exactly: the machine is x64 throughout and
+/// nothing runs under WOW64.
+pub(super) fn is_wow64_process_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    if output == 0 || memory.check_write(output, 4).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    memory
+        .write_u32(output, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// GetProcessTimes answers the four FILETIME outputs exactly as documented:
+/// creation, exit, kernel and user. A live process has no exit time; the
+/// clock answers the rest, kernel and user time being the whole run as far
+/// as the guest can measure.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn get_process_times_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation_out: u64,
+    exit_out: u64,
+    kernel_out: u64,
+    user_out: u64,
+) -> Result<u64, ExitReason> {
+    if handle != super::CURRENT_PROCESS {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    let now = state.clock.now_filetime();
+    for (pointer, value) in [
+        (creation_out, now),
+        (exit_out, 0),
+        (kernel_out, now),
+        (user_out, now),
+    ] {
+        if pointer == 0 {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        memory
+            .write_u64(pointer, value)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     // ExitProcess does not return (processthreadsapi.h). It stops the guest
     // with its status and never ends the host. It is partial: there are no
@@ -360,60 +482,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     registry.register(KERNEL32, "ExitProcess", move |args, _, _| {
         // The status is a UINT, the low half of the first argument.
         Err(ExitReason::ProcessExit(s.exit_process(args.rcx as u32)))
-    });
-    let open_process = Arc::clone(state);
-    registry.register(KERNEL32, "OpenProcess", move |args, cpu, _| {
-        let pid = args.r8 as u32;
-        let mut objects = open_process.objects.lock().expect("guest object state");
-        let child = objects
-            .child_processes
-            .get(&pid)
-            .and_then(|process| process.upgrade());
-        let Some(handle) = objects.next_handle() else {
-            return open_process.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-        };
-        if pid == 0x4100 {
-            objects.insert_handle(handle, GuestObject::Process);
-            return Ok(handle);
-        }
-        if let Some(process) = child {
-            objects.insert_handle(handle, GuestObject::ChildProcess(process));
-            return Ok(handle);
-        }
-        // The machine's processes are its one process and its spawned
-        // children; any other id does not exist.
-        open_process.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0)
-    });
-    // ReadProcessMemory on the machine's one process is the guest memory
-    // itself: the copy is exact and bounded by the guest address space.
-    let read_process = Arc::clone(state);
-    registry.register(KERNEL32, "ReadProcessMemory", move |args, cpu, memory| {
-        {
-            let objects = read_process.objects.lock().expect("guest object state");
-            if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Process)) {
-                return read_process.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-        }
-        let count = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-        let mut bytes = Vec::new();
-        for index in 0..args.r9 {
-            let byte = memory
-                .read_u8(args.rdx + index)
-                .map_err(ExitReason::MemoryFault)?;
-            bytes.push(byte);
-        }
-        if args.r8 == 0 {
-            return read_process.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        memory
-            .write_bytes(args.r8, &bytes)
-            .map_err(ExitReason::MemoryFault)?;
-        if count != 0 {
-            memory
-                .write_u64(count, args.r9)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        Ok(1)
     });
 
     // Cross-process machinery does not exist on a machine with one process:
@@ -433,8 +501,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     }
 
     for symbol in [
-        "OpenProcess",
-        "ReadProcessMemory",
         "CreateRemoteThread",
         "ReadDirectoryChangesW",
         "CreateNamedPipeA",
@@ -596,40 +662,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             Ok(1)
         });
     }
-
-    let wow64 = Arc::clone(state);
-    registry.register(KERNEL32, "IsWow64Process", move |args, cpu, memory| {
-        // The machine is x64 throughout: nothing runs under WOW64.
-        if args.rdx == 0 || memory.check_write(args.rdx, 4).is_err() {
-            return wow64.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        memory
-            .write_u32(args.rdx, 0)
-            .map_err(ExitReason::MemoryFault)?;
-        Ok(1)
-    });
-
-    let times = Arc::clone(state);
-    registry.register(KERNEL32, "GetProcessTimes", move |args, cpu, memory| {
-        // The four FILETIME outputs are creation, exit, kernel and user in
-        // rdx, r8, r9 and the first stack argument. A live process has no
-        // exit time; the mock clock answers the rest, kernel and user time
-        // being the whole run as far as the guest can measure.
-        if args.rcx != super::CURRENT_PROCESS {
-            return times.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        let now = times.clock.now_filetime();
-        let user = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-        for (pointer, value) in [(args.rdx, now), (args.r8, 0), (args.r9, now), (user, now)] {
-            if pointer == 0 {
-                return times.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            memory
-                .write_u64(pointer, value)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        Ok(1)
-    });
 
     for symbol in ["TerminateProcess", "GetExitCodeProcess"] {
         registry.alias(PROCESS_THREADS_API, KERNEL32, symbol);

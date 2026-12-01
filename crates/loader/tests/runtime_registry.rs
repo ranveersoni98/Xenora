@@ -164,3 +164,22 @@ fn reg_open_key_w_reports_synthetic_failures_without_writing_a_handle() {
         ExitReason::MemoryFault(fault)
     );
 }
+
+#[test]
+fn legacy_open_catalog_reads_three_arguments_and_close_preserves_last_error() {
+    let open = xenora_loader::runtime_table::SERVICES
+        .iter()
+        .find(|service| service.library == ADVAPI32 && service.symbol == LEGACY_OPEN)
+        .expect("typed legacy open");
+    assert_eq!(open.parameters.len(), 3);
+    assert_eq!(open.parameters[2].name, "output");
+
+    let mut guest = Guest::new(CASES[0].1, &[]);
+    assert_eq!(
+        guest.call("RegOpenKeyExW", &[HKCU, 0, 1, KEY_READ, SCRATCH]),
+        87
+    );
+    assert_eq!(guest.error(), 87);
+    assert_eq!(guest.call("RegCloseKey", &[0xdead]), 6);
+    assert_eq!(guest.error(), 87);
+}

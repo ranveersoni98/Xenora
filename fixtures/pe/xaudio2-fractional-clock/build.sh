@@ -3,7 +3,7 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 clang=${CLANG:-/opt/homebrew/opt/llvm/bin/clang}
-linker=$(sh "$here/../scripts/find-win64-linker.sh")
+linker=$(sh "$here/../../../scripts/find-win64-linker.sh")
 for tool in "$clang" "$linker"; do
     [ -x "$tool" ] && lipo "$tool" -verify_arch arm64 || {
         echo "Native ARM64 tool required: $tool" >&2

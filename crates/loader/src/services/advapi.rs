@@ -18,10 +18,13 @@ pub(crate) use bcrypt::{
 
 use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+#[cfg(test)]
+use crate::imports::ImportRegistry;
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::Arc;
 
+#[cfg(test)]
 const MODULE: &str = "advapi32.dll";
 const MAX_RANDOM_BYTES: usize = 65_536;
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -186,33 +189,6 @@ pub(super) fn get_user_name_a_typed(
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
-pub(super) fn register_tokens(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let open = Arc::clone(state);
-
-
-    let duplicate = Arc::clone(state);
-
-
-    // TokenUser returns an AMD64 SID_AND_ATTRIBUTES header followed by the
-    // fixed SID. The header points to the SID in the caller's buffer.
-    let info = Arc::clone(state);
-
-
-    // EqualSid compares byte-for-byte: on a machine with one identity it is
-    // the honest implementation, not a shortcut.
-    let equal = Arc::clone(state);
-
-
-    // AccessCheck on a machine with one fully trusted identity and no
-    // access control lists: validation is exact, the generic mapping is
-    // applied as documented, and the grant is machine truth because
-    // nothing here restricts anything. The descriptor is read only far
-    // enough to know it is there - no DACL is evaluated, because there is
-    // none.
-    let check = Arc::clone(state);
-
-}
-
 // The SAFER surface and the remaining token queries. The machine has one
 // identity and no privilege separation: every token is the fully trusted
 // one because nothing on the machine is restricted. The SAFER bookkeeping
@@ -375,24 +351,6 @@ pub(super) fn safer_close_level_typed(
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     }
     Ok(1)
-}
-
-pub(super) fn register_safer(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    // SaferCreateLevel validates its scope and level and remembers the
-    // level under the handle it hands out. The scope ids are USER (1) and
-    // MACHINE (2); the levels are the five documented trust steps.
-    // CheckTokenMembership answers honestly on a machine with one
-    // identity: the machine user's own SID is a member of the machine
-    // token, every other SID is not. A null token means the thread's
-    // token, which is the same one.
-    let membership = Arc::clone(state);
-
-
-    // SetTokenInformation would reprogram the machine's one fixed
-    // identity. Nothing here is reprogrammable, so the honest answer is
-    // refusal, not silent acceptance.
-    let set_info = Arc::clone(state);
-
 }
 
 #[cfg(test)]
@@ -787,7 +745,6 @@ fn access_check_grants_the_one_identity_and_validates_exactly() {
     let mut registry = ImportRegistry::new();
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     crate::runtime_table::register(&mut registry, &state);
-    register_tokens(&mut registry, &state);
     let mut memory = GuestMemory::new();
     memory
         .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)
@@ -950,6 +907,8 @@ pub(super) fn equal_sid_typed(
     Ok(u64::from(left == right))
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn access_check_typed(
     state: &ServicesState,
     memory: &mut crate::memory::GuestMemory,
@@ -1061,6 +1020,8 @@ pub(super) fn duplicate_token_typed(
     Ok(1)
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn get_token_information_typed(
     state: &ServicesState,
     memory: &mut crate::memory::GuestMemory,

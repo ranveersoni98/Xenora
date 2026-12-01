@@ -222,6 +222,83 @@ fn insert_mutex(
     insert_waitable(state, teb, object, access)
 }
 
+/// `WaitForSingleObject`/`WaitForSingleObjectEx`: park the caller until the
+/// object signals or the timeout elapses, the alertable form bounded out as
+/// the surface documents. A blocked import restarts here through the resume
+/// machinery.
+pub(super) fn wait_for_single(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    timeout: u32,
+    alertable: u32,
+    extended: bool,
+) -> Result<u32, ExitReason> {
+    if let Some(result) = resume_wait(state, teb) {
+        return result.map(|value| value as u32);
+    }
+    if extended && alertable != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
+    }
+    run_pending_children_for_wait(state, &[handle], memory);
+    wait_for_objects(state, teb, &[handle], false, timeout).map(|value| value as u32)
+}
+
+/// `SignalObjectAndWait`: signal one object and park on another atomically.
+/// A blocked import restarts here with only the wait pending, exactly as the
+/// handwritten service resumed it.
+pub(super) fn signal_object_and_wait(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    signal: u64,
+    wait: u64,
+    timeout: u32,
+    alertable: u32,
+) -> Result<u32, ExitReason> {
+    if let Some(result) = resume_wait(state, teb) {
+        return result.map(|value| value as u32);
+    }
+    if alertable != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
+    }
+    signal_and_wait(state, teb, signal, wait, timeout).map(|value| value as u32)
+}
+
+/// `WaitForMultipleObjects`/`WaitForMultipleObjectsEx`: park on up to 64
+/// objects, any or all, the alertable form bounded out.
+pub(super) fn wait_for_multiple(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    count: u32,
+    address: u64,
+    all: u32,
+    timeout: u32,
+    alertable: u32,
+    extended: bool,
+) -> Result<u32, ExitReason> {
+    if let Some(result) = resume_wait(state, teb) {
+        return result.map(|value| value as u32);
+    }
+    if extended && alertable != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
+    }
+    if !(1..=64).contains(&count) || address == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED as u32);
+    }
+    let mut handles = [0; 64];
+    let handles = &mut handles[..count as usize];
+    for (index, handle) in handles.iter_mut().enumerate() {
+        let slot = address
+            .checked_add(index as u64 * 8)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        *handle = memory.read_u64(slot).map_err(ExitReason::MemoryFault)?;
+    }
+    run_pending_children_for_wait(state, handles, memory);
+    wait_for_objects(state, teb, handles, all != 0, timeout).map(|value| value as u32)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     for symbol in ["CreateEventA", "CreateEventW"] {
         let state = Arc::clone(state);
@@ -475,74 +552,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(1)
     });
 
-    for (symbol, extended) in [
-        ("WaitForSingleObject", false),
-        ("WaitForSingleObjectEx", true),
-    ] {
-        let single = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            if let Some(result) = resume_wait(&single, cpu.gs_base) {
-                return result;
-            }
-            let handle = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-            let timeout = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32;
-            if extended && args.get(2, mem).map_err(ExitReason::MemoryFault)? as u32 != 0 {
-                return single.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, WAIT_FAILED);
-            }
-            run_pending_children_for_wait(&single, &[handle], mem);
-            wait_for_objects(&single, cpu.gs_base, &[handle], false, timeout)
-        });
-    }
-    let combined = Arc::clone(state);
-    registry.register_with_status(
-        KERNEL32,
-        "SignalObjectAndWait",
-        ServiceStatus::Partial,
-        move |args, cpu, _| {
-            let teb = cpu.gs_base;
-            // A blocked import restarts here. Only the wait is pending.
-            if let Some(result) = resume_wait(&combined, teb) {
-                return result;
-            }
-            if args.r9 as u32 != 0 {
-                return combined.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED);
-            }
-            signal_and_wait(&combined, teb, args.rcx, args.rdx, args.r8 as u32)
-        },
-    );
-
-    for (symbol, extended) in [
-        ("WaitForMultipleObjects", false),
-        ("WaitForMultipleObjectsEx", true),
-    ] {
-        let multiple = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            if let Some(result) = resume_wait(&multiple, cpu.gs_base) {
-                return result;
-            }
-            let count = args.get(0, mem).map_err(ExitReason::MemoryFault)? as u32;
-            let address = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
-            let all = args.get(2, mem).map_err(ExitReason::MemoryFault)? as u32 != 0;
-            let timeout = args.get(3, mem).map_err(ExitReason::MemoryFault)? as u32;
-            if extended && args.get(4, mem).map_err(ExitReason::MemoryFault)? as u32 != 0 {
-                return multiple.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, WAIT_FAILED);
-            }
-            if !(1..=64).contains(&count) || address == 0 {
-                return multiple.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, WAIT_FAILED);
-            }
-            let mut handles = [0; 64];
-            let handles = &mut handles[..count as usize];
-            for (index, handle) in handles.iter_mut().enumerate() {
-                let slot = address
-                    .checked_add(index as u64 * 8)
-                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-                *handle = mem.read_u64(slot).map_err(ExitReason::MemoryFault)?;
-            }
-            run_pending_children_for_wait(&multiple, handles, mem);
-            wait_for_objects(&multiple, cpu.gs_base, handles, all, timeout)
-        });
-    }
-
     for symbol in [
         "CreateEventA",
         "CreateEventW",
@@ -558,10 +567,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "CreateMutexExA",
         "CreateMutexExW",
         "ReleaseMutex",
-        "WaitForSingleObject",
-        "WaitForSingleObjectEx",
-        "WaitForMultipleObjects",
-        "WaitForMultipleObjectsEx",
     ] {
         registry.alias(SYNCH_API, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
@@ -590,9 +595,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     }
     registry.set_status(KERNEL32, "CreateSemaphoreExA", ServiceStatus::Partial);
     registry.set_status(KERNEL32, "CreateSemaphoreExW", ServiceStatus::Partial);
-    for symbol in ["WaitForMultipleObjects", "WaitForMultipleObjectsEx"] {
-        registry.alias("api-ms-win-core-synch-l1-2-1.dll", KERNEL32, symbol);
-    }
 }
 
 fn waitable_for_handle(

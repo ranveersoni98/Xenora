@@ -399,13 +399,21 @@ impl Modules {
     /// This is a deliberate process-resident deviation rather than emulation
     /// of Windows loader reference-count teardown.
     #[allow(dead_code)] // Reached through the crate-internal registration hook for #923.
-    fn register_dynamic(
+    /// Every registration check that does not require mutating the catalog.
+    /// The LoadLibrary integration runs this for a whole batch before the
+    /// memory transaction, so a registration failure can never leave prepared
+    /// memory behind; execution is single-threaded and cooperative, so the
+    /// validation stays exact through the registration itself.
+    fn validate_dynamic_registration(
         &self,
-        registration: DynamicModuleRegistration,
-    ) -> Result<u64, DynamicModuleRegistrationError> {
-        let name = registration.name;
-        if let Err(reason) = validate_file_name(&name) {
-            return Err(DynamicModuleRegistrationError::InvalidName { name, reason });
+        registration: &DynamicModuleRegistration,
+    ) -> Result<(), DynamicModuleRegistrationError> {
+        let name = &registration.name;
+        if let Err(reason) = validate_file_name(name) {
+            return Err(DynamicModuleRegistrationError::InvalidName {
+                name: name.clone(),
+                reason,
+            });
         }
         let canonical_name = name.to_ascii_lowercase();
         let base = registration.base;
@@ -420,22 +428,24 @@ impl Modules {
             return Err(DynamicModuleRegistrationError::BaseCollision { base });
         }
         if self.names.contains_key(&canonical_name) {
-            return Err(DynamicModuleRegistrationError::NameCollision { name });
+            return Err(DynamicModuleRegistrationError::NameCollision { name: name.clone() });
         }
         if let Some(table) = &registration.exports {
             for entry in &table.entries {
                 if let ExportTarget::ExportRva(rva) = entry.target
                     && rva >= size
                 {
-                    return Err(DynamicModuleRegistrationError::ExportOutsideImage { name, rva });
+                    return Err(DynamicModuleRegistrationError::ExportOutsideImage {
+                        name: name.clone(),
+                        rva,
+                    });
                 }
             }
         }
 
-        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
-        let mut references = self.references.lock().expect("module references");
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
         if dynamic.by_name.contains_key(&canonical_name) {
-            return Err(DynamicModuleRegistrationError::NameCollision { name });
+            return Err(DynamicModuleRegistrationError::NameCollision { name: name.clone() });
         }
         let overlaps = dynamic.modules.iter().any(|module| {
             let existing_end = module.base + u64::from(module.size);
@@ -444,12 +454,54 @@ impl Modules {
         if overlaps || dynamic.by_base.contains_key(&base) {
             return Err(DynamicModuleRegistrationError::BaseCollision { base });
         }
+        Ok(())
+    }
 
+    /// Validate a whole batch of registrations, including collisions between
+    /// the batch's own members, before any memory mutation.
+    pub(crate) fn validate_dynamic_batch(
+        &self,
+        registrations: &[DynamicModuleRegistration],
+    ) -> Result<(), DynamicModuleRegistrationError> {
+        for registration in registrations {
+            self.validate_dynamic_registration(registration)?;
+        }
+        for (index, registration) in registrations.iter().enumerate() {
+            let canonical = registration.name.to_ascii_lowercase();
+            for other in &registrations[index + 1..] {
+                if other.name.to_ascii_lowercase() == canonical {
+                    return Err(DynamicModuleRegistrationError::NameCollision {
+                        name: registration.name.clone(),
+                    });
+                }
+                let end = registration.base + u64::from(registration.size);
+                let other_end = other.base + u64::from(other.size);
+                if registration.base < other_end && other.base < end {
+                    return Err(DynamicModuleRegistrationError::BaseCollision {
+                        base: registration.base,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn register_dynamic(
+        &self,
+        registration: DynamicModuleRegistration,
+    ) -> Result<u64, DynamicModuleRegistrationError> {
+        self.validate_dynamic_registration(&registration)?;
+        let canonical_name = registration.name.to_ascii_lowercase();
+        let base = registration.base;
+        let size = registration.size;
+
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        let mut references = self.references.lock().expect("module references");
         let index = dynamic.modules.len();
         dynamic.by_name.insert(canonical_name.clone(), index);
         dynamic.by_base.insert(base, index);
         dynamic.modules.push(DynamicModule {
-            name,
+            name: registration.name,
             base,
             size,
             exports: registration.exports,
@@ -835,7 +887,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 let keys = modules.runtime_keys.as_ref().expect("runtime service keys");
                 let preparation =
                     match crate::module_runtime::prepare_runtime_module_load(
-                        &store, &canonical, keys, tls_base, memory,
+                        &store, &canonical, keys, modules, tls_base, memory,
                     ) {
                         Ok(preparation) => preparation,
                         Err(error) => {

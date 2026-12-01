@@ -6179,6 +6179,7 @@ service kernel32.dll WerRegisterFile(file: ptr, kind: u32, flags: u32) -> i32
     fails never: registration is accepted and forgotten, since no host WER integration exists
     ref werapi.h WerRegisterFile
     test runtime_services::wer_register_file_accepts_and_forgets_the_registration
+    test runtime_errors::the_error_reporting_tail_answers_its_constant_zero
 
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
@@ -7684,3 +7685,11 @@ service kernel32.dll CreateNamedPipeA(name: ptr, open_mode: u64, pipe_mode: u64,
     ref namedpipeapi.h CreateNamedPipeA
     alias api-ms-win-core-processthreads-l1-1-0.dll
     test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+
+service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
+    handler unhandled_exception_filter
+    status stub
+    fails never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act
+    ref errhandlingapi.h UnhandledExceptionFilter
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    test runtime_errors::the_error_reporting_tail_answers_its_constant_zero

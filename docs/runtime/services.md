@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 927 |
+| Services with a declared ABI | 928 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 912 |
-| Unique handler implementations | 838 |
+| Generated adapters | 913 |
+| Unique handler implementations | 839 |
 | Implemented | 208 |
 | Partial | 712 |
-| Stub | 7 |
-| Conformance-tested through guest dispatch | 927 |
-| API-set aliases (not services) | 781 |
+| Stub | 8 |
+| Conformance-tested through guest dispatch | 928 |
+| API-set aliases (not services) | 782 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -946,3 +946,4 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!CreateRemoteThread` | `(process: ptr, security: ptr, stack: u64, start: ptr, parameter: ptr, flags: u64, id_out: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process |
 | `kernel32.dll!ReadDirectoryChangesW` | `(directory: ptr, buffer: ptr, length: u64, subtree: u64, filter: u64, returned: ptr, overlapped: ptr, completion: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine |
 | `kernel32.dll!CreateNamedPipeA` | `(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process |
+| `kernel32.dll!UnhandledExceptionFilter` | `(exception_pointers: ptr) -> u64` | stub | never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act |

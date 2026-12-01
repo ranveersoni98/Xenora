@@ -563,6 +563,7 @@ pub struct ServicesState {
     pub(crate) cxx_guards: Mutex<cxx_abi::GuardTable>,
     /// The status the guest process exited with. Set once.
     exit_status: Mutex<Option<u32>>,
+    shutdown_status: Mutex<Option<u32>>,
     /// How many process write-barrier points the guest has requested. It is
     /// Xenora's observable record of `FlushProcessWriteBuffers`, not a model
     /// of an interprocessor interrupt or other hardware write queues.
@@ -749,6 +750,7 @@ impl ServicesState {
             emutls: Mutex::default(),
             cxx_guards: Mutex::default(),
             exit_status: Mutex::default(),
+            shutdown_status: Mutex::default(),
             process_barrier_epoch: AtomicU64::new(0),
             shares_object_table: false,
             crt_startup: Mutex::default(),
@@ -1049,13 +1051,35 @@ impl ServicesState {
             .cloned()
     }
 
+    /// Reserve the first status before entering guest shutdown callbacks.
+    /// The boolean identifies the caller that first began shutdown.
+    pub(crate) fn reserve_process_shutdown(&self, status: u32) -> (u32, bool) {
+        let mut requested = self.shutdown_status.lock().expect("guest shutdown status");
+        if let Some(first) = *requested {
+            (first, false)
+        } else {
+            *requested = Some(status);
+            (status, true)
+        }
+    }
+
+    pub(crate) fn process_shutdown_started(&self) -> bool {
+        self.shutdown_status
+            .lock()
+            .expect("guest shutdown status")
+            .is_some()
+    }
+
     /// End the guest process. The first exit decides the status; a later one
     /// reports it again and changes nothing.
     ///
     /// Every guest handle is closed: kernel objects, sockets and task queues.
-    /// Files stay on the synthetic drive, guest memory stays mapped for the
-    /// host to inspect, and `atexit` functions are not run.
+    /// Files stay on the synthetic drive and the main image remains available
+    /// to the host. Explicit Win32 process shutdown releases runtime images
+    /// before reaching this point; direct CRT callers still bypass image
+    /// release. This method does not run `atexit` functions.
     pub(crate) fn exit_process(&self, status: u32) -> u32 {
+        let status = self.reserve_process_shutdown(status).0;
         let mut exited = self.exit_status.lock().expect("guest exit status");
         if let Some(first) = *exited {
             return first;

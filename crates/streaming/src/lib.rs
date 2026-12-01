@@ -20,6 +20,10 @@ compile_error!("Xenora streaming requires native ARM64 macOS");
 
 mod decode;
 
+pub mod asset_file;
+pub mod queue;
+pub mod signal;
+
 #[cfg(feature = "metal-io")]
 pub mod metal_io;
 

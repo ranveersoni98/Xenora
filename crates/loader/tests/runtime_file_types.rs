@@ -4410,3 +4410,83 @@ fn wave51_large_guest_memset() {
     assert_eq!(g.call("memset", &[0, 0, 0]), 0);
     assert_eq!(g.call("ReleaseSparseReservation", &[p]), 1);
 }
+
+#[test]
+fn wave52_xmem_large_page_software_commit() {
+    let mut g = Guest::new(
+        &[
+            ("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX"),
+            ("xmem.dll", "XMemVirtualAlloc"),
+            ("ucrtbase.dll", "memset"),
+            ("xenora_d3d12_xs_fixture.dll", "ReleaseSparseReservation"),
+        ],
+        &[],
+    );
+    const TYPE: u64 = 0x20403000;
+    const ATTR: u64 = 0x181;
+    const PROTECT: u64 = 4;
+    const SIZE: u64 = 20 << 20;
+    assert_eq!(
+        g.call("XMemVirtualAlloc", &[0, SIZE, TYPE, ATTR, PROTECT]),
+        0
+    );
+    let mut cfg = [0u8; 32];
+    cfg[4..8].copy_from_slice(&4u32.to_le_bytes());
+    g.memory.write_bytes(SCRATCH, &cfg).unwrap();
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[SCRATCH]), 0);
+    assert_eq!(g.call("XMemVirtualAlloc", &[0, 0, TYPE, ATTR, PROTECT]), 0);
+    assert_eq!(
+        g.call("XMemVirtualAlloc", &[0, 65535, TYPE, ATTR, PROTECT]),
+        0
+    );
+    let p = g.call("XMemVirtualAlloc", &[0, SIZE, TYPE, ATTR, PROTECT]);
+    assert_ne!(p, 0);
+    assert_eq!(p % 65536, 0);
+    let q = g.call("XMemVirtualAlloc", &[0, 65536, TYPE, ATTR, PROTECT]);
+    assert_ne!(q, 0);
+    assert!(q >= p + SIZE || q + 65536 <= p);
+    assert_eq!(g.u64_at(p), 0);
+    assert_eq!(g.u64_at(p + SIZE - 8), 0);
+    assert!(g.memory.fetch_instruction_byte(p).is_err());
+    g.memory.write_u64(p + 4093, 0x1234567890abcdef).unwrap();
+    assert_eq!(g.u64_at(p + 4093), 0x1234567890abcdef);
+    assert_eq!(g.u64_at(q), 0);
+    g.memory.write_u8(p + SIZE - 1, 0xa5).unwrap();
+    assert_eq!(g.call("memset", &[p, 0, SIZE]), p);
+    assert_eq!(g.u64_at(p + 4093), 0);
+    assert_eq!(g.memory.read_u8(p + SIZE - 1), Ok(0));
+    assert_eq!(g.call("ReleaseSparseReservation", &[p + 65536]), 0);
+    assert_eq!(g.call("ReleaseSparseReservation", &[p]), 1);
+    assert!(g.memory.read_u8(p).is_err());
+    assert_eq!(g.call("ReleaseSparseReservation", &[p]), 0);
+    assert_eq!(g.call("ReleaseSparseReservation", &[q]), 1);
+    let again = g.call("XMemVirtualAlloc", &[0, SIZE, TYPE, ATTR, PROTECT]);
+    assert_eq!(again, p);
+    assert_eq!(g.u64_at(again + 4093), 0);
+    assert_eq!(g.call("ReleaseSparseReservation", &[again]), 1);
+}
+
+#[test]
+fn wave52_xmem_unknown_flags_fail_closed() {
+    // Each negative control gets an independent guest to avoid depending on
+    // the post-fault state of the CPU or its import-call stack.
+    for args in [
+        [0, 65536, 0x20403000, 0x180, 4],
+        [0, 65536, 0x20403000, 0x181, 0x40],
+        [0, 65536, 0x20403001, 0x181, 4],
+        [0x10_0000_0000, 65536, 0x20403000, 0x181, 4],
+    ] {
+        let mut g = Guest::new(
+            &[
+                ("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX"),
+                ("xmem.dll", "XMemVirtualAlloc"),
+            ],
+            &[],
+        );
+        let mut cfg = [0u8; 32];
+        cfg[4..8].copy_from_slice(&4u32.to_le_bytes());
+        g.memory.write_bytes(SCRATCH, &cfg).unwrap();
+        assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[SCRATCH]), 0);
+        g.fails("XMemVirtualAlloc", &args);
+    }
+}

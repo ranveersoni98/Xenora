@@ -1651,7 +1651,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         |a, _, m| {
             let fifth = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
             eprintln!(
-                "[xmem-alloc] addr={:#x} size={:#x} type={:#x} protect={:#x} attr={:#x}",
+                "[xmem-alloc] addr={:#x} size={:#x} type={:#x} attr={:#x} protect={:#x}",
                 a.rcx, a.rdx, a.r8, a.r9, fifth
             );
 
@@ -1662,9 +1662,14 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 (0x20402000, 0x21, 4) | (0x20402000, 3, 0x801) => {
                     Ok(m.wave48_reserve_gpu_va(0, a.rdx).unwrap_or(0))
                 }
-                (0x20003000, 0x183, 0x22004) | (0x20003000, 0x283, 0x2404) => {
-                    // Experimental CPU read/write interpretation only. Cache,
-                    // GPU visibility and physical page attributes are not modeled.
+                (0x20003000, 0x183, 0x22004)
+                | (0x20003000, 0x283, 0x2404)
+                | (0x20403000, 0x181, 4) => {
+                    // Wave 52: the last tuple is a bounded reserve+commit
+                    // software compatibility mode. All three use the same
+                    // demand-backed allocator, alignment, logical budget and
+                    // resident-payload accounting. Native page attributes,
+                    // cache behavior and GPU visibility are not modeled.
                     let result = m.wave49_commit_gpu_va(a.rdx).unwrap_or(0);
                     if std::env::var_os("XENORA_MEMORY_TRACE").is_some() {
                         let (logical, resident) = m.wave50_xmem_usage();

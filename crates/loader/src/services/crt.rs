@@ -453,7 +453,6 @@ pub(super) fn register_conversions(registry: &mut ImportRegistry) {
 /// not a pretend success nothing ever runs behind. busybox imports
 /// `_spawnve` for its applet spawning; programs that never spawn bind the
 /// import undisturbed.
-
 /// `_P_WAIT`: the parent suspends until the child exits, and the spawn
 /// returns the child's exit status. The other modes - nowait, overlay,
 /// detach - are process topologies the machine does not have, so they keep

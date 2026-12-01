@@ -191,6 +191,8 @@ exact revision and known limitations.
 ### Changed
 - Moved the startup-information and command-line services (`GetStartupInfoA/W`, `GetCommandLineA/W`, `_get_narrow_winmain_command_line`, `_get_wide_winmain_command_line`) into the runtime catalog, extending the validated kernel32 API-set list with the documented processthreads l1-1-3 through l1-1-7, kernel32-legacy and downlevel versions the handwritten registry already aliased.
 
+- The kernel32 file-position and pipe-peek services `SetFilePointer`, `SetFilePointerEx`, `SetEndOfFile` and `PeekNamedPipe` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: the split signed distance and high-word round trip of `SetFilePointer`, the full signed distance and position copy-out of `SetFilePointerEx`, position-sized truncation and zero-filled growth within the drive budget of `SetEndOfFile`, and the take-nothing peek of `PeekNamedPipe` whose empty pipe answers broken in the synchronous process world. Verified locally against the synthetic fixtures of `crt_files`, `runtime_x15` and `runtime_pipes`.
+
 - The x86 MFENCE, LFENCE and SFENCE forms now lower in the ARM64 DBT to one conservative inner-shareable data memory barrier each instead of using interpreter fallbacks. Guest state is unchanged under the current single-host-thread scheduler; this is preparation for future concurrent execution, not multi-thread TSO validation (#2183).
 
 - Moved the UCRT probe string and conversion services — `atoll`, `strtof`,

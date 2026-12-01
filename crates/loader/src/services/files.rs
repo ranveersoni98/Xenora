@@ -4278,3 +4278,148 @@ pub(super) fn find_close_typed(
     objects.handles.remove(&handle);
     Ok(1)
 }
+
+pub(super) fn create_directory_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    security: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if security != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match create_directory(&mut objects, &path) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn move_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    flags: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    const REPLACE_EXISTING: u64 = 1;
+    const DELAY_UNTIL_REBOOT: u64 = 4;
+    if flags & DELAY_UNTIL_REBOOT != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw_source) = reader(memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(source) = resolve_bare_path(state, &raw_source) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = resolve_bare_path(state, &raw_target) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if flags & REPLACE_EXISTING != 0 {
+        objects.drive_remove(&target);
+    }
+    match move_file(&mut objects, &source, &target) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn move_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(source) = reader(state, memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = reader(state, memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match move_file(&mut objects, &source, &target) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn remove_directory_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match remove_directory(&mut objects, &path) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn delete_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = guest_path(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&path) {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let parent = parent(&path);
+    if !parent.is_empty() && !objects.directories.contains(parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    if objects
+        .handles
+        .values()
+        .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
+    {
+        return state.fail(teb, SHARING_VIOLATION, 0);
+    }
+    if !objects.drive_remove(&path) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    Ok(1)
+}

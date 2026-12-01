@@ -7130,4 +7130,97 @@ pub(crate) mod handlers {
         let teb = context.teb;
         super::files::set_system_time_typed(context.state, teb)
     }
+
+    pub fn move_file_ex_w(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            flags,
+            false,
+        )
+    }
+
+    pub fn move_file_ex_a(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            flags,
+            true,
+        )
+    }
+
+    pub fn remove_directory_w(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::remove_directory_typed(context.state, context.memory, teb, path, false)
+    }
+
+    pub fn move_file_a(context: &mut ServiceContext<'_>, source: u64, target: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_typed(context.state, context.memory, teb, source, target, true)
+    }
+
+    pub fn create_directory_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_directory_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            security,
+            false,
+        )
+    }
+
+    pub fn delete_file_w(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::delete_file_typed(context.state, context.memory, teb, path)
+    }
+
+    pub fn move_file_w(context: &mut ServiceContext<'_>, source: u64, target: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_typed(context.state, context.memory, teb, source, target, false)
+    }
+
+    pub fn create_directory_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_directory_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            security,
+            true,
+        )
+    }
+
+    pub fn remove_directory_a(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::remove_directory_typed(context.state, context.memory, teb, path, true)
+    }
 }

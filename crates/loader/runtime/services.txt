@@ -3830,41 +3830,73 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The file-time writing and search cleanup of kernel32. The drive tracks
-# real times now, so setting them replaces the tracked slots exactly as
-# Windows does; the system clock is a different matter the machine honestly
-# refuses.
+# The file-mutation services of kernel32. The memory drive creates, removes,
+# renames and deletes exactly as a filesystem does, with the documented
+# error ordering telling directories, missing parents, sharing violations
+# and absent files apart.
 
-service kernel32.dll SetFileTime(handle: ptr, creation: ptr, access: ptr, write: ptr) -> u64
-    handler set_file_time
+service kernel32.dll CreateDirectoryW(path: ptr, security: ptr) -> u64
+    handler create_directory_w
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write or write-attributes access, and ERROR_NOACCESS for an unreadable time pointer, exactly as documented
-    ref fileapi.h SetFileTime
-    alias api-ms-win-core-file-l1-1-0.dll
-    test runtime_file_types::set_file_time_writes_times_the_attributes_read_back
+    fails 0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented
+    ref fileapi.h CreateDirectoryW
+    test crt_files::directories_are_not_files_and_hold_files
 
-service kernel32.dll SetSystemTime(time: ptr) -> u64
-    handler set_system_time
-    status implemented
-    fails 0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have
-    ref sysinfoapi.h SetSystemTime
-    alias api-ms-win-core-file-l1-1-0.dll
-    test runtime_file_types::set_file_time_writes_times_the_attributes_read_back
-
-service kernel32.dll FindClose(handle: ptr) -> u64
-    handler find_close
+service kernel32.dll CreateDirectoryA(path: ptr, security: ptr) -> u64
+    handler create_directory_a
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented
-    ref fileapi.h FindClose
-    test runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries
+    fails 0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented
+    ref fileapi.h CreateDirectoryA
+    test crt_files::root_anchored_paths_resolve_at_the_drive_root
 
-service kernel32.dll FindVolumeClose(handle: ptr) -> u64
-    handler find_volume_close
+service kernel32.dll RemoveDirectoryW(path: ptr) -> u64
+    handler remove_directory_w
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented
-    ref fileapi.h FindVolumeClose
-    alias api-ms-win-core-file-l1-1-0.dll
-    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented
+    ref fileapi.h RemoveDirectoryW
+    test runtime_x15::test_guest_synthetic_file_io_through_iat
+
+service kernel32.dll RemoveDirectoryA(path: ptr) -> u64
+    handler remove_directory_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented
+    ref fileapi.h RemoveDirectoryA
+    test crt_files::directories_are_not_files_and_hold_files
+
+service kernel32.dll MoveFileW(source: ptr, target: ptr) -> u64
+    handler move_file_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented
+    ref fileapi.h MoveFileW
+    test runtime_x15::test_guest_synthetic_file_io_through_iat
+
+service kernel32.dll MoveFileA(source: ptr, target: ptr) -> u64
+    handler move_file_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented
+    ref fileapi.h MoveFileA
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll MoveFileExW(source: ptr, target: ptr, flags: u64) -> u64
+    handler move_file_ex_w
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive
+    ref fileapi.h MoveFileExW
+    test runtime_file_types::move_file_ex_and_the_byte_range_locks
+
+service kernel32.dll MoveFileExA(source: ptr, target: ptr, flags: u64) -> u64
+    handler move_file_ex_a
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive
+    ref fileapi.h MoveFileExA
+    test runtime_file_types::move_file_ex_and_the_byte_range_locks
+
+service kernel32.dll DeleteFileW(path: ptr) -> u64
+    handler delete_file_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_ACCESS_DENIED for a directory, ERROR_PATH_NOT_FOUND for a missing parent, ERROR_SHARING_VIOLATION for an open file and ERROR_FILE_NOT_FOUND for everything else missing, exactly as documented
+    ref fileapi.h DeleteFileW
+    test crt_files::a_stream_whose_file_was_deleted_fails_cleanly
 
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
@@ -3901,6 +3933,37 @@ service kernel32.dll WakeByAddressAll(address: ptr) -> void
 # process: there is no loader for a child and no kernel to schedule it, so
 # the child runs synchronously inside the call. Only the program's own image
 # can run; anything else is honestly ENOENT.
+
+service kernel32.dll SetFileTime(handle: ptr, creation: ptr, access: ptr, write: ptr) -> u64
+    handler set_file_time
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write or write-attributes access, and ERROR_NOACCESS for an unreadable time pointer, exactly as documented
+    ref fileapi.h SetFileTime
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::set_file_time_writes_times_the_attributes_read_back
+
+service kernel32.dll SetSystemTime(time: ptr) -> u64
+    handler set_system_time
+    status implemented
+    fails 0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have
+    ref sysinfoapi.h SetSystemTime
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::set_file_time_writes_times_the_attributes_read_back
+
+service kernel32.dll FindClose(handle: ptr) -> u64
+    handler find_close
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented
+    ref fileapi.h FindClose
+    test runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries
+
+service kernel32.dll FindVolumeClose(handle: ptr) -> u64
+    handler find_volume_close
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented
+    ref fileapi.h FindVolumeClose
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
 
 service kernel32.dll GetFileAttributesW(path: ptr) -> u64
     handler get_file_attributes_w

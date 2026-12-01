@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 457 |
+| Services with a declared ABI | 462 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 442 |
-| Unique handler implementations | 398 |
-| Implemented | 142 |
-| Partial | 315 |
+| Generated adapters | 447 |
+| Unique handler implementations | 403 |
+| Implemented | 141 |
+| Partial | 321 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 457 |
-| API-set aliases (not services) | 403 |
+| Conformance-tested through guest dispatch | 462 |
+| API-set aliases (not services) | 400 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -468,10 +468,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!SetFileTime` | `(handle: ptr, creation: ptr, access: ptr, write: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write or write-attributes access, and ERROR_NOACCESS for an unreadable time pointer, exactly as documented |
-| `kernel32.dll!SetSystemTime` | `(time: ptr) -> u64` | implemented | 0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have |
-| `kernel32.dll!FindClose` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented |
-| `kernel32.dll!FindVolumeClose` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented |
+| `kernel32.dll!CreateDirectoryW` | `(path: ptr, security: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented |
+| `kernel32.dll!CreateDirectoryA` | `(path: ptr, security: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented |
+| `kernel32.dll!RemoveDirectoryW` | `(path: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented |
+| `kernel32.dll!RemoveDirectoryA` | `(path: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented |
+| `kernel32.dll!MoveFileW` | `(source: ptr, target: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented |
+| `kernel32.dll!MoveFileA` | `(source: ptr, target: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented |
+| `kernel32.dll!MoveFileExW` | `(source: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive |
+| `kernel32.dll!MoveFileExA` | `(source: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive |
+| `kernel32.dll!DeleteFileW` | `(path: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_ACCESS_DENIED for a directory, ERROR_PATH_NOT_FOUND for a missing parent, ERROR_SHARING_VIOLATION for an open file and ERROR_FILE_NOT_FOUND for everything else missing, exactly as documented |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

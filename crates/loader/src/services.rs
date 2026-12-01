@@ -2868,6 +2868,68 @@ pub(crate) mod handlers {
         _flags: u32,
     ) -> Outcome<i32> {
         Ok(0)
+
+    }
+
+    /// InitializeConditionVariable: zero the caller's cell.
+    pub fn initialize_condition_variable(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+    ) -> Outcome<()> {
+        super::synch::initialize_condition_variable(context.memory, variable)
+    }
+
+    /// WakeConditionVariable: wake one sleeper parked on the variable.
+    pub fn wake_condition_variable(context: &mut ServiceContext<'_>, variable: u64) -> Outcome<()> {
+        super::synch::wake_condition_variable(context.state, context.memory, variable, false)
+    }
+
+    /// WakeAllConditionVariable: wake every sleeper parked on the variable.
+    pub fn wake_all_condition_variable(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+    ) -> Outcome<()> {
+        super::synch::wake_condition_variable(context.state, context.memory, variable, true)
+    }
+
+    /// SleepConditionVariableCS: sleep on the variable, releasing one entry
+    /// of the caller's critical section.
+    pub fn sleep_condition_variable_cs(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+        section: u64,
+        timeout: u32,
+    ) -> Outcome<u32> {
+        super::synch::sleep_condition_variable_cs(
+            context.state,
+            context.memory,
+            context.teb,
+            variable,
+            section,
+            timeout,
+        )
+        .map(|result| result as u32)
+    }
+
+    /// SleepConditionVariableSRW: sleep on the variable, releasing the
+    /// caller's SRW entry in the mode the flags carry.
+    pub fn sleep_condition_variable_srw(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+        lock: u64,
+        timeout: u32,
+        flags: u32,
+    ) -> Outcome<u32> {
+        super::synch::sleep_condition_variable_srw(
+            context.state,
+            context.memory,
+            context.teb,
+            variable,
+            lock,
+            timeout,
+            flags,
+        )
+        .map(|result| result as u32)
     }
 
     /// istream extraction operator, Ptr output form.

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 833] = [
+pub static SERVICES: [ServiceMetadata; 838] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -9179,6 +9179,61 @@ pub static SERVICES: [ServiceMetadata; 833] = [
         reference: "process.h waitpid",
         tests: &["waitpid_collects_with_the_handle_in_the_posix_position"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "InitializeConditionVariable",
+        parameters: &[Parameter { name: "variable", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "never",
+        reference: "synchronization.h InitializeConditionVariable",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WakeConditionVariable",
+        parameters: &[Parameter { name: "variable", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "never",
+        reference: "synchronization.h WakeConditionVariable",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WakeAllConditionVariable",
+        parameters: &[Parameter { name: "variable", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "never",
+        reference: "synchronization.h WakeAllConditionVariable",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SleepConditionVariableCS",
+        parameters: &[Parameter { name: "variable", kind: "ptr" }, Parameter { name: "section", kind: "ptr" }, Parameter { name: "timeout", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "0 with ERROR_TIMEOUT when the timeout expires; sleeping on an unheld or doubly-held section is the documented unsupported case",
+        reference: "synchronization.h SleepConditionVariableCS",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SleepConditionVariableSRW",
+        parameters: &[Parameter { name: "variable", kind: "ptr" }, Parameter { name: "lock", kind: "ptr" }, Parameter { name: "timeout", kind: "u32" }, Parameter { name: "flags", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "0 with ERROR_TIMEOUT when the timeout expires, and 0 with ERROR_INVALID_PARAMETER for unknown lock-mode flags; sleeping on an unheld lock is the documented unsupported case",
+        reference: "synchronization.h SleepConditionVariableSRW",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -16491,6 +16546,51 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::waitpid(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "InitializeConditionVariable", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::initialize_condition_variable(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WakeConditionVariable", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::wake_condition_variable(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WakeAllConditionVariable", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::wake_all_condition_variable(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SleepConditionVariableCS", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::sleep_condition_variable_cs(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SleepConditionVariableSRW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u32(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::sleep_condition_variable_srw(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

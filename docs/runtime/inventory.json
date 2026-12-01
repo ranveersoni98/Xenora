@@ -14052,7 +14052,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeConditionVariable"
@@ -15222,7 +15222,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SleepConditionVariableCS"
@@ -15232,7 +15232,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SleepConditionVariableSRW"
@@ -15562,7 +15562,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WakeAllConditionVariable"
@@ -15592,7 +15592,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WakeConditionVariable"
@@ -25337,13 +25337,13 @@
     "implemented": 309,
     "implicit_status_services": 43,
     "libraries": 31,
-    "manual_services": 544,
+    "manual_services": 539,
     "ordinal_aliases": 35,
     "partial": 1064,
     "structural_consistency_findings": 4,
     "stub": 4,
-    "typed_registry_entries": 833,
-    "typed_services": 833,
+    "typed_registry_entries": 838,
+    "typed_services": 838,
     "wanted_imports": null,
     "wanted_missing": null
   },

@@ -100,200 +100,220 @@ impl ScreenBuffer {
 pub(super) const DEFAULT_WIDTH: u16 = 80;
 pub(super) const DEFAULT_HEIGHT: u16 = 25;
 
+// ---- typed console screen-buffer services, one per catalog handler ----
+
+/// CreateConsoleScreenBuffer answers a fresh grid exactly as documented:
+/// generic access is accepted, the share mode is ignored, only
+/// CONSOLE_TEXTMODE_BUFFER exists, and the security attributes and the
+/// reserved parameter must be null.
+pub(super) fn create_console_screen_buffer_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    security: u64,
+    flags: u64,
+    reserved: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY};
+    if security != 0 || flags != 1 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+    }
+    if reserved != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+    }
+    let _ = memory;
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
+    };
+    objects.insert_handle(
+        handle,
+        GuestObject::ConsoleBuffer(Arc::new(Mutex::new(ScreenBuffer::new(
+            DEFAULT_WIDTH,
+            DEFAULT_HEIGHT,
+        )))),
+    );
+    Ok(handle)
+}
+
+/// GetConsoleScreenBufferInfo packs the grid facts exactly as documented;
+/// the standard devices share the machine's console state, modeled as the
+/// default 80x25 grid until writes shape it.
+pub(super) fn get_console_screen_buffer_info_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    output: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_INVALID_HANDLE;
+    let buffer = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
+            _ if handle == OUTPUT_HANDLE || handle == ERROR_HANDLE => {
+                return write_default_info(memory, output);
+            }
+            _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    write_info(memory, output, &buffer.lock().expect("screen buffer"))
+        .map_err(crate::cpu::ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// SetConsoleCursorPosition moves the cursor exactly as documented, inside
+/// the grid or not at all.
+pub(super) fn set_console_cursor_position_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    position: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
+    let buffer = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
+            _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    let x = (position & 0xFFFF) as u16;
+    let y = ((position >> 16) & 0xFFFF) as u16;
+    let mut buffer = buffer.lock().expect("screen buffer");
+    if x >= buffer.width || y >= buffer.height {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    buffer.cursor_x = x;
+    buffer.cursor_y = y;
+    Ok(1)
+}
+
+/// SetConsoleTextAttribute stores the attribute exactly as documented; the
+/// attribute of the standard capture is accepted and does not alter it,
+/// because the capture has no colors.
+pub(super) fn set_console_text_attribute_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    attribute: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_INVALID_HANDLE;
+    let buffer = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
+            _ if handle == OUTPUT_HANDLE || handle == ERROR_HANDLE => {
+                return Ok(1);
+            }
+            _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    buffer.lock().expect("screen buffer").attribute = attribute as u16;
+    Ok(1)
+}
+
+/// SetConsoleScreenBufferSize reshapes the grid exactly as documented;
+/// a zero dimension is invalid.
+pub(super) fn set_console_screen_buffer_size_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    size: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
+    let buffer = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
+            _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    let width = (size & 0xFFFF) as u16;
+    let height = ((size >> 16) & 0xFFFF) as u16;
+    if width == 0 || height == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    buffer.lock().expect("screen buffer").resize(width, height);
+    Ok(1)
+}
+
+/// SetConsoleActiveScreenBuffer remembers the active grid exactly as
+/// documented.
+pub(super) fn set_console_active_screen_buffer_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_INVALID_HANDLE;
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !matches!(
+        objects.handles.get(&handle),
+        Some(GuestObject::ConsoleBuffer(_))
+    ) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    objects.active_screen_buffer = handle;
+    Ok(1)
+}
+
+/// The fill services write one character or attribute over `count` cells
+/// from the packed coordinate exactly as documented, staying in the grid,
+/// and answer the number of cells filled.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fill_console_output_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    value: u64,
+    count: u64,
+    position: u64,
+    output: u64,
+    attribute: bool,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
+    use crate::cpu::ExitReason;
+    let buffer = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
+            _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    let count = count as u32;
+    let x = (position & 0xFFFF) as u16;
+    let y = ((position >> 16) & 0xFFFF) as u16;
+    let mut buffer = buffer.lock().expect("screen buffer");
+    if x >= buffer.width || y >= buffer.height {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let value = value as u16;
+    let mut filled = 0u32;
+    let mut position_in_grid = usize::from(y) * usize::from(buffer.width) + usize::from(x);
+    while filled < count && position_in_grid < buffer.cells.len() {
+        if attribute {
+            buffer.cells[position_in_grid].attr = value;
+        } else {
+            buffer.cells[position_in_grid].ch = value;
+        }
+        position_in_grid += 1;
+        filled += 1;
+    }
+    if output != 0 {
+        memory
+            .write_u32(output, filled)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut crate::imports::ImportRegistry, state: &Arc<ServicesState>) {
     use super::{
         ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
         ERROR_NOT_SUPPORTED, GuestObject, KERNEL32,
     };
     use crate::cpu::ExitReason;
-    let create = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "CreateConsoleScreenBuffer",
-        move |args, cpu, memory| {
-            // GENERIC access is accepted; a share mode the console ignores, and
-            // only CONSOLE_TEXTMODE_BUFFER (1) exists. The security attributes
-            // and the reserved parameter must be null, as documented.
-            // args are zero-based across all parameters: the flags are r9 (3)
-            // and the reserved parameter is the first stack argument (4).
-            if args.r8 != 0 || args.get(3, memory).map_err(ExitReason::MemoryFault)? != 1 {
-                return create.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, u64::MAX);
-            }
-            if args.get(4, memory).map_err(ExitReason::MemoryFault)? != 0 {
-                return create.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, u64::MAX);
-            }
-            let mut objects = create.objects.lock().expect("guest object state");
-            let Some(handle) = objects.next_handle() else {
-                return create.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::ConsoleBuffer(Arc::new(Mutex::new(ScreenBuffer::new(
-                    DEFAULT_WIDTH,
-                    DEFAULT_HEIGHT,
-                )))),
-            );
-            Ok(handle)
-        },
-    );
-
-    let info = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetConsoleScreenBufferInfo",
-        move |args, cpu, memory| {
-            let buffer = {
-                let objects = info.objects.lock().expect("guest object state");
-                match objects.handles.get(&args.rcx) {
-                    Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
-                    _ if args.rcx == OUTPUT_HANDLE || args.rcx == ERROR_HANDLE => {
-                        // The standard devices share the machine's console state,
-                        // modeled as the default 80x25 grid until writes shape it.
-                        return write_default_info(memory, args.rdx);
-                    }
-                    _ => return info.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-                }
-            };
-            write_info(memory, args.rdx, &buffer.lock().expect("screen buffer"))
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
-
-    let cursor = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SetConsoleCursorPosition",
-        move |args, cpu, memory| {
-            let _ = memory;
-            let buffer = {
-                let objects = cursor.objects.lock().expect("guest object state");
-                match objects.handles.get(&args.rcx) {
-                    Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
-                    _ => return cursor.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-                }
-            };
-            let x = (args.rdx & 0xFFFF) as u16;
-            let y = ((args.rdx >> 16) & 0xFFFF) as u16;
-            let mut buffer = buffer.lock().expect("screen buffer");
-            if x >= buffer.width || y >= buffer.height {
-                return cursor.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            buffer.cursor_x = x;
-            buffer.cursor_y = y;
-            Ok(1)
-        },
-    );
-
-    let attribute = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SetConsoleTextAttribute",
-        move |args, cpu, memory| {
-            let _ = memory;
-            let buffer = {
-                let objects = attribute.objects.lock().expect("guest object state");
-                match objects.handles.get(&args.rcx) {
-                    Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
-                    _ if args.rcx == OUTPUT_HANDLE || args.rcx == ERROR_HANDLE => {
-                        // The attribute of the standard capture is accepted and
-                        // does not alter it: the capture has no colors.
-                        return Ok(1);
-                    }
-                    _ => return attribute.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-                }
-            };
-            buffer.lock().expect("screen buffer").attribute = args.rdx as u16;
-            Ok(1)
-        },
-    );
-
-    let resize = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SetConsoleScreenBufferSize",
-        move |args, cpu, memory| {
-            let _ = memory;
-            let buffer = {
-                let objects = resize.objects.lock().expect("guest object state");
-                match objects.handles.get(&args.rcx) {
-                    Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
-                    _ => return resize.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
-                }
-            };
-            let width = (args.rdx & 0xFFFF) as u16;
-            let height = ((args.rdx >> 16) & 0xFFFF) as u16;
-            if width == 0 || height == 0 {
-                return resize.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            buffer.lock().expect("screen buffer").resize(width, height);
-            Ok(1)
-        },
-    );
-
-    let active = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SetConsoleActiveScreenBuffer",
-        move |args, cpu, _| {
-            let mut objects = active.objects.lock().expect("guest object state");
-            if !matches!(
-                objects.handles.get(&args.rcx),
-                Some(GuestObject::ConsoleBuffer(_))
-            ) {
-                return active.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            objects.active_screen_buffer = args.rcx;
-            Ok(1)
-        },
-    );
-
-    let fill_character = Arc::clone(state);
-    let fill_character_wide = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "FillConsoleOutputCharacterA",
-        move |args, cpu, memory| {
-            fill_cells(
-                &fill_character,
-                cpu.gs_base,
-                memory,
-                args,
-                false,
-                args.rdx as u16,
-            )
-        },
-    );
-    registry.register(
-        KERNEL32,
-        "FillConsoleOutputCharacterW",
-        move |args, cpu, memory| {
-            fill_cells(
-                &fill_character_wide,
-                cpu.gs_base,
-                memory,
-                args,
-                false,
-                args.rdx as u16,
-            )
-        },
-    );
-
-    let fill_attribute = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "FillConsoleOutputAttribute",
-        move |args, cpu, memory| {
-            fill_cells(
-                &fill_attribute,
-                cpu.gs_base,
-                memory,
-                args,
-                true,
-                args.rdx as u16,
-            )
-        },
-    );
 
     // The console input buffer is empty and stays empty: the machine has no
     // keyboard. Counting its events is exact.
@@ -476,15 +496,6 @@ pub(super) fn register(registry: &mut crate::imports::ImportRegistry, state: &Ar
     }
 
     for symbol in [
-        "CreateConsoleScreenBuffer",
-        "GetConsoleScreenBufferInfo",
-        "SetConsoleCursorPosition",
-        "SetConsoleTextAttribute",
-        "SetConsoleScreenBufferSize",
-        "SetConsoleActiveScreenBuffer",
-        "FillConsoleOutputCharacterA",
-        "FillConsoleOutputCharacterW",
-        "FillConsoleOutputAttribute",
         "WriteConsoleOutputA",
         "WriteConsoleOutputW",
         "ReadConsoleOutputA",
@@ -543,55 +554,90 @@ fn write_default_info(
     Ok(1)
 }
 
-/// Fills `count` cells from the packed coordinate with one character or
-/// attribute, writing the number of cells filled. Both forms share the
-/// semantics; only the cell field differs.
-fn fill_cells(
-    state: &Arc<ServicesState>,
-    teb: u64,
-    memory: &mut crate::memory::GuestMemory,
-    args: &crate::imports::Win64Args,
-    attribute: bool,
-    value: u16,
-) -> Result<u64, crate::cpu::ExitReason> {
-    use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
-    use crate::cpu::ExitReason;
-    let buffer = {
-        let objects = state.objects.lock().expect("guest object state");
-        match objects.handles.get(&args.rcx) {
-            Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
-            _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
-        }
-    };
-    let count = args.r8 as u32;
-    let x = (args.r9 & 0xFFFF) as u16;
-    let y = ((args.r9 >> 16) & 0xFFFF) as u16;
-    let output = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-    let mut buffer = buffer.lock().expect("screen buffer");
-    if x >= buffer.width || y >= buffer.height {
-        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
-    }
-    let mut filled = 0u32;
-    let mut position = usize::from(y) * usize::from(buffer.width) + usize::from(x);
-    while filled < count && position < buffer.cells.len() {
-        if attribute {
-            buffer.cells[position].attr = value;
-        } else {
-            buffer.cells[position].ch = value;
-        }
-        position += 1;
-        filled += 1;
-    }
-    if output != 0 {
-        memory
-            .write_u32(output, filled)
-            .map_err(ExitReason::MemoryFault)?;
-    }
-    Ok(1)
-}
-
 /// The input half of the console is the standard input device: screen
 /// buffers carry no input.
 fn is_input(handle: u64) -> bool {
     handle == INPUT_HANDLE
+}
+
+pub(super) fn get_number_of_console_input_events_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    output: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_NOACCESS};
+    if !is_input(handle) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if output == 0 {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    memory
+        .write_u32(output, 0)
+        .map_err(crate::cpu::ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn set_console_cp_typed(
+    state: &ServicesState,
+    teb: u64,
+    codepage: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_NOT_SUPPORTED;
+    if codepage == 65001 {
+        Ok(1)
+    } else {
+        state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+    }
+}
+
+pub(super) fn peek_console_input_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    count_out: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_NOACCESS};
+    if !is_input(handle) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if count_out == 0 || !memory.can_write(count_out, 4) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    memory
+        .write_u32(count_out, 0)
+        .map_err(crate::cpu::ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn read_console_input_typed(
+    state: &ServicesState,
+    teb: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_NOT_SUPPORTED;
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+pub(super) fn generate_console_ctrl_event_typed(
+    state: &ServicesState,
+    teb: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_NOT_SUPPORTED;
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+pub(super) fn set_console_ctrl_handler_typed(
+    state: &ServicesState,
+    teb: u64,
+    handler: u64,
+    add: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::ERROR_INVALID_PARAMETER;
+    if handler == 0 && add != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    Ok(1)
 }

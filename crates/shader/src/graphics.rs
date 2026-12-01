@@ -85,9 +85,12 @@ enum Op {
     SampleLodZero {
         u: Value,
         v: Value,
-        component: u8,
         texture_index: u8,
         sampler_index: u8,
+    },
+    SampleChannel {
+        sample: Value,
+        component: u8,
     },
 }
 
@@ -824,7 +827,7 @@ fn lift(
                 coord,
                 resource,
                 sampler,
-                dmask: 0xf,
+                dmask,
             } if stage == Stage::Pixel && dst >= 2 && !exporting => {
                 // In synthetic binding ABI:
                 // resource s[0:7] maps to texture(0)
@@ -837,24 +840,30 @@ fn lift(
                 let coord_end = coord
                     .checked_add(1)
                     .ok_or_else(|| error("image sample coordinate pair exceeds v255"))?;
+                if !(1..=15).contains(&dmask) {
+                    return Err(error("image sample requires a nonempty RGBA mask"));
+                }
                 let dst_end = dst
-                    .checked_add(3)
-                    .ok_or_else(|| error("image sample result quartet exceeds v255"))?;
+                    .checked_add(dmask.count_ones() as u8 - 1)
+                    .ok_or_else(|| error("image sample result span exceeds v255"))?;
                 let u = read(coord)?;
                 let v = read(coord_end)?;
-                for (component, register) in
-                    (0..4).zip(&mut registers[usize::from(dst)..=usize::from(dst_end)])
+                let sample = ir.push(
+                    Some(offset),
+                    Op::SampleLodZero {
+                        u,
+                        v,
+                        texture_index: 0,
+                        sampler_index: 0,
+                    },
+                );
+                let channels = (0..4).filter(|c| dmask & (1 << c) != 0);
+                for (register, component) in registers[usize::from(dst)..=usize::from(dst_end)]
+                    .iter_mut()
+                    .zip(channels)
                 {
-                    *register = Some(ir.push(
-                        Some(offset),
-                        Op::SampleLodZero {
-                            u,
-                            v,
-                            component,
-                            texture_index: 0,
-                            sampler_index: 0,
-                        },
-                    ));
+                    *register =
+                        Some(ir.push(Some(offset), Op::SampleChannel { sample, component }));
                 }
             }
             Instruction::Export {
@@ -1071,26 +1080,29 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             Op::SampleLodZero {
                 u,
                 v,
-                component,
                 texture_index,
                 sampler_index,
-            } => {
-                let channel = ["r", "g", "b", "a"][usize::from(component)];
-                (
-                    format!(
-                        "sample_lz.2d.f32 tex{texture_index}, samp{sampler_index}, ({u}, {v})[{channel}]"
-                    ),
-                    format!(
-                        "tex{texture_index}.sample(samp{sampler_index}, float2({u}, {v}), level(0.0f)).{channel}"
-                    ),
-                )
-            }
+            } => (
+                format!("sample_lz.2d.f32 tex{texture_index}, samp{sampler_index}, ({u}, {v})"),
+                format!(
+                    "tex{texture_index}.sample(samp{sampler_index}, float2({u}, {v}), level(0.0f))"
+                ),
+            ),
+            Op::SampleChannel { sample, component } => (
+                format!("extract.f32 {sample}[{component}]"),
+                format!("{sample}[{component}]"),
+            ),
         };
         if let Some(offset) = offset {
             let _ = write!(ir, "{offset:04x}: ");
         }
         let _ = writeln!(ir, "{value} = {operation}");
-        let _ = writeln!(msl, "    float {value} = {expression};");
+        let ty = if matches!(op, Op::SampleLodZero { .. }) {
+            "float4"
+        } else {
+            "float"
+        };
+        let _ = writeln!(msl, "    {ty} {value} = {expression};");
     }
 }
 
@@ -1467,12 +1479,24 @@ mod tests {
     #[test]
     fn samples_with_upper_register_spans() {
         let ir = pixel_sample(252, 254, 0).unwrap();
-        assert_eq!(ir.color.unwrap().values.map(|value| value.0), [2, 3, 4, 5]);
-        for (component, (offset, op)) in (0..4).zip(&ir.values[2..]) {
+        assert_eq!(ir.color.unwrap().values.map(|value| value.0), [3, 4, 5, 6]);
+        assert!(matches!(
+            ir.values[2],
+            (
+                Some(SAMPLE_OFFSET),
+                Op::SampleLodZero {
+                    u: Value(0),
+                    v: Value(1),
+                    texture_index: 0,
+                    sampler_index: 0
+                }
+            )
+        ));
+        for (component, (offset, op)) in (0..4).zip(&ir.values[3..]) {
             assert_eq!(*offset, Some(SAMPLE_OFFSET));
             assert!(matches!(
                 op,
-                Op::SampleLodZero { u: Value(0), v: Value(1), component: actual, .. }
+                Op::SampleChannel { sample: Value(2), component: actual }
                     if *actual == component
             ));
         }
@@ -1482,8 +1506,8 @@ mod tests {
     fn rejects_invalid_sample_spans_before_reading_operands() {
         for (dst, coord, resource, expected) in [
             (252, 255, 0, "image sample coordinate pair exceeds v255"),
-            (253, 254, 0, "image sample result quartet exceeds v255"),
-            (255, 2, 0, "image sample result quartet exceeds v255"),
+            (253, 254, 0, "image sample result span exceeds v255"),
+            (255, 2, 0, "image sample result span exceeds v255"),
             (252, 2, 0, "source VGPR is uninitialized or reserved"),
             (
                 253,

@@ -33,6 +33,66 @@ pub enum Source {
     Immediate(u32),
 }
 
+/// Width and extension behavior of a MUBUF load in the synthetic lane-word ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferLoadWidth {
+    /// Low byte, zero-extended.
+    U8,
+    /// Low byte, sign-extended.
+    S8,
+    /// Low halfword, zero-extended.
+    U16,
+    /// Low halfword, sign-extended.
+    S16,
+    /// Whole dword.
+    Dword,
+}
+
+/// Width of a MUBUF store in the synthetic lane-word ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferStoreWidth {
+    /// Low byte only.
+    Byte,
+    /// Low halfword only.
+    Short,
+    /// Whole dword.
+    Dword,
+}
+
+const OUTPUT_POISON: u32 = 0xa5a5_a5a5;
+
+fn load_subword(width: BufferLoadWidth, word: u32) -> u32 {
+    match width {
+        BufferLoadWidth::U8 => word & 0xff,
+        BufferLoadWidth::S8 => {
+            let value = word & 0xff;
+            if value & 0x80 != 0 {
+                value | 0xffff_ff00
+            } else {
+                value
+            }
+        }
+        BufferLoadWidth::U16 => word & 0xffff,
+        BufferLoadWidth::S16 => {
+            let value = word & 0xffff;
+            if value & 0x8000 != 0 {
+                value | 0xffff_0000
+            } else {
+                value
+            }
+        }
+        BufferLoadWidth::Dword => word,
+    }
+}
+
+fn store_subword(width: BufferStoreWidth, old: u32, value: u32) -> u32 {
+    match width {
+        BufferStoreWidth::Byte => (old & 0xffff_ff00) | (value & 0xff),
+        BufferStoreWidth::Short => (old & 0xffff_0000) | (value & 0xffff),
+        BufferStoreWidth::Dword => value,
+    }
+}
+
 /// VOP3P per-half source selection and clamp fields (guide 13.3.6 Table 86),
 /// decoded independently of the production decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,11 +112,13 @@ pub enum Op {
         data: u8,
         index: u8,
         resource: u8,
+        width: BufferLoadWidth,
     },
     Store {
         data: u8,
         index: u8,
         resource: u8,
+        width: BufferStoreWidth,
     },
     WaitRead,
     WaitWrite,
@@ -101,6 +163,19 @@ pub enum Op {
     /// The other SOPC 32-bit integer compares (opcodes 1-5 and 7-11), writing
     /// only SCC: LG, GT, GE, LT, LE, signed for 1-5, unsigned for 7-11.
     ScalarCompare(Comparison, Source, Source),
+    /// SOPC 64-bit unsigned equality compares (`s_cmp_{eq,lg}_u64`).
+    ScalarCompare64 {
+        not_equal: bool,
+        src0: u8,
+        src1: u8,
+    },
+    /// SOPC 32- or 64-bit bit tests (`s_bitcmp{0,1}_b{32,64}`).
+    ScalarBitTest {
+        expected_bit: bool,
+        wide: bool,
+        src0: u8,
+        src1: u8,
+    },
     /// SOPK operation on SGPR `SDST` (s0-s105) and the raw SIMM16.
     ScalarImmediate(ScalarImmediate, u8, u16),
     Branch {
@@ -108,6 +183,8 @@ pub enum Op {
         condition: BranchCondition,
     },
     Vector(VectorAlu, u8, u8, u8),
+    /// Native VOP3 three-input integer form: VDST and three VGPR sources.
+    VectorIntegerTernary(VectorIntegerTernary, u8, u8, u8, u8),
     /// VOP2 32-bit integer form: VDST, SRC0 (VGPR, SGPR, `vcc_lo`, inline
     /// integer or literal) and VSRC1, with implicit VCC for select/carry forms.
     VectorInteger(VectorInteger, u8, CompareSource, u8),
@@ -1013,6 +1090,111 @@ pub enum ScalarImmediate {
     Multiply,
 }
 
+/// Native VOP3 three-input integer forms (guide 12.12). Arithmetic is modulo
+/// 2^32 and none of the forms writes SCC or VCC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorIntegerTernary {
+    /// 328: unsigned bit-field extract.
+    BfeU32,
+    /// 329: signed bit-field extract.
+    BfeI32,
+    /// 330: bit-field insert.
+    BfiB32,
+    /// 838: `(S0 << S1[4:0]) + S2`.
+    LshlAddU32,
+    /// 839: `(S0 + S1) << S2[4:0]`.
+    AddLshlU32,
+    /// 877: `S0 + S1 + S2`.
+    Add3U32,
+    /// 879: `(S0 << S1[4:0]) | S2`.
+    LshlOrB32,
+    /// 881: `(S0 & S1) | S2`.
+    AndOrB32,
+    /// 882: `S0 | S1 | S2`.
+    Or3B32,
+    /// 334: low 32 bits of `{S0, S1} >> S2[4:0]`.
+    AlignBitB32,
+    /// 335: low 32 bits of `{S0, S1} >> (8 * S2[4:0])`.
+    AlignByteB32,
+    /// 338: signed three-input minimum.
+    Min3I32,
+    /// 339: unsigned three-input minimum.
+    Min3U32,
+    /// 341: signed three-input maximum.
+    Max3I32,
+    /// 342: unsigned three-input maximum.
+    Max3U32,
+    /// 344: signed three-input median.
+    Med3I32,
+    /// 345: unsigned three-input median.
+    Med3U32,
+}
+
+impl VectorIntegerTernary {
+    fn from_opcode(opcode: u16) -> Option<Self> {
+        Some(match opcode {
+            328 => Self::BfeU32,
+            329 => Self::BfeI32,
+            330 => Self::BfiB32,
+            838 => Self::LshlAddU32,
+            839 => Self::AddLshlU32,
+            877 => Self::Add3U32,
+            879 => Self::LshlOrB32,
+            881 => Self::AndOrB32,
+            882 => Self::Or3B32,
+            334 => Self::AlignBitB32,
+            335 => Self::AlignByteB32,
+            338 => Self::Min3I32,
+            339 => Self::Min3U32,
+            341 => Self::Max3I32,
+            342 => Self::Max3U32,
+            344 => Self::Med3I32,
+            345 => Self::Med3U32,
+            _ => return None,
+        })
+    }
+
+    fn apply(self, a: u32, b: u32, c: u32) -> u32 {
+        match self {
+            Self::BfeU32 => (a >> (b & 31)) & ((1_u32 << (c & 31)) - 1),
+            Self::BfeI32 => {
+                let width = c & 31;
+                let field = (((a as i32) >> (b & 31)) as u32) & ((1_u32 << width) - 1);
+                let sign = 1_u32 << ((width + 31) & 31);
+                (field ^ sign).wrapping_sub(sign)
+            }
+            Self::BfiB32 => (a & b) | (!a & c),
+            Self::LshlAddU32 => (a << (b & 31)).wrapping_add(c),
+            Self::AddLshlU32 => a.wrapping_add(b) << (c & 31),
+            Self::Add3U32 => a.wrapping_add(b).wrapping_add(c),
+            Self::LshlOrB32 => (a << (b & 31)) | c,
+            Self::AndOrB32 => (a & b) | c,
+            Self::Or3B32 => a | b | c,
+            Self::AlignBitB32 => ((((a as u64) << 32) | u64::from(b)) >> (c & 31)) as u32,
+            Self::AlignByteB32 => {
+                let shift = 8 * (c & 31);
+                if shift >= 64 {
+                    0
+                } else {
+                    ((((a as u64) << 32) | u64::from(b)) >> shift) as u32
+                }
+            }
+            Self::Min3I32 => (a as i32).min(b as i32).min(c as i32) as u32,
+            Self::Min3U32 => a.min(b).min(c),
+            Self::Max3I32 => (a as i32).max(b as i32).max(c as i32) as u32,
+            Self::Max3U32 => a.max(b).max(c),
+            Self::Med3I32 => {
+                let (x, y) = ((a as i32).min(b as i32), (a as i32).max(b as i32));
+                x.max(y.min(c as i32)) as u32
+            }
+            Self::Med3U32 => {
+                let (x, y) = (a.min(b), a.max(b));
+                x.max(y.min(c))
+            }
+        }
+    }
+}
+
 /// VOP2 operations decoded by the reference interpreter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorAlu {
@@ -1039,6 +1221,10 @@ pub enum VectorInteger {
     Multiply24 { signed: bool },
     /// 10 / 12: D = bits 63:32 of the same 48-bit product.
     MultiplyHigh24 { signed: bool },
+    /// VOP3 361: D = low 32 bits of S0 * S1.
+    Multiply,
+    /// VOP3 362 / 364: D = bits 63:32 of S0 * S1 (signed when `signed`).
+    MultiplyHigh { signed: bool },
     /// 17 / 19: D = S0 < S1 ? S0 : S1.
     Minimum { signed: bool },
     /// 18 / 20: D = S0 >= S1 ? S0 : S1.
@@ -1066,6 +1252,10 @@ impl VectorInteger {
             10 => Self::MultiplyHigh24 { signed: true },
             11 => Self::Multiply24 { signed: false },
             12 => Self::MultiplyHigh24 { signed: false },
+            // VOP3 361..=364 mapped to `op - 256` (105..=108).
+            105 => Self::Multiply,
+            106 => Self::MultiplyHigh { signed: false },
+            108 => Self::MultiplyHigh { signed: true },
             17 => Self::Minimum { signed: true },
             18 => Self::Maximum { signed: true },
             19 => Self::Minimum { signed: false },
@@ -1125,6 +1315,11 @@ impl VectorInteger {
         match self {
             Self::Multiply24 { signed } => (field(a, signed) * field(b, signed)) as u32,
             Self::MultiplyHigh24 { signed } => ((field(a, signed) * field(b, signed)) >> 32) as u32,
+            Self::Multiply => a.wrapping_mul(b),
+            Self::MultiplyHigh { signed: false } => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+            Self::MultiplyHigh { signed: true } => {
+                ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32
+            }
             Self::Minimum { signed } => {
                 if widen(a, signed) < widen(b, signed) {
                     a
@@ -2414,11 +2609,27 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
     let mut program = Vec::new();
     let mut offset = 0;
     while let Some(bytes) = code.get(offset..).filter(|bytes| !bytes.is_empty()) {
+        if bytes.len() < 8
+            && bytes.len() >= 4
+            && matches!(
+                u32::from_le_bytes(bytes[..4].try_into().unwrap()) & 0xfffc_0000,
+                0xe020_0000
+                    | 0xe024_0000
+                    | 0xe028_0000
+                    | 0xe02c_0000
+                    | 0xe030_0000
+                    | 0xe060_0000
+                    | 0xe068_0000
+                    | 0xe070_0000
+            )
+        {
+            return Err(error(offset, "truncated buffer instruction"));
+        }
         let (op, length) = match bytes {
             [
                 0,
                 0x20,
-                opcode @ (0x30 | 0x70),
+                opcode @ (0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x60 | 0x68 | 0x70),
                 0xe0,
                 index,
                 data,
@@ -2427,18 +2638,55 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 ..,
             ] => {
                 let (data, index, resource) = (*data, *index, *group * 4);
-                let op = if *opcode == 0x30 {
-                    Op::Load {
+                let op = match *opcode {
+                    0x20 => Op::Load {
                         data,
                         index,
                         resource,
-                    }
-                } else {
-                    Op::Store {
+                        width: BufferLoadWidth::U8,
+                    },
+                    0x24 => Op::Load {
                         data,
                         index,
                         resource,
-                    }
+                        width: BufferLoadWidth::S8,
+                    },
+                    0x28 => Op::Load {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::U16,
+                    },
+                    0x2c => Op::Load {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::S16,
+                    },
+                    0x30 => Op::Load {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::Dword,
+                    },
+                    0x60 => Op::Store {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Byte,
+                    },
+                    0x68 => Op::Store {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Short,
+                    },
+                    _ => Op::Store {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Dword,
+                    },
                 };
                 (op, 8)
             }
@@ -2552,6 +2800,38 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     Op::ScalarCompare(comparison, left, right)
                 };
                 (op, left_length.max(right_length))
+            }
+            // SOPC bit tests (guide §12.4): opcodes 12-13 B32, 14-15 B64.
+            [left, right, op @ 12..=15, 0xbf, ..]
+                if (*op < 14 && *left <= 105
+                    || *op >= 14 && *left <= 104 && left.is_multiple_of(2))
+                    && *right <= 105 =>
+            {
+                (
+                    Op::ScalarBitTest {
+                        expected_bit: !op.is_multiple_of(2),
+                        wide: *op >= 14,
+                        src0: *left,
+                        src1: *right,
+                    },
+                    4,
+                )
+            }
+            // SOPC 64-bit unsigned equality compares (guide §12.4): opcodes 18-19.
+            [left, right, op @ 18..=19, 0xbf, ..]
+                if *left <= 104
+                    && left.is_multiple_of(2)
+                    && *right <= 104
+                    && right.is_multiple_of(2) =>
+            {
+                (
+                    Op::ScalarCompare64 {
+                        not_equal: *op == 19,
+                        src0: *left,
+                        src1: *right,
+                    },
+                    4,
+                )
             }
             // SOPK (guide 13.1.2): ENCODING 0b1011 in bits 28-31, OP 23-27,
             // SDST 16-22 (s0-s105 only), SIMM16 0-15. The format never takes
@@ -3007,10 +3287,10 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 dst,
                 modifier_byte,
                 op,
-                tag @ (0xd4 | 0xd5),
+                tag @ 0xd4..=0xd7,
                 lo,
                 middle,
-                hi @ 2..=3,
+                hi,
                 flags,
                 ..,
             ] if middle & 1 != 0 => {
@@ -3018,28 +3298,75 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 let src1 = (middle >> 1) | ((hi & 1) << 7);
                 let abs = modifier_byte & 7;
                 let neg = flags >> 5;
-                let float = matches!(op, 1..=6);
+                let float = matches!(op, 0..=15);
+                let opcode = u16::from(*op) | (u16::from(*tag & 3) << 8);
+                let src2 = (hi >> 2) | ((flags & 3) << 6);
+                let int3_valid =
+                    *modifier_byte == 0 && flags >> 3 == 0 && hi & 2 != 0 && flags & 4 != 0;
                 // SRC2 is inline zero, OMOD/CLAMP/OP_SEL are clear, and the
                 // unused third input has neither ABS nor NEG. For integer
                 // compares every input modifier is clear as well.
                 let modifiers_valid = flags & 0x9f == 0x02
+                    && hi & 0xfc == 0
                     && modifier_byte & 0xf8 == 0
                     && abs & 4 == 0
                     && neg & 4 == 0
                     && (float || (abs == 0 && neg == 0));
                 match tag {
-                    0xd4 if modifiers_valid
-                        && matches!(op, 128..=135 | 192..=199)
-                        && *dst <= 106 =>
+                    0xd5 if opcode == 257
+                        && *modifier_byte == 0
+                        && flags >> 3 == 0
+                        && hi & 2 != 0
+                        && src2 == 106 =>
                     {
+                        (
+                            Op::VectorInteger(VectorInteger::Select, *dst, src0, src1),
+                            8,
+                        )
+                    }
+                    0xd5 if matches!(opcode, 296..=298)
+                        && *modifier_byte == 106
+                        && flags >> 3 == 0
+                        && hi & 2 != 0
+                        && src2 == 106 =>
+                    {
+                        (
+                            Op::VectorInteger(
+                                VectorInteger::from_opcode(*op)
+                                    .ok_or_else(|| error(offset, "unsupported VOP3SDST opcode"))?,
+                                *dst,
+                                src0,
+                                src1,
+                            ),
+                            8,
+                        )
+                    }
+                    0xd4 if modifiers_valid
+                        && hi & 2 != 0
+                        && matches!(
+                            op,
+                            128..=135 | 137..=142 | 160..=167 | 169..=174 | 192..=199 | 224..=231
+                        )
+                        && *dst <= 106
+                        && (!matches!(op, 160..=167 | 224..=231)
+                            || (*lo != 255 && src1 != 255)) =>
+                    {
+                        let (width, signed) = match op {
+                            128..=135 => (CompareWidth::Word, true),
+                            137..=142 => (CompareWidth::Half, true),
+                            160..=167 => (CompareWidth::Double, true),
+                            169..=174 => (CompareWidth::Half, false),
+                            224..=231 => (CompareWidth::Double, false),
+                            _ => (CompareWidth::Word, false),
+                        };
                         (
                             Op::CompareVop3 {
                                 dst: *dst,
                                 comparison: Comparison {
                                     offset: op & 7,
-                                    signed: *op < 192,
+                                    signed,
                                 },
-                                width: CompareWidth::Word,
+                                width,
                                 src0,
                                 src1,
                                 abs,
@@ -3048,7 +3375,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             8,
                         )
                     }
-                    0xd4 if modifiers_valid && float && *dst <= 106 => (
+                    0xd4 if modifiers_valid && hi & 2 != 0 && float && *dst <= 106 => (
                         Op::CompareVop3 {
                             dst: *dst,
                             comparison: Comparison {
@@ -3063,19 +3390,87 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         },
                         8,
                     ),
-                    0xd5 if modifiers_valid && abs == 0 && neg == 0 && *op == 37 => {
+                    0xd5..=0xd7
+                        if int3_valid && VectorIntegerTernary::from_opcode(opcode).is_some() =>
+                    {
+                        (
+                            Op::VectorIntegerTernary(
+                                VectorIntegerTernary::from_opcode(opcode).unwrap(),
+                                *dst,
+                                *lo,
+                                src1,
+                                src2,
+                            ),
+                            8,
+                        )
+                    }
+                    0xd5 if modifiers_valid
+                        && hi & 2 != 0
+                        && abs == 0
+                        && neg == 0
+                        && matches!(op, 3..=5 | 8 | 15 | 16) =>
+                    {
+                        let kind = VectorFloat::from_opcode(*op)
+                            .ok_or_else(|| error(offset, "unsupported VOP3 opcode"))?;
+                        (
+                            Op::VectorFloatVop3(
+                                kind,
+                                *dst,
+                                CompareSource::Vector(*lo),
+                                CompareSource::Vector(src1),
+                                0,
+                                0,
+                            ),
+                            8,
+                        )
+                    }
+                    0xd5 if modifiers_valid
+                        && abs == 0
+                        && neg == 0
+                        && matches!(op, 133 | 134 | 145..=148 | 161..=164 | 183..=187)
+                        && middle >> 1 == 0
+                        && hi & 3 == 1 =>
+                    {
+                        let kind = VectorUnary::from_opcode(*op - 128)
+                            .ok_or_else(|| error(offset, "unsupported VOP3 opcode"))?;
+                        (Op::VectorUnary(kind, *dst, src0), 8)
+                    }
+                    0xd5 if modifiers_valid
+                        && hi & 2 != 0
+                        && abs == 0
+                        && neg == 0
+                        && matches!(op, 22 | 24 | 26..=29) =>
+                    {
+                        let operator = match op {
+                            22 => VectorAlu::ShiftRight,
+                            24 => VectorAlu::ArithmeticShiftRight,
+                            26 => VectorAlu::ShiftLeft,
+                            27 => VectorAlu::And,
+                            28 => VectorAlu::Or,
+                            _ => VectorAlu::Xor,
+                        };
+                        (Op::Vector(operator, *dst, *lo, src1), 8)
+                    }
+                    0xd5 if modifiers_valid && hi & 2 != 0 && abs == 0 && neg == 0 && *op == 37 => {
                         (Op::Add(*dst, *lo, src1), 8)
                     }
-                    0xd5 if modifiers_valid && abs == 0 && neg == 0 => (
-                        Op::VectorInteger(
-                            VectorInteger::from_opcode(*op)
-                                .ok_or_else(|| error(offset, "unsupported VOP3 opcode"))?,
-                            *dst,
-                            src0,
-                            src1,
-                        ),
-                        8,
-                    ),
+                    0xd5 if modifiers_valid
+                        && hi & 2 != 0
+                        && abs == 0
+                        && neg == 0
+                        && !matches!(opcode, 257 | 296..=298) =>
+                    {
+                        (
+                            Op::VectorInteger(
+                                VectorInteger::from_opcode(*op)
+                                    .ok_or_else(|| error(offset, "unsupported VOP3 opcode"))?,
+                                *dst,
+                                src0,
+                                src1,
+                            ),
+                            8,
+                        )
+                    }
                     _ => return Err(error(offset, "unsupported VOP3 opcode or destination")),
                 }
             }
@@ -3536,7 +3931,7 @@ fn execute_wave(
             if register == 0 {
                 return Err(error(offset, "v0 is reserved for the resource index"));
             }
-            if pending_read == Some(register) {
+            if pending_read.is_some_and(|(pending, _)| pending == register) {
                 return Err(error(offset, "VGPR read before load wait"));
             }
             registers[lane][usize::from(register)]
@@ -3582,28 +3977,32 @@ fn execute_wave(
         // Per-lane results of a vector ALU instruction, applied after all lanes read.
         let mut results: Vec<Option<(u8, u32)>> = vec![None; lanes];
         match op {
-            Op::Load { data: dst, .. } => {
+            Op::Load {
+                data: dst, width, ..
+            } => {
                 if dst == 0 || pending_read.is_some() {
                     return Err(error(
                         offset,
                         "invalid load destination or overlapping load",
                     ));
                 }
-                pending_read = Some(dst);
+                pending_read = Some((dst, width));
             }
-            Op::Store { data: src, .. } => {
+            Op::Store {
+                data: src, width, ..
+            } => {
                 for lane in 0..lanes {
                     let value = read(lane, src)?;
                     if pending_write[lane].is_some() || output[lane].is_some() {
                         return Err(error(offset, "multiple writes to the output"));
                     }
-                    pending_write[lane] = Some(value);
+                    pending_write[lane] = Some(store_subword(width, OUTPUT_POISON, value));
                 }
             }
             Op::WaitRead => {
-                if let Some(dst) = pending_read.take() {
+                if let Some((dst, width)) = pending_read.take() {
                     for (lane, &word) in input.iter().enumerate() {
-                        results[lane] = Some((dst, word));
+                        results[lane] = Some((dst, load_subword(width, word)));
                     }
                 }
             }
@@ -3670,6 +4069,17 @@ fn execute_wave(
             Op::Vector(operator, dst, lhs, rhs) => {
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = vector_alu(operator, read(lane, lhs)?, read(lane, rhs)?);
+                    results[lane] = Some((dst, value));
+                }
+            }
+            Op::VectorIntegerTernary(kind, dst, src0, src1, src2) => {
+                if exec != 0 {
+                    for register in [src0, src1, src2] {
+                        (0..lanes).try_for_each(|lane| read(lane, register).map(|_| ()))?;
+                    }
+                }
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let value = kind.apply(read(lane, src0)?, read(lane, src1)?, read(lane, src2)?);
                     results[lane] = Some((dst, value));
                 }
             }
@@ -4086,7 +4496,7 @@ fn execute_wave(
                     swapped.push((lane, read(lane, dst)?, read(lane, src0)?));
                 }
                 if !swapped.is_empty()
-                    && pending_read.is_some_and(|register| register == dst || register == src0)
+                    && pending_read.is_some_and(|(pending, _)| pending == dst || pending == src0)
                 {
                     return Err(error(offset, "write to immutable or pending VGPR"));
                 }
@@ -4184,6 +4594,37 @@ fn execute_wave(
             Op::ScalarCompare(comparison, lhs, rhs) => {
                 runtime_scc = runtime;
                 scc = Some(comparison.holds(read_scalar(lhs)?, read_scalar(rhs)?));
+            }
+            Op::ScalarCompare64 {
+                not_equal,
+                src0,
+                src1,
+            } => {
+                runtime_scc = runtime;
+                let left_lo = read_scalar(Source::Register(src0))?;
+                let left_hi = read_scalar(Source::Register(src0 + 1))?;
+                let right_lo = read_scalar(Source::Register(src1))?;
+                let right_hi = read_scalar(Source::Register(src1 + 1))?;
+                let equal = left_lo == right_lo && left_hi == right_hi;
+                scc = Some(if not_equal { !equal } else { equal });
+            }
+            Op::ScalarBitTest {
+                expected_bit,
+                wide,
+                src0,
+                src1,
+            } => {
+                runtime_scc = runtime;
+                let lo = read_scalar(Source::Register(src0))?;
+                let hi = if wide {
+                    read_scalar(Source::Register(src0 + 1))?
+                } else {
+                    0
+                };
+                let index = read_scalar(Source::Register(src1))?;
+                let bit = if wide && index & 32 != 0 { hi } else { lo };
+                let bit_is_one = (bit >> (index & 31)) & 1 != 0;
+                scc = Some(bit_is_one == expected_bit);
             }
             // Guide 12.2: SDST is also the second source; SIMM16 is
             // sign-extended except by the unsigned compares.
@@ -4548,7 +4989,7 @@ fn execute_wave(
                 // Active lanes sample and write one VGPR per DMASK component.
                 // All sources are read before any destination is written, so a
                 // destination may overlap a coordinate register.
-                let mut writes: Vec<(usize, usize, u32)> = Vec::new();
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let u = read(lane, coord)?;
                     let v = read(lane, coord + 1)?;
@@ -4566,7 +5007,7 @@ fn execute_wave(
                         f32::from_bits(v),
                     )
                     .map_err(|detail| error(offset, descriptor_detail(detail)))?;
-                    let mut slot = usize::from(dst);
+                    let mut slot = dst;
                     for component in 0..4u8 {
                         if dmask & (1 << component) == 0 {
                             continue;
@@ -4580,16 +5021,16 @@ fn execute_wave(
                     }
                 }
                 for (lane, dst, value) in writes {
-                    if dst == 0 || pending_read.map(usize::from) == Some(dst) {
+                    if dst == 0 || pending_read.is_some_and(|(pending, _)| pending == dst) {
                         return Err(error(offset, "write to immutable or pending VGPR"));
                     }
-                    registers[lane][dst] = Some(value);
+                    registers[lane][usize::from(dst)] = Some(value);
                 }
             }
         }
         for (lane, result) in results.into_iter().enumerate() {
             if let Some((dst, value)) = result {
-                if dst == 0 || pending_read == Some(dst) {
+                if dst == 0 || pending_read.is_some_and(|(pending, _)| pending == dst) {
                     return Err(error(offset, "write to immutable or pending VGPR"));
                 }
                 registers[lane][usize::from(dst)] = Some(value);
@@ -4619,15 +5060,29 @@ fn scalar_destination(op: Op) -> Option<usize> {
 
 /// The normal SGPRs a scalar operation reads, as far as their origin matters.
 fn scalar_sources(op: Op) -> impl Iterator<Item = usize> {
+    let reg = |r| Some(Source::Register(r));
     let sources = match op {
-        Op::ScalarMove(_, source) | Op::ScalarUnary(_, _, source) => [Some(source), None],
+        Op::ScalarMove(_, source) | Op::ScalarUnary(_, _, source) => {
+            [Some(source), None, None, None]
+        }
         Op::Scalar(_, _, left, right)
         | Op::CompareEqual(left, right)
-        | Op::ScalarCompare(_, left, right) => [Some(left), Some(right)],
-        Op::ScalarImmediate(kind, register, _) if kind != ScalarImmediate::Move => {
-            [Some(Source::Register(register)), None]
+        | Op::ScalarCompare(_, left, right) => [Some(left), Some(right), None, None],
+        Op::ScalarCompare64 { src0, src1, .. } => {
+            [reg(src0), reg(src0 + 1), reg(src1), reg(src1 + 1)]
         }
-        _ => [None, None],
+        Op::ScalarBitTest {
+            wide, src0, src1, ..
+        } => [
+            reg(src0),
+            wide.then_some(Source::Register(src0 + 1)),
+            reg(src1),
+            None,
+        ],
+        Op::ScalarImmediate(kind, register, _) if kind != ScalarImmediate::Move => {
+            [reg(register), None, None, None]
+        }
+        _ => [None, None, None, None],
     };
     sources
         .into_iter()

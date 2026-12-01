@@ -33,8 +33,6 @@ The second batch adds the six integer dot-product forms of the same family.
 They read packed lanes from S0 and S1, multiply the matching lanes pairwise, sum
 every product and add the plain 32-bit accumulator in S2:
 
-| Form | Result in each active lane | Guide |
-| --- | --- | --- |
 | `v_dot2_i32_i16` | `S0.i16[0]*S1.i16[0] + S0.i16[1]*S1.i16[1] + S2.i32` | p164 |
 | `v_dot2_u32_u16` | The unsigned 16-bit-lane form | p164 |
 | `v_dot4_i32_i8` | Four signed-byte products plus `S2.i32` | p165 |
@@ -63,7 +61,6 @@ The third batch adds the five packed binary16 forms. Each half is an IEEE
 binary16 value and the operation is the guide's packed result:
 
 | Form | Result in each active lane half | Guide |
-| --- | --- | --- |
 | `v_pk_fma_f16` | `S0.f16 * S1.f16 + S2.f16` with a single rounding | p164 |
 | `v_pk_add_f16` | `S0.f16 + S1.f16` | p164 |
 | `v_pk_mul_f16` | `S0.f16 * S1.f16` | p164 |
@@ -168,28 +165,6 @@ operations, and the independent interpreter uses explicit per-half word
 arithmetic, sign-bit comparisons and a floor division for the arithmetic
 shift.
 
-## Graphics stages
-
-The translated vertex and pixel stages accept the default-field packed integer
-forms (`V_PK_ADD`, `V_PK_SUB`, `V_PK_MIN`, `V_PK_MAX`, `V_PK_MUL_LO_U16`, the
-three shifts and the two multiply-adds) and the six integer dot products. The
-graphics compiler reuses the compute path's packed expression builders and dot
-helper kernels, so the semantics have one implementation, and keeps every value
-in a dword SSA slot reinterpreted with `as_type`. The graphics lift now passes non-default `OP_SEL`, `OP_SEL_HI`, `CLAMP` and the
-per-half NEG/NEG_HI fields through to the compute expression builders and
-helper arguments for the packed integer and binary16 forms; dot products keep
-the default-field rule. Malformed field combinations still fail at the
-instruction offset.
-
-The native render test `translated_packed_selection_pixel_shader` selects the
-high halves of two binary16 constant pairs with `OP_SEL` and checks that the
-low result half is 1.0 * 0.5 = 0.5 (128 in the 4x4 RGBA8 target).
-
-The native render test `translated_packed_integer_shader` exercises the path: a
-binary16 0.5 pair plus an integer 1024 pair gives 0x3c00 (1.0) in each half
-through `V_PK_ADD_I16`, and a `V_DOT2_I32_I16` of packed ones accumulates 2.0;
-the export clamps both to white.
-
 ## Evidence and limits
 
 The integer batch is covered by `tests/validation/tests/vop3p_integer.rs`:
@@ -219,3 +194,26 @@ and CLAMP on the packed integer forms without a documented saturating
 meaning. No Xbox hardware, commercial game
 or independent-acceptance claim is made; the local Apple M1 Max readback is
 author-run evidence and acceptance remains pending.
+
+## Graphics stages
+
+The translated vertex and pixel stages accept the default-field packed integer
+forms (`V_PK_ADD`, `V_PK_SUB`, `V_PK_MIN`, `V_PK_MAX`, `V_PK_MUL_LO_U16`, the
+three shifts and the two multiply-adds) and the six integer dot products. The
+graphics compiler reuses the compute path's packed expression builders and dot
+helper kernels, so the semantics have one implementation, and keeps every value
+in a dword SSA slot reinterpreted with `as_type`. The graphics lift now passes non-default `OP_SEL`, `OP_SEL_HI`, `CLAMP` and the
+per-half NEG/NEG_HI fields through to the compute expression builders and
+helper arguments for the packed integer and binary16 forms; dot products keep
+the default-field rule. Malformed field combinations still fail at the
+instruction offset.
+
+The native render test `translated_packed_selection_pixel_shader` selects the
+high halves of two binary16 constant pairs with `OP_SEL` and checks that the
+low result half is 1.0 * 0.5 = 0.5 (128 in the 4x4 RGBA8 target).
+
+The native render test `translated_packed_integer_shader` exercises the path: a
+binary16 0.5 pair plus an integer 1024 pair gives 0x3c00 (1.0) in each half
+through `V_PK_ADD_I16`, and a `V_DOT2_I32_I16` of packed ones accumulates 2.0;
+the export clamps both to white.
+

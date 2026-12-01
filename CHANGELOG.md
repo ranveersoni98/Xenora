@@ -1451,6 +1451,15 @@ exact revision and known limitations.
   fixtures exercise parsing and native ARM64 DBT payload readback from a
   mapped EXE and rebased provisioned DLL. Local tests pass. Independent
   acceptance and guest Win32 integration remain pending (#2371, #2372).
+- Dedicated, explicitly registered PE resource services now implement
+  Find/Load/Lock/SizeofResource, A/W string and resource enumeration,
+  version.dll queries, and bounded per-thread manifest activation contexts.
+  Original x64 import calls and five-argument language callbacks run through
+  native ARM64 DBT with exact guest payload, handle and lifetime checks.
+  A compiled EXE/DLL package additionally binds real PE imports, rebases
+  both images and detects a changed French resource byte at guest exit.
+  Automatic registry and loader lifecycle integration remain pending
+  (#2376, #2372).
 - An original freestanding C PE32+ guest, `fixtures/pe/xinput-poll.exe` (#951, Campaign F #942), reads routed host input through its own `XInputGetState` calls under the ARM64 DBT. A deterministic, headless acceptance test drives keyboard, mouse and two virtual DualSense-profile controllers through the `xenora-input` router and the public XInput slots, frame by frame. It compares the guest's output with hand-written literals for automatic and physical-only routing. The controllers are virtual devices, no physical controller has been tested, and the app does not use this path yet.
 - Physical controller profiles in `xenora-input` (#948, Campaign F #942). Controllers are recognized from the documented GameController product categories, with Elite paddles and the Series X|S Share button told apart. Positional element translation gives PlayStation and Nintendo controllers the Xbox logical layout without keyboard emulation. Profiles support remapping, radial dead zones, response curves, drift calibration, inversion, sensitivity, stick swap, trigger thresholds, vibration intensity and a versioned, bounded text format. The default profile is an exact passthrough of the host values. Only virtual-device tests exist: no controller model has been tested on hardware, and the Switch Pro and DualSense Edge are not recognized automatically.
 - A host input router crate, `xenora-input` (#944, Campaign F #942), turns keyboard, mouse and physical-controller events into up to four XInput-unit gamepad snapshots. It maps physical macOS key codes to the default Xbox layout, with normalized diagonals, optional analog ramping and full release on focus loss. Mouse motion drives the right stick, with sensitivity, inversion, a dead zone, smoothing, a maximum magnitude and a decay to neutral. Six routing modes combine sources so that one source never releases a button another still holds, and analog conflicts resolve deterministically. The crate is deterministic and host-agnostic, with unit tests only. It is not yet wired into the FFI, the app or any guest, and no physical hardware has been tested.

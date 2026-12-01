@@ -7643,3 +7643,20 @@ service kernel32.dll SetEnvironmentVariableA(name: ptr, value: ptr) -> u64
     ref processenv.h SetEnvironmentVariableA
     alias api-ms-win-core-processenvironment-l1-1-0.dll
     test guest_environment_ansi_limit::ansi_environment_value_limit_preserves_existing_values
+
+service kernel32.dll FormatMessageW(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64
+    handler format_message_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented
+    ref errhandlingapi.h FormatMessageW
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    test runtime_errors::format_message_answers_the_system_text_in_both_widths
+
+service kernel32.dll FormatMessageA(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64
+    handler format_message_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented
+    ref errhandlingapi.h FormatMessageA
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    alias api-ms-win-core-localization-l1-2-0.dll
+    test runtime_errors::format_message_answers_the_system_text_in_both_widths

@@ -263,7 +263,7 @@ fn write_output(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn format_message(
+pub(super) fn format_message(
     state: &ServicesState,
     teb: u64,
     memory: &mut GuestMemory,
@@ -373,49 +373,7 @@ pub(super) fn output_debug_string_typed(
     Ok(0)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for (symbol, wide) in [("FormatMessageW", true), ("FormatMessageA", false)] {
-        let service_state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let teb = cpu.gs_base;
-            let flags = args.get(0, memory).map_err(ExitReason::MemoryFault)? as u32;
-            let source = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
-            let identifier = args.get(2, memory).map_err(ExitReason::MemoryFault)? as u32;
-            // The language identifier is accepted and ignored: the table is
-            // the en-US one, documented in docs/interfaces.md.
-            let _language = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
-            let buffer = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let size = args.get(5, memory).map_err(ExitReason::MemoryFault)? as u32;
-            let arguments = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-            format_message(
-                &service_state,
-                teb,
-                memory,
-                flags,
-                source,
-                identifier,
-                buffer,
-                size,
-                arguments,
-                wide,
-            )
-        });
-    }
-
-    // The error mode controls error dialogs that do not exist here; it is
-    // stored and returned faithfully so programs that propagate it - a
-    // parent passing it to a child, say - behave coherently.
-
-    for symbol in ["FormatMessageA", "FormatMessageW"] {
-        registry.alias(ERRHANDLING_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
-    registry.alias(
-        "api-ms-win-core-localization-l1-2-0.dll",
-        KERNEL32,
-        "FormatMessageA",
-    );
-
+pub(super) fn register(registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {
     registry.register_context_service(
         KERNEL32,
         "DebugBreak",

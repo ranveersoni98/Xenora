@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 992 |
+| Services with a declared ABI | 997 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 977 |
-| Unique handler implementations | 902 |
-| Implemented | 212 |
+| Generated adapters | 982 |
+| Unique handler implementations | 907 |
+| Implemented | 217 |
 | Partial | 773 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 992 |
+| Conformance-tested through guest dispatch | 997 |
 | API-set aliases (not services) | 833 |
 | Independently accepted | 0 |
 
@@ -1011,3 +1011,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `libwinpthread-1.dll!pthread_mutex_lock` | `(mutex: ptr) -> u32` | partial | 36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest |
 | `libwinpthread-1.dll!pthread_mutex_unlock` | `(mutex: ptr) -> u32` | implemented | 1 (EPERM) when the calling thread does not own the mutex |
 | `libwinpthread-1.dll!pthread_mutex_destroy` | `(mutex: ptr) -> u32` | implemented | 16 (EBUSY) while the mutex is locked |
+| `xenora_fixture.dll!SubmitFixtureTask` | `(input: u64, deadline_ms: u64) -> u64` | implemented | zero with ERROR_NOT_ENOUGH_MEMORY when the queue is full |
+| `xenora_fixture.dll!CancelFixtureTask` | `(id: u64) -> u64` | implemented | never: cancelling an unknown task answers false |
+| `xenora_fixture.dll!DispatchFixtureWork` | `() -> u64` | implemented | never: dispatching answers how many ran, zero when none are due |
+| `xenora_fixture.dll!DispatchFixtureBackground` | `() -> u64` | implemented | zero with ERROR_NOT_ENOUGH_MEMORY when the workers cannot start |
+| `xenora_fixture.dll!DispatchFixtureCompletion` | `(output: ptr) -> u64` | implemented | zero with ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending |

@@ -13,8 +13,8 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1377 |
-| Typed registry services | 992 |
-| Manual code registrations | 385 |
+| Typed registry services | 997 |
+| Manual code registrations | 380 |
 | Canonical libraries | 31 |
 | Implemented | 292 |
 | Partial | 1078 |
@@ -23,7 +23,7 @@ independent acceptance or compatibility claims.
 | Aliases of every kind | 1132 |
 | API-set aliases | 915 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 24 |
+| Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 4 |
 
@@ -52,7 +52,7 @@ independent acceptance or compatibility claims.
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 65 | 0 | 65 | 0 | 6 | 59 | 0 | 6 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
-| <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 15 | 7 | 0 | 22 | 0 | 0 | 5 |
+| <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 20 | 2 | 0 | 22 | 0 | 0 | 0 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 34 | 0 | 34 | 0 | 34 | 0 | 0 | 0 |
 | <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
 | <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 43 | 0 | 43 | 0 | 0 | 43 | 0 | 0 |
@@ -105,11 +105,6 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>ws2_32.dll!htons (name)</code> | implemented | manual |
 | <code>ws2_32.dll!ntohl (name)</code> | implemented | manual |
 | <code>ws2_32.dll!ntohs (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!CancelFixtureTask (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!DispatchFixtureBackground (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!DispatchFixtureCompletion (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!DispatchFixtureWork (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!SubmitFixtureTask (name)</code> | implemented | manual |
 
 ### Duplicate canonical registrations
 

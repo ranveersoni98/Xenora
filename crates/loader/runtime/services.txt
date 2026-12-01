@@ -7693,3 +7693,93 @@ service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
     ref errhandlingapi.h UnhandledExceptionFilter
     alias api-ms-win-core-errorhandling-l1-1-0.dll
     test runtime_errors::the_error_reporting_tail_answers_its_constant_zero
+
+service kernel32.dll CreateFileMappingW(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64
+    handler create_file_mapping_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices
+    ref memoryapi.h CreateFileMappingW
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases
+
+service kernel32.dll CreateFileMappingA(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64
+    handler create_file_mapping_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices
+    ref memoryapi.h CreateFileMappingA
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases
+
+service kernel32.dll MapViewOfFile(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64) -> u64
+    handler map_view_of_file
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented
+    ref memoryapi.h MapViewOfFile
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping
+
+service kernel32.dll MapViewOfFileEx(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64, base_address: ptr) -> u64
+    handler map_view_of_file_ex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset and placed views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented
+    ref memoryapi.h MapViewOfFileEx
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping
+
+service kernel32.dll FlushViewOfFile(base_address: ptr, size: u64) -> u64
+    handler flush_view_of_file
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a range no live view contains, exactly as documented; paging-file-backed views have no file to write back, but the backing store observes the flush
+    ref memoryapi.h FlushViewOfFile
+    test runtime_file_mapping::flushing_checks_the_range_of_a_live_view
+
+service kernel32.dll UnmapViewOfFile(base_address: ptr) -> u64
+    handler unmap_view_of_file
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for an address no live view starts at, exactly as documented; the view copies out to its backing store before its memory releases
+    ref memoryapi.h UnmapViewOfFile
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases
+
+service kernel32.dll VirtualQueryEx(process: ptr, address: ptr, information: out<48>, length: u64) -> u64
+    handler virtual_query_ex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is no process, and ERROR_NOT_SUPPORTED for another process whose address space is not live on a machine where one process executes at a time, exactly as documented
+    ref memoryapi.h VirtualQueryEx
+    alias api-ms-win-core-memory-l1-1-0.dll
+    test runtime_virtual_query_ex::original_guest_queries_regions_through_the_exact_memory_api_set
+
+service kernel32.dll SwitchToThread() -> u64
+    handler switch_to_thread
+    status partial
+    fails never: the answer is whether another thread is ready and not suspended, with the turn yielded exactly when one exists, as documented
+    ref processthreadsapi.h SwitchToThread
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_thread_queries::switch_to_thread_on_a_one_thread_machine_finds_no_other
+
+# The copy and temporary-name services of kernel32. The memory drive copies
+# bytes exactly as a filesystem does, and the temporary name materializes
+# the empty file it reserves exactly as documented.
+
+service kernel32.dll CopyFileW(source: ptr, target: ptr, fail_if_exists: u64) -> u64
+    handler copy_file_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored
+    ref winbase.h CopyFileW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll CopyFileA(source: ptr, target: ptr, fail_if_exists: u64) -> u64
+    handler copy_file_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored
+    ref winbase.h CopyFileA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll GetTempFileNameA(directory: ptr, prefix: ptr, unique: u64, output: ptr) -> u64
+    handler get_temp_file_name_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref fileapi.h GetTempFileNameA
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones

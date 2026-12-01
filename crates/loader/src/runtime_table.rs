@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 928] = [
+pub static SERVICES: [ServiceMetadata; 939] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10224,6 +10224,127 @@ pub static SERVICES: [ServiceMetadata; 928] = [
         reference: "errhandlingapi.h UnhandledExceptionFilter",
         tests: &["runtime_errors::the_error_reporting_tail_answers_its_constant_zero"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateFileMappingW",
+        parameters: &[Parameter { name: "file", kind: "ptr" }, Parameter { name: "attrs", kind: "ptr" }, Parameter { name: "protect", kind: "u64" }, Parameter { name: "size_high", kind: "u64" }, Parameter { name: "size_low", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices",
+        reference: "memoryapi.h CreateFileMappingW",
+        tests: &["runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateFileMappingA",
+        parameters: &[Parameter { name: "file", kind: "ptr" }, Parameter { name: "attrs", kind: "ptr" }, Parameter { name: "protect", kind: "u64" }, Parameter { name: "size_high", kind: "u64" }, Parameter { name: "size_low", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices",
+        reference: "memoryapi.h CreateFileMappingA",
+        tests: &["runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "MapViewOfFile",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "access", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "requested", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented",
+        reference: "memoryapi.h MapViewOfFile",
+        tests: &["runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "MapViewOfFileEx",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "access", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "requested", kind: "u64" }, Parameter { name: "base_address", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset and placed views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented",
+        reference: "memoryapi.h MapViewOfFileEx",
+        tests: &["runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlushViewOfFile",
+        parameters: &[Parameter { name: "base_address", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a range no live view contains, exactly as documented; paging-file-backed views have no file to write back, but the backing store observes the flush",
+        reference: "memoryapi.h FlushViewOfFile",
+        tests: &["runtime_file_mapping::flushing_checks_the_range_of_a_live_view"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "UnmapViewOfFile",
+        parameters: &[Parameter { name: "base_address", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for an address no live view starts at, exactly as documented; the view copies out to its backing store before its memory releases",
+        reference: "memoryapi.h UnmapViewOfFile",
+        tests: &["runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "VirtualQueryEx",
+        parameters: &[Parameter { name: "process", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "information", kind: "out<48>" }, Parameter { name: "length", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is no process, and ERROR_NOT_SUPPORTED for another process whose address space is not live on a machine where one process executes at a time, exactly as documented",
+        reference: "memoryapi.h VirtualQueryEx",
+        tests: &["runtime_virtual_query_ex::original_guest_queries_regions_through_the_exact_memory_api_set"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SwitchToThread",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "never: the answer is whether another thread is ready and not suspended, with the turn yielded exactly when one exists, as documented",
+        reference: "processthreadsapi.h SwitchToThread",
+        tests: &["runtime_thread_queries::switch_to_thread_on_a_one_thread_machine_finds_no_other"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CopyFileW",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "fail_if_exists", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored",
+        reference: "winbase.h CopyFileW",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CopyFileA",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "fail_if_exists", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored",
+        reference: "winbase.h CopyFileA",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetTempFileNameA",
+        parameters: &[Parameter { name: "directory", kind: "ptr" }, Parameter { name: "prefix", kind: "ptr" }, Parameter { name: "unique", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "fileapi.h GetTempFileNameA",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -18383,6 +18504,123 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::unhandled_exception_filter(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateFileMappingW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_file_mapping_w(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateFileMappingA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_file_mapping_a(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "MapViewOfFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::map_view_of_file(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "MapViewOfFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::map_view_of_file_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlushViewOfFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::flush_view_of_file(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "UnmapViewOfFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unmap_view_of_file(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "VirtualQueryEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.out::<48>(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::virtual_query_ex(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SwitchToThread", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::switch_to_thread(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CopyFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::copy_file_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CopyFileA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::copy_file_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetTempFileNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_temp_file_name_a(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 849 |
+| Services with a declared ABI | 881 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 834 |
-| Unique handler implementations | 764 |
+| Generated adapters | 866 |
+| Unique handler implementations | 793 |
 | Implemented | 196 |
-| Partial | 649 |
+| Partial | 681 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 849 |
-| API-set aliases (not services) | 706 |
+| Conformance-tested through guest dispatch | 881 |
+| API-set aliases (not services) | 736 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -355,6 +355,23 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Cnd_do_broadcast_at_thread_exit` | `() -> u64` | implemented | never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires |
 | `msvcp140_atomic_wait.dll!__std_atomic_wait_get_deadline` | `(timeout: u64) -> u64` | partial | never: the arithmetic always answers, the infinite sentinel passing through unchanged |
 | `msvcp140_atomic_wait.dll!__std_atomic_wait_get_remaining_timeout` | `(deadline: u64) -> u64` | partial | never: the saturating arithmetic always answers, the infinite sentinel answering the documented maximum |
+| `msvcp140.dll!??0ios_base@std@@IEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??1ios_base@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z` | `(object: ptr, buffer: ptr, noinit: u64) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z` | `(object: ptr, buffer: ptr, noinit: u64, vbase: u64) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z` | `(object: ptr, buffer: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z` | `(object: ptr, buffer: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ` | `(object: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z` | `(object: ptr, buffer: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
+| `msvcp140.dll!?set_rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@@Z` | `(object: ptr, buffer: ptr) -> u64` | partial | never of its own: the object arithmetic the contract documents is the whole behavior |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
@@ -445,6 +462,18 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `ucrtbase.dll!strtol` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the long value, saturated with errno ERANGE on overflow; an invalid radix answers 0 with errno EINVAL; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!strtoul` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the unsigned long value, saturated with errno ERANGE on overflow; a leading minus negates the result as documented; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstol` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtol reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstoul` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtoul reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!strtoll` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the 64-bit long long value, saturated with errno ERANGE on overflow; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!strtoull` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the 64-bit unsigned long long value; a leading minus negates the result as documented; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstoll` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtoll reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstoull` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtoull reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_strtoi64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy spelling of the 64-bit signed parse; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_strtoui64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy spelling of the 64-bit unsigned parse; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_wcstoi64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy wide spelling of the 64-bit signed parse; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_wcstoui64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy wide spelling of the 64-bit unsigned parse; the end pointer reports the scan stop exactly as documented |
 | `xinput1_3.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput1_4.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput9_1_0.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
@@ -868,3 +897,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!InterlockedPushEntrySList` | `(header: ptr, entry: ptr) -> u64` | partial | never of its own: a null or misaligned entry or a full list stops the guest as honestly unsupported |
 | `kernel32.dll!InterlockedPopEntrySList` | `(header: ptr) -> u64` | partial | never of its own: an empty list answers null as documented and a corrupt entry stops the guest as honestly unsupported |
 | `kernel32.dll!InterlockedFlushSList` | `(header: ptr) -> u64` | partial | never of its own: a null or misaligned header is a memory fault exactly as documented |
+| `ucrtbase.dll!_errno` | `() -> u64` | partial | never of its own: the answer is the thread errno address exactly as documented |
+| `ucrtbase.dll!_set_errno` | `(value: u64) -> u64` | partial | never of its own: the value lands in the thread errno exactly as documented |
+| `ucrtbase.dll!_get_errno` | `(out: ptr) -> u64` | partial | EINVAL for a null out pointer and stores EINVAL in the thread errno, exactly as documented |

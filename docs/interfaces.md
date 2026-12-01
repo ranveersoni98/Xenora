@@ -2913,6 +2913,34 @@ serving content writes could not reach. `MapViewOfFile` allocates the
 zero-filled view fresh pages document; views from offsets or at chosen
 addresses are not modelled. `UnmapViewOfFile` releases the view.
 
+### Host archive streaming
+
+The independent `xenora-streaming` crate accepts the original `XSTRM01` synthetic
+chunk archive format, with stored bytes, zlib, raw DEFLATE and raw LZ4. CPU
+decoding validates exact framing and lengths before returning an owned output
+of at most 64 MiB. `AssetFile` retains an explicitly opened regular file and
+supports positioned reads of at most 128 MiB within its captured size. An
+`ArchiveQueueFactory` owns up to sixteen queues with up to 256 entries apiece
+and a shared 128 MiB pending encoded-byte budget. The caller stages requests,
+submits batches and processes one completion at a time, in priority order and
+FIFO order within a queue. Fence and event markers follow earlier requests,
+including failures. Errors retain the first failure and a count until retrieval.
+Host signal waits have a 60-second maximum.
+
+The optional `metal-staging` feature publishes an `UmaSharedBuffer` only upon
+successful CPU decode. The separate `metal-codecs` feature runs exact archive
+decoding on Metal compute with 16 MiB aggregate input/output limits and bounded
+chunk work. The `metal-io` feature loads Apple-compressed zlib and LZ4 files
+through native Metal I/O, with runtime capability checks, up to sixteen active
+requests and a ten-second completion deadline. Native I/O uses Apple's own
+compression container. That path has experienced intermittent low-priority LZ4
+timeouts. The original archive scheduler and its decoder paths have no guest
+file binding, DirectStorage COM interface or authentic Xbox archive ABI.
+
+Run the CPU suite with `cargo test --locked -p xenora-streaming`. On a native
+Metal device, the feature suite is
+`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-streaming --features gpu-tests -- --test-threads=1`.
+
 ### Chunked streaming acceptance guest
 
 `tests/compat_fixtures/stream_archive.c` is an original freestanding witness

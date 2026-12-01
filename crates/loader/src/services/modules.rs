@@ -39,7 +39,6 @@ use crate::imports::CallbackStart;
 const ERROR_DLL_INIT_FAILED: u32 = 1114;
 
 const KERNELBASE: &str = "kernelbase.dll";
-const PSAPI: &str = "psapi.dll";
 const UCRT: &str = "ucrtbase.dll";
 /// Where Microsoft's pages list `GetModuleHandle`, `GetModuleHandleEx`,
 /// `GetProcAddress` and `FreeLibrary`, besides `kernel32.dll`.
@@ -69,13 +68,8 @@ const LOAD_LIBRARY_APIS: [&str; 12] = [
     "api-ms-win-downlevel-kernel32-l2-1-0.dll",
     KERNELBASE,
 ];
-/// API sets listed for `GetModuleInformation` and `K32GetModuleInformation`
-/// together.
-const PSAPI_APIS: [&str; 2] = [
-    "api-ms-win-core-psapi-l1-1-0.dll",
-    "api-ms-win-core-psapi-obsolete-l1-1-0.dll",
-];
 /// API sets listed for `RtlPcToFileHeader` on its Microsoft Learn page.
+#[cfg(test)]
 const RTL_SUPPORT_APIS: [&str; 4] = [
     "api-ms-win-core-rtlsupport-l1-1-0.dll",
     "api-ms-win-core-rtlsupport-l1-2-0.dll",
@@ -674,177 +668,400 @@ fn export_target(table: &ExportTable, key: &ExportKey) -> Option<ExportTarget> {
         .map(|entry| entry.target.clone())
 }
 
+use crate::runtime::ServiceContext;
+
+/// The registry-owned handles captured by generated module-service adapters.
+/// Each registry keeps its own module catalog and trampoline service indices.
+#[derive(Clone)]
+pub(crate) struct ModuleServiceContext {
+    catalog: ModuleCatalog,
+    trampolines: crate::imports::DynamicTrampolines,
+}
+
+impl ModuleServiceContext {
+    pub(crate) fn new(registry: &ImportRegistry) -> Self {
+        Self {
+            catalog: registry.module_catalog.clone(),
+            trampolines: registry.dynamic_trampolines(),
+        }
+    }
+}
+
+fn module_handle(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    name: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let modules = registry.catalog.get().expect("built-in module catalog");
+    let handle = modules.loaded(context.memory, name, wide);
+    match handle.map_err(ExitReason::MemoryFault)? {
+        Some(handle) => Ok(handle),
+        None => context.state.fail(context.teb, MODULE_NOT_FOUND, 0),
+    }
+}
+
+pub fn get_module_handle_a(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    name: u64,
+) -> Result<u64, ExitReason> {
+    module_handle(context, registry, name, false)
+}
+
+pub fn get_module_handle_w(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    name: u64,
+) -> Result<u64, ExitReason> {
+    module_handle(context, registry, name, true)
+}
+
+fn module_file_name(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    module: u64,
+    buffer: u64,
+    capacity: u32,
+    wide: bool,
+) -> Result<u32, ExitReason> {
+    let state = context.state;
+    let memory = &mut *context.memory;
+    let teb = context.teb;
+    let modules = registry.catalog.get().expect("module catalog");
+    let main = module == 0 || memory.main_image.is_some_and(|image| module == image.base);
+    let dynamic_name = (!main).then(|| modules.dynamic_name(module)).flatten();
+    if !main && dynamic_name.is_none() {
+        return state.fail(teb, MODULE_NOT_FOUND, 0);
+    }
+    if capacity == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let path = if main {
+        // The process image path is the image the process runs, not
+        // its first argument: a multi-call binary re-executed under
+        // an applet name still has the one image, as busybox-w32's
+        // forkshell re-execution does when it passes the shell's
+        // name as argv[0] and then stats its own executable before
+        // spawning (#1290). The argument form stays as the fallback
+        // of a machine that keeps no image.
+        let image = state.spawn_image_name();
+        if image.is_empty() {
+            state
+                .crt_arguments()
+                .for_command_line()
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            // Windows always answers an absolute path here, and the
+            // guests rely on it: busybox-w32 stats this very path
+            // before every spawn, so a relative form stops resolving
+            // as soon as the process leaves the directory it started
+            // in (#1342). The canonical drive key anchored at the
+            // volume root is the absolute form of the provisioned
+            // image wherever the working directory stands.
+            match ObjectState::drive_path(image.as_bytes()) {
+                Some(key) if !key.is_empty() => format!("c:\\{}", key),
+                _ => image,
+            }
+        }
+    } else {
+        dynamic_name.expect("validated dynamic module name")
+    };
+    // The count semantics are the documented truncation form: a
+    // small buffer receives what fits, terminated, and the answer
+    // is the capacity itself with ERROR_INSUFFICIENT_BUFFER.
+    let units: Vec<u16> = if wide {
+        path.encode_utf16().collect()
+    } else {
+        path.bytes().map(u16::from).collect()
+    };
+    let width = if wide { 2u64 } else { 1u64 };
+    let fits = units.len() < capacity as usize;
+    let copied = if fits {
+        units.len()
+    } else {
+        capacity as usize - 1
+    };
+    for (index, unit) in units.iter().take(copied).enumerate() {
+        let at = buffer + index as u64 * width;
+        if wide {
+            memory
+                .write_u16(at, *unit)
+                .map_err(ExitReason::MemoryFault)?;
+        } else {
+            memory
+                .write_u8(at, *unit as u8)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+    }
+    let end = buffer + copied as u64 * width;
+    if wide {
+        memory.write_u16(end, 0).map_err(ExitReason::MemoryFault)?;
+    } else {
+        memory.write_u8(end, 0).map_err(ExitReason::MemoryFault)?;
+    }
+    if fits {
+        Ok(units.len() as u32)
+    } else {
+        state.fail(teb, ERROR_INSUFFICIENT_BUFFER, capacity)
+    }
+}
+
+pub fn get_module_file_name_a(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    module: u64,
+    buffer: u64,
+    capacity: u32,
+) -> Result<u32, ExitReason> {
+    module_file_name(context, registry, module, buffer, capacity, false)
+}
+
+pub fn get_module_file_name_w(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    module: u64,
+    buffer: u64,
+    capacity: u32,
+) -> Result<u32, ExitReason> {
+    module_file_name(context, registry, module, buffer, capacity, true)
+}
+
+fn module_handle_ex(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    flags: u32,
+    name: u64,
+    output: u64,
+    wide: bool,
+) -> Result<bool, ExitReason> {
+    let state = context.state;
+    let memory = &mut *context.memory;
+    let teb = context.teb;
+    let modules = registry.catalog.get().expect("built-in module catalog");
+    if output == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, false);
+    }
+    // The handle is null on failure, so it is written first.
+    if memory.write_u64(output, 0).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, false);
+    }
+    if flags & !(PIN | UNCHANGED_REFCOUNT | FROM_ADDRESS) != 0
+        || flags & (PIN | UNCHANGED_REFCOUNT) == PIN | UNCHANGED_REFCOUNT
+        || (flags & FROM_ADDRESS != 0 && name == 0)
+    {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, false);
+    }
+    let handle = if flags & FROM_ADDRESS != 0 {
+        modules.containing(memory, name)
+    } else {
+        modules
+            .loaded(memory, name, wide)
+            .map_err(ExitReason::MemoryFault)?
+    };
+    let Some(handle) = handle else {
+        return state.fail(teb, MODULE_NOT_FOUND, false);
+    };
+    let mut references = modules.references.lock().expect("module references");
+    if flags & PIN != 0 {
+        references.pinned.insert(handle);
+    } else if flags & UNCHANGED_REFCOUNT == 0 && !references.add(handle) {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, false);
+    }
+    memory
+        .write_u64(output, handle)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(true)
+}
+
+pub fn get_module_handle_ex_a(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    flags: u32,
+    name: u64,
+    output: u64,
+) -> Result<bool, ExitReason> {
+    module_handle_ex(context, registry, flags, name, output, false)
+}
+
+pub fn get_module_handle_ex_w(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    flags: u32,
+    name: u64,
+    output: u64,
+) -> Result<bool, ExitReason> {
+    module_handle_ex(context, registry, flags, name, output, true)
+}
+
+// Microsoft documents `RtlPcToFileHeader` as a search of loaded module
+// images. Xenora has the main image and prepared guest-module images; it
+// has no built-in service images, so those identity handles are not PC
+// containers. A null output pointer asks only for the return value; a
+// non-null output receives the base on success and zero on failure, which
+// is Xenora's explicit choice where the public page leaves it undefined.
+pub fn rtl_pc_to_file_header(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    pc: u64,
+    base_output: u64,
+) -> Result<u64, ExitReason> {
+    let modules = registry.catalog.get().expect("built-in module catalog");
+    let base = modules.image_containing(context.memory, pc);
+    if base_output != 0 {
+        context
+            .memory
+            .write_u64(base_output, base.unwrap_or(0))
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(base.unwrap_or(0))
+}
+
+fn module_information(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    process: u64,
+    handle: u64,
+    output: u64,
+    size: u32,
+) -> Result<bool, ExitReason> {
+    let state = context.state;
+    let memory = &mut *context.memory;
+    let teb = context.teb;
+    let modules = registry.catalog.get().expect("built-in module catalog");
+    let size = size as usize;
+    let fail = |error| state.fail(teb, error, false);
+    if process != CURRENT_PROCESS {
+        return fail(ERROR_INVALID_HANDLE);
+    }
+    let image = memory.main_image.filter(|image| image.base == handle);
+    let Some(MainImage {
+        base,
+        size: image_size,
+        entry_point,
+    }) = image
+    else {
+        let references = modules.references.lock().expect("module references");
+        // A built-in module has no image to describe.
+        return fail(if references.is_loaded(memory, handle) {
+            ERROR_NOT_SUPPORTED
+        } else {
+            ERROR_INVALID_HANDLE
+        });
+    };
+    if size < MODULE_INFO_SIZE {
+        return fail(ERROR_INSUFFICIENT_BUFFER);
+    }
+    let mut info = [0; MODULE_INFO_SIZE];
+    info[..8].copy_from_slice(&base.to_le_bytes());
+    info[8..12].copy_from_slice(&image_size.to_le_bytes());
+    info[16..].copy_from_slice(&entry_point.to_le_bytes());
+    if memory.write_bytes(output, &info).is_err() {
+        return fail(ERROR_NOACCESS);
+    }
+    Ok(true)
+}
+
+pub fn k32_get_module_information(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    process: u64,
+    handle: u64,
+    output: u64,
+    size: u32,
+) -> Result<bool, ExitReason> {
+    module_information(context, registry, process, handle, output, size)
+}
+
+pub fn get_proc_address(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    module: u64,
+    name: u64,
+) -> Result<u64, ExitReason> {
+    let state = context.state;
+    let memory = &mut *context.memory;
+    let teb = context.teb;
+    let modules = registry.catalog.get().expect("module catalog");
+    let loaded = {
+        let references = modules.references.lock().expect("module references");
+        references.is_loaded(memory, module)
+    };
+    if !loaded {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    let export = if let Ok(ordinal) = u16::try_from(name) {
+        ImportName::Ordinal(ordinal)
+    } else {
+        let Some(symbol) = read_name(memory, name, false).map_err(ExitReason::MemoryFault)? else {
+            return state.fail(teb, PROCEDURE_NOT_FOUND, 0);
+        };
+        ImportName::Name(symbol)
+    };
+    // The program's own export table is not read. Dynamic guest exports
+    // resolve to image addresses; only a chain ending in a built-in service
+    // produces a service trampoline.
+    match modules.procedure_address(memory, module, &export, &registry.trampolines) {
+        Some(address) => Ok(address),
+        None => state.fail(teb, PROCEDURE_NOT_FOUND, 0),
+    }
+}
+
+fn load_library_ex(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    name: u64,
+    reserved_file: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let state = context.state;
+    let memory = &mut *context.memory;
+    let teb = context.teb;
+    if reserved_file != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let modules = registry.catalog.get().expect("built-in module catalog");
+    let handle = match name {
+        0 => None,
+        name => modules
+            .named(memory, name, wide)
+            .map_err(ExitReason::MemoryFault)?,
+    };
+    let Some(handle) = handle else {
+        return state.fail(teb, MODULE_NOT_FOUND, 0);
+    };
+    let mut references = modules.references.lock().expect("module references");
+    if !references.add(handle) {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    Ok(handle)
+}
+
+pub fn load_library_ex_a(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    name: u64,
+    reserved_file: u64,
+    _flags: u32,
+) -> Result<u64, ExitReason> {
+    load_library_ex(context, registry, name, reserved_file, false)
+}
+
+pub fn load_library_ex_w(
+    context: &mut ServiceContext<'_>,
+    registry: &ModuleServiceContext,
+    name: u64,
+    reserved_file: u64,
+    _flags: u32,
+) -> Result<u64, ExitReason> {
+    load_library_ex(context, registry, name, reserved_file, true)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let modules = registry.module_catalog.clone();
     let catalog = |modules: &ModuleCatalog| modules.clone();
-
-    for (symbol, wide) in [("GetModuleHandleA", false), ("GetModuleHandleW", true)] {
-        let state = Arc::clone(state);
-        let modules = catalog(&modules);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let modules = modules.get().expect("built-in module catalog");
-            let handle = modules.loaded(memory, args.rcx, wide);
-            match handle.map_err(ExitReason::MemoryFault)? {
-                Some(handle) => Ok(handle),
-                None => state.fail(cpu.gs_base, MODULE_NOT_FOUND, 0),
-            }
-        });
-    }
-
-    // Microsoft documents `RtlPcToFileHeader` as a search of loaded module
-    // images. Xenora has the main image and prepared guest-module images; it
-    // has no built-in service images, so those identity handles are not PC
-    // containers. A null output pointer asks only for the return value; a
-    // non-null output receives the base on success and zero on failure, which
-    // is Xenora's explicit choice where the public page leaves it undefined.
-    let pc = catalog(&modules);
-    registry.register(KERNEL32, "RtlPcToFileHeader", move |args, _, memory| {
-        let modules = pc.get().expect("built-in module catalog");
-        let base = modules.image_containing(memory, args.rcx);
-        if args.rdx != 0 {
-            memory
-                .write_u64(args.rdx, base.unwrap_or(0))
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        Ok(base.unwrap_or(0))
-    });
-    for api_set in RTL_SUPPORT_APIS {
-        registry.alias(api_set, KERNEL32, "RtlPcToFileHeader");
-    }
-    registry.set_status(KERNEL32, "RtlPcToFileHeader", ServiceStatus::Partial);
-
-    // `GetModuleFileName` answers the path the program was started with for
-    // its own image - the same string the command line is built from. Any
-    // other module does not exist here, as no library is ever loaded into
-    // the address space as an image.
-    for (symbol, wide) in [("GetModuleFileNameA", false), ("GetModuleFileNameW", true)] {
-        let state = Arc::clone(state);
-        let modules = catalog(&modules);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let modules = modules.get().expect("module catalog");
-            let (module, buffer, capacity) = (args.rcx, args.rdx, args.r8 as u32);
-            let main = module == 0 || memory.main_image.is_some_and(|image| module == image.base);
-            let dynamic_name = (!main).then(|| modules.dynamic_name(module)).flatten();
-            if !main && dynamic_name.is_none() {
-                return state.fail(cpu.gs_base, MODULE_NOT_FOUND, 0);
-            }
-            if capacity == 0 {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let path = if main {
-                // The process image path is the image the process runs, not
-                // its first argument: a multi-call binary re-executed under
-                // an applet name still has the one image, as busybox-w32's
-                // forkshell re-execution does when it passes the shell's
-                // name as argv[0] and then stats its own executable before
-                // spawning (#1290). The argument form stays as the fallback
-                // of a machine that keeps no image.
-                let image = state.spawn_image_name();
-                if image.is_empty() {
-                    state
-                        .crt_arguments()
-                        .for_command_line()
-                        .first()
-                        .cloned()
-                        .unwrap_or_default()
-                } else {
-                    // Windows always answers an absolute path here, and the
-                    // guests rely on it: busybox-w32 stats this very path
-                    // before every spawn, so a relative form stops resolving
-                    // as soon as the process leaves the directory it started
-                    // in (#1342). The canonical drive key anchored at the
-                    // volume root is the absolute form of the provisioned
-                    // image wherever the working directory stands.
-                    match ObjectState::drive_path(image.as_bytes()) {
-                        Some(key) if !key.is_empty() => format!("c:\\{}", key),
-                        _ => image,
-                    }
-                }
-            } else {
-                dynamic_name.expect("validated dynamic module name")
-            };
-            // The count semantics are the documented truncation form: a
-            // small buffer receives what fits, terminated, and the answer
-            // is the capacity itself with ERROR_INSUFFICIENT_BUFFER.
-            let units: Vec<u16> = if wide {
-                path.encode_utf16().collect()
-            } else {
-                path.bytes().map(u16::from).collect()
-            };
-            let width = if wide { 2u64 } else { 1u64 };
-            let fits = units.len() < capacity as usize;
-            let copied = if fits {
-                units.len()
-            } else {
-                capacity as usize - 1
-            };
-            for (index, unit) in units.iter().take(copied).enumerate() {
-                let at = buffer + index as u64 * width;
-                if wide {
-                    memory
-                        .write_u16(at, *unit)
-                        .map_err(ExitReason::MemoryFault)?;
-                } else {
-                    memory
-                        .write_u8(at, *unit as u8)
-                        .map_err(ExitReason::MemoryFault)?;
-                }
-            }
-            let end = buffer + copied as u64 * width;
-            if wide {
-                memory.write_u16(end, 0).map_err(ExitReason::MemoryFault)?;
-            } else {
-                memory.write_u8(end, 0).map_err(ExitReason::MemoryFault)?;
-            }
-            if fits {
-                Ok(units.len() as u64)
-            } else {
-                state.fail(cpu.gs_base, ERROR_INSUFFICIENT_BUFFER, u64::from(capacity))
-            }
-        });
-    }
-
-    for (symbol, wide) in [("GetModuleHandleExA", false), ("GetModuleHandleExW", true)] {
-        let state = Arc::clone(state);
-        let modules = catalog(&modules);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let modules = modules.get().expect("built-in module catalog");
-            let (flags, name, output) = (args.rcx as u32, args.rdx, args.r8);
-            if output == 0 {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            // The handle is null on failure, so it is written first.
-            if memory.write_u64(output, 0).is_err() {
-                return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            if flags & !(PIN | UNCHANGED_REFCOUNT | FROM_ADDRESS) != 0
-                || flags & (PIN | UNCHANGED_REFCOUNT) == PIN | UNCHANGED_REFCOUNT
-                || (flags & FROM_ADDRESS != 0 && name == 0)
-            {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let handle = if flags & FROM_ADDRESS != 0 {
-                modules.containing(memory, name)
-            } else {
-                modules
-                    .loaded(memory, name, wide)
-                    .map_err(ExitReason::MemoryFault)?
-            };
-            let Some(handle) = handle else {
-                return state.fail(cpu.gs_base, MODULE_NOT_FOUND, 0);
-            };
-            let mut references = modules.references.lock().expect("module references");
-            if flags & PIN != 0 {
-                references.pinned.insert(handle);
-            } else if flags & UNCHANGED_REFCOUNT == 0 && !references.add(handle) {
-                return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            memory
-                .write_u64(output, handle)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        });
-    }
 
     for (symbol, wide) in [("LoadLibraryA", false), ("LoadLibraryW", true)] {
         let state = Arc::clone(state);
@@ -1038,31 +1255,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // path, there are no DLL references to defer, and a data-file load of a
     // built-in module is the same module. That is documented in the module
     // rather than hidden.
-    for (symbol, wide) in [("LoadLibraryExA", false), ("LoadLibraryExW", true)] {
-        let state = Arc::clone(state);
-        let modules = catalog(&modules);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            if args.rdx != 0 {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let modules = modules.get().expect("built-in module catalog");
-            let handle = match args.rcx {
-                0 => None,
-                name => modules
-                    .named(memory, name, wide)
-                    .map_err(ExitReason::MemoryFault)?,
-            };
-            let Some(handle) = handle else {
-                return state.fail(cpu.gs_base, MODULE_NOT_FOUND, 0);
-            };
-            let mut references = modules.references.lock().expect("module references");
-            if !references.add(handle) {
-                return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            Ok(handle)
-        });
-    }
-
     let release = catalog(&modules);
     let release_state = Arc::clone(state);
     let release_trampolines = registry.dynamic_trampolines();
@@ -1210,107 +1402,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         },
     );
 
-    let lookup = catalog(&modules);
-    let trampolines = registry.dynamic_trampolines();
-    let lookup_state = Arc::clone(state);
-    registry.register(KERNEL32, "GetProcAddress", move |args, cpu, memory| {
-        let modules = lookup.get().expect("module catalog");
-        let loaded = {
-            let references = modules.references.lock().expect("module references");
-            references.is_loaded(memory, args.rcx)
-        };
-        if !loaded {
-            return lookup_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        let export = if let Ok(ordinal) = u16::try_from(args.rdx) {
-            ImportName::Ordinal(ordinal)
-        } else {
-            let Some(symbol) =
-                read_name(memory, args.rdx, false).map_err(ExitReason::MemoryFault)?
-            else {
-                return lookup_state.fail(cpu.gs_base, PROCEDURE_NOT_FOUND, 0);
-            };
-            ImportName::Name(symbol)
-        };
-        // The program's own export table is not read. Dynamic guest exports
-        // resolve to image addresses; only a chain ending in a built-in service
-        // produces a service trampoline.
-        match modules.procedure_address(memory, args.rcx, &export, &trampolines) {
-            Some(address) => Ok(address),
-            None => lookup_state.fail(cpu.gs_base, PROCEDURE_NOT_FOUND, 0),
-        }
-    });
-
-    // kernel32.dll exports this with a K32 prefix and psapi.dll without.
-    for (module, symbol) in [
-        (KERNEL32, "K32GetModuleInformation"),
-        (PSAPI, "GetModuleInformation"),
-    ] {
-        let state = Arc::clone(state);
-        let modules = catalog(&modules);
-        registry.register(module, symbol, move |args, cpu, memory| {
-            let modules = modules.get().expect("built-in module catalog");
-            let (process, handle, output, size) =
-                (args.rcx, args.rdx, args.r8, args.r9 as u32 as usize);
-            let fail = |error| state.fail(cpu.gs_base, error, 0);
-            if process != CURRENT_PROCESS {
-                return fail(ERROR_INVALID_HANDLE);
-            }
-            let image = memory.main_image.filter(|image| image.base == handle);
-            let Some(MainImage {
-                base,
-                size: image_size,
-                entry_point,
-            }) = image
-            else {
-                let references = modules.references.lock().expect("module references");
-                // A built-in module has no image to describe.
-                return fail(if references.is_loaded(memory, handle) {
-                    ERROR_NOT_SUPPORTED
-                } else {
-                    ERROR_INVALID_HANDLE
-                });
-            };
-            if size < MODULE_INFO_SIZE {
-                return fail(ERROR_INSUFFICIENT_BUFFER);
-            }
-            let mut info = [0; MODULE_INFO_SIZE];
-            info[..8].copy_from_slice(&base.to_le_bytes());
-            info[8..12].copy_from_slice(&image_size.to_le_bytes());
-            info[16..].copy_from_slice(&entry_point.to_le_bytes());
-            if memory.write_bytes(output, &info).is_err() {
-                return fail(ERROR_NOACCESS);
-            }
-            Ok(1)
-        });
-        for api_set in PSAPI_APIS {
-            registry.alias(api_set, module, symbol);
-        }
-        registry.set_status(module, symbol, ServiceStatus::Partial);
-    }
-    registry.alias(KERNELBASE, KERNEL32, "K32GetModuleInformation");
-
-    for symbol in [
-        "GetModuleHandleA",
-        "GetModuleHandleW",
-        "GetModuleHandleExA",
-        "GetModuleHandleExW",
-        "GetModuleFileNameA",
-        "GetModuleFileNameW",
-        "GetProcAddress",
-        "FreeLibrary",
-    ] {
+    for symbol in ["FreeLibrary"] {
         for module in LOADER_APIS {
             registry.alias(module, KERNEL32, symbol);
         }
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
-    for symbol in [
-        "LoadLibraryA",
-        "LoadLibraryW",
-        "LoadLibraryExA",
-        "LoadLibraryExW",
-    ] {
+    for symbol in ["LoadLibraryA", "LoadLibraryW"] {
         for module in LOAD_LIBRARY_APIS {
             registry.alias(module, KERNEL32, symbol);
         }
@@ -1604,6 +1702,70 @@ mod tests {
             .resolve(RTL_SUPPORT_APIS[0], &ImportName::Name(symbol.to_owned()))
             .unwrap();
         (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
+    }
+
+    #[test]
+    fn repeated_registration_keeps_catalogs_and_trampolines_independent() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut first = ImportRegistry::new();
+        let mut second = ImportRegistry::new();
+        // Different registration order must yield different service indices.
+        second.register("synthetic.dll", "Extra", |_, _, _| Ok(0));
+        register_standard_services(&mut first, Arc::clone(&state));
+        register_standard_services(&mut second, state);
+        let module_base = 0x1_8000_0000;
+        register_dynamic_module(
+            &first,
+            DynamicModuleRegistration {
+                name: "OnlyFirst.dll".into(),
+                base: module_base,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+                batch_members: Vec::new(),
+            },
+        )
+        .unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x30000, b"OnlyFirst.dll\0").unwrap();
+        memory.write_bytes(0x30020, b"kernel32.dll\0").unwrap();
+        memory.write_bytes(0x30040, b"GetLastError\0").unwrap();
+        assert_eq!(
+            call_service(&first, &mut memory, "GetModuleHandleA", 0x30000, 0, 0),
+            module_base
+        );
+        assert_eq!(
+            call_service(&second, &mut memory, "GetModuleHandleA", 0x30000, 0, 0),
+            0
+        );
+        let first_module = call_service(&first, &mut memory, "GetModuleHandleA", 0x30020, 0, 0);
+        let second_module = call_service(&second, &mut memory, "GetModuleHandleA", 0x30020, 0, 0);
+        assert_eq!(first_module, MODULE_BASE);
+        assert_eq!(second_module, MODULE_BASE);
+        let first_proc = call_service(
+            &first,
+            &mut memory,
+            "GetProcAddress",
+            first_module,
+            0x30040,
+            0,
+        );
+        let second_proc = call_service(
+            &second,
+            &mut memory,
+            "GetProcAddress",
+            second_module,
+            0x30040,
+            0,
+        );
+        assert_ne!(first_proc, second_proc);
+        assert!(first.is_service_trampoline(first_proc));
+        assert!(second.is_service_trampoline(second_proc));
+        assert!(!first.is_service_trampoline(second_proc));
+        assert!(!second.is_service_trampoline(first_proc));
     }
 
     #[test]

@@ -502,6 +502,7 @@ fn initialized_vcc_halves_remain_outside_the_unary_source_domain() {
                 Err(CompileError::Decode(error)) if error.offset == ALU_OFFSET),
                 "{name} must reject initialized source {selector} at the SOP1 word"
             );
+            assert_rejected_at_alu(&format!("{name} initialized source {selector}"), &code);
         }
     }
 }

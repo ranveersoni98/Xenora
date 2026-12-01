@@ -84,7 +84,7 @@ exact revision and known limitations.
 
 ### Fixed
 
-- The eleven Wave32 scalar unary integer operations again reject VCC_LO and VCC_HI sources at the instruction offset, even when initialized. This restores their documented decoder subset without changing the VCC-based SAVEEXEC path (#2404).
+- The decoder and both reference interpreters for the eleven Wave32 scalar unary integer operations reject VCC_LO and VCC_HI sources at the instruction offset, even when initialized. This restores their documented decoder subset without changing the VCC-based SAVEEXEC path (#2404, #2407).
 
 - `XAsyncGetStatus` with `wait=TRUE` now blocks only the calling guest thread. A waiting query returns `GuestBlocked` and the scheduler retries it when `XAsyncComplete` signals, allowing another guest thread to complete the operation. The synthetic two-thread fixture exercises this path at three scheduler quanta (#2156).
 

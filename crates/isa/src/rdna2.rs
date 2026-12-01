@@ -15,6 +15,36 @@ pub const BUFFER_STORE_DWORD: Opcode = Opcode {
     bits: 0xe0700000,
     bytes: 8,
 };
+pub const BUFFER_LOAD_DWORDX2: Opcode = Opcode {
+    mask: 0xfffc0000,
+    bits: 0xe0340000,
+    bytes: 8,
+};
+pub const BUFFER_LOAD_DWORDX4: Opcode = Opcode {
+    mask: 0xfffc0000,
+    bits: 0xe0380000,
+    bytes: 8,
+};
+pub const BUFFER_STORE_DWORDX2: Opcode = Opcode {
+    mask: 0xfffc0000,
+    bits: 0xe0740000,
+    bytes: 8,
+};
+pub const BUFFER_STORE_DWORDX4: Opcode = Opcode {
+    mask: 0xfffc0000,
+    bits: 0xe0780000,
+    bytes: 8,
+};
+pub const BUFFER_ATOMIC_CMPSWAP: Opcode = Opcode {
+    mask: 0xfffc0000,
+    bits: 0xe0c40000,
+    bytes: 8,
+};
+pub const BUFFER_ATOMIC_ADD: Opcode = Opcode {
+    mask: 0xfffc0000,
+    bits: 0xe0c80000,
+    bytes: 8,
+};
 pub const S_WAITCNT: Opcode = Opcode {
     mask: 0xffff0000,
     bits: 0xbf8c0000,

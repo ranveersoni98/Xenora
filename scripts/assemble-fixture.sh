@@ -24,9 +24,9 @@ fixtures='add bitwise-branch float-exact or shifts ashr
     vector-f32 vop3-float-975 vop3p-integer vop3p-dot vop3p-f16 vop3p-select llvm-xcheck
     vector-f32 vop3-float-975 llvm-xcheck
     sopc-bit-tests-b32 sopc-bit-tests-b64 sopc-wide-compare
-
     vector-f32 vop3-float-975 vop3p-integer vop3p-dot vop3p-f16 vop3p-select vop1-f16-conversions vop1-int-conversions vop1-half-rounding vop1-f32-fract-frexp vop2-f16 vop2-pkrtz vop3-f16 llvm-xcheck
     vector-f32 vop3-float-975 vop3-float-arithmetic vop3-unary-conversion vop3-half-conversion vop1-floor-rpi vop3-unary-integer vop3-unary-rounding vop3-int-ternary vop3p-integer vop3p-dot vop3p-f16 vop3p-select vop1-f16-conversions vop1-int-conversions vop1-half-rounding vop1-f32-fract-frexp vop2-f16 vop2-pkrtz vop3-f16 llvm-xcheck
+    data-share data-share-atomic data-share-pair
 
     image-sample-lz-dmask1 image-sample-lz-dmask8 image-sample-lz-dmask5
     image-sample-lz-dmaskf image-sample-l-lod0 image-sample-l-lod1

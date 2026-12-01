@@ -274,6 +274,9 @@ pub(super) fn throw_info(
             || size == 0
             || size > if scalar { 16 } else { MAX_CLASS_OBJECT_BYTES }
             || copy_constructor != 0
+            // Only class objects can carry an exception-object destructor.
+            // Scalar storage may be released at the end of its last handler.
+            || (scalar && destructor != 0)
             || member_displacement != 0
             || base_pointer_displacement != -1
             || virtual_displacement != 0
@@ -330,4 +333,44 @@ pub(super) fn same_type(
 pub(super) fn qualifications_match(throw_attributes: u32, handler_adjectives: u32) -> bool {
     (throw_attributes & THROW_CONST == 0 || handler_adjectives & HANDLER_CONST != 0)
         && (throw_attributes & THROW_VOLATILE == 0 || handler_adjectives & HANDLER_VOLATILE != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn scalar_exception_metadata_cannot_name_a_destructor() {
+        const BASE: u64 = 0x1_0000;
+        const THROW: u64 = BASE + 0x10;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, 0x1000, MemoryPermissions::READ_WRITE)
+            .expect("metadata image");
+        // One ordinary four-byte scalar catchable type. The header fields
+        // are image-relative, as emitted for Win64 EH3.
+        memory.write_u32(THROW + 12, 0x100).unwrap();
+        memory.write_u32(BASE + 0x100, 1).unwrap();
+        memory.write_u32(BASE + 0x104, 0x200).unwrap();
+        memory.write_u32(BASE + 0x200, TYPE_SIMPLE_SCALAR).unwrap();
+        memory.write_u32(BASE + 0x204, 0x300).unwrap();
+        memory.write_u32(BASE + 0x20c, u32::MAX).unwrap(); // Non-virtual PMD.
+        memory.write_u32(BASE + 0x214, 4).unwrap();
+
+        let scalar = throw_info(&memory, THROW, BASE).expect("ordinary scalar metadata");
+        assert_eq!(scalar.destructor, 0);
+        assert_eq!(scalar.types.len(), 1);
+        assert_eq!(scalar.types[0].size, 4);
+        assert!(!scalar.types[0].class_object);
+
+        // A nonzero destructor field is inconsistent with scalar lifetime.
+        // The shared metadata reader used in both raise and search must
+        // reject it before any exception object or catch frame is installed.
+        memory.write_u32(THROW + 4, 0x400).unwrap();
+        assert!(matches!(
+            throw_info(&memory, THROW, BASE),
+            Err(ExitReason::InvalidUnwind)
+        ));
+    }
 }

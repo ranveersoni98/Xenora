@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
+[[max_total_threads_per_threadgroup(512)]]
 kernel void xenora_compute(
     device const uint* input [[buffer(0)]],
     device uint* output [[buffer(1)]],

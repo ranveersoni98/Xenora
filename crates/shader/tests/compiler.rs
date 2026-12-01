@@ -146,6 +146,7 @@ fn data_share_round_trip_lowers_to_threadgroup_memory() {
     ];
     let code: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
     let shader = compile(Architecture::Gfx1030, &code).unwrap();
+    assert!(shader.msl.contains("[[max_total_threads_per_threadgroup(512)]]"));
     assert!(shader.msl.contains("threadgroup atomic_uint xenora_lds[4096]"));
     assert!(shader.msl.contains("atomic_store_explicit(&xenora_lds["));
     assert!(shader.msl.contains("atomic_load_explicit(&xenora_lds["));

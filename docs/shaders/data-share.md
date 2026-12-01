@@ -40,11 +40,17 @@ generated code is separated by `s_barrier`.
 The generated kernel reserves 4096 threadgroup words. Each 32-lane RDNA wave
 uses a disjoint 256-word partition selected from
 `thread_index_in_threadgroup / 32`; the allocation is initialized to zero by
-the wave's first lane and separated by a threadgroup barrier before use. A dispatch using a
-DS kernel must use a threadgroup width that is a nonzero multiple of 32 and at
-most 512 threads. The validation fixtures use the native backend's default
-width of 64. Other widths are outside the fixture ABI, because an RDNA wave
-could otherwise span two Metal threadgroups or exceed the backing allocation.
+the wave's first lane and separated by a threadgroup barrier before use.
+The generated kernel declares `[[max_total_threads_per_threadgroup(512)]]`
+to limit the Metal pipeline to the 16 backed partitions. The native backend
+checks a requested width against the pipeline and device limits before
+encoding a dispatch. The caller must also choose a nonzero multiple of 32 so
+a synthetic RDNA wave cannot span two Metal threadgroups. The fixtures use
+the default width of 64. The native boundary test on Apple M1 Max measured
+an effective pipeline limit of 512, exercised all 16 partitions at that
+width, and verified that a request for 513 threads fails before dispatch.
+See [Metal Shading Language Specification, section 5.1.3](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf#page=127)
+and [Metal pipeline threadgroup limit](https://developer.apple.com/documentation/metal/mtlcomputepipelinestate/maxtotalthreadsperthreadgroup).
 
 All LDS kernels use `threadgroup atomic_uint` for the allocation, including
 ordinary word reads and writes, which use relaxed atomic load/store

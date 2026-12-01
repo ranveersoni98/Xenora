@@ -665,6 +665,12 @@ pub enum GraphicsCommand {
         color_target: Option<GraphicsHandle>,
         clear_color: [u8; 4],
     },
+    /// `ClearRenderTargetView` with no rectangles: fill the whole target
+    /// with one colour when the command is reached.
+    ClearRenderTarget {
+        target: GraphicsHandle,
+        color: [u8; 4],
+    },
     SetViewport {
         width: usize,
         height: usize,
@@ -1303,6 +1309,66 @@ impl GraphicsContext {
             color_target,
             clear_color,
         });
+        Ok(())
+    }
+
+    /// Record an explicit clear of a render target.
+    ///
+    /// The clear runs in command order when the list executes: it fills
+    /// every texel of `target` with `color` at the point the command is
+    /// reached. The scissor rectangle and the viewport do not limit it, and
+    /// the draws recorded after it compose over the cleared texels. A clear
+    /// of the target that is currently bound also replaces the frame the
+    /// execution reports, so a list that only clears still shows the
+    /// cleared colour.
+    ///
+    /// The target must be a nonempty, single-subresource `R8G8B8A8_UNORM`
+    /// 2D texture on the list's device. Unsupported targets record nothing.
+    /// Execution requires `RENDER_TARGET` state, including any preceding
+    /// barriers. Rectangles, depth and stencil clears and float colours are
+    /// outside this bounded command.
+    pub fn cmd_clear_render_target(
+        &mut self,
+        list: GraphicsHandle,
+        target: GraphicsHandle,
+        color: [u8; 4],
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        let resource = self
+            .resources
+            .get(&target)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if resource.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported(
+                "clear target belongs to another device",
+            ));
+        }
+        let desc = &resource.desc;
+        let packed_len = usize::try_from(desc.width)
+            .ok()
+            .and_then(|width| width.checked_mul(desc.height as usize))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if desc.dimension != ResourceDimension::Texture2D
+            || resource.texture_format != Some(TextureFormat::Rgba8Unorm)
+            || desc.width == 0
+            || desc.height == 0
+            || desc.depth_or_array_size != 1
+            || desc.mip_levels != 1
+            || packed_len != Some(resource.data.len())
+        {
+            return Err(GraphicsError::Unsupported(
+                "clear requires a nonempty single-subresource R8G8B8A8_UNORM 2D texture",
+            ));
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::ClearRenderTarget { target, color });
         Ok(())
     }
 
@@ -2031,6 +2097,7 @@ impl GraphicsContext {
             GraphicsCommand::SetRenderTargets { color_target, .. } => {
                 color_target == &Some(resource)
             }
+            GraphicsCommand::ClearRenderTarget { target, .. } => *target == resource,
             GraphicsCommand::SetVertexBuffer {
                 resource: named, ..
             } => *named == resource,
@@ -2231,6 +2298,30 @@ impl GraphicsContext {
                     target_handle = *color_target;
                     clear_color = *cc;
                     pending_clear = true;
+                }
+                GraphicsCommand::ClearRenderTarget { target, color } => {
+                    let resource = self
+                        .resources
+                        .get_mut(target)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    if resource.state != ResourceStates::RENDER_TARGET {
+                        return Err(GraphicsError::ResourceLifetimeViolation);
+                    }
+                    // The bounded single-subresource target has one packed RGBA8
+                    // texel per pixel, and each takes the colour.
+                    for texel in resource.data.as_chunks_mut::<4>().0 {
+                        *texel = *color;
+                    }
+                    // A clear of the bound target replaces the frame the
+                    // execution reports, and it counts as the clear of that
+                    // bind, so the bind does not clear the target again.
+                    if target_handle == Some(*target) {
+                        pending_clear = false;
+                        let width = resource.desc.width as usize;
+                        let mut frame = clear_color.repeat(viewport.0 * viewport.1);
+                        Self::copy_rgba_rows(&resource.data, width, &mut frame, viewport.0);
+                        rendered_output = Some((viewport, frame));
+                    }
                 }
                 GraphicsCommand::SetViewport { width, height } => {
                     viewport = (*width, *height);

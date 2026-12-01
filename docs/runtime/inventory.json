@@ -2884,6 +2884,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "MapViewOfFileEx",
+      "kind": "name",
+      "library": "api-ms-win-core-memory-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "MapViewOfFileEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "UnmapViewOfFile",
       "kind": "name",
       "library": "api-ms-win-core-memory-l1-1-0.dll",
@@ -11353,13 +11363,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "MapViewOfFileEx"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "QueryPerformanceCounter"
       },
       {
@@ -12062,7 +12065,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CopyFileA"
@@ -12072,7 +12075,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CopyFileW"
@@ -12162,7 +12165,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateFileMappingA"
@@ -12172,7 +12175,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateFileMappingW"
@@ -12772,7 +12775,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlushViewOfFile"
@@ -13662,7 +13665,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetTempFileNameA"
@@ -14342,7 +14345,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "MapViewOfFile"
@@ -14352,9 +14355,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "MapViewOfFileEx"
     },
     {
@@ -15232,7 +15235,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SwitchToThread"
@@ -15382,7 +15385,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "UnmapViewOfFile"
@@ -15432,7 +15435,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "VirtualQueryEx"
@@ -25289,21 +25292,21 @@
     }
   ],
   "summary": {
-    "aliases": 1124,
-    "api_set_aliases": 907,
+    "aliases": 1125,
+    "api_set_aliases": 908,
     "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 301,
-    "implicit_status_services": 33,
+    "implemented": 300,
+    "implicit_status_services": 32,
     "libraries": 31,
-    "manual_services": 449,
+    "manual_services": 438,
     "ordinal_aliases": 35,
-    "partial": 1068,
+    "partial": 1069,
     "structural_consistency_findings": 4,
     "stub": 8,
-    "typed_registry_entries": 928,
-    "typed_services": 928,
+    "typed_registry_entries": 939,
+    "typed_services": 939,
     "wanted_imports": null,
     "wanted_missing": null
   },

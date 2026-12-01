@@ -7537,3 +7537,38 @@ service bcrypt.dll BCryptCloseAlgorithmProvider(provider: ptr, flags: u64) -> u6
     fails with STATUS_INVALID_PARAMETER for nonzero flags and STATUS_INVALID_HANDLE for a foreign or already-closed provider, exactly as documented
     ref bcrypt.h BCryptCloseAlgorithmProvider
     test runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes
+
+service kernel32.dll CreateToolhelp32Snapshot(flags: u64, pid: u64) -> u64
+    handler create_toolhelp32_snapshot
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for a snapshot kind other than the process enumeration, ERROR_INVALID_PARAMETER for a process id that is neither zero nor the one process, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented
+    ref tlhelp32.h CreateToolhelp32Snapshot
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32FirstW(handle: ptr, entry: ptr) -> u64
+    handler process32_first_w
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented
+    ref tlhelp32.h Process32FirstW
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32NextW(handle: ptr, entry: ptr) -> u64
+    handler process32_next_w
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented
+    ref tlhelp32.h Process32NextW
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32First(handle: ptr, entry: ptr) -> u64
+    handler process32_first
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented
+    ref tlhelp32.h Process32First
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32Next(handle: ptr, entry: ptr) -> u64
+    handler process32_next
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented
+    ref tlhelp32.h Process32Next
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process

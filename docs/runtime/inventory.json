@@ -11318,13 +11318,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "CreateToolhelp32Snapshot"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "FindFirstFileExA"
       },
       {
@@ -11361,34 +11354,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "MapViewOfFileEx"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "Process32First"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "Process32FirstW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "Process32Next"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "Process32NextW"
       },
       {
         "kind": "name",
@@ -12447,9 +12412,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateToolhelp32Snapshot"
     },
     {
@@ -14547,9 +14512,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "Process32First"
     },
     {
@@ -14557,9 +14522,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "Process32FirstW"
     },
     {
@@ -14567,9 +14532,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "Process32Next"
     },
     {
@@ -14577,9 +14542,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "Process32NextW"
     },
     {
@@ -25329,16 +25294,16 @@
     "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 306,
-    "implicit_status_services": 38,
+    "implemented": 301,
+    "implicit_status_services": 33,
     "libraries": 31,
-    "manual_services": 469,
+    "manual_services": 464,
     "ordinal_aliases": 35,
-    "partial": 1067,
+    "partial": 1072,
     "structural_consistency_findings": 4,
     "stub": 4,
-    "typed_registry_entries": 908,
-    "typed_services": 908,
+    "typed_registry_entries": 913,
+    "typed_services": 913,
     "wanted_imports": null,
     "wanted_missing": null
   },

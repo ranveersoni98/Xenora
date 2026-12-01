@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The kernel32 toolhelp snapshot services `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, `Process32First` and `Process32Next` now generate from the typed runtime-service catalog (`#2133`).
+
 - `bcrypt.dll` now generates the CNG random-generation surface from the typed runtime-service catalog: `BCryptOpenAlgorithmProvider`, `BCryptGenRandom` and `BCryptCloseAlgorithmProvider` (`#2110`).
 
 - `kernel32.dll` now generates `FlushProcessWriteBuffers` from the typed runtime-service catalog with all nine documented processthreads API-set forwarders and the `kernelbase.dll` implementation-module forwarder, adding `kernelbase.dll` to `kernel32.dll` compatibility modules (#2107).

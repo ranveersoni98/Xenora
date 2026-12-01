@@ -342,6 +342,94 @@ fn create_process(
 
 // ---- typed process-query services, one per catalog handler ----
 
+/// TH32SNAPPROCESS: the process enumeration flag of the snapshot creation.
+const SNAPPROCESS: u64 = 2;
+
+/// CreateToolhelp32Snapshot opens the process enumeration exactly as
+/// documented: the machine's processes are its one process, so a snapshot
+/// of another process's space does not exist.
+pub(super) fn create_toolhelp32_snapshot_typed(
+    state: &ServicesState,
+    teb: u64,
+    flags: u64,
+    pid: u64,
+) -> Result<u64, ExitReason> {
+    if flags != SNAPPROCESS {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    if pid != 0 && pid != u64::from(state.process_id) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    objects.insert_handle(handle, super::GuestObject::Snapshot);
+    Ok(handle)
+}
+
+/// The Process32 enumeration answers the machine's one process exactly as
+/// documented: the first call packs the entry, the next ends the list.
+/// PROCESSENTRY32 layout: dwSize, cntUsage, th32ProcessID,
+/// th32DefaultHeapID, th32ModuleID, cntThreads, th32ParentProcessID,
+/// pcPriClassBase, dwFlags, then the exe file name.
+pub(super) fn process32_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    entry: u64,
+    first: bool,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    {
+        let objects = state.objects.lock().expect("guest object state");
+        if !matches!(
+            objects.handles.get(&handle),
+            Some(super::GuestObject::Snapshot)
+        ) {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        }
+    }
+    if !first {
+        return state.fail(teb, 259, 0); // ERROR_NO_MORE_FILES
+    }
+    if entry == 0 || memory.check_write(entry, 8).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    let size = memory.read_u32(entry).map_err(ExitReason::MemoryFault)?;
+    let entry_size = if wide { 0x248u32 } else { 0x128u32 };
+    if size < entry_size {
+        return state.fail(teb, 111, 0); // ERROR_BUFFER_OVERFLOW
+    }
+    let zero = vec![0u8; entry_size as usize];
+    if memory.write_bytes(entry, &zero).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    memory
+        .write_u32(entry, entry_size)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(entry + 8, state.process_id)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(entry + 0x18, 1)
+        .map_err(ExitReason::MemoryFault)?; // cntThreads
+    let name: Vec<u8> = if wide {
+        "xenora-guest.exe"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    } else {
+        b"xenora-guest.exe\0".to_vec()
+    };
+    memory
+        .write_bytes(entry + 0x28, &name)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
 /// FlushProcessWriteBuffers records one synthetic barrier of hardware memory
 /// ordering exactly as documented.
 pub(super) fn flush_process_write_buffers_typed(state: &ServicesState) -> Result<u64, ExitReason> {
@@ -562,90 +650,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
         registry.alias(PROCESS_THREADS_API, KERNEL32, name);
         registry.set_status(KERNEL32, name, ServiceStatus::Partial);
-    }
-
-    // The toolhelp snapshot of a machine with one process: the snapshot is
-    // a handle kind of its own, and the enumeration reads the live state
-    // rather than a frozen copy, which no correct consumer can tell apart
-    // on a machine whose process list cannot change.
-    const SNAPPROCESS: u64 = 2;
-    let snapshot = Arc::clone(state);
-    registry.register(KERNEL32, "CreateToolhelp32Snapshot", move |args, cpu, _| {
-        if args.rcx != SNAPPROCESS {
-            return snapshot.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        if args.rdx != 0 && args.rdx != u64::from(snapshot.process_id) {
-            // A snapshot of another process's space: there is none.
-            return snapshot.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        let mut objects = snapshot.objects.lock().expect("guest object state");
-        let Some(handle) = objects.next_handle() else {
-            return snapshot.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-        };
-        objects.insert_handle(handle, super::GuestObject::Snapshot);
-        Ok(handle)
-    });
-
-    // PROCESSENTRY32W layout: dwSize, cntUsage, th32ProcessID,
-    // th32DefaultHeapID, th32ModuleID, cntThreads, th32ParentProcessID,
-    // pcPriClassBase, dwFlags, then 260 UTF-16 units of exe file name.
-    for (symbol, wide) in [
-        ("Process32FirstW", true),
-        ("Process32NextW", true),
-        ("Process32First", false),
-        ("Process32Next", false),
-    ] {
-        let enumerate = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let first = symbol.contains("First");
-            {
-                let objects = enumerate.objects.lock().expect("guest object state");
-                if !matches!(
-                    objects.handles.get(&args.rcx),
-                    Some(super::GuestObject::Snapshot)
-                ) {
-                    return enumerate.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-                }
-            }
-            if !first {
-                // The machine's one process is the whole list.
-                return enumerate.fail(cpu.gs_base, 259, 0); // ERROR_NO_MORE_FILES
-            }
-            if args.rdx == 0 || memory.check_write(args.rdx, 8).is_err() {
-                return enumerate.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            let size = memory.read_u32(args.rdx).map_err(ExitReason::MemoryFault)?;
-            let entry_size = if wide { 0x248u32 } else { 0x128u32 };
-            if size < entry_size {
-                return enumerate.fail(cpu.gs_base, 111, 0); // ERROR_BUFFER_OVERFLOW... actually ERROR_BAD_LENGTH is 24; docs: ERROR_NO_MORE_FILES? use 24
-            }
-            let zero = vec![0u8; entry_size as usize];
-            if memory.write_bytes(args.rdx, &zero).is_err() {
-                return enumerate.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            memory
-                .write_u32(args.rdx, entry_size)
-                .map_err(ExitReason::MemoryFault)?;
-            memory
-                .write_u32(args.rdx + 8, enumerate.process_id)
-                .map_err(ExitReason::MemoryFault)?;
-            memory
-                .write_u32(args.rdx + 0x18, 1)
-                .map_err(ExitReason::MemoryFault)?; // cntThreads
-            let name: Vec<u8> = if wide {
-                "xenora-guest.exe"
-                    .encode_utf16()
-                    .chain([0])
-                    .flat_map(u16::to_le_bytes)
-                    .collect()
-            } else {
-                b"xenora-guest.exe\0".to_vec()
-            };
-            memory
-                .write_bytes(args.rdx + 0x28, &name)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        });
     }
 
     for symbol in ["TerminateProcess", "GetExitCodeProcess"] {

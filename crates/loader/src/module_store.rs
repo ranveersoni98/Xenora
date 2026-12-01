@@ -29,8 +29,7 @@ use crate::module_exceptions::{
     ModuleExceptionError, ModuleExceptionReport, register_module_exception_directories,
 };
 use crate::module_graph::{
-    DependencyComponent, FileNameError, ModuleGraph, ModuleGraphError, PackageModule,
-    validate_file_name,
+    FileNameError, ModuleGraph, ModuleGraphError, PackageModule, validate_file_name,
 };
 use crate::module_iat::{ModuleIatError, ModuleIatReport, bind_module_iat};
 use crate::module_layout::{
@@ -359,9 +358,6 @@ pub enum RuntimeLoadPreparationError {
         canonical_name: String,
     },
     Graph(ModuleGraphError),
-    CircularDependency {
-        modules: Vec<String>,
-    },
     Pe(PeError),
     Layout(ModuleLayoutError),
     ImageNotPlaced {
@@ -396,9 +392,6 @@ impl fmt::Display for RuntimeLoadPreparationError {
                 "module name {name:?} collides with active service module {canonical_name:?}"
             ),
             Self::Graph(error) => write!(f, "module graph rejected: {error}"),
-            Self::CircularDependency { modules } => {
-                write!(f, "circular module dependency: {}", modules.join(", "))
-            }
             Self::Pe(error) => write!(f, "image parse failed: {error}"),
             Self::Layout(error) => write!(f, "module layout rejected: {error}"),
             Self::ImageNotPlaced {
@@ -539,16 +532,6 @@ pub fn prepare_runtime_load(
         .collect();
     let graph =
         ModuleGraph::build(&selected_package).map_err(RuntimeLoadPreparationError::Graph)?;
-    for component in graph.dependency_order() {
-        if let DependencyComponent::Circular(indexes) = component {
-            return Err(RuntimeLoadPreparationError::CircularDependency {
-                modules: indexes
-                    .iter()
-                    .map(|&index| graph.modules()[index].file_name.clone())
-                    .collect(),
-            });
-        }
-    }
 
     let parsed: Vec<ParsedPe> = selected_package
         .iter()

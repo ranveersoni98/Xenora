@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+LANGUAGE 9, 1
+101 RCDATA "english.bin"
+STRINGTABLE
+BEGIN
+    16 "API guest"
+END
+LANGUAGE 12, 1
+101 RCDATA "french.bin"

@@ -954,6 +954,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
                     }
                 }
+                // Static TLS replication publishes with the catalog: workers
+                // created afterwards initialize correct storage for the
+                // runtime-loaded modules through the shared template list.
+                state.append_static_tls_templates(preparation.tls_templates.clone());
                 // Exactly the root the guest receives is unpinned: it unloads
                 // when its count reaches zero. Dependency modules keep their
                 // process-resident pin until inter-module reference tracking
@@ -969,6 +973,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             pending_dll_main: first.dll_main,
                             state: Arc::clone(&load_state),
                             catalog: catalog_handle,
+                            tls_templates: state.static_tls_templates_shared(),
                             bases,
                             initialized: Vec::new(),
                             in_flight: first.args[0],
@@ -1078,6 +1083,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             match calls.pop_front() {
                 None => {
                     // No detach initializers: the teardown is immediate.
+                    // Static TLS templates leave the replication list with
+                    // the module: workers created afterwards must never write
+                    // into the released image memory.
+                    release_state.remove_static_tls_templates_for(args.rcx);
                     let _name = modules.remove_dynamic(args.rcx);
                     memory.release_module_image(args.rcx);
                     Ok(crate::imports::CallbackStart::Return(1))
@@ -1087,6 +1096,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         calls,
                         base: args.rcx,
                         catalog: catalog_handle,
+                        tls_templates: release_state.static_tls_templates_shared(),
                     };
                     Ok(crate::imports::CallbackStart::Call {
                         task: Box::new(task),
@@ -1243,6 +1253,41 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_tls_templates_enter_and_leave_the_replication_list() {
+        let state = crate::services::ServicesState::new(Arc::new(MockClock::new(0)));
+        let package_template = crate::module_tls::StaticTlsTemplate {
+            tls_index: 0,
+            template_start: 0x1800,
+            template_len: 4,
+            total_size: 8,
+            owner_base: 0,
+        };
+        state.set_static_tls_templates(vec![package_template]);
+        let runtime_template = crate::module_tls::StaticTlsTemplate {
+            tls_index: 1,
+            template_start: 0x2800,
+            template_len: 4,
+            total_size: 8,
+            owner_base: 0x180_0000_0000,
+        };
+        state.append_static_tls_templates(vec![runtime_template]);
+        // Both templates replicate: a worker created now initializes the
+        // runtime module's static TLS as well as the package's.
+        let templates = state.static_tls_templates();
+        assert_eq!(templates.len(), 2);
+        assert!(templates.iter().any(|t| t.owner_base == 0x180_0000_0000));
+        // Unloading the module withdraws exactly its own templates; the
+        // initial package template (owner zero) is process-permanent.
+        state.remove_static_tls_templates_for(0x180_0000_0000);
+        let templates = state.static_tls_templates();
+        assert_eq!(templates.len(), 1);
+        assert!(templates.iter().all(|t| t.owner_base == 0));
+        // Removing a zero owner is a no-op by construction.
+        state.remove_static_tls_templates_for(0);
+        assert_eq!(state.static_tls_templates().len(), 1);
+    }
+
     use super::*;
     use crate::cpu::{CpuState, Register};
     use crate::imports::Win64Args;

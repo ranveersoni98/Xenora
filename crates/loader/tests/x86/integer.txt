@@ -1517,6 +1517,8 @@ ff 74 be 10 | push qword ptr [rsi + 4*rdi + 16]
 41 5c | pop r12
 8f 44 be 10 | pop qword ptr [rsi + 4*rdi + 16]
 c9 | leave
+9c | pushfq
+9d | popfq
 91 | xchg eax, ecx
 48 92 | xchg rax, rdx
 66 93 | xchg ax, bx

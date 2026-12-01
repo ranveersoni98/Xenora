@@ -9,12 +9,12 @@
 
 use crate::buffer::{BufferDesc, Event, VoiceState};
 use crate::consts::{
-    XAUDIO2_MAX_QUEUED_BUFFERS, XAUDIO2_MAX_SAMPLE_RATE, XAUDIO2_MAX_VOLUME_LEVEL,
-    XAUDIO2_MIN_FREQ_RATIO, XAUDIO2_MIN_SAMPLE_RATE, XAUDIO2_PLAY_TAILS,
-    XAUDIO2_VOICE_NOSAMPLESPLAYED,
+    XAUDIO2_MAX_QUEUED_BUFFERS, XAUDIO2_MAX_SAMPLE_RATE, XAUDIO2_MIN_SAMPLE_RATE,
+    XAUDIO2_PLAY_TAILS, XAUDIO2_VOICE_NOSAMPLESPLAYED,
 };
 use crate::engine::Engine;
 use crate::hresult::Error;
+use crate::operations::Operation;
 use crate::voice::{QueuedBuffer, Voice, VoiceId, VoiceKind, advance};
 
 /// A slot of a handle table.
@@ -97,6 +97,14 @@ impl<T> SlotTable<T> {
         self.slots.iter().filter_map(|slot| slot.value.as_ref())
     }
 
+    pub(crate) fn handles(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.value.is_some())
+            .map(|(index, slot)| (index as u32, slot.generation))
+    }
+
     /// The number of live objects in the table.
     pub(crate) fn live(&self) -> usize {
         self.slots
@@ -118,6 +126,8 @@ pub struct Diagnostics {
     pub mastering_voices: usize,
     /// The number of live source voices.
     pub source_voices: usize,
+    /// Number of live submix voices.
+    pub submix_voices: usize,
     /// The number of queued buffers over all source voices.
     pub queued_buffers: usize,
     /// The number of queued audio bytes over all source voices.
@@ -134,6 +144,8 @@ pub struct Diagnostics {
 pub struct Runtime {
     pub(crate) engines: SlotTable<Engine>,
     pub(crate) voices: SlotTable<Voice>,
+    pub(crate) interpolation: crate::mixer::Interpolation,
+    pub(crate) callback_operation_context: bool,
 }
 
 impl Default for Runtime {
@@ -148,6 +160,8 @@ impl Runtime {
         Runtime {
             engines: SlotTable::new(),
             voices: SlotTable::new(),
+            interpolation: crate::mixer::Interpolation::default(),
+            callback_operation_context: false,
         }
     }
 
@@ -171,9 +185,12 @@ impl Runtime {
         let VoiceKind::Source(source) = &mut state.kind else {
             return Err(Error::InvalidCall("the voice is not a source voice"));
         };
-        let plan = desc.plan(source.format.block_align)?;
+        let plan = desc.plan(&source.format)?;
         if source.queue.len() >= XAUDIO2_MAX_QUEUED_BUFFERS as usize {
             return Err(Error::InvalidCall("the buffer queue is full"));
+        }
+        if source.queue.is_empty() {
+            source.previous_frame = None;
         }
         source.queue.push_back(QueuedBuffer {
             desc: *desc,
@@ -193,21 +210,10 @@ impl Runtime {
     /// Starting a voice that already plays is harmless and does not rewind
     /// it.
     pub fn start(&mut self, voice: VoiceId, flags: u32, operation_set: u32) -> Result<(), Error> {
-        let state = self
-            .voices
-            .get_mut(voice.slot(), voice.generation())
-            .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
-        let VoiceKind::Source(source) = &mut state.kind else {
-            return Err(Error::InvalidCall("the voice is not a source voice"));
-        };
         if flags != 0 {
             return Err(Error::InvalidArg("start flags are not implemented"));
         }
-        if operation_set != 0 {
-            return Err(Error::NotImplemented("operation sets are not implemented"));
-        }
-        source.started = true;
-        Ok(())
+        self.schedule(Operation::Start(voice, true), operation_set)
     }
 
     /// Stops a source voice.
@@ -215,21 +221,10 @@ impl Runtime {
     /// The voice keeps the buffer it was playing and the sample count it
     /// reached, so a later start resumes where the voice stopped.
     pub fn stop(&mut self, voice: VoiceId, flags: u32, operation_set: u32) -> Result<(), Error> {
-        let state = self
-            .voices
-            .get_mut(voice.slot(), voice.generation())
-            .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
-        let VoiceKind::Source(source) = &mut state.kind else {
-            return Err(Error::InvalidCall("the voice is not a source voice"));
-        };
         if flags & !XAUDIO2_PLAY_TAILS != 0 {
             return Err(Error::InvalidArg("unknown stop flags"));
         }
-        if operation_set != 0 {
-            return Err(Error::NotImplemented("operation sets are not implemented"));
-        }
-        source.started = false;
-        Ok(())
+        self.schedule(Operation::Start(voice, false), operation_set)
     }
 
     /// Removes the buffers of a source voice that are not playing.
@@ -244,7 +239,14 @@ impl Runtime {
         let VoiceKind::Source(source) = &mut state.kind else {
             return Err(Error::InvalidCall("the voice is not a source voice"));
         };
-        let keep = usize::from(source.started);
+        let keep = usize::from(
+            source.started
+                && source.queue.front().is_some_and(|buffer| {
+                    // The synthetic clock can have entered a buffer without
+                    // consuming a whole input frame or emitting BufferStart yet.
+                    buffer.notified_start || source.frame_remainder != 0
+                }),
+        );
         let mut removed = Vec::new();
         while source.queue.len() > keep {
             if let Some(buffer) = source.queue.pop_back() {
@@ -253,6 +255,9 @@ impl Runtime {
         }
         if source.queue.is_empty() {
             source.frame_remainder = 0;
+            source.mix_phase = 0;
+            source.pending_advance = 0;
+            source.previous_frame = None;
         }
         removed.reverse();
         Ok(removed
@@ -297,33 +302,17 @@ impl Runtime {
         volume: f32,
         operation_set: u32,
     ) -> Result<(), Error> {
-        let state = self
-            .voices
-            .get_mut(voice.slot(), voice.generation())
-            .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
-        if operation_set != 0 {
-            return Err(Error::NotImplemented("operation sets are not implemented"));
-        }
-        if !volume.is_finite() || volume.abs() > XAUDIO2_MAX_VOLUME_LEVEL {
-            return Err(Error::InvalidArg("the volume level is out of range"));
-        }
-        match &mut state.kind {
-            VoiceKind::Mastering(mastering) => mastering.volume = volume,
-            VoiceKind::Source(source) => source.volume = volume,
-        }
-        Ok(())
+        self.schedule(Operation::Volume(voice, volume), operation_set)
     }
 
     /// The volume of a voice.
     pub fn volume(&self, voice: VoiceId) -> Result<f32, Error> {
-        let state = self
-            .voices
-            .get(voice.slot(), voice.generation())
-            .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
-        Ok(match &state.kind {
-            VoiceKind::Mastering(mastering) => mastering.volume,
-            VoiceKind::Source(source) => source.volume,
-        })
+        Ok(self.voice(voice)?.volume)
+    }
+
+    /// Returns the most recently requested volume, even before a commit.
+    pub fn requested_volume(&self, voice: VoiceId) -> Result<f32, Error> {
+        Ok(self.voice(voice)?.requested_volume)
     }
 
     /// Sets the frequency ratio of a source voice.
@@ -335,24 +324,7 @@ impl Runtime {
         ratio: f32,
         operation_set: u32,
     ) -> Result<(), Error> {
-        let state = self
-            .voices
-            .get_mut(voice.slot(), voice.generation())
-            .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
-        let VoiceKind::Source(source) = &mut state.kind else {
-            return Err(Error::InvalidCall("the voice is not a source voice"));
-        };
-        if operation_set != 0 {
-            return Err(Error::NotImplemented("operation sets are not implemented"));
-        }
-        if !ratio.is_finite()
-            || ratio < XAUDIO2_MIN_FREQ_RATIO
-            || ratio > source.max_frequency_ratio
-        {
-            return Err(Error::InvalidArg("the frequency ratio is out of range"));
-        }
-        source.frequency_ratio = ratio;
-        Ok(())
+        self.schedule(Operation::Frequency(voice, ratio), operation_set)
     }
 
     /// The frequency ratio of a source voice.
@@ -367,29 +339,20 @@ impl Runtime {
         Ok(source.frequency_ratio)
     }
 
+    /// Returns the most recently requested source frequency ratio.
+    pub fn requested_frequency_ratio(&self, voice: VoiceId) -> Result<f32, Error> {
+        let VoiceKind::Source(source) = &self.voice(voice)?.kind else {
+            return Err(Error::InvalidCall("the voice is not a source voice"));
+        };
+        Ok(source.requested_frequency_ratio)
+    }
+
     /// Stops the current loop at the end of its current pass.
     ///
     /// The public contract makes the call a no-op when the cursor is not in a
-    /// loop region. Only immediate operation set zero is modelled.
+    /// loop region. A deferred request applies at commit.
     pub fn exit_loop(&mut self, voice: VoiceId, operation_set: u32) -> Result<(), Error> {
-        let state = self
-            .voices
-            .get_mut(voice.slot(), voice.generation())
-            .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
-        let VoiceKind::Source(source) = &mut state.kind else {
-            return Err(Error::InvalidCall("the voice is not a source voice"));
-        };
-        if operation_set != 0 {
-            return Err(Error::NotImplemented("operation sets are not implemented"));
-        }
-        if let Some(buffer) = source.queue.front_mut()
-            && let Some(loop_end) = buffer.loop_end
-            && buffer.cursor >= buffer.loop_begin
-            && buffer.cursor < loop_end
-        {
-            buffer.exit_loop = true;
-        }
-        Ok(())
+        self.schedule(Operation::ExitLoop(voice), operation_set)
     }
 
     /// Reconfigures the input sample rate of a source voice.
@@ -421,6 +384,7 @@ impl Runtime {
             ));
         }
         source.format.sample_rate = sample_rate;
+        source.previous_frame = None;
         Ok(())
     }
 
@@ -436,7 +400,7 @@ impl Runtime {
         let VoiceKind::Source(source) = &mut state.kind else {
             return Err(Error::InvalidCall("the voice is not a source voice"));
         };
-        Ok(advance(source, frames))
+        advance(source, frames)
     }
 
     /// A count of the live objects and the queued audio of the runtime.
@@ -448,6 +412,7 @@ impl Runtime {
         for voice in self.voices.values() {
             match &voice.kind {
                 VoiceKind::Mastering(_) => diagnostics.mastering_voices += 1,
+                VoiceKind::Submix(_) => diagnostics.submix_voices += 1,
                 VoiceKind::Source(source) => {
                     diagnostics.source_voices += 1;
                     diagnostics.queued_buffers += source.queue.len();

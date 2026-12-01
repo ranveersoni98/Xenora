@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 732 |
+| Services with a declared ABI | 736 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 717 |
-| Unique handler implementations | 647 |
-| Implemented | 167 |
+| Generated adapters | 721 |
+| Unique handler implementations | 651 |
+| Implemented | 171 |
 | Partial | 561 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 731 |
+| Conformance-tested through guest dispatch | 735 |
 | API-set aliases (not services) | 587 |
 | Independently accepted | 0 |
 
@@ -751,3 +751,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xgameruntime.dll!XTaskQueueCreateComposite` | `(work_port: ptr, completion_port: ptr, output: ptr) -> u32` | partial | HRESULT 0x80070006 when either port belongs to no live queue |
 | `xgameruntime.dll!XTaskQueueGetCurrentProcessTaskQueue` | `() -> ptr` | implemented | never; zero when nothing was set, as a null pointer answers there |
 | `xgameruntime.dll!XTaskQueueSetCurrentProcessTaskQueue` | `(handle: ptr) -> void` | implemented | never; the handle is stored as given and a dead one simply fails the operations that later resolve through it |
+| `xgameruntime.dll!XNetworkingGetConnectivityHint` | `(output: ptr) -> u64` | implemented | the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented |
+| `xgameruntime.dll!XNetworkingQueryStatistics` | `(statistics_type: u32, output: ptr) -> u64` | implemented | the invalid-parameter HRESULT for a type beyond the documented range, a null output or one the guest cannot write, exactly as documented |
+| `xgameruntime.dll!XNetworkingQueryConfigurationSetting` | `(setting: u32, output: ptr) -> u64` | implemented | the invalid-parameter HRESULT for a setting beyond the documented range, a null output or one the guest cannot write, exactly as documented |
+| `xgameruntime.dll!XNetworkingQueryPreferredLocalUdpMultiplayerPort` | `(output: ptr) -> u64` | implemented | the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented |

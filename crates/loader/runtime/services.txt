@@ -6066,3 +6066,36 @@ service xgameruntime.dll XTaskQueueSetCurrentProcessTaskQueue(handle: ptr) -> vo
     ref Microsoft GameCore XTaskQueueSetCurrentProcessTaskQueue — void on Windows and validated by nothing
     test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
 
+
+
+service xgameruntime.dll XNetworkingGetConnectivityHint(output: ptr) -> u64
+    handler xnetworking_get_connectivity_hint
+    status implemented
+    fails the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented
+    ref xnetworking.h XNetworkingGetConnectivityHint
+    test runtime_xnetworking::the_connectivity_hint_describes_the_bounded_loopback_machine
+
+
+service xgameruntime.dll XNetworkingQueryStatistics(statistics_type: u32, output: ptr) -> u64
+    handler xnetworking_query_statistics
+    status implemented
+    fails the invalid-parameter HRESULT for a type beyond the documented range, a null output or one the guest cannot write, exactly as documented
+    ref xnetworking.h XNetworkingQueryStatistics
+    test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
+
+
+service xgameruntime.dll XNetworkingQueryConfigurationSetting(setting: u32, output: ptr) -> u64
+    handler xnetworking_query_configuration_setting
+    status implemented
+    fails the invalid-parameter HRESULT for a setting beyond the documented range, a null output or one the guest cannot write, exactly as documented
+    ref xnetworking.h XNetworkingQueryConfigurationSetting
+    test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
+
+
+service xgameruntime.dll XNetworkingQueryPreferredLocalUdpMultiplayerPort(output: ptr) -> u64
+    handler xnetworking_query_preferred_local_udp_multiplayer_port
+    status implemented
+    fails the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented
+    ref xnetworking.h XNetworkingQueryPreferredLocalUdpMultiplayerPort
+    test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
+

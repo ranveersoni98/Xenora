@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 732] = [
+pub static SERVICES: [ServiceMetadata; 736] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -8067,6 +8067,50 @@ pub static SERVICES: [ServiceMetadata; 732] = [
         reference: "Microsoft GameCore XTaskQueueSetCurrentProcessTaskQueue — void on Windows and validated by nothing",
         tests: &["runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented"],
     },
+    ServiceMetadata {
+        library: "xgameruntime.dll",
+        symbol: "XNetworkingGetConnectivityHint",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented",
+        reference: "xnetworking.h XNetworkingGetConnectivityHint",
+        tests: &["runtime_xnetworking::the_connectivity_hint_describes_the_bounded_loopback_machine"],
+    },
+    ServiceMetadata {
+        library: "xgameruntime.dll",
+        symbol: "XNetworkingQueryStatistics",
+        parameters: &[Parameter { name: "statistics_type", kind: "u32" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "the invalid-parameter HRESULT for a type beyond the documented range, a null output or one the guest cannot write, exactly as documented",
+        reference: "xnetworking.h XNetworkingQueryStatistics",
+        tests: &["runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth"],
+    },
+    ServiceMetadata {
+        library: "xgameruntime.dll",
+        symbol: "XNetworkingQueryConfigurationSetting",
+        parameters: &[Parameter { name: "setting", kind: "u32" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "the invalid-parameter HRESULT for a setting beyond the documented range, a null output or one the guest cannot write, exactly as documented",
+        reference: "xnetworking.h XNetworkingQueryConfigurationSetting",
+        tests: &["runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth"],
+    },
+    ServiceMetadata {
+        library: "xgameruntime.dll",
+        symbol: "XNetworkingQueryPreferredLocalUdpMultiplayerPort",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented",
+        reference: "xnetworking.h XNetworkingQueryPreferredLocalUdpMultiplayerPort",
+        tests: &["runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -14480,6 +14524,40 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::xtask_queue_set_current_process(&mut context, a0)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("xgameruntime.dll", "XNetworkingGetConnectivityHint", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::xnetworking_get_connectivity_hint(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xgameruntime.dll", "XNetworkingQueryStatistics", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::xnetworking_query_statistics(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xgameruntime.dll", "XNetworkingQueryConfigurationSetting", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::xnetworking_query_configuration_setting(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xgameruntime.dll", "XNetworkingQueryPreferredLocalUdpMultiplayerPort", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::xnetworking_query_preferred_local_udp_multiplayer_port(&mut context, a0)?;
+        Ok(result.place(cpu))
     });
     for service in &SERVICES {
         for alias in service.aliases {

@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 985 |
+| Services with a declared ABI | 997 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 970 |
-| Unique handler implementations | 895 |
-| Implemented | 208 |
-| Partial | 770 |
+| Generated adapters | 982 |
+| Unique handler implementations | 907 |
+| Implemented | 217 |
+| Partial | 773 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 985 |
+| Conformance-tested through guest dispatch | 997 |
 | API-set aliases (not services) | 833 |
 | Independently accepted | 0 |
 
@@ -316,7 +316,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CoTaskMemAlloc` | `(size: u64) -> ptr` | partial | null when the task allocator cannot map the block; a zero size requests the smallest block |
 | `combase.dll!CoTaskMemFree` | `(address: ptr) -> void` | partial | never for the null pointer; Xenora faults the guest for a block the task allocator does not own |
 | `combase.dll!CoTaskMemRealloc` | `(address: ptr, size: u64) -> ptr` | partial | null with the original block unchanged when the grow fails, null after freeing for a zero size, and a guest fault for a block the task allocator does not own |
-| `combase.dll!CoCreateInstance` | `(clsid: ptr, outer: ptr, class_context: u32, iid: ptr, object: ptr) -> i32` | partial | E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; a synthetic class exists only with explicit fixture registration |
+| `combase.dll!CoCreateInstance` | `(clsid: ptr, outer: ptr, class_context: u32, iid: ptr, object: ptr) -> i32` | partial | E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; MMDeviceEnumerator supports local activation; a synthetic class exists only with explicit fixture registration |
 | `combase.dll!CoGetClassObject` | `(clsid: ptr, class_context: u32, server_info: ptr, iid: ptr, object: ptr) -> i32` | partial | uninitialized threads return CO_E_NOTINITIALIZED; ordinary runtime has no registered classes; remote activation is unsupported |
 | `combase.dll!CoCreateInstanceEx` | `(clsid: ptr, outer: ptr, class_context: u32, server_info: ptr, count: u32, results: ptr) -> i32` | partial | validates up to 64 MULTI_QI records; refuses remote or larger requests; ordinary runtime has no registered classes and output records remain unchanged on class lookup failure |
 | `combase.dll!PropVariantClear` | `(variant: ptr) -> i32` | partial | stops the guest for a null pointer, array, vector and by-reference forms, VT_BSTR, VT_UNKNOWN and VT_DISPATCH; their results or release paths are not modelled |
@@ -1004,3 +1004,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `advapi32.dll!RegQueryValueExW` | `(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault |
 | `advapi32.dll!RegQueryValueExA` | `(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault |
 | `advapi32.dll!RegCloseKey` | `(key: u64) -> u64` | partial | ERROR_INVALID_HANDLE for a handle that is neither a predefined root nor an open key, answered directly without modifying last error |
+| `libwinpthread-1.dll!pthread_key_create` | `(output: ptr, destructor: ptr) -> u32` | partial | 0 when the key is minted, 11 (EAGAIN) when the bounded table of 1024 keys is full; destructors are accepted and never called; unwritable output can fault |
+| `libwinpthread-1.dll!pthread_getspecific` | `(key: u32) -> u64` | implemented | never; a key never set answers zero |
+| `libwinpthread-1.dll!pthread_setspecific` | `(key: u32, value: u64) -> u32` | implemented | 22 (EINVAL) for a key the table does not know |
+| `libwinpthread-1.dll!pthread_mutex_init` | `(mutex: ptr, attributes: ptr) -> u32` | partial | stops the guest for a non-null attribute pointer: recursive and error-checking types are not modelled |
+| `libwinpthread-1.dll!pthread_mutex_lock` | `(mutex: ptr) -> u32` | partial | 36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest |
+| `libwinpthread-1.dll!pthread_mutex_unlock` | `(mutex: ptr) -> u32` | implemented | 1 (EPERM) when the calling thread does not own the mutex |
+| `libwinpthread-1.dll!pthread_mutex_destroy` | `(mutex: ptr) -> u32` | implemented | 16 (EBUSY) while the mutex is locked |
+| `xenora_fixture.dll!SubmitFixtureTask` | `(input: u64, deadline_ms: u64) -> u64` | implemented | zero with ERROR_NOT_ENOUGH_MEMORY when the queue is full |
+| `xenora_fixture.dll!CancelFixtureTask` | `(id: u64) -> u64` | implemented | never: cancelling an unknown task answers false |
+| `xenora_fixture.dll!DispatchFixtureWork` | `() -> u64` | implemented | never: dispatching answers how many ran, zero when none are due |
+| `xenora_fixture.dll!DispatchFixtureBackground` | `() -> u64` | implemented | zero with ERROR_NOT_ENOUGH_MEMORY when the workers cannot start |
+| `xenora_fixture.dll!DispatchFixtureCompletion` | `(output: ptr) -> u64` | implemented | zero with ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending |

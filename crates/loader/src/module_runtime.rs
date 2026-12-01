@@ -801,7 +801,15 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
                     return self.release_resident_references(_teb, memory);
                 }
                 if let Some(modules) = self.catalog.get() {
-                    for &base in &self.bases {
+                    for &base in &self.initialized {
+                        modules
+                            .set_dynamic_phase(base, crate::services::modules::ModulePhase::Ready);
+                    }
+                    for &base in self
+                        .bases
+                        .iter()
+                        .filter(|base| !self.initialized.contains(base))
+                    {
                         modules
                             .set_dynamic_phase(base, crate::services::modules::ModulePhase::Ready);
                     }
@@ -889,22 +897,32 @@ fn detach_calls(
     catalog: &crate::services::modules::ModuleCatalog,
     base: u64,
 ) -> VecDeque<InitializerCall> {
+    catalog
+        .get()
+        .and_then(|modules| modules.detach_init(base))
+        .map(|init| notification_calls(base, 0, &init))
+        .unwrap_or_default()
+}
+
+pub(crate) fn notification_calls(
+    base: u64,
+    reason: u64,
+    init: &crate::services::modules::DetachInit,
+) -> VecDeque<InitializerCall> {
     let mut calls = VecDeque::new();
-    if let Some(init) = catalog.get().and_then(|modules| modules.detach_init(base)) {
-        for entry in init.tls_callbacks {
-            calls.push_back(InitializerCall {
-                entry,
-                args: [base, 0, 0, 0],
-                dll_main: false,
-            });
-        }
-        if init.dll_main != 0 {
-            calls.push_back(InitializerCall {
-                entry: init.dll_main,
-                args: [base, 0, 0, 0],
-                dll_main: true,
-            });
-        }
+    for &entry in &init.tls_callbacks {
+        calls.push_back(InitializerCall {
+            entry,
+            args: [base, reason, 0, 0],
+            dll_main: false,
+        });
+    }
+    if init.dll_main != 0 {
+        calls.push_back(InitializerCall {
+            entry: init.dll_main,
+            args: [base, reason, 0, 0],
+            dll_main: true,
+        });
     }
     calls
 }
@@ -939,9 +957,10 @@ impl crate::imports::CallbackTask for RuntimeUnloadTask {
                 let _name = modules.remove_dynamic(self.base);
             }
             memory.release_module_image(self.base);
-            // Drop the next outgoing dependency reference. A surviving
-            // count or pin keeps that provider and its own dependencies
-            // resident. A provider
+            // Advance the cascade: drop the batch reference of the next
+            // member in reverse topological order. A surviving count means
+            // the guest separately loaded the member, so it stays resident
+            // and the cascade moves on without touching it. A member
             // reaching zero takes over as the active module; one without
             // detach initializers queues nothing, so the outer loop tears
             // it down on the next pass.

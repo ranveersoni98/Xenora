@@ -11864,6 +11864,36 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "AcpHalAllocateShapeContexts"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AcpHalCreate"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AcpHalReleaseShapeContexts"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "ApuAlloc"
     },
     {
@@ -28440,6 +28470,16 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
+      "library": "xenora_shape_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DestroyShapeHal"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
       "library": "xenora_texture_layout_fixture.dll",
       "source": "manual",
       "status": "implemented",
@@ -29660,15 +29700,15 @@
   "summary": {
     "aliases": 1118,
     "api_set_aliases": 901,
-    "canonical_services": 1780,
+    "canonical_services": 1784,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 326,
     "implicit_status_services": 78,
-    "libraries": 66,
-    "manual_services": 1419,
+    "libraries": 67,
+    "manual_services": 1423,
     "ordinal_aliases": 36,
-    "partial": 1381,
+    "partial": 1385,
     "structural_consistency_findings": 16,
     "stub": 73,
     "typed_registry_entries": 361,

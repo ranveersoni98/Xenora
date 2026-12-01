@@ -206,6 +206,18 @@ exact revision and known limitations.
   capabilities shape, charge-evidence bands and no-headset results.
 
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+- Move the kernel32 module services to the runtime catalog. GetModuleHandle,
+  GetModuleFileName, GetModuleHandleEx, GetProcAddress, the module-information
+  pair, RtlPcToFileHeader and the LoadLibraryEx forms become generated entries
+  behind one structural change: the module catalog and the dynamic trampoline
+  table are shared cells in the service state, linked to the registry handles
+  at registration time, so loading publishes through the registry and the
+  typed services read through the state exactly as the handwritten closures
+  did. The generator's validated module lists gain the libraryloader,
+  rtlsupport, psapi and kernel32-legacy API-set families the handwritten
+  services already resolved. LoadLibrary, FreeLibrary and the dynamic module
+  lifetime machinery stay handwritten: running guest attach and detach
+  initializers is callback-task work the catalog cannot express.
 
 ### Changed
 - Moved the startup-information and command-line services (`GetStartupInfoA/W`, `GetCommandLineA/W`, `_get_narrow_winmain_command_line`, `_get_wide_winmain_command_line`) into the runtime catalog, extending the validated kernel32 API-set list with the documented processthreads l1-1-3 through l1-1-7, kernel32-legacy and downlevel versions the handwritten registry already aliased.

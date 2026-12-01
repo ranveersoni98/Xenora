@@ -1,0 +1,15 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = const.u32 0x3c01b2a1
+0014: t2 = const.u32 0x80017fff
+001c: t3 = packed.dot2.i16 t0, t1, t2
+0024: t4 = packed.dot2.u16 t3, t0, t1
+002c: t5 = packed.dot4.i8 t4, t0, t2
+0034: t6 = packed.dot4.u8 t5, t1, t0
+003c: t7 = packed.dot8.i4 t6, t0, t2
+0044: t8 = packed.dot8.u4 t7, t1, t0
+004c: t9 = xor.b32 t3, t4
+0050: t10 = xor.b32 t5, t9
+0054: t11 = xor.b32 t6, t10
+0058: t12 = xor.b32 t7, t11
+005c: t13 = xor.b32 t8, t12
+0060: store.u32 output[index], t13

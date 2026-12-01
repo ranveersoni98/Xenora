@@ -65,6 +65,102 @@ metal_mapping = "Unresolved"
 limitations = "Game execution, proprietary guest containers and full guest execution-mask divergence are unsupported. The console launch ABI is unknown."
 
 [[instruction]]
+form = "flat_load_dword"
+encoding = "FLAT, SEG 0, VGPR address pair and destination, zero immediate offset, null SADDR, cache-control bits clear"
+representation = "8 B"
+lowering = "MSL bounded input-aperture load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "flat_load_dwordx4"
+encoding = "FLAT, SEG 0, VGPR address pair and four consecutive destinations, zero immediate offset, null SADDR, cache-control bits clear"
+representation = "8 B"
+lowering = "MSL bounded input-aperture load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "flat_store_dword"
+encoding = "FLAT, SEG 0, VGPR address pair and data, zero immediate offset, null SADDR, cache-control bits clear"
+representation = "8 B"
+lowering = "MSL bounded output-aperture store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "flat_store_dwordx4"
+encoding = "FLAT, SEG 0, VGPR address pair and four consecutive data registers, zero immediate offset, null SADDR, cache-control bits clear"
+representation = "8 B"
+lowering = "MSL bounded output-aperture store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "global_load_dword"
+encoding = "GLOBAL, SEG 2, VGPR address pair and destination, zero immediate offset, null SADDR, cache-control bits clear"
+representation = "8 B"
+lowering = "MSL bounded input-aperture load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "global_load_dwordx4"
+encoding = "GLOBAL, SEG 2, VGPR address pair and four consecutive destinations, zero immediate offset, null SADDR, cache-control bits clear"
+representation = "8 B"
+lowering = "MSL bounded input-aperture load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "global_store_dword"
+encoding = "GLOBAL, SEG 2, VGPR address pair and data, zero immediate offset, null SADDR, cache-control bits clear"
+representation = "8 B"
+lowering = "MSL bounded output-aperture store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "global_store_dwordx4"
+encoding = "GLOBAL, SEG 2, VGPR address pair and four consecutive data registers, zero immediate offset, null SADDR, cache-control bits clear"
+representation = "8 B"
+lowering = "MSL bounded output-aperture store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "buffer_load_dword"
 encoding = "MUBUF, VGPR data/index, four normal SGPRs, `idxen`, zero offsets and remaining flags"
 representation = "8 B"

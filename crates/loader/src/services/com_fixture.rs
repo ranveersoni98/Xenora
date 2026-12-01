@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Explicitly opt-in synthetic COM class, for exercising host-backed vtables.
-//! This is not a Windows class or an Xbox compatibility claim.
+//! Explicitly registered synthetic COM classes and experimental activation
+//! services. Each class has its own interface set and a guest-backed vtable.
+
+mod automation;
+mod winrt;
 
 use super::ServicesState;
 use crate::cpu::ExitReason;
@@ -14,6 +17,14 @@ const MODULE: &str = "xenora_com_fixture.dll";
 /// Private, synthetic fixture class ID in Windows GUID memory order.
 pub const CLASS_ID: [u8; 16] = [
     0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01,
+];
+/// An original synthetic class whose additional interface returns a value.
+pub const VALUE_CLASS_ID: [u8; 16] = [
+    0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x02,
+];
+/// IValue inherits IUnknown and appends `GetValue(UINT32 *)`.
+pub const IID_VALUE: [u8; 16] = [
+    0x52, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x02,
 ];
 const IID_UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const IID_FACTORY: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
@@ -30,13 +41,20 @@ enum Kind {
     Factory,
     Object,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Unknown,
+    Value,
+}
 struct Object {
     kind: Kind,
+    class: Class,
     references: u32,
 }
 #[derive(Default)]
 pub(super) struct Fixture {
-    methods: Option<[u64; 5]>,
+    methods: Option<[u64; 6]>,
+    classes: BTreeMap<[u8; 16], Class>,
     heap: Option<u64>,
     objects: BTreeMap<u64, Object>,
     server_locks: u32,
@@ -50,11 +68,18 @@ fn read_guid(memory: &GuestMemory, address: u64) -> Result<[u8; 16], ExitReason>
     memory.read_bytes(address, &mut guid).map_err(fault)?;
     Ok(guid)
 }
-fn supports(kind: Kind, iid: &[u8; 16]) -> bool {
-    *iid == IID_UNKNOWN || (kind == Kind::Factory && *iid == IID_FACTORY)
+fn supports(kind: Kind, class: Class, iid: &[u8; 16]) -> bool {
+    *iid == IID_UNKNOWN
+        || (kind == Kind::Factory && *iid == IID_FACTORY)
+        || (kind == Kind::Object && class == Class::Value && *iid == IID_VALUE)
 }
 impl Fixture {
-    fn allocate(&mut self, memory: &mut GuestMemory, kind: Kind) -> Result<u64, ExitReason> {
+    fn allocate(
+        &mut self,
+        memory: &mut GuestMemory,
+        kind: Kind,
+        class: Class,
+    ) -> Result<u64, ExitReason> {
         let methods = self.methods.ok_or(UNSUPPORTED)?;
         if self.objects.len() == LIMIT {
             return Ok(0);
@@ -76,9 +101,18 @@ impl Fixture {
         };
         let mut data = [0u8; 48];
         data[..8].copy_from_slice(&(address + 8).to_le_bytes());
-        let count = if kind == Kind::Factory { 5 } else { 3 };
-        for (i, method) in methods[..count].iter().enumerate() {
+        for (i, method) in methods[..3].iter().enumerate() {
             data[8 + i * 8..16 + i * 8].copy_from_slice(&method.to_le_bytes());
+        }
+        match (kind, class) {
+            (Kind::Factory, _) => {
+                data[32..40].copy_from_slice(&methods[3].to_le_bytes());
+                data[40..48].copy_from_slice(&methods[4].to_le_bytes());
+            }
+            (Kind::Object, Class::Value) => {
+                data[32..40].copy_from_slice(&methods[5].to_le_bytes());
+            }
+            (Kind::Object, Class::Unknown) => {}
         }
         if let Err(error) = memory.write_bytes(address, &data) {
             memory.release_heap_allocation(heap, address);
@@ -88,10 +122,39 @@ impl Fixture {
             address,
             Object {
                 kind,
+                class,
                 references: 1,
             },
         );
         Ok(address)
+    }
+
+    fn destroy(&mut self, memory: &mut GuestMemory, address: u64) -> Result<(), ExitReason> {
+        let heap = self.heap.ok_or(UNSUPPORTED)?;
+        if !memory.release_heap_allocation(heap, address) {
+            return Err(UNSUPPORTED);
+        }
+        self.objects.remove(&address);
+        Ok(())
+    }
+
+    fn create(
+        &mut self,
+        memory: &mut GuestMemory,
+        kind: Kind,
+        class: Class,
+        output: u64,
+    ) -> Result<i32, ExitReason> {
+        memory.check_write(output, 8).map_err(fault)?;
+        let address = self.allocate(memory, kind, class)?;
+        if address == 0 {
+            return Ok(E_OUTOFMEMORY);
+        }
+        if let Err(error) = memory.write_u64(output, address) {
+            self.destroy(memory, address)?;
+            return Err(fault(error));
+        }
+        Ok(0)
     }
 }
 
@@ -111,9 +174,9 @@ pub(super) fn activate(
     request: Activation<'_>,
 ) -> Result<Option<i32>, ExitReason> {
     let mut fixture = state.com_fixture.lock().expect("COM fixture");
-    if fixture.methods.is_none() || *request.clsid != CLASS_ID {
+    let Some(&class) = fixture.classes.get(request.clsid) else {
         return Ok(None);
-    }
+    };
     if request.class_context & 1 == 0 {
         return Ok(Some(super::com::REGDB_E_CLASSNOTREG));
     }
@@ -125,15 +188,12 @@ pub(super) fn activate(
     if request.outer != 0 {
         return Ok(Some(CLASS_E_NOAGGREGATION));
     }
-    if !supports(kind, request.iid) {
+    if !supports(kind, class, request.iid) {
         return Ok(Some(E_NOINTERFACE));
     }
-    let address = fixture.allocate(memory, kind)?;
-    if address == 0 {
-        return Ok(Some(E_OUTOFMEMORY));
-    }
-    memory.write_u64(request.output, address).map_err(fault)?;
-    Ok(Some(0))
+    fixture
+        .create(memory, kind, class, request.output)
+        .map(Some)
 }
 
 pub(super) struct MultiActivation<'a> {
@@ -151,9 +211,9 @@ pub(super) fn activate_multiple(
     mut request: MultiActivation<'_>,
 ) -> Result<Option<i32>, ExitReason> {
     let mut fixture = state.com_fixture.lock().expect("COM fixture");
-    if fixture.methods.is_none() || *request.clsid != CLASS_ID {
+    let Some(&class) = fixture.classes.get(request.clsid) else {
         return Ok(None);
-    }
+    };
     if request.class_context & 1 == 0 {
         return Ok(Some(super::com::REGDB_E_CLASSNOTREG));
     }
@@ -163,12 +223,12 @@ pub(super) fn activate_multiple(
     let supported = request
         .iids
         .iter()
-        .filter(|iid| supports(Kind::Object, iid))
+        .filter(|iid| supports(Kind::Object, class, iid))
         .count();
     let address = if supported == 0 {
         0
     } else {
-        fixture.allocate(memory, Kind::Object)?
+        fixture.allocate(memory, Kind::Object, class)?
     };
     if supported != 0 && address == 0 {
         return Ok(Some(E_OUTOFMEMORY));
@@ -182,7 +242,7 @@ pub(super) fn activate_multiple(
     }
     for (index, iid) in request.iids.iter().enumerate() {
         let offset = index * 24;
-        let found = supports(Kind::Object, iid);
+        let found = supports(Kind::Object, class, iid);
         request.records[offset + 8..offset + 16]
             .copy_from_slice(&(if found { address } else { 0 }).to_le_bytes());
         let hr = if found { 0 } else { E_NOINTERFACE as u32 };
@@ -190,10 +250,7 @@ pub(super) fn activate_multiple(
     }
     if let Err(error) = memory.write_bytes(request.output, &request.records) {
         if address != 0 {
-            if let Some(heap) = fixture.heap {
-                memory.release_heap_allocation(heap, address);
-            }
-            fixture.objects.remove(&address);
+            fixture.destroy(memory, address)?;
         }
         return Err(fault(error));
     }
@@ -222,11 +279,12 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
             let iid = read_guid(memory, args.rdx)?;
             let mut fixture = state_query.com_fixture.lock().expect("COM fixture");
             let object = fixture.objects.get_mut(&args.rcx).ok_or(UNSUPPORTED)?;
-            if !supports(object.kind, &iid) {
+            if !supports(object.kind, object.class, &iid) {
                 return Ok(E_NOINTERFACE as u32 as u64);
             }
-            object.references = object.references.checked_add(1).ok_or(UNSUPPORTED)?;
+            let references = object.references.checked_add(1).ok_or(UNSUPPORTED)?;
             memory.write_u64(args.r8, args.rcx).map_err(fault)?;
+            object.references = references;
             Ok(0)
         },
     );
@@ -250,14 +308,11 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         move |args, _, memory| {
             let mut fixture = state_release.com_fixture.lock().expect("COM fixture");
             let object = fixture.objects.get_mut(&args.rcx).ok_or(UNSUPPORTED)?;
-            object.references -= 1;
-            let remaining = object.references;
+            let remaining = object.references.checked_sub(1).ok_or(UNSUPPORTED)?;
             if remaining == 0 {
-                let heap = fixture.heap.ok_or(UNSUPPORTED)?;
-                if !memory.release_heap_allocation(heap, args.rcx) {
-                    return Err(UNSUPPORTED);
-                }
-                fixture.objects.remove(&args.rcx);
+                fixture.destroy(memory, args.rcx)?;
+            } else {
+                object.references = remaining;
             }
             Ok(u64::from(remaining))
         },
@@ -274,26 +329,44 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
             memory.write_u64(args.r9, 0).map_err(fault)?;
             let iid = read_guid(memory, args.r8)?;
             let mut fixture = state_create.com_fixture.lock().expect("COM fixture");
-            if !matches!(
-                fixture.objects.get(&args.rcx),
-                Some(Object {
-                    kind: Kind::Factory,
-                    ..
-                })
-            ) {
+            let Some(Object {
+                kind: Kind::Factory,
+                class,
+                ..
+            }) = fixture.objects.get(&args.rcx)
+            else {
                 return Err(UNSUPPORTED);
-            }
+            };
+            let class = *class;
             if args.rdx != 0 {
                 return Ok(CLASS_E_NOAGGREGATION as u32 as u64);
             }
-            if !supports(Kind::Object, &iid) {
+            if !supports(Kind::Object, class, &iid) {
                 return Ok(E_NOINTERFACE as u32 as u64);
             }
-            let address = fixture.allocate(memory, Kind::Object)?;
-            if address == 0 {
-                return Ok(E_OUTOFMEMORY as u32 as u64);
+            fixture
+                .create(memory, Kind::Object, class, args.r9)
+                .map(|hr| hr as u32 as u64)
+        },
+    );
+    let state_value = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "GetValue",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            if args.rdx == 0 {
+                return Ok(E_POINTER as u32 as u64);
             }
-            memory.write_u64(args.r9, address).map_err(fault)?;
+            let fixture = state_value.com_fixture.lock().expect("COM fixture");
+            if !fixture
+                .objects
+                .get(&args.rcx)
+                .is_some_and(|object| object.kind == Kind::Object && object.class == Class::Value)
+            {
+                return Err(UNSUPPORTED);
+            }
+            memory.write_u32(args.rdx, 42).map_err(fault)?;
             Ok(0)
         },
     );
@@ -343,6 +416,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         "Release",
         "CreateInstance",
         "LockServer",
+        "GetValue",
     ];
     let methods = names.map(|name| {
         trampolines.expose(
@@ -351,5 +425,24 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
                 .expect("COM fixture method"),
         )
     });
-    state.com_fixture.lock().expect("COM fixture").methods = Some(methods);
+    let mut fixture = state.com_fixture.lock().expect("COM fixture");
+    fixture.methods = Some(methods);
+    fixture.classes.insert(CLASS_ID, Class::Unknown);
+}
+
+/// Explicitly register additional synthetic COM/WinRT classes and bounded
+/// Automation services in a caller-owned guest session. This opt-in seam
+/// allows native guest tests while the standard runtime catalog is coordinated.
+pub fn register_extensions(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    if !registry.has_binding(MODULE, "QueryInterface") {
+        register(registry, state);
+    }
+    state
+        .com_fixture
+        .lock()
+        .expect("COM fixture")
+        .classes
+        .insert(VALUE_CLASS_ID, Class::Value);
+    automation::register(registry);
+    winrt::register(registry, state);
 }

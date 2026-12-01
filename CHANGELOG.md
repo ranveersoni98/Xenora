@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Add an opt-in guest COM class registry with class-specific factories and interface lifetimes, bounded Windows Runtime activation and HSTRING/IInspectable services, and OLE Automation BSTR, VARIANT numeric conversions and one-dimensional SAFEARRAY operations. Original C++ guests exercise activation, ownership and tracked WinRT STA/MTA behavior through the local ARM64 DBT. Standard runtime registration and general cross-apartment COM dispatch remain pending (#2374, #2385). See the [fixture contract](fixtures/pe/com-extensions/README.md).
+
 - Add bounded FLAT/GLOBAL dword and dwordx4 compute memory forms with separate input and output apertures, static alignment and lane-disjoint bounds checks, and a synthetic copy fixture.
 
 - `kernel32.dll` now generates the copy and temporary-name services from the typed runtime-service catalog: `CopyFileW`, `CopyFileA` and `GetTempFileNameA`. The contracts are unchanged: the copy honors the fail-if-exists flag through the shared drive helper, and the temporary name materializes the empty file it reserves with the lowercased three-byte prefix, the guest-or-allocated unique number and the documented refusal ordering. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.

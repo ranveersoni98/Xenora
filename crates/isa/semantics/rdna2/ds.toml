@@ -1,0 +1,137 @@
+# DS indexed Local Data Share forms (AMD RDNA 2 ISA guide sections 10.4.3 and 12.13).
+# Bounded scope: Wave32, LDS (GDS clear), fixed byte fields and the bounded LDS contract.
+
+[operand_rules.ds_write]
+family = "DS"
+src = [{ field = "ADDR", class = "vgpr" }, { field = "DATA0", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
+[operand_rules.ds_write2]
+family = "DS"
+src = [{ field = "ADDR", class = "vgpr" }, { field = "DATA0", class = "vgpr" }, { field = "DATA1", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
+[operand_rules.ds_read]
+family = "DS"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "ADDR", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
+[operand_rules.ds_read2]
+family = "DS"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 254 }
+src = [{ field = "ADDR", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
+[operand_rules.ds_atomic_return]
+family = "DS"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "ADDR", class = "vgpr" }, { field = "DATA0", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
+[[form]]
+name = "DS_ADD_U32"
+family = "DS"
+opcode = 0
+variant = "AddU32"
+operation = "ds_atomic_add"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_write"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 188 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_WRITE_B32"
+family = "DS"
+opcode = 13
+variant = "WriteB32"
+operation = "ds_write"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_write"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 189 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_WRITE2_B32"
+family = "DS"
+opcode = 14
+variant = "Write2B32"
+operation = "ds_write2"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_write2"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 189 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_ADD_RTN_U32"
+family = "DS"
+opcode = 32
+variant = "AddRtnU32"
+operation = "ds_atomic_add"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_atomic_return"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 193 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ_B32"
+family = "DS"
+opcode = 54
+variant = "ReadB32"
+operation = "ds_read"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_read"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 195 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ2_B32"
+family = "DS"
+opcode = 55
+variant = "Read2B32"
+operation = "ds_read2"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_read2"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 196 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]

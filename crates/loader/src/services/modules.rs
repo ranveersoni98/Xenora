@@ -896,6 +896,12 @@ pub fn get_module_handle_ex_w(
     module_handle_ex(context, registry, flags, name, output, true)
 }
 
+// Microsoft documents `RtlPcToFileHeader` as a search of loaded module
+// images. Xenora has the main image and prepared guest-module images; it
+// has no built-in service images, so those identity handles are not PC
+// containers. A null output pointer asks only for the return value; a
+// non-null output receives the base on success and zero on failure, which
+// is Xenora's explicit choice where the public page leaves it undefined.
 pub fn rtl_pc_to_file_header(
     context: &mut ServiceContext<'_>,
     registry: &ModuleServiceContext,
@@ -1057,16 +1063,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let modules = registry.module_catalog.clone();
     let catalog = |modules: &ModuleCatalog| modules.clone();
 
-    // Microsoft documents `RtlPcToFileHeader` as a search of loaded module
-    // images. Xenora has the main image and prepared guest-module images; it
-    // has no built-in service images, so those identity handles are not PC
-    // containers. A null output pointer asks only for the return value; a
-    // non-null output receives the base on success and zero on failure, which
-    // is Xenora's explicit choice where the public page leaves it undefined.
-    // `GetModuleFileName` answers the path the program was started with for
-    // its own image - the same string the command line is built from. Any
-    // other module does not exist here, as no library is ever loaded into
-    // the address space as an image.
     for (symbol, wide) in [("LoadLibraryA", false), ("LoadLibraryW", true)] {
         let state = Arc::clone(state);
         let load_state = Arc::clone(&state);

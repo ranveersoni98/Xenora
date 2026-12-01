@@ -13399,7 +13399,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleFileNameA"
@@ -13409,7 +13409,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleFileNameW"
@@ -13419,7 +13419,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleHandleA"
@@ -13429,7 +13429,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleHandleExA"
@@ -13439,7 +13439,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleHandleExW"
@@ -13449,7 +13449,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleHandleW"
@@ -13489,7 +13489,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcAddress"
@@ -14169,7 +14169,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "K32GetModuleInformation"
@@ -14209,7 +14209,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LoadLibraryExA"
@@ -14219,7 +14219,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LoadLibraryExW"
@@ -14809,7 +14809,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RtlPcToFileHeader"
@@ -15899,7 +15899,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_getspecific"
@@ -15909,7 +15909,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_key_create"
@@ -15919,7 +15919,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_mutex_destroy"
@@ -15929,7 +15929,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_mutex_init"
@@ -15939,7 +15939,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_mutex_lock"
@@ -15949,7 +15949,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_mutex_unlock"
@@ -15969,7 +15969,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_setspecific"
@@ -19029,7 +19029,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "psapi.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleInformation"
@@ -25314,13 +25314,13 @@
     "implemented": 292,
     "implicit_status_services": 24,
     "libraries": 31,
-    "manual_services": 392,
+    "manual_services": 373,
     "ordinal_aliases": 35,
     "partial": 1078,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 985,
-    "typed_services": 985,
+    "typed_registry_entries": 1004,
+    "typed_services": 1004,
     "wanted_imports": null,
     "wanted_missing": null
   },

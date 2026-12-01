@@ -11649,7 +11649,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegCloseKey"
@@ -11659,7 +11659,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegCreateKeyExW"
@@ -11669,7 +11669,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyExA"
@@ -11679,7 +11679,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyExW"
@@ -11689,7 +11689,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyW"
@@ -11699,7 +11699,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExA"
@@ -11709,7 +11709,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExW"
@@ -11719,7 +11719,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegSetValueExW"
@@ -25314,13 +25314,13 @@
     "implemented": 292,
     "implicit_status_services": 24,
     "libraries": 31,
-    "manual_services": 400,
+    "manual_services": 392,
     "ordinal_aliases": 35,
     "partial": 1078,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 977,
-    "typed_services": 977,
+    "typed_registry_entries": 985,
+    "typed_services": 985,
     "wanted_imports": null,
     "wanted_missing": null
   },

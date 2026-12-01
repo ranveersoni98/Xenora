@@ -37,10 +37,31 @@ pub fn resolve_api_set_canonical(module: &str) -> &'static str {
 pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
     match canonical {
         "kernel32.dll" => &[
+            // The processthreads set versions l1-1-0 through l1-1-8 all ship
+            // in the Windows API-set schema and forward to kernel32; the
+            // handwritten registry aliased the full range for the startup
+            // information services, and the catalog preserves that resolution
+            // exactly.
             "api-ms-win-core-processthreads-l1-1-0.dll",
             "api-ms-win-core-processthreads-l1-1-1.dll",
             "api-ms-win-core-processthreads-l1-1-2.dll",
+            "api-ms-win-core-processthreads-l1-1-3.dll",
+            "api-ms-win-core-processthreads-l1-1-4.dll",
+            "api-ms-win-core-processthreads-l1-1-5.dll",
+            "api-ms-win-core-processthreads-l1-1-6.dll",
+            "api-ms-win-core-processthreads-l1-1-7.dll",
             "api-ms-win-core-processthreads-l1-1-8.dll",
+            // The kernel32-legacy umbrella versions ship in the schema for
+            // downlevel reach; the downlevel kernel32 sets cover versions of
+            // Windows before the API-set rearrangement.
+            "api-ms-win-core-kernel32-legacy-l1-1-0.dll",
+            "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+            "api-ms-win-core-kernel32-legacy-l1-1-2.dll",
+            "api-ms-win-core-kernel32-legacy-l1-1-3.dll",
+            "api-ms-win-core-kernel32-legacy-l1-1-4.dll",
+            "api-ms-win-core-kernel32-legacy-l1-1-5.dll",
+            "api-ms-win-downlevel-kernel32-l1-1-0.dll",
+            "api-ms-win-downlevel-kernel32-l2-1-0.dll",
             "api-ms-win-core-synch-l1-1-0.dll",
             "api-ms-win-core-synch-l1-2-0.dll",
             "api-ms-win-core-synch-l1-2-1.dll",
@@ -52,6 +73,7 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             "api-ms-win-core-file-l1-1-0.dll",
             "api-ms-win-core-file-l2-1-0.dll",
             "api-ms-win-core-errorhandling-l1-1-0.dll",
+            "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
             "api-ms-win-core-string-l1-1-0.dll",
             "api-ms-win-core-localization-l1-2-0.dll",
             "api-ms-win-core-localization-l1-2-3.dll",
@@ -85,6 +107,7 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             "api-ms-win-crt-filesystem-l1-1-0.dll",
             "api-ms-win-crt-locale-l1-1-0.dll",
             "api-ms-win-crt-environment-l1-1-0.dll",
+            "api-ms-win-crt-process-l1-1-0.dll",
             // The API set a program built with the mingw-w64 UCRT runtime
             // imports `memcpy` and `__C_specific_handler` from. That it
             // forwards to ucrtbase.dll is inferred from its name and from

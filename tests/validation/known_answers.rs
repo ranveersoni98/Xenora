@@ -690,7 +690,7 @@ mod review {
             code[bit / 8] ^= 1 << (bit % 8);
             assert_eq!(
                 compile(Architecture::Gfx1030, &code).is_ok(),
-                xenora_ref::execute(&code, &[42]).is_ok(),
+                xenora_ref::execute(&code, &[0x3f80_0000]).is_ok(),
                 "acceptance differed at byte {}, bit {}",
                 bit / 8,
                 bit % 8,

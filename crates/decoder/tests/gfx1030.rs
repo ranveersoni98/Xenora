@@ -3,15 +3,19 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use xenora_decoder::{
-    Architecture, CompareRelation, DecodeError, DecodeErrorKind, DecodedInstruction, Instruction,
-    ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op,
-    VectorCompareOp, VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorTernaryVop3Op,
-    VectorUnaryOp, decode, decode_at,
+    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DecodeError, DecodeErrorKind,
+    DecodedInstruction, Instruction, PackedSelect, ScalarAluOp, ScalarImmediateOp, ScalarSource,
+    ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp, VectorCompareVop3Op,
+    VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op,
+    VectorPackedOp, VectorSource, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op, decode,
+    decode_at,
 };
 use xenora_isa::semantics::Signedness;
 use xenora_ref::{
-    BranchCondition, CompareSource, CompareWidth, Comparison, Op, ScalarAlu, ScalarImmediate,
-    ScalarUnary, Source, VectorAlu, VectorFloat, VectorInteger, VectorUnary,
+    BranchCondition, BufferLoadWidth as RefLoadWidth, BufferStoreWidth as RefStoreWidth,
+    CompareSource, CompareWidth, Comparison, Op, PackedAlu, PackedDot, PackedF16, ScalarAlu,
+    ScalarImmediate, ScalarUnary, Source, VectorAlu, VectorF16, VectorF16Triple, VectorFloat,
+    VectorInteger, VectorIntegerTernary, VectorUnary,
 };
 
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
@@ -27,10 +31,11 @@ fn decodes_each_fixture_instruction_with_offset_and_length() {
         (
             0,
             8,
-            Instruction::BufferLoadDword {
+            Instruction::BufferLoad {
                 data: 1,
                 index: 0,
                 resource: 0,
+                width: BufferLoadWidth::Dword,
             },
         ),
         (8, 4, Instruction::WaitLoad),
@@ -55,10 +60,11 @@ fn decodes_each_fixture_instruction_with_offset_and_length() {
         (
             28,
             8,
-            Instruction::BufferStoreDword {
+            Instruction::BufferStore {
                 data: 1,
                 index: 0,
                 resource: 4,
+                width: BufferStoreWidth::Dword,
             },
         ),
         (36, 4, Instruction::WaitStore),
@@ -603,6 +609,31 @@ fn reference_comparison(op: VectorCompareOp) -> Comparison {
     }
 }
 
+fn reference_vector_f16_vop3(op: VectorF16Vop3Op) -> VectorF16 {
+    match op {
+        VectorF16Vop3Op::AddF16 => VectorF16::Add,
+        VectorF16Vop3Op::SubF16 => VectorF16::Subtract,
+        VectorF16Vop3Op::SubrevF16 => VectorF16::SubtractReverse,
+        VectorF16Vop3Op::MulF16 => VectorF16::Multiply,
+        VectorF16Vop3Op::FmacF16 => VectorF16::MultiplyAdd,
+        VectorF16Vop3Op::MinF16 => VectorF16::Minimum,
+        VectorF16Vop3Op::MaxF16 => VectorF16::Maximum,
+    }
+}
+
+fn reference_vector_f16(op: VectorAluOp) -> VectorF16 {
+    match op {
+        VectorAluOp::AddF16 => VectorF16::Add,
+        VectorAluOp::SubF16 => VectorF16::Subtract,
+        VectorAluOp::SubrevF16 => VectorF16::SubtractReverse,
+        VectorAluOp::MulF16 => VectorF16::Multiply,
+        VectorAluOp::MinF16 => VectorF16::Minimum,
+        VectorAluOp::MaxF16 => VectorF16::Maximum,
+        VectorAluOp::FmacF16 => VectorF16::MultiplyAdd,
+        _ => panic!("{op:?} is not a VOP2 binary16 form"),
+    }
+}
+
 fn reference_vector_integer(op: VectorAluOp) -> VectorInteger {
     match op {
         VectorAluOp::CndmaskB32 => VectorInteger::Select,
@@ -627,23 +658,37 @@ fn reference_vector_integer(op: VectorAluOp) -> VectorInteger {
 
 fn reference_op(instruction: Instruction) -> Op {
     match instruction {
-        Instruction::BufferLoadDword {
+        Instruction::BufferLoad {
             data,
             index,
             resource,
+            width,
         } => Op::Load {
             data,
             index,
             resource,
+            width: match width {
+                BufferLoadWidth::U8 => RefLoadWidth::U8,
+                BufferLoadWidth::S8 => RefLoadWidth::S8,
+                BufferLoadWidth::U16 => RefLoadWidth::U16,
+                BufferLoadWidth::S16 => RefLoadWidth::S16,
+                BufferLoadWidth::Dword => RefLoadWidth::Dword,
+            },
         },
-        Instruction::BufferStoreDword {
+        Instruction::BufferStore {
             data,
             index,
             resource,
+            width,
         } => Op::Store {
             data,
             index,
             resource,
+            width: match width {
+                BufferStoreWidth::Byte => RefStoreWidth::Byte,
+                BufferStoreWidth::Short => RefStoreWidth::Short,
+                BufferStoreWidth::Dword => RefStoreWidth::Dword,
+            },
         },
         Instruction::WaitLoad => Op::WaitRead,
         Instruction::WaitScalarLoad => Op::WaitScalar,
@@ -683,6 +728,26 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorUnaryOp::CvtF32Ubyte1 => VectorUnary::ConvertUbyteToF32(1),
                 VectorUnaryOp::CvtF32Ubyte2 => VectorUnary::ConvertUbyteToF32(2),
                 VectorUnaryOp::CvtF32Ubyte3 => VectorUnary::ConvertUbyteToF32(3),
+                VectorUnaryOp::ConvertF16ToF32 => VectorUnary::ConvertF16ToF32,
+                VectorUnaryOp::ConvertF32ToF16 => VectorUnary::ConvertF32ToF16,
+                VectorUnaryOp::ConvertU16ToF16 => VectorUnary::ConvertU16ToF16,
+                VectorUnaryOp::ConvertI16ToF16 => VectorUnary::ConvertI16ToF16,
+                VectorUnaryOp::ConvertF16ToU16 => VectorUnary::ConvertF16ToU16,
+                VectorUnaryOp::ConvertF16ToI16 => VectorUnary::ConvertF16ToI16,
+                VectorUnaryOp::ConvertF32ToU32 => VectorUnary::ConvertF32ToU32,
+                VectorUnaryOp::ConvertF32ToI32 => VectorUnary::ConvertF32ToI32,
+                VectorUnaryOp::ConvertI4ToF32 => VectorUnary::ConvertI4ToF32,
+                VectorUnaryOp::TruncateF16 => VectorUnary::TruncateF16,
+                VectorUnaryOp::FloorF16 => VectorUnary::FloorF16,
+                VectorUnaryOp::CeilingF16 => VectorUnary::CeilingF16,
+                VectorUnaryOp::RoundNearestEvenF16 => VectorUnary::RoundNearestEvenF16,
+                VectorUnaryOp::SatPackU8I16 => VectorUnary::SatPackU8I16,
+                VectorUnaryOp::FractF16 => VectorUnary::FractF16,
+                VectorUnaryOp::FrexpMantF16 => VectorUnary::FrexpMantF16,
+                VectorUnaryOp::FrexpExpI16F16 => VectorUnary::FrexpExpI16F16,
+                VectorUnaryOp::FractF32 => VectorUnary::FractF32,
+                VectorUnaryOp::FrexpMantF32 => VectorUnary::FrexpMantF32,
+                VectorUnaryOp::FrexpExpI32F32 => VectorUnary::FrexpExpI32F32,
             },
             dst,
             match src {
@@ -690,6 +755,58 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
             },
+        ),
+        Instruction::VectorUnaryVop3 { op, dst, src } => Op::VectorUnary(
+            match op {
+                VectorUnaryVop3Op::CvtF32I32 => VectorUnary::ConvertI32ToF32,
+                VectorUnaryVop3Op::CvtF32U32 => VectorUnary::ConvertU32ToF32,
+                VectorUnaryVop3Op::CvtF32Ubyte0 => VectorUnary::ConvertUbyteToF32(0),
+                VectorUnaryVop3Op::CvtF32Ubyte1 => VectorUnary::ConvertUbyteToF32(1),
+                VectorUnaryVop3Op::CvtF32Ubyte2 => VectorUnary::ConvertUbyteToF32(2),
+                VectorUnaryVop3Op::CvtF32Ubyte3 => VectorUnary::ConvertUbyteToF32(3),
+                VectorUnaryVop3Op::TruncF32 => VectorUnary::Truncate,
+                VectorUnaryVop3Op::CeilF32 => VectorUnary::Ceiling,
+                VectorUnaryVop3Op::RndneF32 => VectorUnary::RoundNearestEven,
+                VectorUnaryVop3Op::FloorF32 => VectorUnary::Floor,
+                VectorUnaryVop3Op::NotB32 => VectorUnary::Not,
+                VectorUnaryVop3Op::BfrevB32 => VectorUnary::ReverseBits,
+                VectorUnaryVop3Op::FfbhU32 => VectorUnary::FindFirstOneFromMsb,
+                VectorUnaryVop3Op::FfblB32 => VectorUnary::FindFirstOneFromLsb,
+                VectorUnaryVop3Op::FfbhI32 => VectorUnary::FindSignChange,
+            },
+            dst,
+            CompareSource::Vector(src),
+        ),
+        Instruction::VectorIntegerTernaryVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+            src2,
+        } => Op::VectorIntegerTernary(
+            match op {
+                VectorIntegerTernaryVop3Op::BfeU32 => VectorIntegerTernary::BfeU32,
+                VectorIntegerTernaryVop3Op::BfeI32 => VectorIntegerTernary::BfeI32,
+                VectorIntegerTernaryVop3Op::BfiB32 => VectorIntegerTernary::BfiB32,
+                VectorIntegerTernaryVop3Op::LshlAddU32 => VectorIntegerTernary::LshlAddU32,
+                VectorIntegerTernaryVop3Op::AddLshlU32 => VectorIntegerTernary::AddLshlU32,
+                VectorIntegerTernaryVop3Op::Add3U32 => VectorIntegerTernary::Add3U32,
+                VectorIntegerTernaryVop3Op::LshlOrB32 => VectorIntegerTernary::LshlOrB32,
+                VectorIntegerTernaryVop3Op::AndOrB32 => VectorIntegerTernary::AndOrB32,
+                VectorIntegerTernaryVop3Op::Or3B32 => VectorIntegerTernary::Or3B32,
+                VectorIntegerTernaryVop3Op::AlignBitB32 => VectorIntegerTernary::AlignBitB32,
+                VectorIntegerTernaryVop3Op::AlignByteB32 => VectorIntegerTernary::AlignByteB32,
+                VectorIntegerTernaryVop3Op::Min3I32 => VectorIntegerTernary::Min3I32,
+                VectorIntegerTernaryVop3Op::Min3U32 => VectorIntegerTernary::Min3U32,
+                VectorIntegerTernaryVop3Op::Max3I32 => VectorIntegerTernary::Max3I32,
+                VectorIntegerTernaryVop3Op::Max3U32 => VectorIntegerTernary::Max3U32,
+                VectorIntegerTernaryVop3Op::Med3I32 => VectorIntegerTernary::Med3I32,
+                VectorIntegerTernaryVop3Op::Med3U32 => VectorIntegerTernary::Med3U32,
+            },
+            dst,
+            src0,
+            src1,
+            src2,
         ),
         Instruction::VectorSwap { dst, src, .. } => Op::Swap(dst, src),
         Instruction::ScalarAlu {
@@ -743,6 +860,56 @@ fn reference_op(instruction: Instruction) -> Op {
             src0,
             src1,
         } => Op::Add(dst, src0, src1),
+        Instruction::VectorAluVop3 {
+            op:
+                op @ (VectorAluVop3Op::AddF32
+                | VectorAluVop3Op::SubF32
+                | VectorAluVop3Op::SubrevF32
+                | VectorAluVop3Op::MulF32
+                | VectorAluVop3Op::MinF32
+                | VectorAluVop3Op::MaxF32),
+            dst,
+            src0,
+            src1,
+        } => Op::VectorFloatVop3(
+            match op {
+                VectorAluVop3Op::AddF32 => VectorFloat::Add,
+                VectorAluVop3Op::SubF32 => VectorFloat::Subtract,
+                VectorAluVop3Op::SubrevF32 => VectorFloat::SubtractReverse,
+                VectorAluVop3Op::MulF32 => VectorFloat::Multiply,
+                VectorAluVop3Op::MinF32 => VectorFloat::Minimum,
+                _ => VectorFloat::Maximum,
+            },
+            dst,
+            CompareSource::Vector(src0),
+            CompareSource::Vector(src1),
+            0,
+            0,
+        ),
+        Instruction::VectorAluVop3 {
+            op:
+                op @ (VectorAluVop3Op::LshrrevB32
+                | VectorAluVop3Op::AshrrevI32
+                | VectorAluVop3Op::LshlrevB32
+                | VectorAluVop3Op::AndB32
+                | VectorAluVop3Op::OrB32
+                | VectorAluVop3Op::XorB32),
+            dst,
+            src0,
+            src1,
+        } => Op::Vector(
+            match op {
+                VectorAluVop3Op::LshrrevB32 => VectorAlu::ShiftRight,
+                VectorAluVop3Op::AshrrevI32 => VectorAlu::ArithmeticShiftRight,
+                VectorAluVop3Op::LshlrevB32 => VectorAlu::ShiftLeft,
+                VectorAluVop3Op::AndB32 => VectorAlu::And,
+                VectorAluVop3Op::OrB32 => VectorAlu::Or,
+                _ => VectorAlu::Xor,
+            },
+            dst,
+            src0,
+            src1,
+        ),
         Instruction::VectorAluVop3 {
             op,
             dst,
@@ -922,6 +1089,8 @@ fn reference_op(instruction: Instruction) -> Op {
             comparison: reference_comparison(op.base()),
             width: if op.base().semantics().signedness == Signedness::Float {
                 CompareWidth::Binary32
+            } else if op.base().semantics().width == 16 {
+                CompareWidth::Half
             } else {
                 CompareWidth::Word
             },
@@ -929,6 +1098,20 @@ fn reference_op(instruction: Instruction) -> Op {
             src1,
             abs,
             neg,
+        },
+        Instruction::VectorCompareVop3Pair {
+            op,
+            sdst,
+            src0,
+            src1,
+        } => Op::CompareVop3 {
+            dst: sdst,
+            comparison: reference_comparison(op.base()),
+            width: CompareWidth::Double,
+            src0: CompareSource::Vector(src0),
+            src1,
+            abs: 0,
+            neg: 0,
         },
         Instruction::VectorAlu {
             op:
@@ -958,6 +1141,66 @@ fn reference_op(instruction: Instruction) -> Op {
             },
             src1,
         ),
+        Instruction::VectorCndmaskVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+        } => Op::VectorInteger(
+            reference_vector_integer(op.base()),
+            dst,
+            CompareSource::Vector(src0),
+            src1,
+        ),
+        Instruction::VectorCarryVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+            ..
+        } => Op::VectorInteger(
+            reference_vector_integer(op.base()),
+            dst,
+            CompareSource::Vector(src0),
+            src1,
+        ),
+        Instruction::VectorAlu {
+            op: VectorAluOp::CvtPkrtzF16F32,
+            dst,
+            src0,
+            src1,
+        } => Op::VectorFloat(
+            VectorFloat::PackedConvert,
+            dst,
+            match src0 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+            src1,
+        ),
+        Instruction::VectorAlu {
+            op:
+                op @ (VectorAluOp::AddF16
+                | VectorAluOp::SubF16
+                | VectorAluOp::SubrevF16
+                | VectorAluOp::MulF16
+                | VectorAluOp::MinF16
+                | VectorAluOp::MaxF16
+                | VectorAluOp::FmacF16),
+            dst,
+            src0,
+            src1,
+        } => Op::VectorF16(
+            reference_vector_f16(op),
+            dst,
+            match src0 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+            src1,
+        ),
         Instruction::VectorAlu {
             op,
             dst,
@@ -972,6 +1215,104 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
             },
             src1,
+        ),
+        Instruction::VectorF16AluVop3 {
+            op: VectorF16Vop3Op::SubrevF16,
+            dst,
+            src0,
+            src1,
+        } => Op::VectorF16Vop3(
+            VectorF16::SubtractReverse,
+            dst,
+            match src1 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+            match src0 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+        ),
+        Instruction::VectorLdexpF16Vop3 {
+            dst, src0, src1, ..
+        } => Op::VectorLdexpF16Vop3(
+            dst,
+            match src0 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+            match src1 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+        ),
+        Instruction::VectorPackF16Vop3 {
+            dst, src0, src1, ..
+        } => Op::VectorPackF16Vop3(
+            dst,
+            match src0 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+            match src1 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+        ),
+        Instruction::VectorF16TernaryVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+            src2,
+        } => Op::VectorF16TernaryVop3(
+            match op {
+                VectorF16TernaryVop3Op::FmaF16 => VectorF16Triple::Fma,
+                VectorF16TernaryVop3Op::Min3F16 => VectorF16Triple::Min3,
+                VectorF16TernaryVop3Op::Max3F16 => VectorF16Triple::Max3,
+                VectorF16TernaryVop3Op::Med3F16 => VectorF16Triple::Med3,
+            },
+            dst,
+            match src0 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+            match src1 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+            match src2 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+        ),
+        Instruction::VectorF16AluVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+        } => Op::VectorF16Vop3(
+            reference_vector_f16_vop3(op),
+            dst,
+            match src0 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
+            match src1 {
+                VectorSource::Register(reg) => CompareSource::Vector(reg),
+                VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
+                VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+            },
         ),
         Instruction::VectorFloatAluVop3 {
             op,
@@ -1013,7 +1354,147 @@ fn reference_op(instruction: Instruction) -> Op {
             };
             Op::VectorTernaryVop3(dst, source(src0), source(src1), source(src2), abs, neg)
         }
+        Instruction::VectorPackedVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+            select,
+        } => {
+            assert!(!op.lowering().is_multiply_add());
+            Op::Packed(
+                reference_packed(op),
+                dst,
+                src0,
+                src1,
+                reference_select(select),
+            )
+        }
+        Instruction::VectorPackedMadVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+            src2,
+            select,
+        } => {
+            assert!(op.lowering().is_multiply_add());
+            Op::PackedMad(
+                reference_packed(op),
+                dst,
+                src0,
+                src1,
+                src2,
+                reference_select(select),
+            )
+        }
+        Instruction::VectorPackedDotVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+            src2,
+            ..
+        } => {
+            assert!(op.lowering().is_dot());
+            Op::PackedDot(reference_packed_dot(op), dst, src0, src1, src2)
+        }
+        Instruction::VectorPackedFloatVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+            low_neg,
+            high_neg,
+            select,
+        } => Op::PackedF16(
+            reference_packed_f16(op),
+            dst,
+            src0,
+            src1,
+            low_neg,
+            high_neg,
+            reference_select(select),
+        ),
+        Instruction::VectorPackedFloatTernaryVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+            src2,
+            low_neg,
+            high_neg,
+            select,
+        } => {
+            assert!(op.lowering().is_f16_fma());
+            Op::PackedF16Fma(
+                dst,
+                src0,
+                src1,
+                src2,
+                low_neg,
+                high_neg,
+                reference_select(select),
+            )
+        }
         Instruction::EndProgram => Op::End,
+    }
+}
+
+/// The reference interpreter's selection type for a decoded VOP3P form.
+fn reference_select(select: PackedSelect) -> xenora_ref::PackedSelect {
+    xenora_ref::PackedSelect {
+        low: select.low,
+        high: select.high,
+        clamp: select.clamp,
+    }
+}
+
+/// The reference interpreter's binary16 operation for a decoded VOP3P form.
+fn reference_packed_f16(op: VectorPackedOp) -> PackedF16 {
+    use xenora_isa::semantics::VectorPacked;
+    match op.lowering() {
+        VectorPacked::AddF16 => PackedF16::Add,
+        VectorPacked::MulF16 => PackedF16::Mul,
+        VectorPacked::MinF16 => PackedF16::Min,
+        VectorPacked::MaxF16 => PackedF16::Max,
+        other => panic!("{other:?} is not a binary16 form"),
+    }
+}
+
+/// The reference interpreter's dot product for a decoded VOP3P form.
+fn reference_packed_dot(op: VectorPackedOp) -> PackedDot {
+    use xenora_isa::semantics::VectorPacked;
+    match op.lowering() {
+        VectorPacked::Dot2I16 => PackedDot::Dot2I16,
+        VectorPacked::Dot2U16 => PackedDot::Dot2U16,
+        VectorPacked::Dot4I8 => PackedDot::Dot4I8,
+        VectorPacked::Dot4U8 => PackedDot::Dot4U8,
+        VectorPacked::Dot8I4 => PackedDot::Dot8I4,
+        VectorPacked::Dot8U4 => PackedDot::Dot8U4,
+        other => panic!("{other:?} is not a dot product"),
+    }
+}
+
+/// The reference interpreter's packed operation for a decoded VOP3P form.
+fn reference_packed(op: VectorPackedOp) -> PackedAlu {
+    use xenora_isa::semantics::VectorPacked;
+    match op.lowering() {
+        VectorPacked::AddU16 => PackedAlu::AddU16,
+        VectorPacked::AddI16 => PackedAlu::AddI16,
+        VectorPacked::SubU16 => PackedAlu::SubU16,
+        VectorPacked::SubI16 => PackedAlu::SubI16,
+        VectorPacked::MultiplyLowU16 => PackedAlu::MultiplyLowU16,
+        VectorPacked::MultiplyAddI16 => PackedAlu::MultiplyAddI16,
+        VectorPacked::MultiplyAddU16 => PackedAlu::MultiplyAddU16,
+        VectorPacked::MinU16 => PackedAlu::MinU16,
+        VectorPacked::MinI16 => PackedAlu::MinI16,
+        VectorPacked::MaxU16 => PackedAlu::MaxU16,
+        VectorPacked::MaxI16 => PackedAlu::MaxI16,
+        VectorPacked::ShiftLeftB16 => PackedAlu::ShiftLeftB16,
+        VectorPacked::ShiftRightB16 => PackedAlu::ShiftRightB16,
+        VectorPacked::ArithmeticShiftRightI16 => PackedAlu::ArithmeticShiftRightI16,
+        other => panic!("{other:?} is not a two-source packed operation"),
     }
 }
 
@@ -1140,8 +1621,30 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/vector-convert.bin"),
         include_bytes!("../../../fixtures/rdna2/vector-compare-16.bin"),
         include_bytes!("../../../fixtures/rdna2/vector-compare-f32.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-carry.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-integer.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-compare.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-compare64.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-compare-const.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-subdword-load.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-subdword-store.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-compare-f32.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-float-arithmetic.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-unary-conversion.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-unary-integer.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-unary-rounding.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-int-ternary.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3p-integer.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3p-dot.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3p-f16.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3p-select.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop1-f16-conversions.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop1-int-conversions.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop1-half-rounding.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop1-f32-fract-frexp.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop2-f16.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop2-pkrtz.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-f16.bin"),
         include_bytes!("../../../fixtures/rdna2/scalar-memory.bin"),
         include_bytes!("../../../fixtures/rdna2/runtime-branch.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmask1.bin"),
@@ -1155,7 +1658,7 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    assert_eq!(forms.len(), 216, "forms compared: {forms:?}");
+    assert_eq!(forms.len(), 380, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()
@@ -1437,14 +1940,11 @@ fn distinguishes_llvm_invalid_encodings_from_xenora_subset_rejections() {
         &[0x3803_feff, 0xdead_beef],                           // OR with a literal SRC0
         &[0x3803_fefa, 0xff00_e401],                           // OR DPP
         &[0x3803_fef9, 0x0606_0601],                           // OR SDWA
-        &[0xd51c_0001, 0x0203_ff01],                           // OR e64
         &[0x3402_0480],                                        // Shift with inline SRC0
         &[0x2dff_fe08],                                        // Shift with SGPR SRC0
         &[0x3402_04ff, 0xdead_beef],                           // Shift with literal SRC0
         &[0x2dff_fefa, 0xff00_e401],                           // Shift DPP
         &[0x3402_04f9, 0x0606_0601],                           // Shift SDWA
-        &[0xd51a_0001, 0x0202_0501],                           // Left shift e64
-        &[0xd516_0001, 0x0202_0501],                           // Right shift e64
         &[0x3602_0680],                                        // VOP2 inline source
         &[0xbf8c_3f71],                                        // Different wait counter
         &[0xbf82_ffff],                                        // Backward branch
@@ -1718,7 +2218,7 @@ fn decode_at_resolves_branch_targets_from_the_stream_offset() {
 }
 
 // llvm-mc -triple=amdgcn -mcpu=gfx1030 -show-encoding
-const VOP3_INTEGER_ENCODINGS: [(VectorAluVop3Op, u32); 11] = [
+const VOP3_INTEGER_ENCODINGS: [(VectorAluVop3Op, u32); 17] = [
     // v_mul_i32_i24_e64 v255, v0, v127        ; encoding: [0xff,0x00,0x09,0xd5,0x00,0xff,0x02,0x02]
     (VectorAluVop3Op::MulI32I24, 0xd50900ff),
     // v_mul_hi_i32_i24_e64 v255, v0, v127     ; encoding: [0xff,0x00,0x0a,0xd5,0x00,0xff,0x02,0x02]
@@ -1741,6 +2241,18 @@ const VOP3_INTEGER_ENCODINGS: [(VectorAluVop3Op, u32); 11] = [
     (VectorAluVop3Op::SubNcU32, 0xd52600ff),
     // v_subrev_nc_u32_e64 v255, v0, v127      ; encoding: [0xff,0x00,0x27,0xd5,0x00,0xff,0x02,0x02]
     (VectorAluVop3Op::SubrevNcU32, 0xd52700ff),
+    // v_lshrrev_b32_e64 v255, v0, v127        ; encoding: [0xff,0x00,0x16,0xd5,0x00,0xff,0x02,0x02]
+    (VectorAluVop3Op::LshrrevB32, 0xd51600ff),
+    // v_ashrrev_i32_e64 v255, v0, v127        ; encoding: [0xff,0x00,0x18,0xd5,0x00,0xff,0x02,0x02]
+    (VectorAluVop3Op::AshrrevI32, 0xd51800ff),
+    // v_lshlrev_b32_e64 v255, v0, v127        ; encoding: [0xff,0x00,0x1a,0xd5,0x00,0xff,0x02,0x02]
+    (VectorAluVop3Op::LshlrevB32, 0xd51a00ff),
+    // v_and_b32_e64 v255, v0, v127            ; encoding: [0xff,0x00,0x1b,0xd5,0x00,0xff,0x02,0x02]
+    (VectorAluVop3Op::AndB32, 0xd51b00ff),
+    // v_or_b32_e64 v255, v0, v127             ; encoding: [0xff,0x00,0x1c,0xd5,0x00,0xff,0x02,0x02]
+    (VectorAluVop3Op::OrB32, 0xd51c00ff),
+    // v_xor_b32_e64 v255, v0, v127            ; encoding: [0xff,0x00,0x1d,0xd5,0x00,0xff,0x02,0x02]
+    (VectorAluVop3Op::XorB32, 0xd51d00ff),
 ];
 const VOP3_INTEGER_SOURCE_WORD: u32 = 0x0202_ff00;
 
@@ -1781,6 +2293,12 @@ fn decodes_vop3_integer_fixture() {
         (XnorB32, 10, 1, 255),
         (SubNcU32, 11, 6, 10),
         (SubrevNcU32, 1, 1, 9),
+        (LshrrevB32, 14, 1, 2),
+        (AshrrevI32, 15, 1, 3),
+        (LshlrevB32, 16, 1, 4),
+        (AndB32, 17, 6, 10),
+        (OrB32, 18, 7, 11),
+        (XorB32, 19, 8, 9),
     ];
     let actual: Vec<_> = decoded
         .iter()

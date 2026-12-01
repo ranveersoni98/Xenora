@@ -166,8 +166,8 @@ this wave (all 32 except in a final partial wave, see 7). As an unsigned
 - VOP3A compares outside the integer subset in section 11.
 - SDWA and DPP forms; float compares other than the binary32 forms in 2b
   (F16 and F64); v_cmp_class.
-- 16-bit compares in the decoder and translator (the reference interpreters
-  accept the subset in 2a).
+- Compare widths, encodings and operand classes outside sections 2, 2a, 2b
+  and 11.
 - SRC0 inline float constants (240-248), SGPRs other than s0-s106, TTMPs,
   M0, EXEC_LO/HI, VCC_HI, SCC/VCCZ/EXECZ selectors, LDS direct.
 - A normal-SGPR SRC0 without a known value, when EXEC_LO != 0.
@@ -337,7 +337,7 @@ reference on Apple M5 Pro. There is no RDNA 2 or Xbox hardware evidence.
 
 ## 10. Limitations
 
-- Wave32 only. No `v_cmpx`, SDWA, DPP, or F16 and F64 compares. VOP3 encodings cover the 32-bit integer compares and the six ordered binary32 compares LT, EQ, LE, GT, LG and GE.
+- Wave32 only. No `v_cmpx`, SDWA, DPP, or F16 and F64 compares. VOP3 encodings cover the 32-bit integer compares, the relational 16-bit and relational/constant 64-bit integer compares in the narrowed batches, and all sixteen binary32 compares.
 - A lane-derived VCC_LO cannot reach EXEC or any scalar instruction, so there
   is no divergent execution. That needs its own contract.
 - The skipped region of a runtime `s_cbranch_vccz` holds only integer vector
@@ -372,6 +372,32 @@ LLVM 23 `llvm-mc` for gfx1030 with `+wavefrontsize32` assembles
 `v_cmp_eq_u32_e64 s4, v1, v2` as bytes `04 00 c2 d4 01 05 02 02`.
 Selecting `vcc_lo` changes the first byte to `6a`. The decoder tests cover
 the assembler's words for all sixteen forms. This is encoding evidence.
+
+The signed and unsigned 64-bit relational compares
+`v_cmp_{lt,eq,le,gt,ne,ge}_{i64,u64}_e64` use the same scalar destination,
+modifier and inline-zero SRC2 rules. In the narrowed subset both numeric
+inputs are VGPR pairs in low/high order, so each pair base may be at most
+v254; v255 is rejected because v256 does not exist. Unlike the wider VOPC
+source contract in section 2a, scalar, inline and literal 64-bit sources are
+outside this VOP3 subset and are rejected. Overlapping pairs are permitted.
+The lane test and EXEC masking are those of section 2a, while the explicit
+destination follows the mask-write rules of this section.
+`tests/validation/tests/vop3_compare64.rs` checks equality, low-word and
+high-word boundaries, overlapping and highest valid pairs, partial and empty
+EXEC, absent lanes, destinations s0, s105 and `vcc_lo`, and the malformed
+operand matrix.
+
+The constant forms complete both compare families: `v_cmp_f_f32_e64` and
+`v_cmp_tru_f32_e64` use the binary32 operand rule including its documented
+input ABS/NEG bits, while `v_cmp_{f,t}_{i64,u64}_e64` use the VGPR-pair rule.
+F writes zero; TRU/T writes one for every existing lane enabled by EXEC, so
+an empty EXEC or an absent lane still contributes zero. Although the source
+values cannot affect the result, nonempty execution validates source
+readiness under the same contract error model as the relational forms. Under
+empty EXEC the encoding is accepted without reading sources and the mask is
+zero. `tests/validation/tests/vop3_compare_const.rs` covers NaN and signed
+boundary bit patterns, partial waves, explicit SGPR destinations, source
+readiness, the highest valid pair and the malformed operand matrix.
 
 The compare replaces all 32 bits of SDST with the lane mask from section 3,
 including zero bits for inactive and absent lanes. It leaves SCC and EXEC

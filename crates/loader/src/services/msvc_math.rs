@@ -10,10 +10,9 @@
 //! or update errno.
 
 use super::ServicesState;
-use super::crt_math::{hypot3, hypot3f};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
-use crate::runtime::{Call, Float32, Float64, Return, ServiceContext};
+use crate::runtime::{Call, Float32, Float64, Return};
 use std::sync::Arc;
 
 mod polynomials;
@@ -54,41 +53,7 @@ const POLYNOMIALS: [(Family, usize, &str, &str); 5] = [
     ),
 ];
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "__std_smf_hypot3",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| {
-            let call = Call::new(args, cpu, memory);
-            let (x, y, z) = (call.f64(0)?, call.f64(1)?, call.f64(2)?);
-            let mut context = ServiceContext {
-                state: &s,
-                memory,
-                teb: cpu.gs_base,
-            };
-            let result = hypot3(&mut context, x, y, z)?;
-            Ok(result.place(cpu))
-        },
-    );
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "__std_smf_hypot3f",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| {
-            let call = Call::new(args, cpu, memory);
-            let (x, y, z) = (call.f32(0)?, call.f32(1)?, call.f32(2)?);
-            let mut context = ServiceContext {
-                state: &s,
-                memory,
-                teb: cpu.gs_base,
-            };
-            let result = hypot3f(&mut context, x, y, z)?;
-            Ok(result.place(cpu))
-        },
-    );
+pub(super) fn register(registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {
     for (family, x_slot, wide, narrow) in POLYNOMIALS {
         registry.register_with_status(
             MODULE,

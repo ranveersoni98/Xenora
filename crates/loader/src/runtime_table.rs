@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 470] = [
+pub static SERVICES: [ServiceMetadata; 461] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3699,125 +3699,26 @@ pub static SERVICES: [ServiceMetadata; 470] = [
         tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
     },
     ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_start",
-        parameters: &[Parameter { name: "out", kind: "ptr" }, Parameter { name: "function", kind: "ptr" }, Parameter { name: "argument", kind: "ptr" }],
-        result: "u64",
+        library: "msvcp140_2.dll",
+        symbol: "__std_smf_hypot3",
+        parameters: &[Parameter { name: "x", kind: "f64" }, Parameter { name: "y", kind: "f64" }, Parameter { name: "z", kind: "f64" }],
+        result: "f64",
         status: ServiceStatus::Implemented,
         aliases: &[],
-        failure: "with the documented error answer when the launch cannot complete",
-        reference: "thread.cpp _Thrd_start",
-        tests: &["guest_msvc_thread_create::thrd_create_handoff_and_completion_follow_the_microsoft_contract"],
+        failure: "never: the scaled computation answers every finite or non-finite input, exactly as the contract requires",
+        reference: "smf.cpp __std_smf_hypot3",
+        tests: &["guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow"],
     },
     ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_join",
-        parameters: &[Parameter { name: "descriptor", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }],
-        result: "u64",
+        library: "msvcp140_2.dll",
+        symbol: "__std_smf_hypot3f",
+        parameters: &[Parameter { name: "x", kind: "f32" }, Parameter { name: "y", kind: "f32" }, Parameter { name: "z", kind: "f32" }],
+        result: "f32",
         status: ServiceStatus::Implemented,
         aliases: &[],
-        failure: "with the documented error answer for a descriptor the table does not carry",
-        reference: "thread.cpp _Thrd_join",
-        tests: &["guest_msvc_thread::thread_services_follow_the_microsoft_contract"],
-    },
-    ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_detach",
-        parameters: &[Parameter { name: "descriptor", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "never of its own: THRD_ERROR for an invalid handle is the documented answer, not a failure",
-        reference: "thread.cpp _Thrd_detach",
-        tests: &["guest_msvc_thread::thread_services_follow_the_microsoft_contract"],
-    },
-    ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_exit",
-        parameters: &[Parameter { name: "code", kind: "u32" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "never of its own: the service never returns, unwinding the guest thread exactly as the contract requires",
-        reference: "thread.cpp _Thrd_exit",
-        tests: &["guest_msvc_thread::thread_services_follow_the_microsoft_contract"],
-    },
-    ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_equal",
-        parameters: &[Parameter { name: "left", kind: "ptr" }, Parameter { name: "right", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "with the memory fault unmapped descriptor storage answers",
-        reference: "thread.cpp _Thrd_equal",
-        tests: &["guest_msvc_thread::thread_services_follow_the_microsoft_contract"],
-    },
-    ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_current",
-        parameters: &[Parameter { name: "out", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "with the memory fault unwritable descriptor storage answers",
-        reference: "thread.cpp _Thrd_current",
-        tests: &["guest_msvc_thread::thread_services_follow_the_microsoft_contract"],
-    },
-    ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_id",
-        parameters: &[],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "never: the calling thread always has an identifier",
-        reference: "thread.cpp _Thrd_id",
-        tests: &["guest_msvc_thread::thread_services_follow_the_microsoft_contract"],
-    },
-    ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_yield",
-        parameters: &[],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "never: the cooperation hint always succeeds",
-        reference: "thread.cpp _Thrd_yield",
-        tests: &["guest_msvc_thread::thread_services_follow_the_microsoft_contract"],
-    },
-    ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_sleep",
-        parameters: &[Parameter { name: "duration", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "with the memory fault unmapped timespec storage answers",
-        reference: "thread.cpp _Thrd_sleep",
-        tests: &["guest_msvc_thread::thread_services_follow_the_microsoft_contract"],
-    },
-    ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_abort",
-        parameters: &[],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never of its own: the service never returns, ending the process exactly as the contract requires",
-        reference: "thread.cpp _Thrd_abort",
-        tests: &["guest_msvc_thread_compat::thread_compat_topology_and_abort_follow_the_microsoft_contract"],
-    },
-    ServiceMetadata {
-        library: "msvcp140.dll",
-        symbol: "_Thrd_hardware_concurrency",
-        parameters: &[],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never: the clamped processor count is always available",
-        reference: "thread.cpp _Thrd_hardware_concurrency",
-        tests: &["guest_msvc_thread_compat::thread_compat_topology_and_abort_follow_the_microsoft_contract"],
+        failure: "never: the scaled computation answers every finite or non-finite input, exactly as the contract requires",
+        reference: "smf.cpp __std_smf_hypot3f",
+        tests: &["guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow"],
     },
     ServiceMetadata {
         library: "msvcp140_codecvt_ids.dll",
@@ -8098,91 +7999,23 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_start", ServiceStatus::Implemented, move |args, cpu, memory| {
+    registry.register_with_status("msvcp140_2.dll", "__std_smf_hypot3", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
+        let a0 = call.f64(0)?;
+        let a1 = call.f64(1)?;
+        let a2 = call.f64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_start(&mut context, a0, a1, a2)?;
+        let result: crate::runtime::Float64 = handlers::std_smf_hypot3(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_join", ServiceStatus::Implemented, move |args, cpu, memory| {
+    registry.register_with_status("msvcp140_2.dll", "__std_smf_hypot3f", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
+        let a0 = call.f32(0)?;
+        let a1 = call.f32(1)?;
+        let a2 = call.f32(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_join(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_detach", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_detach(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_exit", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_exit(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_equal", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_equal(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_current", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_current(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_id", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_id(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_yield", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_yield(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_sleep", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_sleep(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_abort", ServiceStatus::Partial, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_abort(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("msvcp140.dll", "_Thrd_hardware_concurrency", ServiceStatus::Partial, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::thrd_hardware_concurrency(&mut context)?;
+        let result: crate::runtime::Float32 = handlers::std_smf_hypot3f(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

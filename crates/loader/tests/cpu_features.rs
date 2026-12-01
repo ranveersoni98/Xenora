@@ -511,6 +511,22 @@ fn fma_is_complete_but_unreported() {
 }
 
 #[test]
+fn endbr32_and_endbr64_are_exact_no_ops_without_cet() {
+    for byte in [0xFA, 0xFB] {
+        let code = [0xF3, 0x0F, 0x1E, byte, 0xF4];
+        let mut cpu = CpuState::new(ENTRY, 0);
+        cpu.gpr[RSI] = 0x1122_3344_5566_7788;
+        cpu.flags = SET;
+        let mut expected = cpu.clone();
+        expected.rip = ENTRY + 4;
+        for (engine, state, exit) in both(&cpu, &code[..4], 1) {
+            assert_eq!(exit, ExitReason::StepLimitExceeded, "{engine}");
+            assert_eq!(state, expected, "{engine}");
+        }
+    }
+}
+
+#[test]
 fn a_guest_can_use_an_instruction_after_testing_its_feature_bit() {
     //       mov eax, 1
     //       cpuid

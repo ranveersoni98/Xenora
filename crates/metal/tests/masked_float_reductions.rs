@@ -126,3 +126,73 @@ fn masked_half_minmax_matches_expected_words() {
         }
     }
 }
+
+const SEGMENTED_SUM: &str = r"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void segmented_sum(device const uint* input [[buffer(0)]],
+                          device uint* output [[buffer(1)]],
+                          uint id [[thread_position_in_grid]],
+                          uint physical_width [[threads_per_simdgroup]]) {
+    const uint row = input[id];
+    if (row == 0xffffffffu) {
+        output[id] = physical_width;
+        return;
+    }
+    const uint lw = physical_width >> 1u;
+    const bool active = (row & 0x10000u) != 0u;
+    float sum = active ? float(row & 0xffffu) * 0.25f : 0.0f;
+    for (uint offset = lw >> 1u; offset > 0u; offset >>= 1u) {
+        sum += simd_shuffle_xor(sum, ushort(offset));
+    }
+    output[id] = as_type<uint>(sum);
+}
+";
+
+fn segment_words(width: usize) -> (Vec<u32>, Vec<u32>) {
+    let segment_width = width / 2;
+    let total = 2 * width;
+    let mut input = Vec::with_capacity(total);
+    let mut expected = Vec::with_capacity(total);
+    for i in 0..total {
+        let segment = i / segment_width;
+        let local = i % segment_width;
+        let mut val = 3 * i + 1;
+        if segment < 3 && local.is_multiple_of(2) {
+            val |= 1 << 16;
+        }
+        input.push(val as u32);
+        let count = segment_width.div_ceil(2);
+        // The active quarters form an arithmetic progression with step six.
+        let quarters = if segment < 3 {
+            count * (3 * segment * segment_width + 1) + 3 * count * (count - 1)
+        } else {
+            0
+        };
+        expected.push((quarters as f32 * 0.25).to_bits());
+    }
+    (input, expected)
+}
+
+#[test]
+fn masked_logical_groups_keep_separate_sums() {
+    let native = NativeCompute::new().expect("native Metal device and queue");
+    let probe = native
+        .run_words(SEGMENTED_SUM, "segmented_sum", &[u32::MAX])
+        .expect("query SIMD width from the segmented reduction pipeline");
+    assert_eq!(probe.len(), 1);
+    let width = probe[0] as usize;
+    assert!(
+        (2..=64).contains(&width) && width.is_power_of_two(),
+        "unexpected SIMD width {width}"
+    );
+    eprintln!("device={} width={width}", native.device_name());
+
+    let (input, expected) = segment_words(width);
+    let output = native
+        .run_words_with_group_width(SEGMENTED_SUM, "segmented_sum", &input, width)
+        .expect("completed logical segment reduction")
+        .output;
+    assert_eq!(output, expected);
+}

@@ -12,7 +12,7 @@ exact revision and known limitations.
 
 ### Added
 
-- Added native Metal regression coverage for software-masked binary32 sums and binary16 minimum and maximum (#654). Each test queries the pipeline SIMD width and checks full and alternating masks against exact CPU expectations. Local Apple M1 Max readback passed with API and shader validation enabled.
+- Added native Metal regression coverage for software-masked binary32 sums and binary16 minimum and maximum (#654). The tests query the pipeline SIMD width and check full and alternating masks against exact CPU expectations. The segmented sum also keeps two logical groups separate within each Metal SIMD group. Local Apple M1 Max readback passed with API and shader validation enabled.
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 

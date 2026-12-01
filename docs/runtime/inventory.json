@@ -12235,7 +12235,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "AcquireSRWLockExclusive"
@@ -12245,7 +12245,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "AcquireSRWLockShared"
@@ -12695,7 +12695,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DeleteCriticalSection"
@@ -12745,7 +12745,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "EnterCriticalSection"
@@ -14255,7 +14255,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeCriticalSection"
@@ -14265,7 +14265,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeCriticalSectionAndSpinCount"
@@ -14275,7 +14275,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeCriticalSectionEx"
@@ -14295,7 +14295,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeSRWLock"
@@ -14405,7 +14405,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LeaveCriticalSection"
@@ -14915,7 +14915,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseSRWLockExclusive"
@@ -14925,7 +14925,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseSRWLockShared"
@@ -15145,7 +15145,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetCriticalSectionSpinCount"
@@ -15545,7 +15545,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TryAcquireSRWLockExclusive"
@@ -15555,7 +15555,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TryAcquireSRWLockShared"
@@ -15565,7 +15565,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "TryEnterCriticalSection"
@@ -25670,13 +25670,13 @@
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 33,
-    "manual_services": 932,
+    "manual_services": 931,
     "ordinal_aliases": 35,
     "partial": 1070,
     "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 460,
-    "typed_services": 460,
+    "typed_registry_entries": 461,
+    "typed_services": 461,
     "wanted_imports": null,
     "wanted_missing": null
   },

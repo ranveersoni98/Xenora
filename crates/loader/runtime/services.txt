@@ -7948,3 +7948,136 @@ service ucrtbase.dll _findclose(handle: ptr) -> u64
     ref corecrt_io.h _findclose
     alias api-ms-win-crt-filesystem-l1-1-0.dll
     test runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends
+
+# The CRT fullpath service of ucrtbase: GetFullPathName of the narrow form
+# with the CRT contract — errno and a null return instead of GetLastError
+# and zero. A null buffer means the caller wants a heap copy it frees, and
+# the display form is lowercase because the drive's names are case-folded.
+
+service ucrtbase.dll _fullpath(buffer: ptr, input: ptr, size: u64) -> u64
+    handler crt_fullpath
+    status partial
+    fails null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated or the output cannot be written in this model; unreadable guest input can fault
+    ref stdlib.h _fullpath
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    test runtime_crtfullpath::the_crt_fullpath_resolves_with_the_errno_contract
+
+service kernel32.dll FindFirstVolumeW(buffer: ptr, capacity: u64) -> u64
+    handler find_first_volume_w
+    status partial
+    fails with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model
+    ref fileapi.h FindFirstVolumeW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+service kernel32.dll FindFirstVolumeA(buffer: ptr, capacity: u64) -> u64
+    handler find_first_volume_a
+    status partial
+    fails with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model
+    ref fileapi.h FindFirstVolumeA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+service kernel32.dll FindNextVolumeW(handle: ptr) -> u64
+    handler find_next_volume
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model
+    ref fileapi.h FindNextVolumeW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+service kernel32.dll FindNextVolumeA(handle: ptr) -> u64
+    handler find_next_volume
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model
+    ref fileapi.h FindNextVolumeA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+service kernel32.dll GetVolumeInformationW(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64
+    handler get_volume_information_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model
+    ref fileapi.h GetVolumeInformationW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumeInformationA(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64
+    handler get_volume_information_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model
+    ref fileapi.h GetVolumeInformationA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumeNameForVolumeMountPointW(point: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_name_for_mount_point_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model
+    ref fileapi.h GetVolumeNameForVolumeMountPointW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumeNameForVolumeMountPointA(point: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_name_for_mount_point_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model
+    ref fileapi.h GetVolumeNameForVolumeMountPointA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumePathNamesForVolumeNameW(name: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_path_names_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model
+    note The legacy three-argument subset omits the returned length pointer and retains its existing buffer-capacity conventions.
+    ref fileapi.h GetVolumePathNamesForVolumeNameW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumePathNamesForVolumeNameA(name: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_path_names_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model
+    note The legacy three-argument subset omits the returned length pointer and retains its existing buffer-capacity conventions.
+    ref fileapi.h GetVolumePathNamesForVolumeNameA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetDiskFreeSpaceA(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64
+    handler get_disk_free_space_a
+    status partial
+    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter
+    ref fileapi.h GetDiskFreeSpaceA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs
+
+service kernel32.dll GetDiskFreeSpaceW(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64
+    handler get_disk_free_space_w
+    status partial
+    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter
+    ref fileapi.h GetDiskFreeSpaceW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs
+
+service kernel32.dll ReadFile(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64
+    handler read_file
+    status partial
+    fails zero for unsupported transfer sizes, unsupported overlapped/pipe shapes or a blocking pipe read, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unwritable output or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled
+    alias api-ms-win-core-file-l1-1-0.dll
+    ref fileapi.h ReadFile
+    test runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file
+    test crt_files::a_file_written_through_a_c_stream_is_read_through_win32
+    test runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp
+    test runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors
+
+service kernel32.dll WriteFile(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64
+    handler write_file
+    status partial
+    fails zero for unsupported transfer sizes or overlapped/pipe shapes, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unreadable input or unwritable count, disk or pipe budget exhaustion, a closed pipe reader or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled
+    alias api-ms-win-core-file-l1-1-0.dll
+    ref fileapi.h WriteFile
+    test runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file
+    test crt_files::a_file_written_through_win32_is_read_through_a_c_stream
+    test runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp
+    test runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors

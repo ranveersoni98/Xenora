@@ -72,8 +72,11 @@ and [PR #1964](https://github.com/ranveersoni98/Xenora/pull/1964) covered the
 first 19 rows and merged at `9f91c6501`. VMOVNTDQA ymm, m256 remains refused.
 The open [PR #2069](https://github.com/ranveersoni98/Xenora/pull/2069) also
 proposes the four VEX reciprocal mnemonics in its registry at `f50b6d6d`.
-Those changes remain candidate-level until independently accepted. The other
-AVX and AVX2 instruction families are represented in the registry, but
+Independent probe compilation on that exact head failed before instruction
+execution. The generated `Op` lacked the `Rdtscp` variant referenced by
+`crates/loader/src/x86_exec.rs` at lines 1050 and 1060. These reciprocal forms
+remain candidate-level until independently accepted. The other AVX and AVX2
+instruction families are represented in the registry, but
 operand/prefix coverage and correct execution require separate verification.
 Reserved encodings are not evidence that legal instructions are missing.
 
@@ -265,13 +268,15 @@ CARGO_BUILD_JOBS=2 cargo test --locked --target aarch64-apple-darwin -p xenora-l
 On 2026-12-01, Apple M1 Max, macOS 27.2.1, Rust 1.100.0 and native Clang
 23.1.6, the initial run used `origin/main` at `b113b5bac`. After rebasing
 onto `7dcd9317`, the fixture rebuild compared all three guest images byte for
-byte and the focused test suite was repeated. The final focused run rebased
+byte and the focused test suite was repeated. The next focused run rebased
 onto `9f91c6501`, where the prior wide-ostream regression also passed. `file`, `lipo -archs` and `otool -L`
 identified the compiler, linker and Rust tools as ARM64 host executables.
-The earlier focused suite passed 84 tests and the final focused suite passed
-86 tests, both with zero failures and zero ignored. The final total includes
-the upstream-added AVX2 width test and the wide-ostream baseline control,
-plus 31 new tests. Eight exercise the isolated state-image model, and 14 exercise
+The earlier focused suite passed 84 tests and the subsequent suite passed
+86 tests, both with zero failures and zero ignored. The latter total includes
+the upstream-added AVX2 width test, the wide-ostream baseline control and 31
+new tests. On the latest base `590631df7`, the nine CPU-focused integration
+suites passed 85 tests with zero failures and zero ignored; the wide-ostream
+control was left to the full workspace run. Eight exercise the isolated state-image model, and 14 exercise
 the x87 stack and conversion model. This is class A local execution evidence for these synthetic
 cases and this host. Independent feature acceptance and comparison with x86
 hardware remain pending. Xbox hardware and commercial game execution are
@@ -284,5 +289,11 @@ format and strict Clippy also failed on unchanged source warnings on that
 base. The rebased candidate at `9f91c6501` passed workspace format, strict
 workspace Clippy, generated x86/status/runtime inventory checks, claims and
 dependency audits, and both fixture reproduction checks. The wide-ostream
-control also passed locally. No ignored GPU test is counted as
-native GPU verification.
+control also passed locally. The full workspace run at `9f91c6501` reported
+3,300 passed, 142 failed and 139 ignored. All 142 failures were in the unchanged
+`runtime_services` suite, whose fixtures exceeded the import descriptor limit.
+Upstream commit `d59e4f0e8` grouped fixture imports by module, preserving the
+descriptor limit. On the latest base `590631df7`, workspace formatting and
+strict Clippy passed, along with the generated x86 table, status, runtime
+inventory, claims and dependency audits and all three fixture reproduction
+checks. No ignored GPU test is counted as native GPU verification.

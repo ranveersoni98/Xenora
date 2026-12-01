@@ -51,9 +51,15 @@ done
 compile "$here/witness.cpp" -o rethrow.obj
 compile -DRETHROW_HELPER "$here/witness.cpp" -o helper.obj
 compile "$here/noactive.cpp" -o noactive.obj
+compile "$here/fresh_nested.cpp" -o nested.obj
+compile -DFRESH_NESTED_CONTROL "$here/fresh_nested.cpp" -o nested-control.obj
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/msvc-eh3-rethrow.exe" rethrow.obj type-info.obj kernel32.lib vcruntime140.lib
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/msvc-eh3-rethrow-helper.exe" helper.obj type-info.obj kernel32.lib vcruntime140.lib
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/msvc-eh3-noactive.exe" noactive.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-fresh-nested.exe" nested.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-fresh-nested-control.exe" nested-control.obj type-info.obj kernel32.lib vcruntime140.lib

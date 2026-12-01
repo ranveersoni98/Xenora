@@ -866,67 +866,72 @@ fn end_of_stack(rip: u64) -> bool {
     )
 }
 
-/// Read the unwind handler-data RVA of one function table entry. Chained
-/// unwind data is not the contiguous parent/funclet shape this reconstruction
-/// supports.
-fn unwind_handler_data(memory: &GuestMemory, base: u64, entry: u64) -> Result<u64, ExitReason> {
-    let info = at(base, u64::from(memory.read_u32(entry + 8).map_err(fault)?))?;
-    let header = memory.read_u32(info).map_err(fault)?.to_le_bytes();
-    if header[0] & 0x7 != 1 || header[0] >> 3 & UNW_FLAG_CHAININFO != 0 {
-        return Err(ExitReason::InvalidUnwind);
-    }
-    if header[0] >> 3 & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) == 0 {
-        return Ok(0);
-    }
-    let count = u64::from(header[2]);
-    let slot = info + 4 + 2 * ((count + 1) & !1);
-    Ok(u64::from(memory.read_u32(slot + 4).map_err(fault)?))
-}
-
-/// Find the parent body address used when unwinding out of an EH3 catch
-/// funclet. Clang emits parent and funclet RUNTIME_FUNCTION entries sharing
-/// the same image-relative FuncInfo. The parent is the earliest such entry
-/// before the funclet. Its post-prolog address is outside every EH state, so
-/// the reconstructed frame restores linkage without repeating cleanup already
-/// performed through the funclet's shared state machine.
-fn eh3_catch_parent_ip(memory: &GuestMemory, funclet: u64) -> Result<u64, ExitReason> {
-    let Some((base, funclet_entry)) = lookup(memory, funclet)? else {
-        return Err(ExitReason::InvalidUnwind);
-    };
-    let table = memory
-        .function_tables
-        .iter()
-        .find(|table| funclet >= table.base && funclet - table.base < table.size)
-        .ok_or(ExitReason::InvalidUnwind)?;
-    let wanted = unwind_handler_data(memory, base, funclet_entry)?;
-    let funclet_index = (funclet_entry - table.table) / 12;
-    let mut parent_entry = None;
-    for index in (0..funclet_index).rev() {
-        let entry = table.table + index * 12;
-        if unwind_handler_data(memory, base, entry)? != wanted {
-            break;
-        }
-        parent_entry = Some(entry);
-    }
-    let parent_entry = parent_entry.ok_or(ExitReason::InvalidUnwind)?;
-    let begin = at(
-        base,
-        u64::from(memory.read_u32(parent_entry).map_err(fault)?),
-    )?;
-    let end = at(
-        base,
-        u64::from(memory.read_u32(parent_entry + 4).map_err(fault)?),
-    )?;
+/// The nonzero language-handler and FuncInfo RVAs of an EH3 function entry.
+/// Reject chained or absent handler metadata for this EH3 ABI.
+fn eh3_handler_identity(
+    memory: &GuestMemory,
+    base: u64,
+    entry: u64,
+) -> Result<(u32, u32), ExitReason> {
+    span(entry, 12)?;
     let info = at(
         base,
-        u64::from(memory.read_u32(parent_entry + 8).map_err(fault)?),
+        u64::from(memory.read_u32(at(entry, 8)?).map_err(fault)?),
     )?;
-    let prolog = u64::from(memory.read_u8(info + 1).map_err(fault)?);
-    let ip = at(begin, prolog)?;
-    if ip >= end {
+    span(info, UNWIND_INFO_SPAN)?;
+    let header = memory.read_u32(info).map_err(fault)?.to_le_bytes();
+    let flags = header[0] >> 3;
+    if header[0] & 7 != 1
+        || flags & UNW_FLAG_CHAININFO != 0
+        || flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) == 0
+    {
         return Err(ExitReason::InvalidUnwind);
     }
-    Ok(ip)
+    let count = u64::from(header[2]);
+    let slot = at(info, 4 + 2 * ((count + 1) & !1))?;
+    let handler = memory.read_u32(slot).map_err(fault)?;
+    let data = memory.read_u32(at(slot, 4)?).map_err(fault)?;
+    if handler == 0 || data == 0 {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    Ok((handler, data))
+}
+
+/// Restore linkage through the frame that selected this catch. Its saved
+/// context still names the real instruction and physical stack frame, and
+/// EH3 parent and catch funclet use the same FuncInfo. The catch funclet's
+/// state machine already searched or unwound the shared scopes; unwind the
+/// parent registers and stack without visiting its language handler again.
+/// This also works when the saved parent is itself an outer catch funclet.
+fn eh3_parent_caller(
+    memory: &GuestMemory,
+    teb: u64,
+    catch_frame: u64,
+    funclet: u64,
+) -> Result<(CpuState, CpuState), ExitReason> {
+    let parent = memory
+        .eh3_catches
+        .get(&(teb, catch_frame))
+        .ok_or(ExitReason::InvalidUnwind)?
+        .parent_context()?;
+    let Some((base, parent_entry)) = lookup(memory, parent.rip)? else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    let Some((funclet_base, funclet_entry)) = lookup(memory, funclet)? else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    if base != funclet_base
+        || eh3_handler_identity(memory, base, parent_entry)?
+            != eh3_handler_identity(memory, base, funclet_entry)?
+    {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let mut caller = parent.clone();
+    let found = virtual_unwind(memory, base, parent_entry, &mut caller, 0)?;
+    if found.establisher != catch_frame || caller.get(Register::Rsp) <= parent.get(Register::Rsp) {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    Ok((parent, caller))
 }
 
 /// Walk frames from `dispatch.next` until a handler must run or the dispatch ends.
@@ -968,14 +973,25 @@ fn walk(
                 .eh3_frames
                 .get(&(teb, frame.get(Register::Rsp)))
                 .ok_or(ExitReason::InvalidUnwind)?;
-            dispatch.next = match walk.catch_funclet() {
-                Some(funclet) => {
-                    let parent_ip = eh3_catch_parent_ip(memory, funclet)?;
-                    walk.catch_unwind_frame(parent_ip)
-                        .ok_or(ExitReason::InvalidUnwind)?
+            if let (Some(catch_frame), Some(funclet)) = (walk.catch_frame(), walk.catch_funclet()) {
+                let (parent, caller) = eh3_parent_caller(memory, teb, catch_frame, funclet)?;
+                dispatch.frames += 1;
+                if dispatch.frames > MAX_FRAMES {
+                    return Err(ExitReason::InvalidUnwind);
                 }
-                None => walk.caller(memory)?,
-            };
+                if let Some(target) = dispatch.unwind {
+                    if catch_frame > target.frame {
+                        return Err(ExitReason::InvalidUnwind);
+                    }
+                    if catch_frame == target.frame {
+                        return install(parent, target, cpu, memory);
+                    }
+                }
+                dispatch.next = caller;
+                dispatch.leaf = false;
+            } else {
+                dispatch.next = walk.caller(memory)?;
+            }
             continue;
         }
         if end_of_stack(frame.rip) {
@@ -1112,12 +1128,18 @@ fn install(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    if target.ip != EH3_CATCH {
+    let teb = cpu.gs_base;
+    if target.ip == EH3_CATCH {
+        memory
+            .eh3_catches
+            .get_mut(&(teb, target.frame))
+            .ok_or(ExitReason::InvalidUnwind)?
+            .remember_parent(&frame)?;
+    } else {
         memory.fetch_instruction_byte(target.ip).map_err(fault)?;
     }
     frame.rip = target.ip;
     frame.set(Register::Rax, target.value);
-    let teb = cpu.gs_base;
     let rsp = frame.get(Register::Rsp);
     memory
         .exception_frames
@@ -1141,7 +1163,7 @@ fn install(
     });
     for catch_frame in retired_catches {
         if let Some(catch) = memory.eh3_catches.remove(&(teb, catch_frame)) {
-            catch.release_abandoned(memory)?;
+            catch.release_abandoned(teb, memory)?;
         }
     }
     *cpu = frame;

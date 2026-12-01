@@ -19,6 +19,8 @@ exact revision and known limitations.
 
 - The ARM64 dynamic binary translator now lowers SSE4.2 CRC32 directly through AArch64 CRC32C instructions when runtime feature detection reports host support. Byte, word, dword and qword sources preserve x86 little-endian consumption, initial-CRC truncation, destination widths and fault-before-commit behavior; hosts without the extension keep the interpreter fallback (#2320).
 
+- The ARM64 dynamic binary translator now lowers register-destination CMPXCHG directly for byte through qword widths. The lowering preserves exact comparison flags, high-byte access, partial-register rules, operand aliasing and the rule that equality does not write the accumulator; memory destinations and locked forms deliberately remain on the shared semantics pending a sound atomic guest-memory backing (#2324).
+
 ### Fixed
 
 - Repair the independent shader validation after the corruption merged in #2171: restore the crushed VOP3P match arms and decoder block, the SOPC bit-test/wide-compare decode arms, the VOP3A decode coverage (multiply, carry and conditional-select forms), the missing `vector_integer` multiply opcodes and the dropped enum derives, and read the compiler error by reference in the rejection harnesses. The validation suite compiles again and every CPU test passes.

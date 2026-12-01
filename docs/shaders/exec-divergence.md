@@ -61,10 +61,14 @@ was not previously decoded.
 
 ## Loops
 
-Backward branches remain refused in this subset. Bounded structured loops
-whose trip count is compile-time are already unrolled by the forward-branch
-machinery and need no dynamic support; data-dependent loop masks are future
-work and are documented as a limitation.
+Bounded structured loops whose trip count is compile-time are supported: a
+scalar countdown (or another compile-time-resolved condition) controlling a
+backward branch is unrolled statically by the lifter, with a fuel bound
+turning non-terminating programs into compile errors. The loop body may
+carry a run-time EXEC mask, so lanes enter and leave the predicated writes
+of each iteration exactly as the mask dictates. Run-time backward branches
+remain refused: a loop body may not contain a run-time branch region, and
+data-dependent loop masks are future work.
 
 ## Metal
 

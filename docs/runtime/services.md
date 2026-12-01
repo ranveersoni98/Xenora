@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 842 |
+| Services with a declared ABI | 849 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 827 |
-| Unique handler implementations | 757 |
+| Generated adapters | 834 |
+| Unique handler implementations | 764 |
 | Implemented | 196 |
-| Partial | 643 |
+| Partial | 650 |
 | Stub | 3 |
-| Conformance-tested through guest dispatch | 842 |
-| API-set aliases (not services) | 701 |
+| Conformance-tested through guest dispatch | 849 |
+| API-set aliases (not services) | 706 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -353,6 +353,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Cnd_register_at_thread_exit` | `(cnd: ptr, mtx: ptr, res: ptr) -> u64` | implemented | never: recording the notification always succeeds |
 | `msvcp140.dll!_Cnd_unregister_at_thread_exit` | `(mtx: ptr) -> u64` | implemented | never: dropping the registrations always succeeds |
 | `msvcp140.dll!_Cnd_do_broadcast_at_thread_exit` | `() -> u64` | implemented | never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires |
+| `msvcp140_atomic_wait.dll!__std_atomic_wait_get_deadline` | `(timeout: u64) -> u64` | partial | never: the arithmetic always answers, the infinite sentinel passing through unchanged |
+| `msvcp140_atomic_wait.dll!__std_atomic_wait_get_remaining_timeout` | `(deadline: u64) -> u64` | partial | never: the saturating arithmetic always answers, the infinite sentinel answering the documented maximum |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
@@ -861,3 +863,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!InitOnceBeginInitialize` | `(once: ptr, flags: u32, pending: ptr, context: ptr) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags or a null pending out-parameter, 0 with ERROR_NOT_SUPPORTED for the async form, and 0 with ERROR_GEN_FAILURE for a check-only miss |
 | `kernel32.dll!InitOnceComplete` | `(once: ptr, flags: u32, context: u64) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, the async form or a reserved context, and 0 with ERROR_GEN_FAILURE when the caller owns no pending initialization |
 | `kernel32.dll!InitOnceExecuteOnce` | `(once: ptr, initializer: ptr, parameter: ptr, context: ptr) -> u32` | partial | 0 when the initializer reports failure or produces a reserved context, never an error of its own |
+| `kernel32.dll!InitializeSListHead` | `(header: ptr) -> u64` | partial | never of its own: a null or misaligned header is a memory fault exactly as documented |
+| `kernel32.dll!QueryDepthSList` | `(header: ptr) -> u64` | partial | never of its own: a null or misaligned header is a memory fault exactly as documented |
+| `kernel32.dll!InterlockedPushEntrySList` | `(header: ptr, entry: ptr) -> u64` | partial | never of its own: a null or misaligned entry or a full list stops the guest as honestly unsupported |
+| `kernel32.dll!InterlockedPopEntrySList` | `(header: ptr) -> u64` | partial | never of its own: an empty list answers null as documented and a corrupt entry stops the guest as honestly unsupported |
+| `kernel32.dll!InterlockedFlushSList` | `(header: ptr) -> u64` | partial | never of its own: a null or misaligned header is a memory fault exactly as documented |

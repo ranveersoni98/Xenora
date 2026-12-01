@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
 const SYNCH_API_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
-const SLIST_API: &str = "api-ms-win-core-interlocked-l1-1-0.dll";
 const FLS_API: &str = "api-ms-win-core-fibers-l1-1-0.dll";
 
 const ERROR_GEN_FAILURE: u32 = 31;
@@ -566,9 +565,7 @@ fn write_slist(
     memory.write_bytes(header, &bytes).map_err(fault)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    register_slist(registry, state);
-}
+pub(super) fn register(_registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {}
 
 /// `InitializeCriticalSection`: initialize the caller's cell with no spin
 /// count. Reinitializing live state is the documented unsupported case.
@@ -1097,76 +1094,81 @@ pub(super) fn init_once_initialize(
     Ok(())
 }
 
-fn register_slist(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    registry.register(KERNEL32, "InitializeSListHead", |args, _, mem| {
-        read_slist(mem, args.rcx)?;
-        write_slist(mem, args.rcx, 0, 0, 0)?;
-        Ok(0)
-    });
-
-    registry.register(KERNEL32, "QueryDepthSList", |args, _, mem| {
-        Ok(read_slist(mem, args.rcx)?.0)
-    });
-
-    // Services run one at a time, which makes each list update atomic with
-    // respect to other services.
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "InterlockedPushEntrySList",
-        move |args, _, mem| {
-            let _serial = s.synch.lock().expect("guest synchronization state");
-            let (header, entry) = (args.rcx, args.rdx);
-            let (depth, sequence, first) = read_slist(mem, header)?;
-            if entry == 0 || !entry.is_multiple_of(SLIST_ALIGNMENT) || depth == SLIST_MAX_DEPTH {
-                return unsupported();
-            }
-            mem.write_u64(entry, first).map_err(fault)?;
-            write_slist(
-                mem,
-                header,
-                depth + 1,
-                (sequence + 1) & 0xffff_ffff_ffff,
-                entry,
-            )?;
-            Ok(first)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "InterlockedPopEntrySList", move |args, _, mem| {
-        let _serial = s.synch.lock().expect("guest synchronization state");
-        let (depth, sequence, first) = read_slist(mem, args.rcx)?;
-        if first == 0 {
-            return Ok(0);
-        }
-        let next = mem.read_u64(first).map_err(fault)?;
-        if !next.is_multiple_of(SLIST_ALIGNMENT) || depth == 0 {
-            return unsupported();
-        }
-        write_slist(mem, args.rcx, depth - 1, sequence, next)?;
-        Ok(first)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "InterlockedFlushSList", move |args, _, mem| {
-        let _serial = s.synch.lock().expect("guest synchronization state");
-        let (_, sequence, first) = read_slist(mem, args.rcx)?;
-        write_slist(mem, args.rcx, 0, sequence, 0)?;
-        Ok(first)
-    });
-
-    for symbol in [
-        "InitializeSListHead",
-        "QueryDepthSList",
-        "InterlockedPushEntrySList",
-        "InterlockedPopEntrySList",
-        "InterlockedFlushSList",
-    ] {
-        registry.alias(SLIST_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
+pub(super) fn initialize_slist_head_typed(
+    memory: &mut crate::memory::GuestMemory,
+    header: u64,
+) -> Result<u64, ExitReason> {
+    read_slist(memory, header)?;
+    write_slist(memory, header, 0, 0, 0)?;
+    Ok(0)
 }
+
+/// QueryDepthSList answers the depth field exactly as documented.
+pub(super) fn query_depth_slist_typed(
+    memory: &mut crate::memory::GuestMemory,
+    header: u64,
+) -> Result<u64, ExitReason> {
+    Ok(read_slist(memory, header)?.0)
+}
+
+/// InterlockedPushEntrySList pushes one entry. Services run one at a time,
+/// which makes each list update atomic with respect to other services.
+pub(super) fn interlocked_push_entry_slist_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    header: u64,
+    entry: u64,
+) -> Result<u64, ExitReason> {
+    let _serial = state.synch.lock().expect("guest synchronization state");
+    let (depth, sequence, first) = read_slist(memory, header)?;
+    if entry == 0 || !entry.is_multiple_of(SLIST_ALIGNMENT) || depth == SLIST_MAX_DEPTH {
+        return unsupported();
+    }
+    memory.write_u64(entry, first).map_err(fault)?;
+    write_slist(
+        memory,
+        header,
+        depth + 1,
+        (sequence + 1) & 0xffff_ffff_ffff,
+        entry,
+    )?;
+    Ok(first)
+}
+
+/// InterlockedPopEntrySList pops one entry, answering null on an empty list
+/// exactly as documented.
+pub(super) fn interlocked_pop_entry_slist_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    header: u64,
+) -> Result<u64, ExitReason> {
+    let _serial = state.synch.lock().expect("guest synchronization state");
+    let (depth, sequence, first) = read_slist(memory, header)?;
+    if first == 0 {
+        return Ok(0);
+    }
+    let next = memory.read_u64(first).map_err(fault)?;
+    if !next.is_multiple_of(SLIST_ALIGNMENT) || depth == 0 {
+        return unsupported();
+    }
+    write_slist(memory, header, depth - 1, sequence, next)?;
+    Ok(first)
+}
+
+/// InterlockedFlushSList removes every entry exactly as documented.
+pub(super) fn interlocked_flush_slist_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    header: u64,
+) -> Result<u64, ExitReason> {
+    let _serial = state.synch.lock().expect("guest synchronization state");
+    let (_, sequence, first) = read_slist(memory, header)?;
+    write_slist(memory, header, 0, sequence, 0)?;
+    Ok(first)
+}
+
+/// `TlsAlloc`: allocate a slot index, clearing any leftover values of a
+/// recycled one.
 
 /// `TlsAlloc`: allocate a slot index, clearing any leftover values of a
 /// recycled one.

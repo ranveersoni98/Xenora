@@ -1245,7 +1245,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_streambuf::register(registry, locale_state);
-    msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
 
@@ -2512,6 +2511,22 @@ pub(crate) mod handlers {
         xinput_get_capabilities, xinput_get_dsound_audio_device_guids, xinput_get_keystroke,
         xinput_get_state, xinput_set_state,
     };
+
+    /// __std_atomic_wait_get_deadline: the uptime deadline for a relative timeout.
+    pub fn atomic_wait_get_deadline(
+        context: &mut ServiceContext<'_>,
+        timeout: u64,
+    ) -> Outcome<u64> {
+        super::msvc_stl::atomic_wait_get_deadline_typed(context.state, timeout)
+    }
+
+    /// __std_atomic_wait_get_remaining_timeout: remaining milliseconds to a deadline.
+    pub fn atomic_wait_get_remaining_timeout(
+        context: &mut ServiceContext<'_>,
+        deadline: u64,
+    ) -> Outcome<u64> {
+        super::msvc_stl::atomic_wait_get_remaining_timeout_typed(context.state, deadline)
+    }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
     pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
@@ -8988,5 +9003,42 @@ pub(crate) mod handlers {
             parameter,
             context_out,
         )
+    }
+
+    /// InitializeSListHead resets the header.
+    pub fn initialize_slist_head(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
+        super::synch::initialize_slist_head_typed(context.memory, header)
+    }
+
+    /// QueryDepthSList answers the depth field.
+    pub fn query_depth_slist(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
+        super::synch::query_depth_slist_typed(context.memory, header)
+    }
+
+    /// InterlockedPushEntrySList pushes one entry.
+    pub fn interlocked_push_entry_slist(
+        context: &mut ServiceContext<'_>,
+        header: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        super::synch::interlocked_push_entry_slist_typed(
+            context.state,
+            context.memory,
+            header,
+            entry,
+        )
+    }
+
+    /// InterlockedPopEntrySList pops one entry, answering null when empty.
+    pub fn interlocked_pop_entry_slist(
+        context: &mut ServiceContext<'_>,
+        header: u64,
+    ) -> Outcome<u64> {
+        super::synch::interlocked_pop_entry_slist_typed(context.state, context.memory, header)
+    }
+
+    /// InterlockedFlushSList removes every entry.
+    pub fn interlocked_flush_slist(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
+        super::synch::interlocked_flush_slist_typed(context.state, context.memory, header)
     }
 }

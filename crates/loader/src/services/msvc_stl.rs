@@ -129,43 +129,6 @@ pub(super) fn register_vcruntime_memory(registry: &mut ImportRegistry) {
     }
 }
 
-/// Microsoft STL atomic-wait deadline arithmetic, using the same guest clock
-/// as GetTickCount64. This does not implement atomic waiting or notification.
-pub(super) fn register_atomic_deadlines(
-    registry: &mut ImportRegistry,
-    state: &Arc<super::ServicesState>,
-) {
-    const ATOMIC: &str = "msvcp140_atomic_wait.dll";
-    let clock = Arc::clone(state);
-    registry.register_with_status(
-        ATOMIC,
-        "__std_atomic_wait_get_deadline",
-        ServiceStatus::Partial,
-        move |args, _, _| {
-            Ok(if args.rcx == u64::MAX {
-                u64::MAX
-            } else {
-                clock.uptime_millis().wrapping_add(args.rcx)
-            })
-        },
-    );
-    let clock = Arc::clone(state);
-    registry.register_with_status(
-        ATOMIC,
-        "__std_atomic_wait_get_remaining_timeout",
-        ServiceStatus::Partial,
-        move |args, _, _| {
-            if args.rcx == u64::MAX {
-                return Ok(u64::from(u32::MAX));
-            }
-            Ok(args
-                .rcx
-                .saturating_sub(clock.uptime_millis())
-                .min(864_000_000))
-        },
-    );
-}
-
 const OSTREAM_FLUSH: &str = "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ";
 
 // Exact signed iostate imports for the narrow stream state surface (#1561).
@@ -1267,4 +1230,31 @@ pub(super) fn ctype_do_widen_typed(narrow: u64) -> Result<u64, ExitReason> {
 fn facet_lock() -> &'static Arc<Mutex<()>> {
     static LOCK: std::sync::OnceLock<Arc<Mutex<()>>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| Arc::new(Mutex::new(())))
+}
+
+/// `__std_atomic_wait_get_deadline`: the uptime deadline for a relative
+/// timeout, the infinite sentinel passing through unchanged.
+pub(super) fn atomic_wait_get_deadline_typed(
+    state: &ServicesState,
+    timeout: u64,
+) -> Result<u64, ExitReason> {
+    Ok(if timeout == u64::MAX {
+        u64::MAX
+    } else {
+        state.uptime_millis().wrapping_add(timeout)
+    })
+}
+
+/// `__std_atomic_wait_get_remaining_timeout`: the remaining milliseconds to
+/// a deadline, clamped exactly as the documented contract clamps.
+pub(super) fn atomic_wait_get_remaining_timeout_typed(
+    state: &ServicesState,
+    deadline: u64,
+) -> Result<u64, ExitReason> {
+    if deadline == u64::MAX {
+        return Ok(u64::from(u32::MAX));
+    }
+    Ok(deadline
+        .saturating_sub(state.uptime_millis())
+        .min(864_000_000))
 }

@@ -303,6 +303,8 @@ fn graphics_unary(op: VectorUnaryOp) -> bool {
             | VectorUnaryOp::ConvertF16ToI16
             | VectorUnaryOp::ConvertF32ToU32
             | VectorUnaryOp::ConvertF32ToI32
+            | VectorUnaryOp::ConvertRpiF32ToI32
+            | VectorUnaryOp::ConvertFlrF32ToI32
             | VectorUnaryOp::ConvertI4ToF32
             | VectorUnaryOp::TruncateF16
             | VectorUnaryOp::FloorF16
@@ -440,6 +442,8 @@ fn uses_float_int(stage: &StageIr) -> bool {
             Op::Unary(
                 VectorUnary::ConvertF32ToU32
                     | VectorUnary::ConvertF32ToI32
+                    | VectorUnary::ConvertRpiF32ToI32
+                    | VectorUnary::ConvertFlrF32ToI32
                     | VectorUnary::ConvertI4ToF32,
                 _
             )

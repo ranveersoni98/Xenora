@@ -109,6 +109,8 @@ OPERATIONS = {
     # VOP1 binary32 to integer and 4-bit offset conversions (#2209).
     "cvt_u32_f32": "ConvertF32ToU32",
     "cvt_i32_f32": "ConvertF32ToI32",
+    "cvt_rpi_i32_f32": "ConvertRpiF32ToI32",
+    "cvt_flr_i32_f32": "ConvertFlrF32ToI32",
     "cvt_off_f32_i4": "ConvertI4ToF32",
     # VOP1 binary16 rounding and packed saturation (#2219).
     "trunc_f16": "TruncateF16",
@@ -148,7 +150,8 @@ UNARY = {
     "trunc", "ceil", "rndne", "floor",
     *CONVERSIONS,
     "cvt_f32_f16", "cvt_f16_f32", "cvt_f16_u16", "cvt_f16_i16",
-    "cvt_u16_f16", "cvt_i16_f16", "cvt_u32_f32", "cvt_i32_f32", "cvt_off_f32_i4",
+    "cvt_u16_f16", "cvt_i16_f16", "cvt_u32_f32", "cvt_i32_f32",
+    "cvt_rpi_i32_f32", "cvt_flr_i32_f32", "cvt_off_f32_i4",
     "trunc_f16", "floor_f16", "ceil_f16", "rndne_f16", "sat_pk_u8_i16",
     "fract_f16", "frexp_mant_f16", "frexp_exp_i16_f16",
     "fract_f32", "frexp_mant_f32", "frexp_exp_i32_f32",
@@ -202,7 +205,8 @@ VOPC_F32_RULE = "vopc_vcc_f32"
 FLOAT_RULE_OPERATIONS = {
     "vop1_f32": FLOAT_ROUNDING
     | {
-        "cvt_f16_f32", "cvt_u32_f32", "cvt_i32_f32",
+        "cvt_f16_f32", "cvt_u32_f32", "cvt_i32_f32", "cvt_rpi_i32_f32",
+        "cvt_flr_i32_f32",
         "fract_f32", "frexp_mant_f32", "frexp_exp_i32_f32",
     },
     "vop1_half_to_f32": {"cvt_f32_f16"},
@@ -600,6 +604,8 @@ VECTOR_UNARY_PRIMITIVES = {
     ("cvt_i16_f16", "signed"): "ConvertF16ToI16",
     ("cvt_u32_f32", "float"): "ConvertF32ToU32",
     ("cvt_i32_f32", "float"): "ConvertF32ToI32",
+    ("cvt_rpi_i32_f32", "float"): "ConvertRpiF32ToI32",
+    ("cvt_flr_i32_f32", "float"): "ConvertFlrF32ToI32",
     ("cvt_off_f32_i4", "signed"): "ConvertI4ToF32",
     ("trunc_f16", "float"): "TruncateF16",
     ("floor_f16", "float"): "FloorF16",

@@ -1618,7 +1618,7 @@ pub fn is_native(insn: &Insn) -> bool {
         Op::Adc | Op::Sbb => wide && insn.memory().is_none(),
         Op::Inc | Op::Dec | Op::Neg | Op::Not => wide,
         Op::Cmov => wide,
-        Op::Bsf | Op::Bsr | Op::Tzcnt | Op::Lzcnt => scanned,
+        Op::Bsf | Op::Bsr | Op::Tzcnt | Op::Lzcnt | Op::Popcnt => scanned,
         // Only the `0F A3` form has the bit index in a register. The `0F BA`
         // group form takes an immediate index and may write memory, so it
         // stays on the shared semantics.
@@ -2523,6 +2523,48 @@ impl Emitter<'_> {
         self.store_reg(insn.reg, insn.size, X11);
     }
 
+    /// Lower POPCNT with a fixed straight-line SWAR reduction. The source is
+    /// zero-extended before the reduction, so one 64-bit reduction covers all
+    /// three x86 operand widths without a data-dependent loop or helper call.
+    fn popcnt(&mut self, insn: &Insn, completed: usize) {
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        self.asm.mov_reg_64(X10, X9);
+
+        // x -= (x >> 1) & 0x5555...
+        self.asm.load_imm_64(X11, 0x5555_5555_5555_5555);
+        self.asm.lsr_imm_64(X12, X10, 1);
+        self.asm.and_reg_64(X12, X12, X11);
+        self.asm.sub_reg_64(X10, X10, X12);
+        // x = (x & 0x3333...) + ((x >> 2) & 0x3333...).
+        self.asm.load_imm_64(X11, 0x3333_3333_3333_3333);
+        self.asm.and_reg_64(X13, X10, X11);
+        self.asm.lsr_imm_64(X12, X10, 2);
+        self.asm.and_reg_64(X12, X12, X11);
+        self.asm.add_reg_64(X10, X13, X12);
+        // x = (x + (x >> 4)) & 0x0f0f..., then horizontally add its bytes.
+        self.asm.load_imm_64(X11, 0x0F0F_0F0F_0F0F_0F0F);
+        self.asm.lsr_imm_64(X12, X10, 4);
+        self.asm.add_reg_64(X10, X10, X12);
+        self.asm.and_reg_64(X10, X10, X11);
+        for shift in [8, 16, 32] {
+            self.asm.lsr_imm_64(X12, X10, shift);
+            self.asm.add_reg_64(X10, X10, X12);
+        }
+        self.asm.load_imm_64(X11, 0x7F);
+        self.asm.and_reg_64(X11, X10, X11);
+
+        // POPCNT writes ZF from a zero source and clears the other five flags
+        // its table entry owns (Intel SDM Vol. 2A, POPCNT).
+        self.asm.cmp_reg_64(X9, XZR);
+        self.asm.cset_32(X12, Condition::Eq);
+        self.asm.strb_uoff(X12, X19, ZF);
+        for flag in [CF, OF, SF, PF, AF] {
+            self.asm.strb_uoff(XZR, X19, flag);
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
     /// Lower RORX. AArch64 uses the same operand-width count mask as x86.
     fn rorx(&mut self, insn: &Insn, completed: usize) {
         self.load_rm(X9, insn, completed);
@@ -2675,6 +2717,7 @@ impl Emitter<'_> {
             Op::Mulx => self.mulx(insn, completed),
             Op::Pdep | Op::Pext => self.parallel_bit_transfer(insn, completed),
             Op::Tzcnt | Op::Lzcnt => self.bit_count(insn, completed, live),
+            Op::Popcnt => self.popcnt(insn, completed),
             Op::Bsf | Op::Bsr => {
                 // BSF and BSR write the index of the lowest or the highest set
                 // bit of the source into the destination and set the zero flag
@@ -4509,6 +4552,81 @@ mod tests {
         assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
         assert_eq!(cpu.get(Register::R10), 0x1122);
         assert!(!cpu.flags.cf && !cpu.flags.zf);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+    }
+
+    #[test]
+    fn popcnt_widths_dense_zero_sources_and_flags_are_native() {
+        // popcnt ebx, r9d: only the low 32 dense bits count, even when the
+        // architectural register has one bits above them.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX);
+            cpu.flags.cf = true;
+            cpu.flags.of = true;
+            cpu.flags.sf = true;
+            cpu.flags.pf = true;
+            cpu.flags.af = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 32);
+        assert!(!state.flags.zf);
+        assert!(!state.flags.cf && !state.flags.of && !state.flags.sf);
+        assert!(!state.flags.pf && !state.flags.af);
+
+        // A zero low 32-bit source counts zero, sets ZF, and clears the other
+        // five flags even though the high register bits are nonzero.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX << 32);
+            cpu.flags.cf = true;
+            cpu.flags.zf = false;
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(state.flags.zf && !state.flags.cf);
+
+        // popcnt bx, r9w counts exactly 16 bits and preserves the upper 48
+        // destination bits.
+        let state = assert_native_bmi(&[0x66, 0xF3, 0x41, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1_0000_F00F);
+            cpu.set(Register::Rbx, 0x1122_3344_5566_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x1122_3344_5566_0008);
+
+        // popcnt rbx, r9 counts both the low and high set bits of a 64-bit
+        // sparse source.
+        let state = assert_native_bmi(&[0xF3, 0x49, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, (1u64 << 63) | 1);
+        });
+        assert_eq!(state.get(Register::Rbx), 2);
+        assert!(!state.flags.zf);
+    }
+
+    #[test]
+    fn popcnt_memory_source_is_checked_before_any_commit() {
+        // popcnt r10, qword [rsi + rdi*4 + 16].
+        let state = assert_native_bmi(
+            &[0xF3, 0x4C, 0x0F, 0xB8, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0xF0F0_F0F0_F0F0_F0F0).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 32);
+
+        // An unmapped source leaves the destination and every flag unchanged.
+        let code = [0xF3, 0x4C, 0x0F, 0xB8, 0x54, 0xBE, 0x10, 0xF4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rsi, 0x8FF0);
+        cpu.set(Register::Rdi, 0);
+        cpu.set(Register::R10, 0x1122);
+        cpu.flags.cf = true;
+        cpu.flags.zf = false;
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(cpu.get(Register::R10), 0x1122);
+        assert!(cpu.flags.cf && !cpu.flags.zf);
         assert_eq!(engine.metrics.interpreter_fallbacks, 0);
     }
 

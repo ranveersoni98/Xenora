@@ -1678,6 +1678,15 @@ fn compares_fixture_instructions_against_llvm() {
     );
 }
 
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn vop3_f16_fixture_matches_llvm() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/vop3-f16.bin");
+    let mut forms = std::collections::BTreeSet::new();
+    assert_eq!(compare_against_llvm(fixture, &mut forms), 34);
+    assert_eq!(forms.len(), 20);
+}
+
 fn assemble_matrix() -> Vec<u8> {
     use std::fmt::Write as _;
     // Cover register banks and extrema, immediate classes in both scalar

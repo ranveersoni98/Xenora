@@ -12,18 +12,18 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1377 |
-| Typed registry services | 1004 |
-| Manual code registrations | 373 |
-| Canonical libraries | 31 |
+| Canonical services | 1426 |
+| Typed registry services | 1009 |
+| Manual code registrations | 417 |
+| Canonical libraries | 32 |
 | Implemented | 292 |
-| Partial | 1078 |
+| Partial | 1127 |
 | Stub | 7 |
 | Data-import services | 20 |
 | Aliases of every kind | 1132 |
 | API-set aliases | 915 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 24 |
+| Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 4 |
 
@@ -40,7 +40,7 @@ independent acceptance or compatibility claims.
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 7 | 1 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 248 | 213 | 35 | 9 | 51 | 197 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 261 | 213 | 48 | 9 | 51 | 210 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 12 | 2 | 10 | 0 | 2 | 10 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
@@ -52,10 +52,11 @@ independent acceptance or compatibility claims.
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 65 | 0 | 65 | 0 | 6 | 59 | 0 | 6 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
-| <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 15 | 7 | 0 | 22 | 0 | 0 | 5 |
+| <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 20 | 2 | 0 | 22 | 0 | 0 | 0 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 34 | 0 | 34 | 0 | 34 | 0 | 0 | 0 |
 | <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
-| <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 43 | 0 | 43 | 0 | 0 | 43 | 0 | 0 |
+| <code>xenora_wasapi.dll</code> | <code>xenora-fixture</code> | 35 | 0 | 35 | 0 | 0 | 35 | 0 | 0 |
+| <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 44 | 0 | 44 | 0 | 0 | 44 | 0 | 0 |
 | <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 22 | 11 | 11 | 0 | 7 | 15 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput1_4.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
@@ -105,11 +106,6 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>ws2_32.dll!htons (name)</code> | implemented | manual |
 | <code>ws2_32.dll!ntohl (name)</code> | implemented | manual |
 | <code>ws2_32.dll!ntohs (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!CancelFixtureTask (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!DispatchFixtureBackground (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!DispatchFixtureCompletion (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!DispatchFixtureWork (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!SubmitFixtureTask (name)</code> | implemented | manual |
 
 ### Duplicate canonical registrations
 

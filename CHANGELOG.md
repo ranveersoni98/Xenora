@@ -8,7 +8,9 @@ exact revision and known limitations.
 
 ### Added
 
-- Generate the module-query, procedure-address and `LoadLibraryExA/W` services from the typed runtime catalog. The adapters retain each import registry’s module catalog and dynamic service trampolines, preserving module-reference behavior, existing API-set aliases and independent registry instances. The callback-based `LoadLibraryA/W` and `FreeLibrary` retain guest attach and detach handling. The QA inventory recognizes module-service and callback entries.
+- Generate the module-query, procedure-address and `LoadLibraryExA/W` services from the typed runtime catalog. The adapters retain each import registry’s module catalog and dynamic service trampolines, preserving module-reference behavior, existing API-set aliases and independent registry instances. The callback-based `LoadLibraryA/W` and `FreeLibrary` retain guest attach and detach handling. The QA inventory identifies module-service entries separately from callback tasks.
+
+- Microsoft x64 EH3 supports scalar rethrows through direct and helper calls with one active catch, preserving reference identity, mutations and deterministic cleanup ordering on the original compiler-linked witnesses. Canonical heap ownership transfers between catches and retires when the catch ends (#2064).
 
 - Add structured Wave32 execution-mask divergence for gfx1030. `s_and_saveexec_b32`, `s_or_saveexec_b32` and `s_xor_saveexec_b32` combine a lane-derived comparison mask with EXEC, and `s_mov_b32 exec_lo, sD` restores saved masks. The compiler predicates bounded integer writes per lane, gates recomputed compare and carry masks, supports forward run-time EXEC branches, and statically unrolls bounded scalar countdown loops with a lifting budget. Input-dependent backward branches and backward else targets remain controlled refusals even when the actual execution mask is empty, as do runtime-mask memory access and wave-mask recomputation of mutable memory. The known-answer cases cover empty, full and partial masks, carry results, saved run-time mask restore, bounded loops and the new assembled `s_cbranch_execnz` fixture. Local Apple M1 Max readback passed 29 programs with API and shader validation. Independent acceptance is pending (#2254).
 
@@ -68,6 +70,8 @@ exact revision and known limitations.
   cases in 120 programs on Apple M1 Max (class A readback). Independent
   acceptance remains pending (#2344).
 
+- Guest audio pipeline (#2342): deferred XAudio2 operation sets, submix routing and per-channel gains, checked PCM16/PCM24/float32 and Microsoft ADPCM with terminal-block silence padding, a guest-memory-backed resampler and mixer, scheduled voice callbacks, and shared-mode WASAPI rendering. The loader exposes deterministic headless PCM capture and opt-in native CoreAudio output through a bounded lock-free ring. Same-rate routing avoids redundant PCM allocations and callback lookup uses live voice generations. Native device liveness, thread-owned WASAPI packets, wide shared-mix precision and asynchronous device disposal are bounded and covered by regression tests. XMA decoding, effects, spatial audio and console execution remain unsupported. Local synthetic verification and native output evidence are documented in `docs/runtime/xaudio2.md`. Independent acceptance is pending.
+
 - `RtlVirtualUnwind` now fills the optional x64 `KNONVOLATILE_CONTEXT_POINTERS` slots for nonvolatile integer and XMM registers actually restored during virtual unwinding, including prolog, chained metadata and recognized epilog pops. Slots for registers not restored remain caller-owned; machine-frame unwinding does not invent nonvolatile pointers (#2312).
 
 
@@ -86,11 +90,15 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Restore the wide MSVC ostream insertion registrations left outside the typed catalog, remove redundant registrations and stale imports from migrated services, and restore missing test annotations and exact LLVM oracle coverage, recognize both LLVM assembly comment styles in fixture metadata, include the checked-in RGB565 fixture in reproducibility checks, teach the QA inventory to read callback-task declarations, update the x86 mask/table tests to cover the admitted encodings, and repair formatting and generated semantic coverage reports affected by parallel catalog merges (#2346).
+
 - `XAsyncGetStatus` with `wait=TRUE` now blocks only the calling guest thread. A waiting query returns `GuestBlocked` and the scheduler retries it when `XAsyncComplete` signals, allowing another guest thread to complete the operation. The synthetic two-thread fixture exercises this path at three scheduler quanta (#2156).
 
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).
 
 - Classify `WerRegisterFile` as a partial runtime service: the synthetic guest receives `S_OK` and the registration is forgotten because Xenora provides no host Windows Error Reporting integration. The conformance fixture checks both documented file kinds and the API-set alias. Remove stale CRT spawn comments and an unused local (#2247).
+
+- Correct the fractional XAudio2 PE fixture builder’s path to the native Win64 cross-linker so `--check` verifies its committed guest bytes.
 
 - Restore the 31 handwritten service module registrations accidentally dropped during prior catalog merges (`threads`, `static_cxx`, `msvc_stl`, `crt_float`, `crt_fpenv`, `synch`, `sysinfo`, `console`, `graphics`, `crt_callbacks`, `environment`, `errors`, `registry`, `file_mapping`, `user32`, `xinput`, `advapi`, `crt_legacy`, `heap`, `cxx`, `winsock`, `winhttp`, `task_fixture`, `gdk_queue`, `xasync`, `process`, `threadpool`, and related C++ runtime hooks), remove the stale duplicate registrations remaining in `msvc_stl.rs`, `console.rs`, `sysinfo.rs`, and `files.rs`, declare `XTaskQueueCreate` and `MoveFileExW`'s `api-ms-win-core-file-l2-1-0.dll` alias in `services.txt`, expand the `runtime_services` synthetic PE section limits for the restored registry, and refresh `docs/runtime/inventory.*` and `docs/runtime/services.md`.
 
@@ -375,6 +383,8 @@ exact revision and known limitations.
 - The pointer encoding pair `EncodePointer` and `DecodePointer` now generates from the runtime catalog, preserving the contract exactly: a deterministic synthetic cookie derived from the guest process id, exactly invertible inside one process without claiming Windows cookie compatibility. Verified locally against the synthetic fixtures of `runtime_services`.
 
 - Both widths of `CreateFile` now generate from the typed runtime catalog and share their existing bounded drive-open logic, including sharing, link resolution, dispositions and the immediate IOCP-compatible overlapped flag (#2175).
+
+- Five synthetic manual task fixture entry points now generate from the typed runtime catalog, preserving queue submission, cancellation, work dispatch and completion-record semantics (#2192). The all-service PE test now groups consecutive imports of each library into one descriptor, retaining import order and the production descriptor limit as the catalog grows.
 
 - `ReadFile` and `WriteFile` now generate from the typed runtime catalog using their existing shared transfer implementation. Synchronous file, pipe, standard-input and NUL behavior and bounded offset-based immediate IOCP completions are preserved (#2166).
 
@@ -869,6 +879,7 @@ exact revision and known limitations.
 - The MSVCP ostream insertion surface (the thirteen `operator<<` overloads for integral, floating-point and pointer values on narrow streams) moved into the typed runtime-service catalog as partial-status entries, the flags-and-precision formatting machinery moving verbatim.
 - The loadlib fixture now also proves guest services stay callable from inside the detach sequence: the provider's TLS detach callback and `DllMain` detach each issue a live `WriteConsoleA`/`GetStdHandle` call and fold the outcome into the armed ordering proof, so the exact exit-70 control covers service availability during unload (#2011).
 - Nested-load fixture: a runtime-loaded outer DLL whose `DllMain` itself calls `LoadLibrary` for the inner one, with guest-verified proof that the inner initialization completes before the outer attach resumes — the positive control exits exactly 66 and unprovisioned shapes fail at distinct honest steps (#2014).
+- AVX2 VEX.256 integer logic, all twelve `VPMOVSX`/`VPMOVZX` widening variants, `VPALIGNR`, `VPBLENDW` and `VMPSADBW` now execute in the interpreter and through the ARM64 DBT shared instruction semantics. Widening forms consume consecutive lanes from an XMM register or the exact 4-, 8- or 16-byte memory operand. The immediate-controlled operations use 32-byte memory operands, with separate `VMPSADBW` controls per 128-bit half. Their original V1 acceptance cases run on all four input sets against the unchanged oracle and fixtures (#1602). Local Apple Silicon verification passed the six V1 CPU tests and 68 focused CPU tests, including 80 added LLVM-assembled register and memory forms with exact boundary-fault checks. Independent acceptance is pending.
 - The four SSE prefetch hints (`PREFETCHNTA`, `PREFETCHT0`, `PREFETCHT1` and `PREFETCHT2`) now execute in the interpreter and ARM64 dynamic binary translator as explicit no-fault no-ops. Their ModRM address is decoded but never read. Register operands and LOCK are #UD as documented; Xenora's decoder also continues to refuse operand-size and repeat prefixes on forms that do not declare them. LLVM-assembled fixtures cover every digit, and deterministic dual-engine controls check an unmapped address, complete state preservation and the refused encodings. The SSE CPUID witness is now an unsupported MMX-state conversion rather than a prefetch hint, and the feature bit remains clear. Local Apple Silicon verification only; no hardware, Windows, Xbox, game-execution or independent-acceptance claim is made.
 
 ### Fixed

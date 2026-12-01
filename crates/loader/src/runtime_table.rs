@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1004] = [
+pub static SERVICES: [ServiceMetadata; 1009] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3287,9 +3287,9 @@ pub static SERVICES: [ServiceMetadata; 1004] = [
         result: "i32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-com-l1-1-0.dll", "ole32.dll"],
-        failure: "E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; a synthetic class exists only with explicit fixture registration",
+        failure: "E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; MMDeviceEnumerator supports local activation; a synthetic class exists only with explicit fixture registration",
         reference: "combaseapi.h CoCreateInstance",
-        tests: &["co_create_instance_reports_an_unregistered_class"],
+        tests: &["co_create_instance_reports_an_unregistered_class", "guest_wasapi::guest_wasapi_shared_mode_renders_via_com", "guest_audio_stream::guest_sustains_xaudio2_and_wasapi_for_twenty_four_quanta"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -10930,6 +10930,61 @@ pub static SERVICES: [ServiceMetadata; 1004] = [
         failure: "16 (EBUSY) while the mutex is locked",
         reference: "winpthreads pthread_mutex_destroy",
         tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "SubmitFixtureTask",
+        parameters: &[Parameter { name: "input", kind: "u64" }, Parameter { name: "deadline_ms", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "zero with ERROR_NOT_ENOUGH_MEMORY when the queue is full",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "CancelFixtureTask",
+        parameters: &[Parameter { name: "id", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: cancelling an unknown task answers false",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "DispatchFixtureWork",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: dispatching answers how many ran, zero when none are due",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "DispatchFixtureBackground",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "zero with ERROR_NOT_ENOUGH_MEMORY when the workers cannot start",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "DispatchFixtureCompletion",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "zero with ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -19901,6 +19956,45 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::pthread_mutex_destroy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "SubmitFixtureTask", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::submit_fixture_task(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "CancelFixtureTask", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cancel_fixture_task(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "DispatchFixtureWork", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::dispatch_fixture_work(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "DispatchFixtureBackground", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::dispatch_fixture_background(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "DispatchFixtureCompletion", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::dispatch_fixture_completion(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let module_context = crate::services::modules::ModuleServiceContext::new(registry);

@@ -2546,9 +2546,8 @@ service ucrtbase.dll _getpid() -> i32
 
 
 # The COM base surface: the per-thread apartment, the GUID constructors and
-# parsers, the task allocator and the PROPVARIANT clear. The runtime has no
-# class registry, so CoCreateInstance answers the documented "class not
-# registered" failure. crates/loader/src/services/com.rs
+# parsers, the task allocator and the PROPVARIANT clear. CoCreateInstance
+# accepts the limited WASAPI endpoint enumerator class. crates/loader/src/services/com.rs
 
 service combase.dll CoInitialize(reserved: ptr) -> i32
     handler co_initialize
@@ -2653,9 +2652,11 @@ service combase.dll CoCreateInstance(clsid: ptr, outer: ptr, class_context: u32,
     status partial
     alias api-ms-win-core-com-l1-1-0.dll
     alias ole32.dll
-    fails E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; a synthetic class exists only with explicit fixture registration
+    fails E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; MMDeviceEnumerator supports local activation; a synthetic class exists only with explicit fixture registration
     ref combaseapi.h CoCreateInstance
     test co_create_instance_reports_an_unregistered_class
+    test guest_wasapi::guest_wasapi_shared_mode_renders_via_com
+    test guest_audio_stream::guest_sustains_xaudio2_and_wasapi_for_twenty_four_quanta
 
 service combase.dll CoGetClassObject(clsid: ptr, class_context: u32, server_info: ptr, iid: ptr, object: ptr) -> i32
     handler co_get_class_object
@@ -8254,6 +8255,41 @@ service libwinpthread-1.dll pthread_mutex_destroy(mutex: ptr) -> u32
     fails 16 (EBUSY) while the mutex is locked
     ref winpthreads pthread_mutex_destroy
     test pthread_services::default_mutex_follows_the_ownership_contract
+
+service xenora_fixture.dll SubmitFixtureTask(input: u64, deadline_ms: u64) -> u64
+    handler submit_fixture_task
+    status implemented
+    fails zero with ERROR_NOT_ENOUGH_MEMORY when the queue is full
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll CancelFixtureTask(id: u64) -> u64
+    handler cancel_fixture_task
+    status implemented
+    fails never: cancelling an unknown task answers false
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureWork() -> u64
+    handler dispatch_fixture_work
+    status implemented
+    fails never: dispatching answers how many ran, zero when none are due
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureBackground() -> u64
+    handler dispatch_fixture_background
+    status implemented
+    fails zero with ERROR_NOT_ENOUGH_MEMORY when the workers cannot start
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureCompletion(output: ptr) -> u64
+    handler dispatch_fixture_completion
+    status implemented
+    fails zero with ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
 
 # Module services carry the registry-local catalog and trampoline handles.
 module_service kernel32.dll GetModuleHandleA(name: ptr) -> handle

@@ -1048,8 +1048,8 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
         // The fences order memory accesses and compute nothing. PREFETCHh is a
         // cache hint: an implementation may ignore it, and Xenora accesses no
         // memory for it, so its architectural result is no change at all.
-        "nop" | "pause" | "lfence" | "mfence" | "sfence" | "prefetchnta" | "prefetcht0"
-        | "prefetcht1" | "prefetcht2" => Outcome::Done(none),
+        "nop" | "endbr32" | "endbr64" | "pause" | "lfence" | "mfence" | "sfence"
+        | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2" => Outcome::Done(none),
         "fninit" => {
             // Intel SDM Vol. 2A, "FINIT/FNINIT", Operation: FPUControlWord :=
             // 037FH, FPUStatusWord := 0, FPUTagWord := FFFFH. Nothing else here

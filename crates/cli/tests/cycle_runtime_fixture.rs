@@ -6,9 +6,7 @@
 //!
 //! The committed fixture images form a true import cycle: module A imports a
 //! function module B exports, and module B imports one of A's, linked through
-//! def-generated import libraries. Windows loads such graphs — initialization
-//! order inside the cycle is first-encountered and not contractual — and
-//! Xenora supports them: circular strongly connected components initialize in
+//! def-generated import libraries. Xenora initializes circular components in
 //! deterministic package-index member order, with import binding complete
 //! batch-wide before any initializer runs. The consumer proves guest-side
 //! that both modules initialize, that cross-cycle IAT calls during `DllMain`

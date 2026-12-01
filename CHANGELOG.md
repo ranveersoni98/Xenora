@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Microsoft x64 EH3 supports scalar rethrows through direct and helper calls with one active catch, preserving reference identity, mutations and deterministic cleanup ordering on the original compiler-linked witnesses. Canonical heap ownership transfers between catches and retires when the catch ends (#2064).
+
 - Add structured Wave32 execution-mask divergence for gfx1030. `s_and_saveexec_b32`, `s_or_saveexec_b32` and `s_xor_saveexec_b32` combine a lane-derived comparison mask with EXEC, and `s_mov_b32 exec_lo, sD` restores saved masks. The compiler predicates bounded integer writes per lane, gates recomputed compare and carry masks, supports forward run-time EXEC branches, and statically unrolls bounded scalar countdown loops with a lifting budget. Input-dependent backward branches and backward else targets remain controlled refusals even when the actual execution mask is empty, as do runtime-mask memory access and wave-mask recomputation of mutable memory. The known-answer cases cover empty, full and partial masks, carry results, saved run-time mask restore, bounded loops and the new assembled `s_cbranch_execnz` fixture. Local Apple M1 Max readback passed 29 programs with API and shader validation. Independent acceptance is pending (#2254).
 
 - Add bounded FLAT/GLOBAL dword and dwordx4 compute memory forms with separate input and output apertures, static alignment and lane-disjoint bounds checks, and a synthetic copy fixture.

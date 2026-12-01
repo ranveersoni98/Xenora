@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Bounded Apple Silicon UMA zero-copy buffers in `xenora-metal::uma` (#2163): `UmaSharedBuffer`, `APPLE_VM_PAGE_SIZE` (`16 KiB`), `MAX_UMA_BUFFER_BYTES` (`64 MiB`), `NativeCompute::allocate_uma_buffer`, `NativeCompute::allocate_uma_exact_pages`, and synchronous `NativeCompute::dispatch_uma_words` backed by `newBufferWithBytesNoCopy:length:options:deallocator:`.
+
 - Added regression coverage of every pair of bit positions in the two Wave32 full-width VOP3 multiplication operands, including destination aliases, partial execution masks and a partial final wave. Both CPU interpreters and local Metal readback passed all 12,348 new lane checks (#2100).
 
 - Added 7,884 Wave32 multiplication lane checks with two runtime operands, destination aliases and partial execution masks. Both CPU interpreters and local Metal readback passed (#2100).
@@ -201,9 +203,9 @@ exact revision and known limitations.
   null-block inheritance (#1823).
 
 ### Added
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - Added 1,024 runtime SOPC cases covering every bit index, ignored upper index bits and every single-bit difference in 64-bit comparisons. Both CPU interpreters and local Metal readback passed (#2112).
 - An original freestanding Peterson/futex mutex guest now stress-tests fine-grained critical-section interleaving, WaitOnAddress blocking, WakeByAddressSingle handoff, exact protected counter totals and thread cleanup through the cooperative scheduler at quanta 1, 64 and 1024. The evidence covers deterministic one-host-thread interleaving only, not host-parallel x86 TSO certification (#2202).
-- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - An original freestanding lock-free ring-buffer guest now stress-tests SPSC and MPMC once-only delivery, per-producer ordering and thread completion through the cooperative scheduler at quanta 1, 64 and 1024. The evidence covers deterministic one-host-thread interleaving only, not host-parallel x86 TSO certification (#2188).
 - Added bounded `MTLHeap` placement resource allocation and `MTLResidencySet` residency tracking (`HeapArena`, `HeapBuffer`, `HeapTexture`) in `xenora-metal` with guest virtual address range checking, deterministic drop-time coalescing, explicit refusal of sparse/managed/console-ABI requests, and native GPU tests in `crates/metal/tests/heap_resources.rs` (#2035).
 

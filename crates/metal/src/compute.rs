@@ -19,8 +19,8 @@ use objc2_metal::{
     MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction, MTLGPUFamily, MTLLibrary,
     MTLMathFloatingPointFunctions, MTLMathMode, MTLOrigin, MTLPixelFormat, MTLRegion,
-    MTLResidencySet, MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent,
-    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent, MTLSize,
+    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use xenora_texture::{
     AddressMode, Bc1Upload, BcAlphaFormat, BcAlphaUpload, BcChannelFormat, BcChannelUpload,
@@ -28,6 +28,9 @@ use xenora_texture::{
 };
 
 #[path = "render.rs"]
+    MTLResidencySet, MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent,
+    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+
 mod render;
 
 pub use render::{
@@ -37,17 +40,27 @@ pub use render::{
 };
 
 const MAX_THREADS_PER_GROUP: usize = 64;
+
 const MAX_GROUPS: usize = 64;
+
 const MAX_GRID_WORDS: usize = MAX_GROUPS * MAX_THREADS_PER_GROUP;
+
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
+
 const MAX_IN_FLIGHT: usize = 16;
+
 /// Upper bound on dispatches packed into one command buffer.
+
 const MAX_BATCH_COMMANDS: usize = 8;
+
 const MAX_CACHED_PIPELINES: usize = 16;
+
 const MAX_POOLED_BUFFERS: usize = MAX_IN_FLIGHT * 2;
+
 const MAX_POOLED_BUFFER_BYTES: usize = 1024 * 1024;
 
 type ComputePipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
 type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 struct CachedPipeline {
@@ -63,12 +76,17 @@ struct IdleBuffer {
 }
 
 // SAFETY: Idle buffers are owned by a mutex, never accessed by an in-flight
+
 // command, and copied only while that mutex is held. Retain/release and shared
+
 // contents access may occur on the thread that next checks the buffer out.
+
 unsafe impl Send for IdleBuffer {}
+
 unsafe impl Sync for IdleBuffer {}
 
 #[derive(Default)]
+
 struct BufferPool {
     idle: Vec<IdleBuffer>,
     idle_bytes: usize,
@@ -128,8 +146,11 @@ impl BufferPool {
 }
 
 const BC_READBACK: &str = r"
+
 #include <metal_stdlib>
+
 using namespace metal;
+
 kernel void read_bc(texture2d<float, access::read> image [[texture(0)]],
                     device uint *output [[buffer(1)]],
                     uint index [[thread_position_in_grid]]) {
@@ -137,12 +158,13 @@ kernel void read_bc(texture2d<float, access::read> image [[texture(0)]],
     uint4 channels = uint4(round(image.read(uint2(index % width, index / width)) * 255.0f));
     output[index] = channels.r | (channels.g << 8u) | (channels.b << 16u) | (channels.a << 24u);
 }
+
 ";
 
 // Signed formats return -1.0..=1.0; each byte holds the channel times 127.
+
 const BC_SNORM_READBACK: &str = r"
-#include <metal_stdlib>
-using namespace metal;
+
 kernel void read_bc_snorm(texture2d<float, access::read> image [[texture(0)]],
                           device uint *output [[buffer(1)]],
                           uint index [[thread_position_in_grid]]) {
@@ -151,14 +173,15 @@ kernel void read_bc_snorm(texture2d<float, access::read> image [[texture(0)]],
     uint4 bytes = uint4(int4(round(texel * 127.0f))) & 0xffu;
     output[index] = bytes.r | (bytes.g << 8u) | (bytes.b << 16u) | (bytes.a << 24u);
 }
-";
 
 // BC6H decodes to half floats. Each texel returns its four channels as
+
 // binary32 bit patterns, so a value between two half floats stays visible
+
 // instead of being rounded to one of them.
+
 const BC_FLOAT_READBACK: &str = r"
-#include <metal_stdlib>
-using namespace metal;
+
 kernel void read_bc_float(texture2d<float, access::read> image [[texture(0)]],
                           device uint *output [[buffer(1)]],
                           uint index [[thread_position_in_grid]]) {
@@ -167,9 +190,9 @@ kernel void read_bc_float(texture2d<float, access::read> image [[texture(0)]],
     float4 value = image.read(uint2(texel % width, texel / width));
     output[index] = as_type<uint>(value[index % 4u]);
 }
-";
 
 /// Output words of each BC6H texel from [`NativeCompute::read_bptc_upload`].
+
 const BC_FLOAT_WORDS: usize = 4;
 
 enum ComputeInput<'a> {
@@ -204,6 +227,7 @@ impl ComputeInput<'_> {
 }
 
 /// Host-provided backing bytes for one synthetic guest resource.
+
 pub struct GuestBuffer<'a> {
     pub format: u32,
     pub bytes: &'a [u8],
@@ -215,7 +239,9 @@ impl GuestBuffer<'_> {
 }
 
 /// The synthetic guest's selection of an input range from a resource table.
+
 #[derive(Debug, Clone, Copy)]
+
 pub struct GuestBufferView {
     /// Zero-based index in the supplied resource table.
     pub handle: usize,
@@ -226,7 +252,9 @@ pub struct GuestBufferView {
 }
 
 /// Failure at a named operation in the native Metal backend.
+
 #[derive(Debug)]
+
 pub struct MetalError {
     pub operation: &'static str,
     pub detail: String,
@@ -268,11 +296,17 @@ impl fmt::Display for MetalError {
 impl std::error::Error for MetalError {}
 
 /// One compiled-and-dispatched kernel with its measured stage timings.
+
 ///
+
 /// Durations come from monotonic host clocks for the compiler stages and from
+
 /// the command buffer's GPU start and end timestamps for `gpu_seconds`. They
+
 /// measure a single submission and are not a benchmark distribution.
+
 #[derive(Debug, Clone)]
+
 pub struct RunProfile {
     /// Host library compilation time, or zero when reusing a compute pipeline.
     pub library_seconds: f64,
@@ -296,6 +330,7 @@ pub struct RunProfile {
 }
 
 /// Internal view of one `(source, entry, input, output_slot)` batch tuple.
+
 struct BatchCommandSpec<'a> {
     source: &'a str,
     entry: &'a str,
@@ -304,6 +339,7 @@ struct BatchCommandSpec<'a> {
 }
 
 /// A native Metal device and its command queue for the fixture ABI.
+
 pub struct NativeCompute {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -319,7 +355,9 @@ pub struct NativeCompute {
 }
 
 /// A submitted dispatch whose result can be collected by its issuing context.
+
 #[must_use]
+
 pub struct Submission<'a> {
     context: &'a NativeCompute,
     id: u64,
@@ -339,6 +377,7 @@ impl Drop for Submission<'_> {
 }
 
 #[doc(hidden)]
+
 pub struct SubmissionGate {
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
 }
@@ -355,7 +394,6 @@ impl Drop for SubmissionGate {
     }
 }
 
-#[derive(Default)]
 struct SubmissionTable {
     next_id: u64,
     entries: BTreeMap<u64, SubmissionEntry>,
@@ -430,7 +468,9 @@ struct RetiredBuffers {
 }
 
 /// Owns every resource referenced by the unretained command buffer until
+
 /// Metal reports Completed or Error.
+
 struct InFlightResources {
     command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     _pipelines: Vec<ComputePipeline>,
@@ -445,9 +485,13 @@ struct InFlightResources {
 }
 
 // SAFETY: Metal permits command buffers to move between threads with exclusive
+
 // access. The table mutex and waiting flag keep sweeps off a command during its
+
 // wait. Readback uses private shared storage after GPU completion. Retained
+
 // textures and input buffers are only kept alive by the table.
+
 unsafe impl Send for InFlightResources {}
 
 impl SubmissionEntry {
@@ -502,6 +546,7 @@ impl SubmissionEntry {
 }
 
 /// Copy one completed shared output slot into its already initialized host vector.
+
 fn copy_slot_output(
     outputs: &[SharedBuffer],
     word_counts: &[usize],
@@ -701,73 +746,116 @@ impl NativeCompute {
         &self.queue
     }
 
+    /// Allocates a bounded 16 KiB page-aligned zero-copy `StorageModeShared` buffer.
+    pub fn allocate_uma_buffer(
+        &self,
+        min_bytes: usize,
+    ) -> Result<crate::uma::UmaSharedBuffer, MetalError> {
+        crate::uma::UmaSharedBuffer::allocate_aligned(&self.device, min_bytes)
+    }
+
+    /// Allocates an exact page-multiple zero-copy `StorageModeShared` buffer.
+    pub fn allocate_uma_exact_pages(
+        byte_len: usize,
+        crate::uma::UmaSharedBuffer::allocate_exact_pages(&self.device, byte_len)
+
+    /// Executes a synchronous compute dispatch reading `input` (`buffer(0)`) and
+    /// writing `output` (`buffer(1)`) directly in zero-copy UMA memory.
+    pub fn dispatch_uma_words(
+        source: &str,
+        entry: &str,
+        input: &crate::uma::UmaSharedBuffer,
+        output: &mut crate::uma::UmaSharedBuffer,
+        word_count: usize,
+    ) -> Result<crate::uma::UmaRunTiming, MetalError> {
+        let required_bytes = word_count
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| MetalError::new("dispatch_uma_words", "word count overflows bytes"))?;
+        if word_count == 0
+            || required_bytes > input.logical_bytes()
+            || required_bytes > output.logical_bytes()
+        {
+            return Err(MetalError::new(
+                "dispatch_uma_words",
+                "dispatch word count exceeds UMA buffer bounds",
+            ));
+
+        autoreleasepool(|_| {
+            let start = Instant::now();
+            let (pipeline, library_seconds, pipeline_seconds) =
+                self.prepare_compute_pipeline(source, entry)?;
+            let limit = self.pipeline_group_width_limit(&pipeline);
+            let width = MAX_THREADS_PER_GROUP.min(word_count).min(limit);
+            if width == 0 || word_count.div_ceil(width) > MAX_GROUPS {
+                    "device or pipeline would require too many threadgroups",
+            let command = self.queue.commandBuffer().ok_or_else(|| {
+                MetalError::new("commandBuffer", "command buffer creation failed")
+            })?;
+            let encoder = command.computeCommandEncoder().ok_or_else(|| {
+                MetalError::new("computeCommandEncoder", "compute encoder creation failed")
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: Both `input` and `&mut output` are exclusively borrowed for
+            // this synchronous call and backed by live page-aligned `MTLBuffer`s;
+            // `complete_command` waits until GPU completion before returning.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(input.metal_buffer()), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(output.metal_buffer()), 0, 1);
+            encoder.dispatchThreads_threadsPerThreadgroup(size(word_count), size(width));
+            encoder.endEncoding();
+            complete_command(&command)?;
+            Ok(crate::uma::UmaRunTiming {
+                library_seconds,
+                pipeline_seconds,
+                gpu_seconds: command.GPUEndTime() - command.GPUStartTime(),
+                host_seconds: start.elapsed().as_secs_f64(),
+            })
+
     /// Creates an empty archive or opens an existing serialized `MTLBinaryArchive`
     /// after leaf symlink, regular-file, and bounded-size validation.
     pub fn create_binary_archive(
-        &self,
         path: Option<&std::path::Path>,
     ) -> Result<crate::archive::PipelineBinaryArchive, MetalError> {
         crate::archive::PipelineBinaryArchive::open_or_create(&self.device, path)
-    }
 
     /// Opens an existing serialized `MTLBinaryArchive` at `path`.
     pub fn open_binary_archive(
-        &self,
         path: &std::path::Path,
-    ) -> Result<crate::archive::PipelineBinaryArchive, MetalError> {
         crate::archive::PipelineBinaryArchive::open(&self.device, path)
-    }
 
     /// Attaches a persistent binary archive whose validation mode matches the
     /// active `MTL_SHADER_VALIDATION` configuration.
     pub fn attach_binary_archive(
-        &self,
         archive: crate::archive::PipelineBinaryArchive,
     ) -> Result<(), MetalError> {
         let validation = crate::archive::current_shader_validation();
         if archive.shader_validation() != validation {
-            return Err(MetalError::new(
                 "attach_binary_archive",
                 "binary archive shader validation mode does not match MTL_SHADER_VALIDATION",
-            ));
-        }
         let mut guard = self
             .binary_archive
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = Some(archive);
         Ok(())
-    }
 
     /// Detaches and returns the attached binary archive, if any.
     pub fn detach_binary_archive(&self) -> Option<crate::archive::PipelineBinaryArchive> {
         self.binary_archive
-            .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
-    }
 
     /// Atomically saves the attached binary archive to `path`, returning `Ok(None)`
     /// if no archive is attached.
     pub fn save_binary_archive(&self, path: &std::path::Path) -> Result<Option<u64>, MetalError> {
-        let mut guard = self
-            .binary_archive
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         guard
             .as_mut()
             .map(|archive| archive.save_to_path(path))
             .transpose()
-    }
 
     /// Returns telemetry for the currently attached binary archive, if any.
     pub fn binary_archive_stats(&self) -> Option<crate::archive::BinaryArchiveStats> {
-        self.binary_archive
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(crate::archive::PipelineBinaryArchive::stats)
-    }
 
     /// Read an original synthetic BC1 subresource with a native Metal texture.
     ///
@@ -2186,13 +2274,19 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
 }
 
 /// The guard bits a translated sample kernel sets in its fault word. They are
+
 /// `xenora_shader::SAMPLE_FAULT_LOD` and `SAMPLE_FAULT_COORDINATES`; the metal
+
 /// crate does not depend on the shader crate, so the values are repeated here
+
 /// and pinned by the native sample tests.
+
 const SAMPLE_FAULT_LOD: u32 = 1;
+
 const SAMPLE_FAULT_COORDINATES: u32 = 2;
 
 /// Refuse a dispatch whose fault word reports an out-of-domain active lane.
+
 fn sample_domain_result(flags: u32) -> Result<(), MetalError> {
     if flags == 0 {
         return Ok(());
@@ -2211,12 +2305,17 @@ fn sample_domain_result(flags: u32) -> Result<(), MetalError> {
 }
 
 /// Validate the T# and S# the synthetic input carries against the bound texture
+
 /// and sampler state before a translated sample runs.
-///
+
 /// The descriptor words are parsed with the `xenora-ref` reference functions so
+
 /// the GPU path and the CPU oracle agree on what a valid descriptor is. The
+
 /// crate graph permits the dependency (the reference crate has no dependencies
+
 /// of its own); the shared copy alternative was not needed.
+
 fn validate_image_binding(
     input: &[u32],
     texture: &crate::texture_pipeline::MetalRgba8Texture,
@@ -2324,14 +2423,13 @@ fn find_function(
         .ok_or_else(|| MetalError::new("newFunctionWithName", format!("missing entry {entry}")))
 }
 
-pub(crate) fn complete_command(
-    command: &ProtocolObject<dyn MTLCommandBuffer>,
-) -> Result<(), MetalError> {
+fn complete_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError> {
     command.commit();
     wait_command(command)
 }
 
 /// Block until a committed command buffer finishes and check its status.
+
 fn wait_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError> {
     command.waitUntilCompleted();
     check_command_status(command, command.status())
@@ -2384,4 +2482,11 @@ fn size(width: usize) -> MTLSize {
         height: 1,
         depth: 1,
     }
+}
+
+pub(crate) fn complete_command(
+    command: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<(), MetalError> {
+    command.commit();
+    wait_command(command)
 }

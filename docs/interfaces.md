@@ -2540,13 +2540,14 @@ run.
 Descriptor handles follow D3D12 pointer arithmetic: the heap start plus
 `index × GetDescriptorHandleIncrementSize` (32 here; guests must query the
 value). `offset` returns `None` rather than carry into the next heap. CPU and
-GPU handles are separate spaces. A textured draw is a `DrawInstanced` of
-one instance of three vertices with start instance 0, starting at any vertex. Zero vertices or
-instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
+GPU handles are separate spaces. A textured non-indexed `DrawInstanced`
+draws one instance of a triangle list with start instance 0, starting at any
+vertex. Fewer than three vertices or zero instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
 `PIXEL_SHADER_RESOURCE`. The software reference draws at most 4096 pixels. Each vertex record holds a float4 position
 at byte 0 and a float4 texture coordinate at byte 16, with a stride of at
 least 32. A textured indexed draw uses the resolved index and base vertex
-for both position and texture coordinate and renders every complete triangle.
+for both position and texture coordinate. Both paths render every complete
+triangle and discard a trailing partial triangle.
 
 The native backend receives a `TexturedDraw` with the bound level and must
 bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` arguments of
@@ -2648,8 +2649,9 @@ that every backend performs every check in the same place.
   `DrawInstanced` is a triangle list that starts at `startVertex`, reads every
   vertex at the bound vertex buffer view's stride (at least 16 bytes) and
   draws each complete triangle in order, discarding a trailing partial
-  triangle. A textured `DrawInstanced` accepts three vertices.
-  `DrawIndexedInstanced` draws complete triangles from the start index,
+  triangle. A textured `DrawInstanced` draws complete triangles using the
+  texture coordinates in each vertex record. `DrawIndexedInstanced` draws
+  complete triangles from the start index,
   applying the signed base vertex, and discards a trailing partial triangle.
   A flat non-indexed draw accepts any
   instance count. Each positive count draws the image of one instance, since
@@ -2657,13 +2659,15 @@ that every backend performs every check in the same place.
   behavior. The host command API accepts any `startInstance` for a flat draw;
   the guest `XenoraDraw` service provides zero. A textured or indexed draw
   accepts one instance with zero `startInstance`; a textured draw allows any
-  `startVertex`. Flat draws with fewer than three vertices and non-indexed
-  draws with zero instances draw nothing. Before the first flat triangle,
+  `startVertex`. Non-indexed draws with fewer than three vertices or zero
+  instances draw nothing. Before the first flat triangle,
   the complete vertices must fit in a buffer on the command list and queue
   device and contain readable, finite `float4` positions. A flat draw
-  refuses a vertex buffer also bound as its render target. Indexed draws
-  preflight the complete index and vertex ranges and finite position and
-  texture-coordinate inputs, and refuse a target aliased with an input.
+  refuses a vertex buffer also bound as its render target. Textured and
+  indexed draws preflight the complete vertex ranges and finite attributes,
+  refuse an input aliased with the target, and require the input resources
+  to belong to the command list and queue device. Indexed draws also
+  preflight the complete index range.
   Indexed draws with fewer than three indices or zero instances draw
   nothing after rejecting an instance count above one or nonzero start
   instance. Each

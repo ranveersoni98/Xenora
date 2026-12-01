@@ -24,6 +24,11 @@ cargo test --locked -p xenora-metal --features gpu-tests --test packed_bc_upload
 timeout 30s cargo test --locked -p xenora-metal --features gpu-tests --test packed_bc_upload -- \
     --nocapture --test-threads=1
 
+# Placement heap buffers/textures, MTLResidencySet residency, and cleanup (#2035).
+cargo test --locked -p xenora-metal --features gpu-tests --test heap_resources --no-run
+timeout 30s cargo test --locked -p xenora-metal --features gpu-tests --test heap_resources -- \
+    --nocapture --test-threads=1
+
 cargo test --locked -p xenora-loader --features gpu-tests --test dbt_render --no-run
 timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test dbt_render -- \
     --nocapture --test-threads=1

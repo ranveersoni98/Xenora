@@ -188,6 +188,8 @@ pub const CPUID_BMI1: u32 = 1 << 3;
 pub const CPUID_LAHF_SAHF: u32 = 1;
 /// CPUID leaf 0x8000_0001, ECX: LZCNT.
 pub const CPUID_LZCNT: u32 = 1 << 5;
+/// CPUID leaf 0x8000_0001, EDX: RDTSCP and its IA32_TSC_AUX result.
+pub const CPUID_RDTSCP: u32 = 1 << 27;
 /// CPUID leaf 0x8000_0001, EDX: 64-bit mode.
 pub const CPUID_LONG_MODE: u32 = 1 << 29;
 
@@ -216,7 +218,12 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
         7 if subleaf == 0 => [0, CPUID_BMI1, 0, 0],
         // Highest extended leaf.
         0x8000_0000 => [0x8000_0001, 0, 0, 0],
-        0x8000_0001 => [0, 0, CPUID_LAHF_SAHF | CPUID_LZCNT, CPUID_LONG_MODE],
+        0x8000_0001 => [
+            0,
+            0,
+            CPUID_LAHF_SAHF | CPUID_LZCNT,
+            CPUID_RDTSCP | CPUID_LONG_MODE,
+        ],
         _ => [0; 4],
     }
 }

@@ -1,0 +1,2 @@
+0000: t0 = load.u32 input[index]
+000c: store.u16 output[index], t0

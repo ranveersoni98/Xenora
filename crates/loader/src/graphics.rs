@@ -280,6 +280,10 @@ pub const D3D12_TEXTURE_ADDRESS_MODE_WRAP: u32 = 1;
 pub const D3D12_TEXTURE_ADDRESS_MODE_MIRROR: u32 = 2;
 /// `D3D12_TEXTURE_ADDRESS_MODE_CLAMP`.
 pub const D3D12_TEXTURE_ADDRESS_MODE_CLAMP: u32 = 3;
+/// `D3D12_TEXTURE_ADDRESS_MODE_BORDER`: a texel index outside the texture
+/// reads the sampler's border colour instead of a texel. The colour matters
+/// only when an axis uses this mode.
+pub const D3D12_TEXTURE_ADDRESS_MODE_BORDER: u32 = 4;
 /// `D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE`: coordinates are mirrored once
 /// about zero and then clamped, so a coordinate below zero reads the texel
 /// its absolute value selects and coordinates past the far edge clamp to the
@@ -417,11 +421,17 @@ pub struct SamplerDesc {
     pub mip_lod_bias: f32,
     pub min_lod: f32,
     pub max_lod: f32,
+    /// The border colour an axis with border addressing reads outside the
+    /// texture. Only three colours are supported: transparent black, opaque
+    /// black and opaque white. D3D12 ignores the colour when no axis uses
+    /// border addressing.
+    pub border_color: [f32; 4],
 }
 
 impl SamplerDesc {
-    /// Point filtering with clamp addressing. Wrap, mirror and mirror-once
-    /// addressing are supported as well; see [`SamplerDesc::validate`].
+    /// Point filtering with clamp addressing. Wrap, mirror, border and
+    /// mirror-once addressing are supported as well; see
+    /// [`SamplerDesc::validate`].
     pub const fn point_clamp() -> Self {
         Self {
             filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -431,6 +441,7 @@ impl SamplerDesc {
             mip_lod_bias: 0.0,
             min_lod: 0.0,
             max_lod: f32::MAX,
+            border_color: [0.0; 4],
         }
     }
 
@@ -440,20 +451,28 @@ impl SamplerDesc {
                 "sampler filter other than point",
             ));
         }
-        if [self.address_u, self.address_v, self.address_w]
-            .iter()
-            .any(|&mode| {
-                !matches!(
-                    mode,
-                    D3D12_TEXTURE_ADDRESS_MODE_WRAP
-                        | D3D12_TEXTURE_ADDRESS_MODE_MIRROR
-                        | D3D12_TEXTURE_ADDRESS_MODE_CLAMP
-                        | D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE
-                )
-            })
+        let axes = [self.address_u, self.address_v, self.address_w];
+        if axes.iter().any(|&mode| {
+            !matches!(
+                mode,
+                D3D12_TEXTURE_ADDRESS_MODE_WRAP
+                    | D3D12_TEXTURE_ADDRESS_MODE_MIRROR
+                    | D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+                    | D3D12_TEXTURE_ADDRESS_MODE_BORDER
+                    | D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE
+            )
+        }) {
+            return Err(GraphicsError::Unsupported(
+                "sampler address mode other than wrap, mirror, clamp, border or mirror-once",
+            ));
+        }
+        // The border colour is read only by an axis with border addressing,
+        // and Metal can represent only three of them.
+        if axes.contains(&D3D12_TEXTURE_ADDRESS_MODE_BORDER)
+            && !self.border_color_is_representable()
         {
             return Err(GraphicsError::Unsupported(
-                "sampler address mode other than wrap, mirror, mirror-once or clamp",
+                "sampler border colour other than transparent black, opaque black or opaque white",
             ));
         }
         if self.mip_lod_bias != 0.0
@@ -464,6 +483,15 @@ impl SamplerDesc {
             return Err(GraphicsError::Unsupported("sampler LOD bias or range"));
         }
         Ok(())
+    }
+
+    /// Whether the border colour is one of the three colours a native Metal
+    /// sampler can hold. A colour with a NaN component is not one of them.
+    fn border_color_is_representable(&self) -> bool {
+        let colour = self.border_color;
+        colour == [0.0, 0.0, 0.0, 0.0]
+            || colour == [0.0, 0.0, 0.0, 1.0]
+            || colour == [1.0, 1.0, 1.0, 1.0]
     }
 }
 
@@ -1622,7 +1650,14 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// Record draw instanced.
+    /// Record a flat draw: a triangle list of `vertex_count_per_instance`
+    /// vertices per instance, starting at `start_vertex_location`.
+    /// Each vertex is a `float4` position read from the bound vertex buffer
+    /// view at the view's stride, and every complete triangle of the list is
+    /// drawn in order; a trailing partial triangle is discarded. A draw with
+    /// fewer than three vertices or with no instance draws nothing. The flat
+    /// path has no per-instance data, so every instance draws the same
+    /// triangles and any instance count above zero gives the image of one.
     pub fn cmd_draw_instanced(
         &mut self,
         list: GraphicsHandle,
@@ -1684,10 +1719,13 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// Record draw indexed instanced. Each draw renders one triangle once: at
-    /// execution the index count must be 0 or 3, the instance count 0 or 1 and
-    /// the start instance 0, or the draw is rejected; a zero index or instance
-    /// count draws nothing. Index values are ordinary triangle-list indices
+    /// Record draw indexed instanced. Each draw renders a triangle list once:
+    /// every complete group of three indices from the start index is one
+    /// triangle, drawn in order, and a trailing partial triangle is
+    /// discarded. Every triangle is fetched and checked before any is drawn.
+    /// At execution the instance count must be 0 or 1 and the start instance
+    /// 0, or the draw is rejected; fewer than three indices or no instance
+    /// draws nothing. Index values are ordinary triangle-list indices
     /// (no primitive restart), range checked after adding the base vertex.
     /// With a textured root signature, both position and texture coordinates
     /// come from each resolved vertex.
@@ -2582,13 +2620,14 @@ impl GraphicsContext {
                     base_vertex_location,
                     start_instance_location,
                 } => {
-                    if !matches!(index_count_per_instance, 0 | 3)
-                        || *instance_count > 1
-                        || *start_instance_location != 0
-                    {
+                    if *instance_count > 1 || *start_instance_location != 0 {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
-                    if *index_count_per_instance == 0 || *instance_count == 0 {
+                    // A triangle list: every complete group of three indices
+                    // from the start index is one triangle, drawn in order,
+                    // and a trailing partial triangle is discarded. Fewer
+                    // than three indices, or no instance, draws nothing.
+                    if *index_count_per_instance < 3 || *instance_count == 0 {
                         continue;
                     }
                     let (index_handle, index_offset, format) =
@@ -2597,42 +2636,141 @@ impl GraphicsContext {
                         .resources
                         .get(&index_handle)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
-                    let index_view = (index_resource, index_offset, format);
-                    let index_range = (*start_index_location, *base_vertex_location);
-                    let vertex_view = (vertex_resource, vertex_offset, vertex_stride);
-                    let (pixels, coverage) = if let Some((_, root_signature)) =
-                        bindings.root_signature
+                    let vertex_handle =
+                        vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let vertex_res = self
+                        .resources
+                        .get(&vertex_handle)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let textured = bindings.root_signature.map(|(_, signature)| signature);
+                    let min_stride = if textured.is_some() { 32 } else { 16 };
+                    if vertex_stride < min_stride
+                        || target_handle == Some(vertex_handle)
+                        || target_handle == Some(index_handle)
                     {
-                        let indices =
-                            Self::resolve_triangle_indices(memory, index_view, index_range)?;
-                        self.textured_draw(
-                            memory,
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
+                    let device = cmd_list.device;
+                    if index_resource.device != device
+                        || vertex_res.device != device
+                        || self.queues[&queue].device != device
+                    {
+                        return Err(GraphicsError::Unsupported(
+                            "indexed input belongs to another device",
+                        ));
+                    }
+                    if let Some(signature) = textured {
+                        let srv = self.resolve_table(
                             &bindings,
-                            root_signature,
-                            vertex_view,
-                            indices,
-                            (viewport, clear_color),
-                            (textured_renderer, backend_id),
-                        )?
-                    } else {
-                        let vertices = self.fetch_indexed_positions(
-                            memory,
-                            vertex_view,
-                            index_view,
-                            index_range,
+                            signature.srv_parameter,
+                            bindings.srv_heap,
                         )?;
-                        let coverage = Self::triangle_coverage(&vertices, viewport)?;
-                        let pixels = if let Some(renderer) = backend_renderer {
-                            renderer(&vertices, viewport, clear_color)?
-                        } else if backend_id == GraphicsBackendId::MetalNative {
-                            return Err(GraphicsError::NativeMetalRequired);
-                        } else {
-                            Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
+                        let Descriptor::Srv { resource, .. } = srv else {
+                            return Err(GraphicsError::InvalidDescriptor);
                         };
-                        (pixels, coverage)
+                        if target_handle == Some(resource) {
+                            return Err(GraphicsError::InvalidDescriptor);
+                        }
+                        let texture = self
+                            .resources
+                            .get(&resource)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        if texture.device != device {
+                            return Err(GraphicsError::Unsupported(
+                                "indexed texture belongs to another device",
+                            ));
+                        }
+                    }
+                    let vertex_view = (vertex_resource, vertex_offset, vertex_stride);
+                    let triangle_count = *index_count_per_instance / 3;
+                    let index_range = |triangle: u32| {
+                        start_index_location
+                            .checked_add(triangle * 3)
+                            .map(|first| (first, *base_vertex_location))
+                            .ok_or(GraphicsError::IndexOutOfRange)
                     };
+                    let (last_start, _) = index_range(triangle_count - 1)?;
+                    let end = (last_start as usize)
+                        .checked_mul(format.size())
+                        .and_then(|bytes| bytes.checked_add(index_offset))
+                        .and_then(|bytes| bytes.checked_add(3 * format.size()))
+                        .ok_or(GraphicsError::IndexOutOfRange)?;
+                    if end > index_resource.data.len() {
+                        return Err(GraphicsError::IndexOutOfRange);
+                    }
+
+                    // Preflight all complete indices and vertex records before
+                    // drawing, without allocating one entry per triangle. The
+                    // bound target cannot alias any source used by this draw.
+                    for triangle in 0..triangle_count {
+                        let range = index_range(triangle)?;
+                        let view = (index_resource, index_offset, format);
+                        if textured.is_some() {
+                            let indices = Self::resolve_triangle_indices(memory, view, range)?;
+                            let (positions, texcoords) =
+                                self.fetch_textured_vertices(memory, vertex_view, indices)?;
+                            if positions
+                                .iter()
+                                .chain(&texcoords)
+                                .flatten()
+                                .any(|value| !value.is_finite())
+                            {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                            if textured_renderer.is_none()
+                                && backend_id != GraphicsBackendId::MetalNative
+                                && positions.iter().any(|position| position[3] != 1.0)
+                            {
+                                return Err(GraphicsError::Unsupported(
+                                    "software textured draw with w other than 1",
+                                ));
+                            }
+                        } else {
+                            let positions =
+                                self.fetch_indexed_positions(memory, vertex_view, view, range)?;
+                            if positions.iter().flatten().any(|value| !value.is_finite()) {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                        }
+                    }
                     draw_count += 1;
-                    commit_draw!(pixels, coverage);
+                    for triangle in 0..triangle_count {
+                        let index_resource = self
+                            .resources
+                            .get(&index_handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let view = (index_resource, index_offset, format);
+                        let range = index_range(triangle)?;
+                        let (pixels, coverage) = if let Some(root_signature) = textured {
+                            let indices = Self::resolve_triangle_indices(memory, view, range)?;
+                            self.textured_draw(
+                                memory,
+                                &bindings,
+                                root_signature,
+                                vertex_view,
+                                indices,
+                                (viewport, clear_color),
+                                (textured_renderer, backend_id),
+                            )?
+                        } else {
+                            let vertices =
+                                self.fetch_indexed_positions(memory, vertex_view, view, range)?;
+                            let coverage = Self::triangle_coverage(&vertices, viewport)?;
+                            let pixels = if let Some(renderer) = backend_renderer {
+                                renderer(&vertices, viewport, clear_color)?
+                            } else if backend_id == GraphicsBackendId::MetalNative {
+                                return Err(GraphicsError::NativeMetalRequired);
+                            } else {
+                                Self::execute_software_reference_draw(
+                                    &vertices,
+                                    viewport,
+                                    clear_color,
+                                )?
+                            };
+                            (pixels, coverage)
+                        };
+                        commit_draw!(pixels, coverage);
+                    }
                 }
                 GraphicsCommand::DrawInstanced {
                     vertex_count_per_instance,
@@ -2667,51 +2805,104 @@ impl GraphicsContext {
                         continue;
                     }
                     // Zero instances, or fewer vertices than one triangle,
-                    // draw nothing. The flat path draws only the first
-                    // triangle of the view, once; anything else is rejected
-                    // rather than drawn as a different triangle.
+                    // draw nothing. The flat path draws a triangle list: it
+                    // starts at the start vertex, reads every vertex with the
+                    // bound view's stride and draws each complete triangle
+                    // once, in order. A trailing partial triangle is
+                    // discarded.
                     if *vertex_count_per_instance < 3 || *instance_count == 0 {
                         continue;
                     }
-                    if *vertex_count_per_instance != 3
-                        || *instance_count != 1
-                        || *start_vertex_location != 0
-                        || *start_instance_location != 0
-                    {
-                        return Err(GraphicsError::Unsupported(
-                            "flat draw other than one instance of the view's first three vertices",
-                        ));
-                    }
+                    // The bounded flat pipeline has no per-instance inputs or
+                    // instance-dependent shader behavior. Its opaque writes
+                    // compose identically for every positive count, so render
+                    // the list once regardless of the count or start instance.
                     draw_count += 1;
                     let v_res_handle =
                         vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                    // A target write must not change the preflighted vertices.
+                    if target_handle == Some(v_res_handle) {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
                     let v_res = self
                         .resources
                         .get(&v_res_handle)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    if v_res.device != cmd_list.device || v_res.device != self.queues[&queue].device
+                    {
+                        return Err(GraphicsError::Unsupported(
+                            "vertex buffer belongs to another device",
+                        ));
+                    }
+                    if vertex_stride < 16 {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
 
-                    // Three float4 positions, inside the resource whether it
-                    // is backed by guest memory or by its own bytes.
-                    let mut raw_vtx = [0u8; 48];
-                    Self::read_resource(v_res, memory, vertex_offset, &mut raw_vtx)?;
+                    // The native backend needs its renderer. Without one the
+                    // draw cannot run at all, so that error is reported
+                    // before the vertices are read.
+                    if backend_renderer.is_none() && backend_id == GraphicsBackendId::MetalNative {
+                        return Err(GraphicsError::NativeMetalRequired);
+                    }
 
-                    let mut vertices = [[0.0f32; 4]; 3];
-                    for (i, row) in vertices.iter_mut().enumerate() {
-                        for (j, val) in row.iter_mut().enumerate() {
-                            let off = (i * 4 + j) * 4;
-                            *val = f32::from_le_bytes(raw_vtx[off..off + 4].try_into().unwrap());
+                    // Validate the entire complete-vertex range before changing the target.
+                    let triangle_count = *vertex_count_per_instance / 3;
+                    let vertex_address = |index: u64| {
+                        usize::try_from(index)
+                            .ok()
+                            .and_then(|index| index.checked_mul(vertex_stride))
+                            .and_then(|bytes| bytes.checked_add(vertex_offset))
+                            .ok_or(GraphicsError::IndexOutOfRange)
+                    };
+                    let first = u64::from(*start_vertex_location);
+                    let last = first + u64::from(triangle_count) * 3 - 1;
+                    let end = vertex_address(last)?
+                        .checked_add(16)
+                        .ok_or(GraphicsError::IndexOutOfRange)?;
+                    if end > v_res.data.len() {
+                        return Err(GraphicsError::IndexOutOfRange);
+                    }
+                    // Reject unreadable or non-finite positions before any triangle renders.
+                    let mut raw = [0u8; 16];
+                    for index in first..=last {
+                        Self::read_resource(v_res, memory, vertex_address(index)?, &mut raw)?;
+                        if raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|bytes| !f32::from_le_bytes(*bytes).is_finite())
+                        {
+                            return Err(GraphicsError::InvalidDescriptor);
                         }
                     }
 
-                    let coverage = Self::triangle_coverage(&vertices, viewport)?;
-                    let pixels = if let Some(renderer) = backend_renderer {
-                        renderer(&vertices, viewport, clear_color)?
-                    } else if backend_id == GraphicsBackendId::MetalNative {
-                        return Err(GraphicsError::NativeMetalRequired);
-                    } else {
-                        Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
-                    };
-                    commit_draw!(pixels, coverage);
+                    for triangle in 0..triangle_count {
+                        let v_res = self
+                            .resources
+                            .get(&v_res_handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        // Three float4 positions, one vertex per stride step
+                        // from the start vertex, inside the resource whether
+                        // it is backed by guest memory or by its own bytes.
+                        let mut vertices = [[0.0f32; 4]; 3];
+                        for (corner, row) in vertices.iter_mut().enumerate() {
+                            let index = first + u64::from(triangle) * 3 + corner as u64;
+                            let at = vertex_address(index)?;
+                            let mut raw = [0u8; 16];
+                            Self::read_resource(v_res, memory, at, &mut raw)?;
+                            for (value, bytes) in row.iter_mut().zip(raw.as_chunks::<4>().0) {
+                                *value = f32::from_le_bytes(*bytes);
+                            }
+                        }
+
+                        let coverage = Self::triangle_coverage(&vertices, viewport)?;
+                        let pixels = if let Some(renderer) = backend_renderer {
+                            renderer(&vertices, viewport, clear_color)?
+                        } else {
+                            Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
+                        };
+                        commit_draw!(pixels, coverage);
+                    }
                 }
             }
         }
@@ -2811,6 +3002,42 @@ impl GraphicsContext {
         Ok(vertices)
     }
 
+    /// Read the position and texture coordinate for each selected vertex.
+    fn fetch_textured_vertices(
+        &self,
+        memory: &GuestMemory,
+        (vertex_resource, vertex_offset, vertex_stride): (Option<GraphicsHandle>, usize, usize),
+        vertex_indices: [usize; 3],
+    ) -> Result<([[f32; 4]; 3], [[f32; 4]; 3]), GraphicsError> {
+        let vertex_res = vertex_resource
+            .and_then(|handle| self.resources.get(&handle))
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if vertex_stride < 32 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let mut positions = [[0.0f32; 4]; 3];
+        let mut texcoords = [[0.0f32; 4]; 3];
+        for ((position, texcoord), vertex) in
+            positions.iter_mut().zip(&mut texcoords).zip(vertex_indices)
+        {
+            let at = vertex
+                .checked_mul(vertex_stride)
+                .and_then(|bytes| bytes.checked_add(vertex_offset))
+                .ok_or(GraphicsError::IndexOutOfRange)?;
+            let mut raw = [0u8; 32];
+            Self::read_resource(vertex_res, memory, at, &mut raw)?;
+            for (value, bytes) in position
+                .iter_mut()
+                .chain(texcoord.iter_mut())
+                .zip(raw.as_chunks::<4>().0)
+            {
+                *value = f32::from_le_bytes(*bytes);
+            }
+        }
+
+        Ok((positions, texcoords))
+    }
+
     /// Resolve the SRV and sampler tables, fetch one textured triangle and
     /// draw it on the textured backend, or on the software reference when no
     /// native backend is required. Every check runs before any drawing.
@@ -2852,32 +3079,11 @@ impl GraphicsContext {
         let mut bytes = vec![0; format.level_size(width, height)];
         Self::read_resource(texture, memory, 0, &mut bytes)?;
 
-        let vertex_res = vertex_resource
-            .and_then(|handle| self.resources.get(&handle))
-            .ok_or(GraphicsError::InvalidResourceHandle)?;
-        if vertex_stride < 32 {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        let mut positions = [[0.0f32; 4]; 3];
-        let mut texcoords = [[0.0f32; 4]; 3];
-        for ((position, texcoord), vertex) in
-            positions.iter_mut().zip(&mut texcoords).zip(vertex_indices)
-        {
-            let at = vertex
-                .checked_mul(vertex_stride)
-                .and_then(|bytes| bytes.checked_add(vertex_offset))
-                .ok_or(GraphicsError::IndexOutOfRange)?;
-            let mut raw = [0u8; 32];
-            Self::read_resource(vertex_res, memory, at, &mut raw)?;
-            for (value, bytes) in position
-                .iter_mut()
-                .chain(texcoord.iter_mut())
-                .zip(raw.as_chunks::<4>().0)
-            {
-                *value = f32::from_le_bytes(*bytes);
-            }
-        }
-
+        let (positions, texcoords) = self.fetch_textured_vertices(
+            memory,
+            (vertex_resource, vertex_offset, vertex_stride),
+            vertex_indices,
+        )?;
         let coverage = Self::triangle_coverage(&positions, viewport)?;
         let draw = TexturedDraw {
             positions,
@@ -2930,7 +3136,8 @@ impl GraphicsContext {
     /// reflected around the far edge, and clamp is
     /// `index.clamp(0, size - 1)`. Mirror-once is the absolute value of the
     /// coordinate, so the texel index is `floor(|coord| * size)`, clamped to
-    /// the texture.
+    /// the texture. Border reads the border colour instead of a texel when
+    /// the index is outside the texture.
     /// BC1 levels are decoded with `xenora_texture::decode_bc1`. Positions
     /// must have `w == 1`.
     pub fn execute_software_reference_textured_draw(
@@ -2972,7 +3179,8 @@ impl GraphicsContext {
         if area.abs() < 1e-5 {
             return Ok(pixels);
         }
-        let nearest = |coord: f32, size: usize, mode: u32| -> usize {
+        // `None` means the sample reads the border colour rather than a texel.
+        let nearest = |coord: f32, size: usize, mode: u32| -> Option<usize> {
             let scaled = (f64::from(coord) * size as f64)
                 .clamp(-MAX_SAFE_TEXTURE_COORD, MAX_SAFE_TEXTURE_COORD);
             let index = scaled.floor() as i64;
@@ -2993,11 +3201,23 @@ impl GraphicsContext {
                     // texel before the clamp.
                     scaled.abs().floor().clamp(0.0, (extent - 1) as f64) as i64
                 }
+                D3D12_TEXTURE_ADDRESS_MODE_BORDER => {
+                    // A texel index outside the texture reads the border
+                    // colour, on this axis and on any other border axis.
+                    if !(0..extent).contains(&index) {
+                        return None;
+                    }
+                    index
+                }
                 // The sampler was validated, so this is the clamp mode.
                 _ => index.clamp(0, extent - 1),
             };
-            texel as usize
+            Some(texel as usize)
         };
+        let border = draw
+            .sampler
+            .border_color
+            .map(|value| (value * 255.0).round() as u8);
         for y in 0..h {
             for x in 0..w {
                 let pt = [x as f32 + 0.5, y as f32 + 0.5];
@@ -3015,11 +3235,19 @@ impl GraphicsContext {
                         .map(|k| b[k] / area * draw.texcoords[k][axis])
                         .sum::<f32>()
                 });
-                let texel = (nearest(v, tex_h, draw.sampler.address_v) * tex_w
-                    + nearest(u, tex_w, draw.sampler.address_u))
-                    * 4;
                 let idx = (y * w + x) * 4;
-                pixels[idx..idx + 4].copy_from_slice(&texels[texel..texel + 4]);
+                match (
+                    nearest(u, tex_w, draw.sampler.address_u),
+                    nearest(v, tex_h, draw.sampler.address_v),
+                ) {
+                    (Some(u_texel), Some(v_texel)) => {
+                        let texel = (v_texel * tex_w + u_texel) * 4;
+                        pixels[idx..idx + 4].copy_from_slice(&texels[texel..texel + 4]);
+                    }
+                    // A border axis outside the texture reads the border
+                    // colour, whichever axis it is.
+                    _ => pixels[idx..idx + 4].copy_from_slice(&border),
+                }
             }
         }
         Ok(pixels)
@@ -3234,10 +3462,40 @@ mod tests {
     #[test]
     fn the_software_reference_refuses_an_unsupported_address_mode() {
         let mut sampler = SamplerDesc::point_clamp();
-        sampler.address_u = 4;
+        sampler.address_u = 6;
         let error =
             GraphicsContext::execute_software_reference_textured_draw(&draw(sampler, -1.0, 5.0))
                 .expect_err("an unsupported address mode is refused");
+        assert!(matches!(error, GraphicsError::Unsupported(_)), "{error:?}");
+    }
+
+    #[test]
+    fn the_software_reference_reads_the_border_colour_outside_the_texture() {
+        let mut sampler = SamplerDesc::point_clamp();
+        sampler.address_u = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        sampler.border_color = [1.0, 1.0, 1.0, 1.0];
+        // The texture coordinate runs from -0.5 to 1.5 across the triangle,
+        // so the four pixels read the texel indexes -2, -1, 0 and 1: the
+        // first two are outside the texture and read the border colour.
+        let pixels =
+            GraphicsContext::execute_software_reference_textured_draw(&draw(sampler, -0.5, 1.5))
+                .expect("the border colour is read");
+        let expected: Vec<u8> = [
+            255, 255, 255, 255, 255, 255, 255, 255, 10, 0, 0, 255, 20, 0, 0, 255,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(pixels, expected);
+    }
+
+    #[test]
+    fn a_border_colour_metal_cannot_hold_is_refused() {
+        let mut sampler = SamplerDesc::point_clamp();
+        sampler.address_v = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        sampler.border_color = [1.0, 0.0, 0.0, 1.0];
+        let error =
+            GraphicsContext::execute_software_reference_textured_draw(&draw(sampler, -1.0, 5.0))
+                .expect_err("a border colour Metal cannot hold is refused");
         assert!(matches!(error, GraphicsError::Unsupported(_)), "{error:?}");
     }
 

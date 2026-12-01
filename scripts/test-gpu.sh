@@ -24,6 +24,14 @@ cargo test --locked -p xenora-metal --features gpu-tests --test masked_float_red
 timeout 30s cargo test --locked -p xenora-metal --features gpu-tests --test masked_float_reductions -- \
     --nocapture --test-threads=1
 
+# Direct and hosted point-sampler address modes, including border colours.
+cargo test --locked -p xenora-metal --test sampler_address_modes --no-run
+timeout 30s cargo test --locked -p xenora-metal --test sampler_address_modes -- \
+    --ignored --nocapture --test-threads=1
+cargo test --locked -p xenora --lib --no-run
+timeout 30s cargo test --locked -p xenora --lib hosted_sampler -- \
+    --ignored --nocapture --test-threads=1
+
 # Packed and aligned block-compressed uploads must return the expected Metal pixels.
 cargo test --locked -p xenora-metal --features gpu-tests --test packed_bc_upload --no-run
 timeout 30s cargo test --locked -p xenora-metal --features gpu-tests --test packed_bc_upload -- \

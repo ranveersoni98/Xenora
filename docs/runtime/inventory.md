@@ -13,17 +13,17 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1377 |
-| Typed registry services | 939 |
-| Manual code registrations | 438 |
+| Typed registry services | 953 |
+| Manual code registrations | 424 |
 | Canonical libraries | 31 |
-| Implemented | 300 |
-| Partial | 1069 |
-| Stub | 8 |
+| Implemented | 293 |
+| Partial | 1077 |
+| Stub | 7 |
 | Data-import services | 20 |
-| Aliases of every kind | 1125 |
-| API-set aliases | 908 |
+| Aliases of every kind | 1132 |
+| API-set aliases | 915 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 32 |
+| Statuses never explicitly set | 25 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 4 |
 
@@ -36,7 +36,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 3 | 0 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 276 | 96 | 0 | 28 | 336 | 8 | 12 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 290 | 82 | 0 | 21 | 344 | 7 | 5 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -70,7 +70,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 908 |
+| API-set | 915 |
 | Ordinal | 35 |
 | Other module | 182 |
 
@@ -87,13 +87,6 @@ before analysis; structurally valid discrepancies remain visible here.
 | Service | Status | Source |
 | --- | --- | --- |
 | <code>kernel32.dll!CreateFileA (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateHardLinkA (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateHardLinkW (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateSymbolicLinkA (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateSymbolicLinkW (name)</code> | implemented | manual |
-| <code>kernel32.dll!FindFirstFileExA (name)</code> | implemented | manual |
-| <code>kernel32.dll!FindFirstFileExW (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetCompressedFileSizeA (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |

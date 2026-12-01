@@ -1710,7 +1710,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
         gfx.cmd_set_render_targets(list, None, clear_color)
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_set_vertex_buffer(list, vb, 0, 48)
+        gfx.cmd_set_vertex_buffer(list, vb, 0, 16)
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
         gfx.cmd_draw_instanced(list, 3, 1, 0, 0)
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
@@ -4234,6 +4234,258 @@ pub(crate) mod handlers {
         memory: &mut GuestMemory,
     ) -> Result<u64, MemoryError> {
         codecvt_id_data(state, memory, 3)
+    }
+
+    /// FindFirstFileW opens a search snapshot of the directory, wide form.
+    pub fn find_first_file_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            output,
+            false,
+        )
+    }
+
+    /// FindFirstFileA opens a search snapshot of the directory, narrow form.
+    pub fn find_first_file_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_file_typed(context.state, teb, context.memory, input, output, true)
+    }
+
+    /// FindFirstFileExW opens a filtered search snapshot, wide form.
+    pub fn find_first_file_ex_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        level: u64,
+        output: u64,
+        search_op: u64,
+        filter: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (filter, flags);
+        super::files::find_first_file_ex_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            level,
+            output,
+            search_op,
+            false,
+        )
+    }
+
+    /// FindFirstFileExA opens a filtered search snapshot, narrow form.
+    pub fn find_first_file_ex_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        level: u64,
+        output: u64,
+        search_op: u64,
+        filter: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (filter, flags);
+        super::files::find_first_file_ex_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            level,
+            output,
+            search_op,
+            true,
+        )
+    }
+
+    /// FindNextFileW answers the next entry of the snapshot, wide form.
+    pub fn find_next_file_w(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            handle,
+            output,
+            false,
+        )
+    }
+
+    /// FindNextFileA answers the next entry of the snapshot, narrow form.
+    pub fn find_next_file_a(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_file_typed(context.state, teb, context.memory, handle, output, true)
+    }
+
+    /// CreateHardLinkW links the name to the file the target names, wide form.
+    pub fn create_hard_link_w(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_hard_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            security,
+            false,
+        )
+    }
+
+    /// CreateHardLinkA links the name to the file the target names, narrow form.
+    pub fn create_hard_link_a(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_hard_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            security,
+            true,
+        )
+    }
+
+    /// CreateSymbolicLinkW stores the target text as the link's reparse point, wide form.
+    pub fn create_symbolic_link_w(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_symbolic_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            flags,
+            false,
+        )
+    }
+
+    /// CreateSymbolicLinkA stores the target text as the link's reparse point, narrow form.
+    pub fn create_symbolic_link_a(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_symbolic_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            flags,
+            true,
+        )
+    }
+
+    /// GetFileInformationByHandle fills the fixed information layout of an open file.
+    pub fn get_file_information_by_handle(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_information_by_handle_typed(
+            context.state,
+            teb,
+            context.memory,
+            handle,
+            out,
+        )
+    }
+
+    /// GetCompressedFileSizeA answers the size since nothing is compressed.
+    pub fn get_compressed_file_size_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        high_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_compressed_file_size_a_typed(
+            context.state,
+            teb,
+            context.memory,
+            name,
+            high_out,
+        )
+    }
+
+    /// GetFullPathNameW resolves the name against the synthetic drive in the wide width.
+    pub fn get_full_path_name_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        size: u64,
+        buffer: u64,
+        file_part: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = file_part;
+        super::files::get_full_path_name_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            size,
+            buffer,
+            false,
+        )
+    }
+
+    /// GetFullPathNameA resolves the name against the synthetic drive in the narrow width.
+    pub fn get_full_path_name_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        size: u64,
+        buffer: u64,
+        file_part: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = file_part;
+        super::files::get_full_path_name_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            size,
+            buffer,
+            true,
+        )
     }
 
     /// _Thrd_start: launch the guest thread with the documented handoff.

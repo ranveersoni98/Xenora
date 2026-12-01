@@ -38,10 +38,10 @@ const MODULE: &str = "xenora_graphics.dll";
 const ERROR_TIMEOUT: u32 = 1460;
 
 /// The smallest vertex stride the runtime accepts: one `float4` position.
-/// A flat draw reads three consecutive `float4` positions and ignores the
-/// stride, so a flat guest may bind 16-byte records. A textured draw reads the
-/// texture coordinate that follows each position and needs a stride of at
-/// least 32 bytes.
+/// A flat draw reads one `float4` position per vertex at the bound stride, so
+/// a flat guest may bind 16-byte records. A textured draw reads the texture
+/// coordinate that follows each position and needs a stride of at least 32
+/// bytes.
 const MIN_VERTEX_STRIDE: usize = 16;
 /// The largest viewport the guest may ask for.
 const MAX_VIEWPORT_DIMENSION: u32 = 4096;
@@ -738,6 +738,10 @@ fn xenora_create_sampler(
         mip_lod_bias: 0.0,
         min_lod: 0.0,
         max_lod: f32::MAX,
+        // The guest ABI passes the sampler fields as separate arguments and
+        // carries no border colour, and the address modes it accepts are
+        // clamp only, so D3D12 ignores the border colour here.
+        border_color: [0.0; 4],
     };
     let mut graphics = lock_graphics(state)?;
     let dest = match graphics
@@ -1892,7 +1896,7 @@ mod tests {
 
     /// Run one guest draw through the software reference backend and return
     /// the service state, the guest memory and the render target handle.
-    fn executed_draw() -> (Arc<ServicesState>, GuestMemory, u64) {
+    fn executed_draw(instance_count: u32) -> (Arc<ServicesState>, GuestMemory, u64) {
         let state = state();
         let mut memory = memory();
         memory
@@ -2017,7 +2021,7 @@ mod tests {
         let draw_args = Win64Args {
             rcx: list,
             rdx: 3,
-            r8: 1,
+            r8: u64::from(instance_count),
             r9: 0,
             rsp: 0,
         };
@@ -2056,32 +2060,34 @@ mod tests {
 
     #[test]
     fn software_reference_round_trip() {
-        let (state, mut memory, target) = executed_draw();
-        let readback_args = Win64Args {
-            rcx: target,
-            rdx: READBACK_ADDRESS,
-            r8: 48,
-            r9: 0,
-            rsp: 0,
-        };
-        assert_eq!(
-            xenora_readback_resource(&state, &readback_args, &mut memory)
-                .expect("service call succeeds"),
-            ok()
-        );
-        let mut pixels = [0u8; 48];
-        memory
-            .read_bytes(READBACK_ADDRESS, &mut pixels)
-            .expect("readback bytes");
-        assert_eq!(pixels.len(), 4 * 3 * 4);
-        for pixel in pixels.as_chunks::<4>().0 {
-            assert_eq!(*pixel, [255u8, 0, 0, 255]);
+        for count in [1, 3, u32::MAX] {
+            let (state, mut memory, target) = executed_draw(count);
+            let readback_args = Win64Args {
+                rcx: target,
+                rdx: READBACK_ADDRESS,
+                r8: 48,
+                r9: 0,
+                rsp: 0,
+            };
+            assert_eq!(
+                xenora_readback_resource(&state, &readback_args, &mut memory)
+                    .expect("service call succeeds"),
+                ok()
+            );
+            let mut pixels = [0u8; 48];
+            memory
+                .read_bytes(READBACK_ADDRESS, &mut pixels)
+                .expect("readback bytes");
+            assert_eq!(pixels.len(), 4 * 3 * 4);
+            for pixel in pixels.as_chunks::<4>().0 {
+                assert_eq!(*pixel, [255u8, 0, 0, 255]);
+            }
         }
     }
 
     #[test]
     fn last_frame_info_reports_the_executed_draw() {
-        let (state, mut memory, _target) = executed_draw();
+        let (state, mut memory, _target) = executed_draw(1);
         let info_args = Win64Args {
             rcx: HANDLE_SLOT + 48,
             rdx: 0,

@@ -160,87 +160,136 @@ fn transform_collated_string(
     Ok(length)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
-    for (length, bounded_length, compare, bounded_compare, unit) in [
-        ("strlen", "strnlen", "strcmp", "strncmp", StringUnit::Byte),
-        ("wcslen", "wcsnlen", "wcscmp", "wcsncmp", StringUnit::Wide),
-    ] {
-        registry.register(UCRT, length, move |args, _, memory| {
-            string_length(memory, args.rcx, u64::MAX, unit)
-        });
-        registry.register(UCRT, bounded_length, move |args, _, memory| {
-            string_length(memory, args.rcx, args.rdx, unit)
-        });
-        registry.register(UCRT, compare, move |args, _, memory| {
-            compare_strings(memory, args.rcx, args.rdx, u64::MAX, unit)
-        });
-        registry.register(UCRT, bounded_compare, move |args, _, memory| {
-            compare_strings(memory, args.rcx, args.rdx, args.r8, unit)
-        });
-        for symbol in [length, bounded_length, compare, bounded_compare] {
-            registry.alias(CRT_STRING_API, UCRT, symbol);
-            // The legacy CRT exports the same narrow and wide string forms.
-            registry.alias(MSVCRT, UCRT, symbol);
-            registry.set_status(UCRT, symbol, ServiceStatus::Partial);
-        }
-    }
+// ---- typed implementations, one per catalog handler ----
 
-    registry.register(UCRT, "memset", |args, _, memory| {
-        if args.r8 != 0 {
-            let buffer = transfer_buffer(args.r8, args.rdx as u8)?;
-            memory
-                .write_bytes(args.rcx, &buffer)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        Ok(args.rcx)
-    });
-
-    for symbol in ["memcpy", "memmove"] {
-        registry.register(UCRT, symbol, |args, _, memory| {
-            if args.r8 != 0 {
-                let mut buffer = transfer_buffer(args.r8, 0)?;
-                memory
-                    .read_bytes(args.rdx, &mut buffer)
-                    .map_err(ExitReason::MemoryFault)?;
-                memory
-                    .write_bytes(args.rcx, &buffer)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(args.rcx)
-        });
-    }
-
-    registry.register(UCRT, "memcmp", |args, _, memory| {
-        if args.r8 == 0 {
-            return Ok(0);
-        }
-        let mut left = transfer_buffer(args.r8, 0)?;
-        let mut right = transfer_buffer(args.r8, 0)?;
+/// memset fills the destination with the low byte of the value and answers
+/// the destination, exactly as documented.
+pub(super) fn crt_memset(
+    memory: &mut GuestMemory,
+    dest: u64,
+    value: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    if count != 0 {
+        let buffer = transfer_buffer(count, value as u8)?;
         memory
-            .read_bytes(args.rcx, &mut left)
+            .write_bytes(dest, &buffer)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(dest)
+}
+
+/// memcpy and memmove copy through a bounce buffer, so overlap resolves as
+/// memmove requires, and answer the destination.
+pub(super) fn crt_memcpy(
+    memory: &mut GuestMemory,
+    dest: u64,
+    source: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    if count != 0 {
+        let mut buffer = transfer_buffer(count, 0)?;
+        memory
+            .read_bytes(source, &mut buffer)
             .map_err(ExitReason::MemoryFault)?;
         memory
-            .read_bytes(args.rdx, &mut right)
+            .write_bytes(dest, &buffer)
             .map_err(ExitReason::MemoryFault)?;
-        let result = left
-            .iter()
-            .zip(right)
-            .find_map(|(&a, b)| (a != b).then_some(i32::from(a) - i32::from(b)))
-            .unwrap_or(0);
-        Ok(u64::from(result as u32))
-    });
-
-    for symbol in ["memset", "memcpy", "memmove", "memcmp"] {
-        registry.alias(CRT_STRING_API, UCRT, symbol);
-        // The legacy CRT exports the memory forms under the same names.
-        registry.alias(MSVCRT, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
     }
-    // The mingw-w64 C runtime imports `memcpy`, `memmove` and `memcmp`
-    // through this API set.
-    registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "memcpy");
-    registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "memmove");
-    registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "memcmp");
+    Ok(dest)
+}
+
+/// memcmp compares byte-wise and answers the zero-extended difference of the
+/// first mismatching pair.
+pub(super) fn crt_memcmp(
+    memory: &mut GuestMemory,
+    left: u64,
+    right: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut left_bytes = transfer_buffer(count, 0)?;
+    let mut right_bytes = transfer_buffer(count, 0)?;
+    memory
+        .read_bytes(left, &mut left_bytes)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .read_bytes(right, &mut right_bytes)
+        .map_err(ExitReason::MemoryFault)?;
+    let result = left_bytes
+        .iter()
+        .zip(right_bytes)
+        .find_map(|(&a, b)| (a != b).then_some(i32::from(a) - i32::from(b)))
+        .unwrap_or(0);
+    Ok(u64::from(result as u32))
+}
+
+/// strlen measures the narrow string.
+pub(super) fn crt_strlen(memory: &mut GuestMemory, text: u64) -> Result<u64, ExitReason> {
+    string_length(memory, text, u64::MAX, StringUnit::Byte)
+}
+
+/// strnlen measures the narrow string up to the bound.
+pub(super) fn crt_strnlen(
+    memory: &mut GuestMemory,
+    text: u64,
+    bound: u64,
+) -> Result<u64, ExitReason> {
+    string_length(memory, text, bound, StringUnit::Byte)
+}
+
+/// strcmp orders the narrow strings byte-wise.
+pub(super) fn crt_strcmp(
+    memory: &mut GuestMemory,
+    left: u64,
+    right: u64,
+) -> Result<u64, ExitReason> {
+    compare_strings(memory, left, right, u64::MAX, StringUnit::Byte)
+}
+
+/// strncmp orders the narrow strings up to the bound.
+pub(super) fn crt_strncmp(
+    memory: &mut GuestMemory,
+    left: u64,
+    right: u64,
+    bound: u64,
+) -> Result<u64, ExitReason> {
+    compare_strings(memory, left, right, bound, StringUnit::Byte)
+}
+
+/// wcslen measures the wide string in 16-bit units.
+pub(super) fn crt_wcslen(memory: &mut GuestMemory, text: u64) -> Result<u64, ExitReason> {
+    string_length(memory, text, u64::MAX, StringUnit::Wide)
+}
+
+/// wcsnlen measures the wide string up to the bound.
+pub(super) fn crt_wcsnlen(
+    memory: &mut GuestMemory,
+    text: u64,
+    bound: u64,
+) -> Result<u64, ExitReason> {
+    string_length(memory, text, bound, StringUnit::Wide)
+}
+
+/// wcscmp orders the wide strings unit-wise.
+pub(super) fn crt_wcscmp(
+    memory: &mut GuestMemory,
+    left: u64,
+    right: u64,
+) -> Result<u64, ExitReason> {
+    compare_strings(memory, left, right, u64::MAX, StringUnit::Wide)
+}
+
+/// wcsncmp orders the wide strings up to the bound.
+pub(super) fn crt_wcsncmp(
+    memory: &mut GuestMemory,
+    left: u64,
+    right: u64,
+    bound: u64,
+) -> Result<u64, ExitReason> {
+    compare_strings(memory, left, right, bound, StringUnit::Wide)
 }
 
 const ENOMEM: u32 = 12;

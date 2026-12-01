@@ -1688,6 +1688,13 @@ pub(crate) mod handlers {
         string_from_guid2,
     };
 
+    /// The XInput controller-state services; ordinal 100 stays handwritten.
+    pub(crate) use super::xinput::{
+        xinput_enable, xinput_get_audio_device_ids, xinput_get_battery_information,
+        xinput_get_capabilities, xinput_get_dsound_audio_device_guids, xinput_get_keystroke,
+        xinput_get_state, xinput_set_state,
+    };
+
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
     pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::synch::tls_alloc(context.state, context.teb)

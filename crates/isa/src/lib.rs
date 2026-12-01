@@ -19,12 +19,13 @@ mod semantics_gen;
 pub use rdna2::{
     BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORD, BUFFER_LOAD_DWORDX2,
     BUFFER_LOAD_DWORDX4, BUFFER_STORE_DWORD, BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP,
-    IMAGE_SAMPLE_LZ, S_BRANCH, S_CBRANCH_EXECZ, S_CBRANCH_SCC0, S_CBRANCH_VCCZ, S_ENDPGM,
-    S_MOV_B32, S_WAITCNT, S_WAITCNT_VSCNT, V_ADD_F32, V_ADD_NC_U32, V_AND_B32, V_ASHRREV_I32,
-    V_CMP_EQ_I32, V_CMP_EQ_U32, V_CMP_GE_I32, V_CMP_GE_U32, V_CMP_GT_I32, V_CMP_GT_U32,
-    V_CMP_LE_I32, V_CMP_LE_U32, V_CMP_LT_I32, V_CMP_LT_U32, V_CMP_NE_I32, V_CMP_NE_U32,
-    V_INTERP_P1_F32, V_INTERP_P2_F32, V_LSHLREV_B32, V_LSHRREV_B32, V_MOV_B32, V_MUL_F32, V_OR_B32,
-    V_XOR_B32,
+    FLAT_LOAD_DWORD, FLAT_LOAD_DWORDX4, FLAT_STORE_DWORD, FLAT_STORE_DWORDX4, GLOBAL_LOAD_DWORD,
+    GLOBAL_LOAD_DWORDX4, GLOBAL_STORE_DWORD, GLOBAL_STORE_DWORDX4, IMAGE_SAMPLE_LZ, S_BRANCH,
+    S_CBRANCH_EXECZ, S_CBRANCH_SCC0, S_CBRANCH_VCCZ, S_ENDPGM, S_MOV_B32, S_WAITCNT,
+    S_WAITCNT_VSCNT, V_ADD_F32, V_ADD_NC_U32, V_AND_B32, V_ASHRREV_I32, V_CMP_EQ_I32, V_CMP_EQ_U32,
+    V_CMP_GE_I32, V_CMP_GE_U32, V_CMP_GT_I32, V_CMP_GT_U32, V_CMP_LE_I32, V_CMP_LE_U32,
+    V_CMP_LT_I32, V_CMP_LT_U32, V_CMP_NE_I32, V_CMP_NE_U32, V_INTERP_P1_F32, V_INTERP_P2_F32,
+    V_LSHLREV_B32, V_LSHRREV_B32, V_MOV_B32, V_MUL_F32, V_OR_B32, V_XOR_B32,
 };
 
 pub use semantics_gen::{
@@ -429,6 +430,22 @@ pub enum Instruction {
         resource: u8,
         returning: bool,
     },
+    /// Flat 32-bit read through the per-lane 64-bit address pair `addr`.
+    FlatLoadDword { data: u8, addr: u8 },
+    /// Flat 128-bit read of four consecutive dwords into consecutive VGPRs.
+    FlatLoadDwordx4 { data: u8, addr: u8 },
+    /// Flat 32-bit write through the per-lane 64-bit address pair `addr`.
+    FlatStoreDword { data: u8, addr: u8 },
+    /// Flat 128-bit write of four consecutive dwords from consecutive VGPRs.
+    FlatStoreDwordx4 { data: u8, addr: u8 },
+    /// Global 32-bit read through the per-lane 64-bit address pair `addr`.
+    GlobalLoadDword { data: u8, addr: u8 },
+    /// Global 128-bit read of four consecutive dwords into consecutive VGPRs.
+    GlobalLoadDwordx4 { data: u8, addr: u8 },
+    /// Global 32-bit write through the per-lane 64-bit address pair `addr`.
+    GlobalStoreDword { data: u8, addr: u8 },
+    /// Global 128-bit write of four consecutive dwords from consecutive VGPRs.
+    GlobalStoreDwordx4 { data: u8, addr: u8 },
     /// `s_waitcnt vmcnt(0)`.
     WaitLoad,
     /// SMEM `s_buffer_load_dword`, `_x2` and `_x4`: `dwords` consecutive words
@@ -854,6 +871,14 @@ impl Instruction {
             },
             Self::BufferAtomicAdd { .. } => "buffer_atomic_add",
             Self::BufferAtomicCmpSwap { .. } => "buffer_atomic_cmpswap",
+            Self::FlatLoadDword { .. } => "flat_load_dword",
+            Self::FlatLoadDwordx4 { .. } => "flat_load_dwordx4",
+            Self::FlatStoreDword { .. } => "flat_store_dword",
+            Self::FlatStoreDwordx4 { .. } => "flat_store_dwordx4",
+            Self::GlobalLoadDword { .. } => "global_load_dword",
+            Self::GlobalLoadDwordx4 { .. } => "global_load_dwordx4",
+            Self::GlobalStoreDword { .. } => "global_store_dword",
+            Self::GlobalStoreDwordx4 { .. } => "global_store_dwordx4",
             Self::WaitLoad | Self::WaitScalarLoad => "s_waitcnt",
             Self::ScalarBufferLoad { dwords: 1, .. } => "s_buffer_load_dword",
             Self::ScalarBufferLoad { dwords: 2, .. } => "s_buffer_load_dwordx2",
@@ -1092,6 +1117,56 @@ impl fmt::Display for Instruction {
                 Ok(())
             }
             Self::Barrier => Ok(()),
+            Self::FlatLoadDword { data, addr } | Self::GlobalLoadDword { data, addr } => {
+                let suffix = if matches!(self, Self::GlobalLoadDword { .. }) {
+                    ", off"
+                } else {
+                    ""
+                };
+                write!(
+                    formatter,
+                    " v{data}, v[{addr}:{}]{suffix}",
+                    u16::from(addr) + 1
+                )
+            }
+            Self::FlatLoadDwordx4 { data, addr } | Self::GlobalLoadDwordx4 { data, addr } => {
+                let suffix = if matches!(self, Self::GlobalLoadDwordx4 { .. }) {
+                    ", off"
+                } else {
+                    ""
+                };
+                write!(
+                    formatter,
+                    " v[{data}:{}], v[{addr}:{}]{suffix}",
+                    u16::from(data) + 3,
+                    u16::from(addr) + 1
+                )
+            }
+            Self::FlatStoreDword { data, addr } | Self::GlobalStoreDword { data, addr } => {
+                let suffix = if matches!(self, Self::GlobalStoreDword { .. }) {
+                    ", off"
+                } else {
+                    ""
+                };
+                write!(
+                    formatter,
+                    " v[{addr}:{}], v{data}{suffix}",
+                    u16::from(addr) + 1
+                )
+            }
+            Self::FlatStoreDwordx4 { data, addr } | Self::GlobalStoreDwordx4 { data, addr } => {
+                let suffix = if matches!(self, Self::GlobalStoreDwordx4 { .. }) {
+                    ", off"
+                } else {
+                    ""
+                };
+                write!(
+                    formatter,
+                    " v[{addr}:{}], v[{data}:{}]{suffix}",
+                    u16::from(addr) + 1,
+                    u16::from(data) + 3
+                )
+            }
             Self::WaitLoad => formatter.write_str(" vmcnt(0)"),
             Self::WaitScalarLoad => formatter.write_str(" lgkmcnt(0)"),
             Self::ScalarBufferLoad {

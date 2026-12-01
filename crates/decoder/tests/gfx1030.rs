@@ -1974,6 +1974,31 @@ fn reference_op(instruction: Instruction) -> Op {
                 reference_select(select),
             )
         }
+        Instruction::FlatLoadDword { data, addr } | Instruction::GlobalLoadDword { data, addr } => {
+            Op::FlatLoad {
+                data,
+                addr,
+                dwords: 1,
+            }
+        }
+        Instruction::FlatLoadDwordx4 { data, addr }
+        | Instruction::GlobalLoadDwordx4 { data, addr } => Op::FlatLoad {
+            data,
+            addr,
+            dwords: 4,
+        },
+        Instruction::FlatStoreDword { data, addr }
+        | Instruction::GlobalStoreDword { data, addr } => Op::FlatStore {
+            data,
+            addr,
+            dwords: 1,
+        },
+        Instruction::FlatStoreDwordx4 { data, addr }
+        | Instruction::GlobalStoreDwordx4 { data, addr } => Op::FlatStore {
+            data,
+            addr,
+            dwords: 4,
+        },
         Instruction::EndProgram => Op::End,
     }
 }
@@ -2213,6 +2238,15 @@ fn compares_fixture_instructions_against_llvm() {
         "{count} three-way instruction comparisons across {} forms",
         forms.len()
     );
+}
+
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+#[test]
+fn flat_global_forms_match_llvm() {
+    let bytes = include_bytes!("../../../fixtures/rdna2/flat-global-forms.bin");
+    let mut forms = std::collections::BTreeSet::new();
+    assert_eq!(compare_against_llvm(bytes, &mut forms), 9);
+    assert_eq!(forms.len(), 9);
 }
 
 #[test]

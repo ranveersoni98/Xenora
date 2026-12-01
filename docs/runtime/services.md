@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 842 |
+| Services with a declared ABI | 847 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 827 |
-| Unique handler implementations | 757 |
+| Generated adapters | 832 |
+| Unique handler implementations | 762 |
 | Implemented | 196 |
-| Partial | 642 |
+| Partial | 647 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 842 |
-| API-set aliases (not services) | 701 |
+| Conformance-tested through guest dispatch | 847 |
+| API-set aliases (not services) | 706 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -861,3 +861,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!InitOnceBeginInitialize` | `(once: ptr, flags: u32, pending: ptr, context: ptr) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags or a null pending out-parameter, 0 with ERROR_NOT_SUPPORTED for the async form, and 0 with ERROR_GEN_FAILURE for a check-only miss |
 | `kernel32.dll!InitOnceComplete` | `(once: ptr, flags: u32, context: u64) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, the async form or a reserved context, and 0 with ERROR_GEN_FAILURE when the caller owns no pending initialization |
 | `kernel32.dll!InitOnceExecuteOnce` | `(once: ptr, initializer: ptr, parameter: ptr, context: ptr) -> u32` | partial | 0 when the initializer reports failure or produces a reserved context, never an error of its own |
+| `kernel32.dll!InitializeSListHead` | `(header: ptr) -> u64` | partial | never of its own: a null or misaligned header is a memory fault exactly as documented |
+| `kernel32.dll!QueryDepthSList` | `(header: ptr) -> u64` | partial | never of its own: a null or misaligned header is a memory fault exactly as documented |
+| `kernel32.dll!InterlockedPushEntrySList` | `(header: ptr, entry: ptr) -> u64` | partial | never of its own: a null or misaligned entry or a full list stops the guest as honestly unsupported |
+| `kernel32.dll!InterlockedPopEntrySList` | `(header: ptr) -> u64` | partial | never of its own: an empty list answers null as documented and a corrupt entry stops the guest as honestly unsupported |
+| `kernel32.dll!InterlockedFlushSList` | `(header: ptr) -> u64` | partial | never of its own: a null or misaligned header is a memory fault exactly as documented |

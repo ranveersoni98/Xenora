@@ -48,6 +48,8 @@ exact revision and known limitations.
 
 - The process-exit and initializer-table services (`_cexit`, `exit`, `_initterm`, `_initterm_e`) along with `FlsFree` and the search/sort callbacks (`qsort`, `qsort_s`, `bsearch`, `bsearch_s`) are generated in the typed runtime-service catalog (#1991).
 
+- Added independent host-side archive streaming (`xenora-streaming`, #2343). Original synthetic chunk archives support stored bytes, zlib, raw DEFLATE and raw LZ4 with exact lengths, strict framing and a 64 MiB decoded limit. Eleven CPU tests cover multi-megabyte archives, malformed streams and concurrent decoding. The optional native Metal I/O path loads Apple-compressed zlib and LZ4 files in batches into shared buffers with event completion; all three native tests passed on the local Apple M1 Max with API and GPU validation. Guest DirectStorage and authentic Xbox archive formats remain outside this component.
+
 - `RtlVirtualUnwind` now fills the optional x64 `KNONVOLATILE_CONTEXT_POINTERS` slots for nonvolatile integer and XMM registers actually restored during virtual unwinding, including prolog, chained metadata and recognized epilog pops. Slots for registers not restored remain caller-owned; machine-frame unwinding does not invent nonvolatile pointers (#2312).
 
 

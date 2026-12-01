@@ -194,11 +194,13 @@ exact revision and known limitations.
   null-block inheritance (#1823).
 
 ### Added
+- Added bounded `MTLHeap` placement resource allocation and `MTLResidencySet` residency tracking (`HeapArena`, `HeapBuffer`, `HeapTexture`) in `xenora-metal` with guest virtual address range checking, deterministic drop-time coalescing, explicit refusal of sparse/managed/console-ABI requests, and native GPU tests in `crates/metal/tests/heap_resources.rs` (#2035).
+
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - A research-only RDNA 2 preparation pack for `v_dot2_f32_f16`, `v_cmpx_eq_u32`, `v_fma_f32`, `image_load`, basic DS access, multi-word MUBUF, bounded loops and DPP lane controls: original llvm-mc syntax fixtures, exact arithmetic and lane tables, open semantic questions, and trusted-MSL probes. No decoder, compiler, reference-execution or independent-acceptance support is claimed for these forms (#526, #190, #188, #1898).
 - The MSVCP140_2 special-math-function surface (`__std_smf_hypot3` and `__std_smf_hypot3f`) moved into the typed runtime-service catalog as implemented-status entries, the scaled three-argument norm traveling through the typed floating-point ABI exactly as before — the first catalog surface for the msvcp140_2 module.
 
 - An original Wave32 compute shader converts packed RGB565 colors to RGBA8. Both CPU interpreters and a local native Metal readback matched the expected bytes for all 65,536 colors, including dispatches ending in a partial wave. This is a synthetic shader test, not guest texture-format support or independent acceptance (#2146).
-- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - The MSVCP thread surface (`_Thrd_start`/`_Thrd_join`/`_Thrd_detach`/`_Thrd_exit`, the identification queries `_Thrd_equal`/`_Thrd_current`/`_Thrd_id`, and the scheduling cooperation `_Thrd_yield`/`_Thrd_sleep`/`_Thrd_abort`/`_Thrd_hardware_concurrency`) moved into the typed runtime-service catalog, the launch handoff and the cooperative-scheduler integration moving verbatim.
 
 - Public XTRE startup has regression coverage for provisioned DLLs. Original

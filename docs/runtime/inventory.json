@@ -657,7 +657,7 @@
       "canonical_symbol": "UnhandledExceptionFilter",
       "kind": "name",
       "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "UnhandledExceptionFilter"
     },
     {
@@ -3107,7 +3107,7 @@
       "canonical_symbol": "CreateNamedPipeA",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "CreateNamedPipeA"
     },
     {
@@ -3137,7 +3137,7 @@
       "canonical_symbol": "CreateRemoteThread",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "CreateRemoteThread"
     },
     {
@@ -3317,7 +3317,7 @@
       "canonical_symbol": "ReadDirectoryChangesW",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "ReadDirectoryChangesW"
     },
     {
@@ -12262,8 +12262,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "CreateNamedPipeA"
     },
@@ -12302,8 +12302,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "CreateRemoteThread"
     },
@@ -12522,7 +12522,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ExpandEnvironmentStringsA"
@@ -12532,7 +12532,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ExpandEnvironmentStringsW"
@@ -12782,7 +12782,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FormatMessageA"
@@ -12792,7 +12792,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FormatMessageW"
@@ -12802,7 +12802,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FreeEnvironmentStringsA"
@@ -12812,7 +12812,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FreeEnvironmentStringsW"
@@ -13122,7 +13122,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetEnvironmentStrings"
@@ -13132,7 +13132,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetEnvironmentStringsA"
@@ -13142,7 +13142,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetEnvironmentStringsW"
@@ -14652,8 +14652,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "ReadDirectoryChangesW"
     },
@@ -14942,7 +14942,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEnvironmentVariableA"
@@ -14952,7 +14952,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEnvironmentVariableW"
@@ -15352,8 +15352,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "UnhandledExceptionFilter"
     },
@@ -25297,13 +25297,13 @@
     "implemented": 301,
     "implicit_status_services": 33,
     "libraries": 31,
-    "manual_services": 464,
+    "manual_services": 449,
     "ordinal_aliases": 35,
-    "partial": 1072,
+    "partial": 1068,
     "structural_consistency_findings": 4,
-    "stub": 4,
-    "typed_registry_entries": 913,
-    "typed_services": 913,
+    "stub": 8,
+    "typed_registry_entries": 928,
+    "typed_services": 928,
     "wanted_imports": null,
     "wanted_missing": null
   },

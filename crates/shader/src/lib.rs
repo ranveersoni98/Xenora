@@ -2841,6 +2841,11 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             });
         }
         let reason = match instruction.instruction {
+            Instruction::MoveB32 { src: VectorSource::Dpp(_), .. }
+            | Instruction::VectorUnary { src: VectorSource::Dpp(_), .. }
+            | Instruction::VectorAlu { src0: VectorSource::Dpp(_), .. } => {
+                "DPP-modified source is unsupported in MSL"
+            }
             Instruction::BufferLoad {
                 index, resource, ..
             } if (index, resource) != (0, 0) => "unsupported resource or buffer index",
@@ -3034,6 +3039,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 }
                 VectorSource::Scalar(register) => read_uniform(register, operations, facts)?,
                 VectorSource::Immediate(bits) => constant(operations, facts, offset, bits),
+                VectorSource::Dpp(_) => {
+                    return Err(error("DPP-modified source is unsupported in MSL"));
+                }
             })
         };
         // Scalar instructions and waits still execute when all lanes are inactive.
@@ -3290,6 +3298,13 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 Some(dst),
                 Op::Constant(read_scalar(ScalarSource::Register(register))?),
             ),
+            // Guide 6.9 permits DPP on a VOP1 move, but MSL lowering has no
+            // lane-permute for it; refuse rather than read `src` as if it were
+            // the destination lane's own value.
+            Instruction::MoveB32 {
+                src: VectorSource::Dpp(_),
+                ..
+            } => return Err(error("DPP-modified source is unsupported in MSL")),
             Instruction::VectorAluVop3 {
                 op,
                 dst,
@@ -3902,6 +3917,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             let high = ((bits as i32) >> 31) as u32;
                             constant(&mut operations, &mut facts, high)
                         }
+                        // The gfx1030 decoder conservatively refuses VOPC DPP.
+                        VectorSource::Dpp(_) => {
+                            return Err(error("DPP-modified source is unsupported in MSL"));
+                        }
                     };
                     Some((left, read(src1 + 1)?))
                 } else {
@@ -3924,6 +3943,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         read_uniform(register, &mut operations, &mut facts)?
                     }
                     VectorSource::Immediate(bits) => constant(&mut operations, &mut facts, bits),
+                    // The gfx1030 decoder conservatively refuses VOPC DPP.
+                    VectorSource::Dpp(_) => {
+                        return Err(error("DPP-modified source is unsupported in MSL"));
+                    }
                 };
                 let src1 = read(src1)?;
                 let mask = Value(operations.len());
@@ -4925,6 +4948,21 @@ mod tests {
         KnownBits, Op, Value, VectorBinary, VectorUnary, eval_unary, eval_vector_binary,
         vector_expression,
     };
+
+    #[test]
+    fn refuses_dpp_even_when_exec_is_empty() {
+        // LLVM gfx1030: s_mov_b32 exec_lo, 0; v_mov_b32_dpp v0, v1
+        // quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf; s_endpgm.
+        let words = [0xbefe_0380_u32, 0x7e00_02fa, 0xff00_b101, 0xbf81_0000];
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        assert!(matches!(
+            super::compile(super::Architecture::Gfx1030, &bytes),
+            Err(super::CompileError::Verify {
+                offset: 4,
+                reason: "DPP-modified source is unsupported in MSL",
+            })
+        ));
+    }
 
     /// Every foldable vector op must keep a matching MSL template and eval arm
     /// so the fold table cannot drift from emission. Match arms in

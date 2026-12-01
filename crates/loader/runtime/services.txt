@@ -6179,6 +6179,7 @@ service kernel32.dll WerRegisterFile(file: ptr, kind: u32, flags: u32) -> i32
     fails never: registration is accepted and forgotten, since no host WER integration exists
     ref werapi.h WerRegisterFile
     test runtime_services::wer_register_file_accepts_and_forgets_the_registration
+    test runtime_errors::the_error_reporting_tail_answers_its_constant_zero
 
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
@@ -7572,3 +7573,123 @@ service kernel32.dll Process32Next(handle: ptr, entry: ptr) -> u64
     fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented
     ref tlhelp32.h Process32Next
     test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll ExpandEnvironmentStringsW(source: ptr, target: ptr, capacity: u64) -> u64
+    handler expand_environment_strings_w
+    status partial
+    fails 0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented
+    ref processenv.h ExpandEnvironmentStringsW
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test guest_environment_expansion_utf8::compiled_environment_expansion_preserves_both_encodings
+
+service kernel32.dll ExpandEnvironmentStringsA(source: ptr, target: ptr, capacity: u64) -> u64
+    handler expand_environment_strings_a
+    status partial
+    fails 0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented
+    ref processenv.h ExpandEnvironmentStringsA
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test guest_environment_ansi_limit::ansi_environment_value_limit_preserves_existing_values
+
+service kernel32.dll GetEnvironmentStringsW() -> u64
+    handler get_environment_strings_w
+    status partial
+    fails 0 when the process heap cannot hold the copy or the copy cannot be written, exactly as documented
+    ref processenv.h GetEnvironmentStringsW
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll GetEnvironmentStrings() -> u64
+    handler get_environment_strings_narrow
+    status partial
+    fails 0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented
+    ref processenv.h GetEnvironmentStrings
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll GetEnvironmentStringsA() -> u64
+    handler get_environment_strings_narrow
+    status partial
+    fails 0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented
+    ref processenv.h GetEnvironmentStringsA
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll FreeEnvironmentStringsW(block: ptr) -> u64
+    handler free_environment_strings_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a block the process heap does not own, exactly as documented
+    ref processenv.h FreeEnvironmentStringsW
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll FreeEnvironmentStringsA(block: ptr) -> u64
+    handler free_environment_strings_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a block the narrow copies owner does not own, exactly as documented
+    ref processenv.h FreeEnvironmentStringsA
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks
+
+service kernel32.dll SetEnvironmentVariableW(name: ptr, value: ptr) -> u64
+    handler set_environment_variable_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented
+    ref processenv.h SetEnvironmentVariableW
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test guest_environment_expansion_utf8::compiled_environment_expansion_preserves_both_encodings
+
+service kernel32.dll SetEnvironmentVariableA(name: ptr, value: ptr) -> u64
+    handler set_environment_variable_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented
+    ref processenv.h SetEnvironmentVariableA
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    test guest_environment_ansi_limit::ansi_environment_value_limit_preserves_existing_values
+
+service kernel32.dll FormatMessageW(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64
+    handler format_message_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented
+    ref errhandlingapi.h FormatMessageW
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    test runtime_errors::format_message_answers_the_system_text_in_both_widths
+
+service kernel32.dll FormatMessageA(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64
+    handler format_message_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented
+    ref errhandlingapi.h FormatMessageA
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    alias api-ms-win-core-localization-l1-2-0.dll
+    test runtime_errors::format_message_answers_the_system_text_in_both_widths
+
+service kernel32.dll CreateRemoteThread(process: ptr, security: ptr, stack: u64, start: ptr, parameter: ptr, flags: u64, id_out: ptr) -> u64
+    handler create_remote_thread
+    status stub
+    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process
+    ref processthreadsapi.h CreateRemoteThread
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+
+service kernel32.dll ReadDirectoryChangesW(directory: ptr, buffer: ptr, length: u64, subtree: u64, filter: u64, returned: ptr, overlapped: ptr, completion: ptr) -> u64
+    handler read_directory_changes_w
+    status stub
+    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine
+    ref winbase.h ReadDirectoryChangesW
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+
+service kernel32.dll CreateNamedPipeA(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64
+    handler create_named_pipe_a
+    status stub
+    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process
+    ref namedpipeapi.h CreateNamedPipeA
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+
+service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
+    handler unhandled_exception_filter
+    status stub
+    fails never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act
+    ref errhandlingapi.h UnhandledExceptionFilter
+    alias api-ms-win-core-errorhandling-l1-1-0.dll
+    test runtime_errors::the_error_reporting_tail_answers_its_constant_zero

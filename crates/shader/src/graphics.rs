@@ -729,6 +729,9 @@ fn lift(
                     VectorSource::Scalar(_) => {
                         return Err(error("graphics move from an SGPR is unsupported"));
                     }
+                    VectorSource::Dpp(_) => {
+                        return Err(error("DPP-modified source is unsupported in MSL"));
+                    }
                 };
                 registers[usize::from(dst)] = Some(value);
             }

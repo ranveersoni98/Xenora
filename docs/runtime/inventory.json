@@ -6604,6 +6604,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_cwait",
+      "kind": "name",
+      "library": "api-ms-win-crt-process-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_cwait"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_spawnve",
       "kind": "name",
       "library": "api-ms-win-crt-process-l1-1-0.dll",
@@ -9254,6 +9264,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_cwait",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "_cwait"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_dup",
       "kind": "name",
       "library": "msvcrt.dll",
@@ -11221,13 +11241,6 @@
         "source": "manual",
         "status": "partial",
         "symbol": "UnregisterAppConstrainedChangeNotification"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-process-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_cwait"
       }
     ],
     "conflicting_resolution_keys": [],
@@ -11823,16 +11836,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "UnregisterAppConstrainedChangeNotification"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-process-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_cwait"
     },
     {
       "data_import": false,
@@ -18765,16 +18768,6 @@
       "symbol": "_commode"
     },
     {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "msvcrt.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_cwait"
-    },
-    {
       "data_import": true,
       "family": "c-runtime",
       "kind": "name",
@@ -19049,7 +19042,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "waitpid"
@@ -19379,7 +19372,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_cwait"
@@ -25336,21 +25329,21 @@
     }
   ],
   "summary": {
-    "aliases": 1119,
-    "api_set_aliases": 903,
-    "canonical_services": 1379,
+    "aliases": 1121,
+    "api_set_aliases": 904,
+    "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 309,
     "implicit_status_services": 43,
-    "libraries": 32,
-    "manual_services": 548,
+    "libraries": 31,
+    "manual_services": 544,
     "ordinal_aliases": 35,
-    "partial": 1066,
-    "structural_consistency_findings": 5,
+    "partial": 1064,
+    "structural_consistency_findings": 4,
     "stub": 4,
-    "typed_registry_entries": 831,
-    "typed_services": 831,
+    "typed_registry_entries": 833,
+    "typed_services": 833,
     "wanted_imports": null,
     "wanted_missing": null
   },

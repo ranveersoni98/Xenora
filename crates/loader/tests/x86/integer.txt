@@ -1489,6 +1489,8 @@ f5 | cmc
 9f | lahf
 9e | sahf
 90 | nop
+f3 0f 1e fb | endbr32
+f3 0f 1e fa | endbr64
 0f a2 | cpuid
 0f 31 | rdtsc
 0f 01 f9 | rdtscp

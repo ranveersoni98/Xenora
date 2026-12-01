@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 462 |
+| Services with a declared ABI | 503 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 447 |
-| Unique handler implementations | 403 |
+| Generated adapters | 488 |
+| Unique handler implementations | 444 |
 | Implemented | 141 |
-| Partial | 321 |
+| Partial | 362 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 462 |
+| Conformance-tested through guest dispatch | 503 |
 | API-set aliases (not services) | 442 |
 | Independently accepted | 0 |
 
@@ -268,7 +268,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!modf` | `(x: f64, integral: out<8>) -> f64` | implemented | stops the guest with a memory fault when integral is not writable |
 | `ucrtbase.dll!modff` | `(x: f32, integral: out<4>) -> f32` | implemented | stops the guest with a memory fault when integral is not writable |
 | `ucrtbase.dll!nearbyint` | `(x: f64) -> f64` | partial | rounds to nearest, ties to even, whatever the guest MXCSR says; errno is not set |
-| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `ucrtbase.dll!nextafterf` | `(x: f32, y: f32) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE. Floating-point exception flags remain unsupported |
 | `ucrtbase.dll!pow` | `(x: f64, y: f64) -> f64` | partial | host math library result, can differ from the UCRT in the last place; errno is not set and no exception flag is raised |
 | `ucrtbase.dll!powf` | `(x: f32, y: f32) -> f32` | partial | host math library result, can differ from the UCRT in the last place; errno is not set and no exception flag is raised |
@@ -371,9 +370,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z` | `(ostream: ptr, value: f64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z` | `(ostream: ptr, value: f64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z` | `(ostream: ptr, value: u64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
-| `msvcp140.dll!?_Incref@facet@locale@std@@UEAAXXZ` | `(facet: ptr) -> u64` | partial | with the memory fault unmapped count storage answers |
-| `msvcp140.dll!?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ` | `(facet: ptr) -> u64` | partial | with the memory fault unmapped count storage answers |
-| `msvcp140.dll!?do_widen@?$ctype@D@std@@MEBADD@Z` | `(facet: ptr, narrow: u64) -> u64` | partial | never: the identity widening always answers |
 | `msvcp140.dll!?_Init_cnt@Init@ios_base@std@@0HA` | `variable` | partial | never called |
 | `msvcp140.dll!?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ` | `() -> u64` | partial | never of its own: the lazy allocation answers the cell, exactly as the documented contract requires |
 | `msvcp140.dll!?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A` | `variable` | partial | never called |
@@ -413,9 +409,50 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Mtx_unlock` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_current_owns` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_getconcrtcs` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
-| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
-| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
-| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `msvcp140.dll!?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the base lock answer is the whole documented contract |
+| `msvcp140.dll!?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the base unlock answer is the whole documented contract |
+| `msvcp140.dll!?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z` | `(object: ptr) -> u64` | partial | never of its own: the base overflow answer is the whole documented contract |
+| `msvcp140.dll!?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z` | `(object: ptr) -> u64` | partial | never of its own: the base pbackfail answer is the whole documented contract |
+| `msvcp140.dll!?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ` | `(object: ptr) -> u64` | partial | never of its own: the base showmanyc answer is the whole documented contract |
+| `msvcp140.dll!?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ` | `(object: ptr) -> u64` | partial | never of its own: the base underflow answer is the whole documented contract |
+| `msvcp140.dll!?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ` | `(object: ptr) -> u64` | partial | never of its own: the base sync answer is the whole documented contract |
+| `msvcp140.dll!?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z` | `(object: ptr) -> u64` | partial | never of its own: the base imbue answer is the whole documented contract |
+| `msvcp140.dll!?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z` | `(object: ptr, buffer: ptr, count: u64) -> u64` | partial | never of its own: the base answers the object itself is the whole documented contract |
+| `msvcp140.dll!?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z` | `(object: ptr, result: ptr, a: u64, b: u64, c: u64) -> u64` | partial | never of its own: the base seeks fail with the zeroed position answer is the whole documented contract |
+| `msvcp140.dll!?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z` | `(object: ptr, result: ptr, a: u64, b: u64) -> u64` | partial | never of its own: the base seeks fail with the zeroed position answer is the whole documented contract |
+| `msvcp140.dll!?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the eback accessor reads the indirect pointer field is the whole documented contract |
+| `msvcp140.dll!?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the gptr accessor reads the indirect pointer field is the whole documented contract |
+| `msvcp140.dll!?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the pbase accessor reads the indirect pointer field is the whole documented contract |
+| `msvcp140.dll!?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the pptr accessor reads the indirect pointer field is the whole documented contract |
+| `msvcp140.dll!?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the egptr accessor is the whole documented contract |
+| `msvcp140.dll!?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the epptr accessor is the whole documented contract |
+| `msvcp140.dll!?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z` | `(object: ptr, offset: u64) -> u64` | partial | never of its own: the gbump adjustment is the whole documented contract |
+| `msvcp140.dll!?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z` | `(object: ptr, offset: u64) -> u64` | partial | never of its own: the pbump adjustment is the whole documented contract |
+| `msvcp140.dll!?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z` | `(object: ptr, first: ptr, next: ptr, last: ptr) -> u64` | partial | never of its own: the setg range setter is the whole documented contract |
+| `msvcp140.dll!?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z` | `(object: ptr, first: ptr, last: ptr) -> u64` | partial | never of its own: the two-pointer setp setter is the whole documented contract |
+| `msvcp140.dll!?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z` | `(object: ptr, first: ptr, next: ptr, last: ptr) -> u64` | partial | never of its own: the three-pointer setp setter is the whole documented contract |
+| `msvcp140.dll!?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the GNDEC internal pointer operation is the whole documented contract |
+| `msvcp140.dll!?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the GNINC internal pointer operation is the whole documented contract |
+| `msvcp140.dll!?_Gnpreinc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the GNPREINC internal pointer operation is the whole documented contract |
+| `msvcp140.dll!?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the PNINC internal pointer operation is the whole documented contract |
+| `msvcp140.dll!?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ` | `(object: ptr) -> u64` | partial | never of its own: the GNAVAIL availability query is the whole documented contract |
+| `msvcp140.dll!?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ` | `(object: ptr) -> u64` | partial | never of its own: the PNAVAIL availability query is the whole documented contract |
+| `msvcp140.dll!?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the no-argument _Init range initialization is the whole documented contract |
+| `msvcp140.dll!?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z` | `(object: ptr, gf: ptr, gn: ptr, gc: ptr, pf: ptr, pn: ptr, pc: ptr) -> u64` | partial | never of its own: the six-field _Init form writes the documented ranges is the whole documented contract |
+| `msvcp140.dll!??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the wide compatibility constructor is the whole documented contract |
+| `msvcp140.dll!??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the wide compatibility destructor is the whole documented contract |
+| `msvcp140.dll!?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z` | `(object: ptr, buffer: ptr, count: u64) -> u64` | partial | never of its own: the wide base answers the object itself is the whole documented contract |
+| `msvcp140.dll!?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z` | `(object: ptr, buffer: ptr, count: u64) -> u64` | partial | never of its own: the wide xsputn compatibility answer is the whole documented contract |
+| `msvcp140.dll!?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide _Pninc internal operation is the whole documented contract |
+| `msvcp140.dll!?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ` | `(result: ptr, object: ptr) -> u64` | partial | never of its own: the getloc locale query is the whole documented contract |
 | `kernel32.dll!LocaleNameToLCID` | `(name: ptr, flags: u32) -> u32` | partial | returns zero for an unmodeled locale; last error is not set |
 | `kernel32.dll!GetUserDefaultGeoName` | `(buffer: ptr, count: i32) -> i32` | partial | returns zero when count is less than three; last error is not set |
 | `msvcp140.dll!_Mtxinit` | `(object: ptr) -> u64` | partial | unsupported for storage the critical-section machinery rejects |
@@ -475,6 +512,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
 | `kernel32.dll!GetStartupInfoW` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
 | `kernel32.dll!GetCommandLineA` | `() -> ptr` | partial | never; the process code page is always UTF-8 |

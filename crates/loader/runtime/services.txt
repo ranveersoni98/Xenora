@@ -2204,14 +2204,6 @@ service ucrtbase.dll nearbyint(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
-service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
-    handler nexttowardf
-    status partial
-    alias api-ms-win-crt-math-l1-1-0.dll
-    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
-    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
-    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
-
 service ucrtbase.dll nextafterf(x: f32, y: f32) -> f32
     handler nextafterf
     status partial
@@ -3076,31 +3068,6 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
 # public STL contract: the count lives at the documented object offset and
 # zeroing it answers the facet for deletion.
 
-service msvcp140.dll ?_Incref@facet@locale@std@@UEAAXXZ(facet: ptr) -> u64
-    handler facet_incref
-    status partial
-    fails with the memory fault unmapped count storage answers
-    ref xlocale facet _Incref
-    test guest_msvc_facet::facet_reference_count_and_narrow_widen
-
-service msvcp140.dll ?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ(facet: ptr) -> u64
-    handler facet_decref
-    status partial
-    fails with the memory fault unmapped count storage answers
-    ref xlocale facet _Decref
-    test guest_msvc_facet::facet_reference_count_and_narrow_widen
-
-service msvcp140.dll ?do_widen@?$ctype@D@std@@MEBADD@Z(facet: ptr, narrow: u64) -> u64
-    handler ctype_do_widen
-    status partial
-    fails never: the identity widening always answers
-    ref xlocale ctype do_widen
-    test guest_msvc_facet::facet_reference_count_and_narrow_widen
-# The MSVCP ios_base::Init machinery, following the public STL contract: the
-# initialization count tracks nested constructions, the standard streams are
-# distinct zero-filled guest objects and the final destruction flushes clog
-# before cout exactly as the library does.
-
 data msvcp140.dll ?_Init_cnt@Init@ios_base@std@@0HA
     provider init_cnt_data
     status partial
@@ -3393,38 +3360,321 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
-# Blocking waits documented in synchronization.h: the caller parks in the
-# wait machinery and a blocked import restarts through the resume path,
-# exactly as the handwritten services parked it. The alertable forms are
-# the documented unsupported shape.
+# The MSVCP basic_streambuf mechanical surface: the base virtual
+# answers, the pointer accessors and range operations, the _Init forms and
+# the wide compatibility spellings. The virtual-dispatching and
+# vtable-installing lifecycle stays handwritten pending the callback and
+# dynamic-trampoline catalog surfaces.
 
-service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
-    handler wait_on_address
+service msvcp140.dll ?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ(object: ptr) -> u64
+    handler sb_lock
     status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
-    ref synchapi.h WaitOnAddress
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+    fails never of its own: the base lock answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
 
-service kernel32.dll WakeByAddressSingle(address: ptr) -> void
-    handler wake_by_address_single
+service msvcp140.dll ?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ(object: ptr) -> u64
+    handler sb_unlock
     status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressSingle
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+    fails never of its own: the base unlock answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
 
-service kernel32.dll WakeByAddressAll(address: ptr) -> void
-    handler wake_by_address_all
+service msvcp140.dll ?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z(object: ptr) -> u64
+    handler sb_overflow
     status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressAll
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-# The spawn family. A spawn creates another process, and the machine is one
-# process: there is no loader for a child and no kernel to schedule it, so
-# the child runs synchronously inside the call. Only the program's own image
-# can run; anything else is honestly ENOENT.
+    fails never of its own: the base overflow answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z(object: ptr) -> u64
+    handler sb_pbackfail
+    status partial
+    fails never of its own: the base pbackfail answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ(object: ptr) -> u64
+    handler sb_showmanyc
+    status partial
+    fails never of its own: the base showmanyc answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ(object: ptr) -> u64
+    handler sb_underflow
+    status partial
+    fails never of its own: the base underflow answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ(object: ptr) -> u64
+    handler sb_sync
+    status partial
+    fails never of its own: the base sync answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z(object: ptr) -> u64
+    handler sb_imbue
+    status partial
+    fails never of its own: the base imbue answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z(object: ptr, buffer: ptr, count: u64) -> u64
+    handler sb_setbuf
+    status partial
+    fails never of its own: the base answers the object itself is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z(object: ptr, result: ptr, a: u64, b: u64, c: u64) -> u64
+    handler sb_seekoff
+    status partial
+    fails never of its own: the base seeks fail with the zeroed position answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_invalid_receiver_faults
+
+service msvcp140.dll ?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z(object: ptr, result: ptr, a: u64, b: u64) -> u64
+    handler sb_seekpos
+    status partial
+    fails never of its own: the base seeks fail with the zeroed position answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_invalid_receiver_faults
+
+service msvcp140.dll ?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ(object: ptr) -> u64
+    handler sb_eback
+    status partial
+    fails never of its own: the eback accessor reads the indirect pointer field is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ(object: ptr) -> u64
+    handler sb_gptr
+    status partial
+    fails never of its own: the gptr accessor reads the indirect pointer field is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ(object: ptr) -> u64
+    handler sb_pbase
+    status partial
+    fails never of its own: the pbase accessor reads the indirect pointer field is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ(object: ptr) -> u64
+    handler sb_pptr
+    status partial
+    fails never of its own: the pptr accessor reads the indirect pointer field is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ(object: ptr) -> u64
+    handler sb_egptr
+    status partial
+    fails never of its own: the egptr accessor is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ(object: ptr) -> u64
+    handler sb_epptr
+    status partial
+    fails never of its own: the epptr accessor is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z(object: ptr, offset: u64) -> u64
+    handler sb_gbump
+    status partial
+    fails never of its own: the gbump adjustment is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z(object: ptr, offset: u64) -> u64
+    handler sb_pbump
+    status partial
+    fails never of its own: the pbump adjustment is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z(object: ptr, first: ptr, next: ptr, last: ptr) -> u64
+    handler sb_setg
+    status partial
+    fails never of its own: the setg range setter is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z(object: ptr, first: ptr, last: ptr) -> u64
+    handler sb_setp2
+    status partial
+    fails never of its own: the two-pointer setp setter is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z(object: ptr, first: ptr, next: ptr, last: ptr) -> u64
+    handler sb_setp3
+    status partial
+    fails never of its own: the three-pointer setp setter is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ(object: ptr) -> u64
+    handler sb_gndec
+    status partial
+    fails never of its own: the GNDEC internal pointer operation is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ(object: ptr) -> u64
+    handler sb_gninc
+    status partial
+    fails never of its own: the GNINC internal pointer operation is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?_Gnpreinc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ(object: ptr) -> u64
+    handler sb_gnpreinc
+    status partial
+    fails never of its own: the GNPREINC internal pointer operation is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ(object: ptr) -> u64
+    handler sb_pninc
+    status partial
+    fails never of its own: the PNINC internal pointer operation is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ(object: ptr) -> u64
+    handler sb_gnavail
+    status partial
+    fails never of its own: the GNAVAIL availability query is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ(object: ptr) -> u64
+    handler sb_pnavail
+    status partial
+    fails never of its own: the PNAVAIL availability query is the whole documented contract
+    ref iostream streambuf
+    test msvc_narrow_streambuf::narrow_stream_buffer_accessors_switch_and_clear
+
+service msvcp140.dll ?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ(object: ptr) -> u64
+    handler sb_init
+    status partial
+    fails never of its own: the no-argument _Init range initialization is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z(object: ptr, gf: ptr, gn: ptr, gc: ptr, pf: ptr, pn: ptr, pc: ptr) -> u64
+    handler sb_init_fields
+    status partial
+    fails never of its own: the six-field _Init form writes the documented ranges is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ(object: ptr) -> u64
+    handler sb_wide_ctor
+    status partial
+    fails never of its own: the wide compatibility constructor is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ(object: ptr) -> u64
+    handler sb_wide_dtor
+    status partial
+    fails never of its own: the wide compatibility destructor is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ(object: ptr) -> u64
+    handler sb_wide_lock
+    status partial
+    fails never of its own: the wide base answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ(object: ptr) -> u64
+    handler sb_wide_unlock
+    status partial
+    fails never of its own: the wide base answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z(object: ptr) -> u64
+    handler sb_wide_imbue
+    status partial
+    fails never of its own: the wide base answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ(object: ptr) -> u64
+    handler sb_wide_showmanyc
+    status partial
+    fails never of its own: the wide base answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ(object: ptr) -> u64
+    handler sb_wide_sync
+    status partial
+    fails never of its own: the wide base answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ(object: ptr) -> u64
+    handler sb_wide_uflow
+    status partial
+    fails never of its own: the wide base answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z(object: ptr) -> u64
+    handler sb_wide_xsgetn
+    status partial
+    fails never of its own: the wide base answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z(object: ptr) -> u64
+    handler sb_wide_sputc
+    status partial
+    fails never of its own: the wide base answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z(object: ptr, buffer: ptr, count: u64) -> u64
+    handler sb_wide_setbuf
+    status partial
+    fails never of its own: the wide base answers the object itself is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z(object: ptr, buffer: ptr, count: u64) -> u64
+    handler sb_wide_xsputn
+    status partial
+    fails never of its own: the wide xsputn compatibility answer is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ(object: ptr) -> u64
+    handler sb_wide_pninc
+    status partial
+    fails never of its own: the wide _Pninc internal operation is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+
+service msvcp140.dll ?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ(result: ptr, object: ptr) -> u64
+    handler sb_narrow_getloc
+    status partial
+    fails never of its own: the getloc locale query is the whole documented contract
+    ref iostream streambuf
+    test msvc_streambuf_lifecycle::narrow_streambuf_lifetime_ranges_streams_and_locale
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
 
 service kernel32.dll LocaleNameToLCID(name: ptr, flags: u32) -> u32
     handler locale_name_to_lcid
@@ -3878,6 +4128,42 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     ref xinput.h XInputGetDSoundAudioDeviceGuids
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+# The spawn family. A spawn creates another process, and the machine is one
+# process: there is no loader for a child and no kernel to schedule it, so
+# the child runs synchronously inside the call. Only the program's own image
+# can run; anything else is honestly ENOENT.
+
 service kernel32.dll GetStartupInfoA(output: ptr) -> void
     handler get_startup_info_a
     status partial
@@ -3961,6 +4247,31 @@ service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
     fails never; the argument tail of the wide command line
     ref Microsoft CRT startup source, _get_wide_winmain_command_line
     test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service msvcp140.dll ?_Incref@facet@locale@std@@UEAAXXZ(facet: ptr) -> u64
+    handler facet_incref
+    status partial
+    fails with the memory fault unmapped count storage answers
+    ref xlocale facet _Incref
+    test guest_msvc_facet::facet_reference_count_and_narrow_widen
+
+service msvcp140.dll ?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ(facet: ptr) -> u64
+    handler facet_decref
+    status partial
+    fails with the memory fault unmapped count storage answers
+    ref xlocale facet _Decref
+    test guest_msvc_facet::facet_reference_count_and_narrow_widen
+
+service msvcp140.dll ?do_widen@?$ctype@D@std@@MEBADD@Z(facet: ptr, narrow: u64) -> u64
+    handler ctype_do_widen
+    status partial
+    fails never: the identity widening always answers
+    ref xlocale ctype do_widen
+    test guest_msvc_facet::facet_reference_count_and_narrow_widen
+# The MSVCP ios_base::Init machinery, following the public STL contract: the
+# initialization count tracks nested constructions, the standard streams are
+# distinct zero-filled guest objects and the final destruction flushes clog
+# before cout exactly as the library does.
 
 service msvcp140.dll ?rdstate@ios_base@std@@QEBAHXZ(ios: ptr) -> u64
     handler ios_rdstate

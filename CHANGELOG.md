@@ -488,10 +488,13 @@ exact revision and known limitations.
   Local translated-service evidence only; no Windows, Xbox hardware, game
   execution or independent-acceptance claim is made (#2041).
 
+- `msvcp140.dll` now generates the mechanical `basic_streambuf<char>` surface from the typed runtime-service catalog: the eight base virtual answers (`_Lock`, `_Unlock`, `overflow`, `pbackfail`, `showmanyc`, `underflow`, `sync`, `imbue`), `setbuf`, both failing `seekoff`/`seekpos` forms, the indirect pointer accessors (`eback` through `epptr`), the range operations (`gbump`/`pbump`, `setg`/`setp`/`setp` three-pointer form, `gndec` through `_Pninc`, `in_avail`/`_Pninc` availability pair), both `_Init` forms including the six-field stack-passed variant, the `getloc` query and the wide compatibility spellings. The virtual-dispatching lifecycle, the vtable-installing constructors and the callback-driven `uflow`/`xsgetn`/`xsputn`/`sputc`/`sbumpc`/`sgetc` remain handwritten pending the catalog callback and dynamic-trampoline surfaces. The compiled stream-buffer accessor and lifecycle guests, the invalid-receiver and invalid-range fault witnesses and the iostream construction guests all pass against the generated registrations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
 - `docs/diagnostics/import-audit/frozen-gap-classification.md` classifies the
   frozen probe's unresolved imports as already bound, public contracts still
   missing, or proprietary and unsupported, so offline registry coverage is not
   presented as guest execution or hardware evidence.
+
 - Exact static imports for the five existing bounded Universal CRT string
   handlers now resolve through `api-ms-win-crt-string-l1-1-0.dll`, and
   `lstrcmpW` also resolves through the obsolete core-string API-set spelling

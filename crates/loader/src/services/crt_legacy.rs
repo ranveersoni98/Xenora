@@ -17,7 +17,6 @@ const MSVCRT: &str = "msvcrt.dll";
 const UCRT: &str = "ucrtbase.dll";
 const VCRUNTIME: &str = "vcruntime140.dll";
 const UCRT_TIME_API: &str = "api-ms-win-crt-time-l1-1-0.dll";
-const UCRT_UTILITY_API: &str = "api-ms-win-crt-utility-l1-1-0.dll";
 /// A wide search may scan at most 1 MiB of guest memory, including the NUL.
 const MAX_WIDE_SEARCH_UNITS: u64 = (1 << 20) / 2;
 
@@ -35,10 +34,10 @@ fn fault(error: MemoryError) -> crate::cpu::ExitReason {
 /// to 30 of it, as the reference sequence for seed 1 shows:
 /// 41, 18467, 6334, 26500, 19169. The calling thread starts at seed 1.
 #[derive(Default)]
-struct RandState(Mutex<BTreeMap<u32, u32>>);
+pub(crate) struct RandState(Mutex<BTreeMap<u32, u32>>);
 
 impl RandState {
-    fn update(
+    pub(crate) fn update(
         &self,
         state: &ServicesState,
         teb: u64,
@@ -166,28 +165,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         },
     );
     registry.alias(UCRT_TIME_API, UCRT, "wcsftime");
-
-    // `_umask` sets the file creation mask and answers the previous one. The
-    // hosted runtime's files carry no permission bits yet, so the mask is
-    // state without effect today, which is what makes this partial.
-    let umask = Arc::new(Mutex::new(0u64));
-    let mask = Arc::clone(&umask);
-    registry.register(MSVCRT, "_umask", move |args, _, _| {
-        let mut current = mask.lock().expect("creation mask");
-        Ok(std::mem::replace(&mut *current, args.rcx & 0o777))
-    });
-
-    register_random(registry, state, MSVCRT);
-    register_random(registry, state, UCRT);
-    for symbol in ["rand", "srand"] {
-        registry.set_status(UCRT, symbol, ServiceStatus::Implemented);
-        registry.alias(UCRT_UTILITY_API, UCRT, symbol);
-    }
 }
 
 // Typed implementations behind the generated catalog adapters. The secure
-// time conversions, `rand`/`srand` and `_umask` stay handwritten: the first
-// group are callback tasks and the remainder carries captured state.
+// time conversions stay handwritten as callback tasks.
 
 pub(super) fn wcsrchr_typed(
     memory: &GuestMemory,
@@ -262,22 +243,37 @@ pub(super) fn getpid_typed(state: &ServicesState) -> Result<u64, crate::cpu::Exi
     Ok(u64::from(state.process_id))
 }
 
-fn register_random(registry: &mut ImportRegistry, state: &Arc<ServicesState>, library: &str) {
-    let generator = Arc::new(RandState::default());
-    let rand = Arc::clone(&generator);
-    let rand_state = Arc::clone(state);
-    registry.register(library, "rand", move |_, cpu, _| {
-        Ok(rand.update(&rand_state, cpu.gs_base, |seed| {
-            *seed = seed.wrapping_mul(214_013).wrapping_add(2_531_011);
-            u64::from((*seed >> 16) & 0x7FFF)
-        }))
-    });
+/// `_umask` sets the file creation mask and answers the previous one. The
+/// hosted runtime's files carry no permission bits yet, so the mask is state
+/// without effect today, which is what makes this partial.
+pub(super) fn umask_typed(state: &ServicesState, mask: u64) -> Result<u64, crate::cpu::ExitReason> {
+    let mut current = state.crt_umask.lock().expect("creation mask");
+    Ok(std::mem::replace(&mut *current, mask & 0o777))
+}
 
-    let srand_state = Arc::clone(state);
-    registry.register(library, "srand", move |args, cpu, _| {
-        Ok(generator.update(&srand_state, cpu.gs_base, |seed| {
-            *seed = args.rcx as u32;
-            0
-        }))
-    });
+/// `rand` advances the calling thread's seed in the library's own generator
+/// state — Microsoft documents the recurrence in the CRT itself — and answers
+/// bits 16 to 30 of it.
+pub(super) fn rand_typed(
+    state: &ServicesState,
+    generator: &RandState,
+    teb: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    Ok(generator.update(state, teb, |seed| {
+        *seed = seed.wrapping_mul(214_013).wrapping_add(2_531_011);
+        u64::from((*seed >> 16) & 0x7FFF)
+    }))
+}
+
+/// `srand` resets the calling thread's seed in the library's own state.
+pub(super) fn srand_typed(
+    state: &ServicesState,
+    generator: &RandState,
+    teb: u64,
+    seed: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    Ok(generator.update(state, teb, |s| {
+        *s = seed as u32;
+        0
+    }))
 }

@@ -7333,3 +7333,40 @@ service msvcrt.dll _getche() -> u64
     fails never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever
     ref conio.h _getche
     test crt_conio::console_keys_bind_and_stop_the_guest_when_called
+
+service msvcrt.dll rand() -> u64
+    handler rand_legacy
+    status implemented
+    fails never: the legacy CRT's recurrence always advances
+    ref stdlib.h rand; Microsoft Learn, rand — the documented recurrence
+    test legacy_time_pid_mask_and_random_services_run
+
+service msvcrt.dll srand(seed: u64) -> u64
+    handler srand_legacy
+    status implemented
+    fails never: seeding cannot fail
+    ref stdlib.h srand
+    test legacy_time_pid_mask_and_random_services_run
+
+service ucrtbase.dll rand() -> u64
+    handler rand_ucrt
+    status implemented
+    alias api-ms-win-crt-utility-l1-1-0.dll
+    fails never: the recurrence always advances; each thread starts at seed 1
+    ref stdlib.h rand; Microsoft Learn, rand — the documented recurrence
+    test runtime_ucrt_utility_time::original_guest_checks_ucrt_rng_state_per_thread_and_crt
+
+service ucrtbase.dll srand(seed: u64) -> u64
+    handler srand_ucrt
+    status implemented
+    alias api-ms-win-crt-utility-l1-1-0.dll
+    fails never: seeding cannot fail
+    ref stdlib.h srand
+    test runtime_ucrt_utility_time::original_guest_checks_ucrt_rng_state_per_thread_and_crt
+
+service msvcrt.dll _umask(mask: u64) -> u64
+    handler umask
+    status partial
+    fails never: the mask is state without effect today, which is what makes this partial
+    ref io.h _umask
+    test legacy_time_pid_mask_and_random_services_run

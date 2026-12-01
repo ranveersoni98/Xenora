@@ -17,9 +17,9 @@
 //! assembled with `clang -target x86_64-apple-macos` and read with `objdump`.
 
 use xenora_loader::cpu::{
-    CPUID_BMI1, CPUID_CMOV, CPUID_CMPXCHG16B, CPUID_CX8, CPUID_LAHF_SAHF, CPUID_LONG_MODE,
-    CPUID_LZCNT, CPUID_MOVBE, CPUID_POPCNT, CPUID_RDTSCP, CPUID_TSC, CpuState, ExitReason,
-    Interpreter, RFlags, cpuid,
+    CPUID_BMI1, CPUID_BMI2, CPUID_CMOV, CPUID_CMPXCHG16B, CPUID_CX8, CPUID_LAHF_SAHF,
+    CPUID_LONG_MODE, CPUID_LZCNT, CPUID_MOVBE, CPUID_POPCNT, CPUID_RDTSCP, CPUID_TSC, CpuState,
+    ExitReason, Interpreter, RFlags, cpuid,
 };
 use xenora_loader::dbt::DbtEngine;
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
@@ -96,7 +96,7 @@ fn every_leaf_returns_its_documented_values() {
         (4, 0, [0; 4]),
         (5, 0, [0; 4]),
         (6, 0, [0; 4]),
-        (7, 0, [0, CPUID_BMI1, 0, 0]),
+        (7, 0, [0, 0x0000_0108, 0, 0]),
         (7, 1, [0; 4]),
         (7, 0xFFFF_FFFF, [0; 4]),
         (0xB, 0, [0; 4]),
@@ -265,7 +265,7 @@ fn reported_features_have_all_their_instructions_in_the_fixtures() {
     assert_ne!(cpuid(0x8000_0001, 0)[EDX] & CPUID_LONG_MODE, 0);
     decodable("add r9, r12");
     decodable("movabs r15, 0x8877665544332211");
-    // BMI1 is complete and is the only leaf-7 feature reported. ANDN, BEXTR,
+    // BMI1 and BMI2 are complete and are the only leaf-7 features reported. ANDN, BEXTR,
     // BLSI, BLSMSK and BLSR have 32- and 64-bit forms; TZCNT also has a 16-bit
     // form. The SDM places all six in this feature bit.
     assert_ne!(cpuid(7, 0)[EBX] & CPUID_BMI1, 0);
@@ -292,6 +292,25 @@ fn reported_features_have_all_their_instructions_in_the_fixtures() {
     for (bits, low, source, high) in sizes {
         decodable(&format!("tzcnt {low}, {source}"));
         decodable(&format!("tzcnt {high}, {}", memory(bits)));
+    }
+
+    // BMI2 is BZHI, the three variable shifts without flag writes, MULX,
+    // RORX, PDEP and PEXT in 32- and 64-bit forms. The fixture carries
+    // register and memory forms of every one.
+    assert_ne!(cpuid(7, 0)[EBX] & CPUID_BMI2, 0);
+    for (bits, low, source, high) in sizes.into_iter().filter(|(bits, ..)| *bits != 16) {
+        let count = if bits == 32 { "ecx" } else { "rcx" };
+        let vvvv = if bits == 32 { "r12d" } else { "r12" };
+        for name in ["bzhi", "shlx", "shrx", "sarx"] {
+            decodable(&format!("{name} {low}, {source}, {count}"));
+            decodable(&format!("{name} {high}, {}, {vvvv}", memory(bits)));
+        }
+        for name in ["pdep", "pext", "mulx"] {
+            decodable(&format!("{name} {low}, {source}, {count}"));
+            decodable(&format!("{name} {high}, {vvvv}, {}", memory(bits)));
+        }
+        decodable(&format!("rorx {low}, {source}, 7"));
+        decodable(&format!("rorx {high}, {}, 7", memory(bits)));
     }
 }
 
@@ -336,10 +355,6 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         // architecturally invalid (VSIB is memory-only), an honest permanent
         // refusal while the bit awaits independent acceptance.
         ("AVX2", 7, EBX, 5, &[0xC4, 0xE2, 0x69, 0x90, 0xC0]), // vpgatherdd xmm0, xmm0, xmm2 (invalid)
-        // All defined BMI2 forms now execute; CPUID still withholds the bit
-        // pending independent acceptance. VEX.L=1 is reserved for PDEP, so the
-        // 256-bit encoding is an honest refused witness.
-        ("BMI2", 7, EBX, 8, &[0xC4, 0xE2, 0x37, 0xF5, 0xD9]), // reserved VEX.L=1 pdep
         ("RDSEED", 7, EBX, 18, &[0x0F, 0xC7, 0xF8]),          // rdseed eax
         ("ADX", 7, EBX, 19, &[0x66, 0x0F, 0x38, 0xF6, 0xC1]), // adcx eax, ecx
         ("SHA", 7, EBX, 29, &[0x0F, 0x38, 0xC9, 0xC1]),       // sha1msg1 xmm0, xmm1

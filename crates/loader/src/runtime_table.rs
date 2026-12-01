@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 462] = [
+pub static SERVICES: [ServiceMetadata; 457] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4956,102 +4956,47 @@ pub static SERVICES: [ServiceMetadata; 462] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "CreateDirectoryW",
-        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }],
+        symbol: "LockFile",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented",
-        reference: "fileapi.h CreateDirectoryW",
-        tests: &["crt_files::directories_are_not_files_and_hold_files"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "CreateDirectoryA",
-        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented",
-        reference: "fileapi.h CreateDirectoryA",
-        tests: &["crt_files::root_anchored_paths_resolve_at_the_drive_root"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "RemoveDirectoryW",
-        parameters: &[Parameter { name: "path", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented",
-        reference: "fileapi.h RemoveDirectoryW",
-        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "RemoveDirectoryA",
-        parameters: &[Parameter { name: "path", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented",
-        reference: "fileapi.h RemoveDirectoryA",
-        tests: &["crt_files::directories_are_not_files_and_hold_files"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "MoveFileW",
-        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented",
-        reference: "fileapi.h MoveFileW",
-        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "MoveFileA",
-        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented",
-        reference: "fileapi.h MoveFileA",
-        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "MoveFileExW",
-        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive",
-        reference: "fileapi.h MoveFileExW",
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
+        reference: "fileapi.h LockFile",
         tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "MoveFileExA",
-        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        symbol: "UnlockFile",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive",
-        reference: "fileapi.h MoveFileExA",
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
+        reference: "fileapi.h UnlockFile",
         tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "DeleteFileW",
-        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        symbol: "LockFileEx",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "0 with ERROR_INVALID_NAME for an unreadable path, ERROR_ACCESS_DENIED for a directory, ERROR_PATH_NOT_FOUND for a missing parent, ERROR_SHARING_VIOLATION for an open file and ERROR_FILE_NOT_FOUND for everything else missing, exactly as documented",
-        reference: "fileapi.h DeleteFileW",
-        tests: &["crt_files::a_stream_whose_file_was_deleted_fails_cleanly"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
+        reference: "fileapi.h LockFileEx",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "UnlockFileEx",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
+        reference: "fileapi.h UnlockFileEx",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -8956,83 +8901,52 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "CreateDirectoryW", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::create_directory_w(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "CreateDirectoryA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::create_directory_a(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "RemoveDirectoryW", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::remove_directory_w(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "RemoveDirectoryA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::remove_directory_a(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "MoveFileW", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::move_file_w(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "MoveFileA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::move_file_a(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "MoveFileExW", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "LockFile", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::move_file_ex_w(&mut context, a0, a1, a2)?;
+        let result: u64 = handlers::lock_file(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "MoveFileExA", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "UnlockFile", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::move_file_ex_a(&mut context, a0, a1, a2)?;
+        let result: u64 = handlers::unlock_file(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "DeleteFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "LockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::delete_file_w(&mut context, a0)?;
+        let result: u64 = handlers::lock_file_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "UnlockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unlock_file_ex(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

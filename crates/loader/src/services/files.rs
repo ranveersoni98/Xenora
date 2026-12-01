@@ -4423,3 +4423,89 @@ pub(super) fn delete_file_typed(
     }
     Ok(1)
 }
+
+pub(super) fn lock_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    flags: u64,
+    length_low: u64,
+    length_high: u64,
+    overlapped: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offsets = overlapped
+        .checked_add(16)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let exclusive = flags & 2 != 0;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, exclusive, false) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn unlock_file_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    length_low: u64,
+    length_high: u64,
+    overlapped: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offsets = overlapped
+        .checked_add(16)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    let offset = memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, false, true) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+pub(super) fn lock_file_plain_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    offset_low: u64,
+    offset_high: u64,
+    length_low: u64,
+    length_high: u64,
+    unlock: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let path = match range_lock_validate(&objects, handle) {
+        Ok(path) => path,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let offset = (offset_high as u32 as u64) << 32 | offset_low as u32 as u64;
+    let length = (length_high as u32 as u64) << 32 | length_low as u32 as u64;
+    let ranges = objects.locks.entry(path).or_default();
+    match update_range_lock(ranges, handle, offset, length, true, unlock) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+fn range_lock_validate(objects: &super::ObjectState, handle: u64) -> Result<String, u32> {
+    match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) if file.access & (READ | WRITE) != 0 => Ok(file.path.clone()),
+        Some(GuestObject::File(_)) => Err(ERROR_ACCESS_DENIED),
+        _ => Err(ERROR_INVALID_HANDLE),
+    }
+}

@@ -820,74 +820,69 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
-// ---- typed file-time and search-close services, one per catalog handler ----
+// ---- typed file-mode and type-query services, one per catalog handler ----
 
-/// SetFileTime writes the times the drive tracks: each non-null FILETIME
-/// pointer replaces its slot of the file's creation, access and write
-/// times exactly as Windows does.
-pub(super) fn set_file_time_typed(
+/// AreFileApisANSI answers the selected file API mode exactly as documented.
+pub(super) fn are_file_apis_ansi_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    Ok(u64::from(state.file_apis_use_ansi()))
+}
+
+/// SetFileApisToANSI selects the ANSI mode exactly as documented.
+pub(super) fn set_file_apis_to_ansi_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    state.set_file_apis_ansi(true);
+    Ok(0)
+}
+
+/// SetFileApisToOEM selects the OEM mode exactly as documented.
+pub(super) fn set_file_apis_to_oem_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    state.set_file_apis_ansi(false);
+    Ok(0)
+}
+
+/// IsDBCSLeadByteEx answers 0: the machine carries no double-byte codepage.
+pub(super) fn is_dbcs_lead_byte_ex_typed() -> Result<u64, ExitReason> {
+    Ok(0)
+}
+
+/// LocalFileTimeToFileTime is the bounded UTC identity: the machine models
+/// no timezone database, so local time is UTC exactly as documented for a
+/// machine in the UTC zone.
+pub(super) fn local_filetime_to_filetime_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
     teb: u64,
-    handle: u64,
-    creation: u64,
-    access: u64,
-    write: u64,
+    input: u64,
+    output: u64,
 ) -> Result<u64, ExitReason> {
-    let mut objects = state.objects.lock().expect("guest object state");
-    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
-        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    let Some(value) = read_filetime(memory, input) else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     };
-    if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
-        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
-    }
-    let path = file.path.clone();
-    let times_key = objects
-        .hardlinks
-        .get(&path)
-        .map_or(path.as_str(), String::as_str)
-        .to_owned();
-    let mut times = objects
-        .file_times
-        .get(&times_key)
-        .copied()
-        .unwrap_or(EPOCH_FILETIME3);
-    let mut read_error = false;
-    for (index, pointer) in [creation, access, write].into_iter().enumerate() {
-        if pointer == 0 {
-            continue;
-        }
-        match memory.read_u64(pointer) {
-            Ok(value) => times[index] = value,
-            Err(_) => read_error = true,
-        }
-    }
-    if read_error {
+    if output != 0 && memory.write_u64(output, value).is_err() {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
-    objects.file_times.insert(times_key, times);
-    drop(objects);
     Ok(1)
 }
 
-/// SetSystemTime would move the injected clock for the one process -
-/// machinery the machine does not have, honestly refused.
-pub(super) fn set_system_time_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
-    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
-}
-
-/// FindClose releases the search handle exactly as documented.
-pub(super) fn find_close_typed(
+/// GetFileType answers the documented type of the handle: the console
+/// handles are character devices whether or not a mode was ever queried, a
+/// NUL file is a character device, and a handle the file API does not know
+/// has no type.
+pub(super) fn get_file_type_typed(
     state: &ServicesState,
     teb: u64,
     handle: u64,
 ) -> Result<u64, ExitReason> {
-    let mut objects = state.objects.lock().expect("guest object state");
-    if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
-        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    if matches!(handle, 0x101..=0x103) {
+        return Ok(2); // FILE_TYPE_CHAR
     }
-    objects.handles.remove(&handle);
-    Ok(1)
+    let objects = state.objects.lock().expect("guest object state");
+    match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) if is_nul_path(&file.path) => Ok(2), // FILE_TYPE_CHAR
+        Some(GuestObject::File(_)) => Ok(1),                               // FILE_TYPE_DISK
+        Some(GuestObject::Pipe { .. }) => Ok(3),                           // FILE_TYPE_PIPE
+        Some(_) => Ok(0),                                                  // FILE_TYPE_UNKNOWN
+        None => state.fail(teb, ERROR_INVALID_HANDLE, 0),
+    }
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
@@ -1542,6 +1537,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
+    let volume_close = Arc::clone(state);
+    registry.register(KERNEL32, "FindVolumeClose", move |args, cpu, memory| {
+        let _ = memory;
+        let mut objects = volume_close.objects.lock().expect("guest object state");
+        if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
+            return volume_close.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+        }
+        objects.handles.remove(&args.rcx);
+        Ok(1)
+    });
+
     // The volume information is fixed: one label, one serial, the hosted
     // filesystem's limits.
     for (symbol, wide) in [
@@ -1873,6 +1879,16 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
+    let find_close = Arc::clone(state);
+    registry.register(KERNEL32, "FindClose", move |args, cpu, _| {
+        let mut objects = find_close.objects.lock().expect("guest object state");
+        if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
+            return find_close.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+        }
+        objects.handles.remove(&args.rcx);
+        Ok(1)
+    });
+
     let size = Arc::clone(state);
     registry.register(KERNEL32, "GetFileSizeEx", move |args, cpu, memory| {
         let objects = size.objects.lock().expect("guest object state");
@@ -1888,22 +1904,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             return size.fail(cpu.gs_base, ERROR_NOACCESS, 0);
         }
         Ok(1)
-    });
-
-    // Record the selected file API mode. Narrow paths use UTF-8 in both modes.
-    let ansi_query = Arc::clone(state);
-    registry.register(KERNEL32, "AreFileApisANSI", move |_, _, _| {
-        Ok(u64::from(ansi_query.file_apis_use_ansi()))
-    });
-    let ansi_set = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileApisToANSI", move |_, _, _| {
-        ansi_set.set_file_apis_ansi(true);
-        Ok(0)
-    });
-    let oem_set = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileApisToOEM", move |_, _, _| {
-        oem_set.set_file_apis_ansi(false);
-        Ok(0)
     });
 
     // Free space of the confined synthetic volume: the drive's byte budget
@@ -2856,28 +2856,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(1)
     });
 
-    let types = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileType", move |args, cpu, _| {
-        // The console handles answer FILE_TYPE_CHAR whether or not a mode was
-        // ever queried, as a real console does.
-        if matches!(args.rcx, 0x101..=0x103) {
-            return Ok(2); // FILE_TYPE_CHAR
-        }
-        let objects = types.objects.lock().expect("guest object state");
-        match objects.handles.get(&args.rcx) {
-            Some(GuestObject::File(file)) if is_nul_path(&file.path) => Ok(2), // FILE_TYPE_CHAR
-            Some(GuestObject::File(_)) => Ok(1),                               // FILE_TYPE_DISK
-            Some(GuestObject::Pipe { .. }) => Ok(3),                           // FILE_TYPE_PIPE
-            Some(_) => {
-                // A handle that is not a file has no type the file API knows.
-                Ok(0) // FILE_TYPE_UNKNOWN
-            }
-            None => types
-                .fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0u32)
-                .map(|_: u32| 0),
-        }
-    });
-
     // GetFileAttributesEx packs the attributes with the times and size.
     // The drive tracks no times: they answer the Unix epoch, a fixed valid
     // time rather than an invented one.
@@ -2960,17 +2938,47 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    // IsDBCSLeadByteEx: every code page the machine serves - UTF-8 and the
-    // documented Western pages 1252/437 - is either single-byte or UTF-8,
-    // neither of which has DBCS lead bytes. False is the correct answer for
-    // every byte, not a stub.
-    let lead_byte = Arc::clone(state);
-    registry.register(KERNEL32, "IsDBCSLeadByteEx", move |args, cpu, memory| {
-        let _ = memory;
-        let _ = args;
-        let _ = cpu;
-        let _ = &lead_byte;
-        Ok(0)
+    // SetFileTime writes the times the drive now tracks: each non-null
+    // FILETIME pointer replaces its slot of the file's creation, access and
+    // write times, exactly as Windows does. SetSystemTime would move the
+    // injected clock for the one process, machinery the machine does not
+    // have.
+    let set_file_time = Arc::clone(state);
+    registry.register(KERNEL32, "SetFileTime", move |args, cpu, memory| {
+        let mut objects = set_file_time.objects.lock().expect("guest object state");
+        let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
+            return set_file_time.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+        };
+        if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
+            return set_file_time.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
+        }
+        let path = file.path.clone();
+        let times_key = objects
+            .hardlinks
+            .get(&path)
+            .map_or(path.as_str(), String::as_str)
+            .to_owned();
+        let mut times = objects
+            .file_times
+            .get(&times_key)
+            .copied()
+            .unwrap_or(EPOCH_FILETIME3);
+        let mut read_error = false;
+        for (index, pointer) in [args.rdx, args.r8, args.r9].into_iter().enumerate() {
+            if pointer == 0 {
+                continue;
+            }
+            match memory.read_u64(pointer) {
+                Ok(value) => times[index] = value,
+                Err(_) => read_error = true,
+            }
+        }
+        if read_error {
+            return set_file_time.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+        }
+        objects.file_times.insert(times_key, times);
+        drop(objects);
+        Ok(1)
     });
 
     let get_file_time = Arc::clone(state);
@@ -3000,23 +3008,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     });
 
     registry.alias(FILE_API, KERNEL32, "GetFileTime");
-
-    // LocalFileTimeToFileTime: bounded UTC identity (no timezone DB modeled).
-    let local_ft = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "LocalFileTimeToFileTime",
-        move |args, cpu, memory| {
-            let Some(value) = read_filetime(memory, args.rcx) else {
-                return local_ft.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            };
-            if args.rdx != 0 && memory.write_u64(args.rdx, value).is_err() {
-                return local_ft.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            Ok(1)
-        },
-    );
-    registry.alias(FILE_API, KERNEL32, "LocalFileTimeToFileTime");
+    let set_system_time = Arc::clone(state);
+    registry.register(KERNEL32, "SetSystemTime", move |args, cpu, memory| {
+        let _ = (args, memory);
+        set_system_time.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
+    });
 
     // DeviceIoControl needs device drivers the machine does not have -
     // except the one control code the file system itself answers:
@@ -3934,4 +3930,351 @@ mod tests {
         drive.drive_mkdir("u").expect("first mkdir");
         assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
     }
+}
+
+pub(super) fn get_drive_type_typed() -> Result<u64, ExitReason> {
+    Ok(3)
+}
+
+pub(super) fn get_disk_free_space_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    free_to_user: u64,
+    total: u64,
+    total_free: u64,
+) -> Result<u64, ExitReason> {
+    let gig = 1u64 << 30;
+    for pointer in [free_to_user, total, total_free] {
+        if pointer == 0 {
+            continue;
+        }
+        if memory.check_write(pointer, 8).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        memory
+            .write_u64(pointer, gig)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if free_to_user == 0 && total == 0 && total_free == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_logical_drives_typed() -> Result<u64, ExitReason> {
+    Ok(1 << 2)
+}
+
+pub(super) fn set_handle_information_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    if objects.handles.contains_key(&handle) {
+        Ok(1)
+    } else {
+        state.fail(teb, ERROR_INVALID_HANDLE, 0)
+    }
+}
+
+pub(super) fn get_file_size_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    high_out: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0xFFFF_FFFF);
+    };
+    let length = objects
+        .files
+        .get(&file.path)
+        .map(Vec::len)
+        .unwrap_or_default() as u64;
+    if high_out != 0 {
+        if memory.check_write(high_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
+        }
+        memory
+            .write_u32(high_out, (length >> 32) as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(length & 0xFFFF_FFFF)
+}
+
+pub(super) fn get_file_size_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let bytes = objects
+        .files
+        .get(&file.path)
+        .expect("open file exists")
+        .len();
+    if output == 0 || memory.write_u64(output, bytes as u64).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn flush_file_buffers_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let file = match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) => file,
+        _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+    };
+    if file.access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation_out: u64,
+    access_out: u64,
+    write_out: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let path = file.path.clone();
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str)
+        .to_owned();
+    let times = objects
+        .file_times
+        .get(&times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    drop(objects);
+    for (index, pointer) in [creation_out, access_out, write_out]
+        .into_iter()
+        .enumerate()
+    {
+        if pointer != 0 && memory.write_u64(pointer, times[index]).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_attributes_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    class: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if class != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw) = reader(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(path) = resolve_bare_path(state, &raw) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if output == 0 {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let (attributes, size) = if path.is_empty() || objects.directories.contains(&path) {
+        (0x10u32, 0u64)
+    } else if objects.symlinks.contains_key(&path) {
+        (0x80u32 | 0x400, 0u64)
+    } else if let Some(content) = objects.files.get(
+        objects
+            .hardlinks
+            .get(&path)
+            .map_or(path.as_str(), String::as_str),
+    ) {
+        (0x80u32, content.len() as u64)
+    } else {
+        let parent = parent(&path);
+        let error = if parent.is_empty() || objects.directories.contains(parent) {
+            FILE_NOT_FOUND
+        } else {
+            PATH_NOT_FOUND
+        };
+        return state.fail(teb, error, 0);
+    };
+    memory
+        .write_u32(output, attributes)
+        .map_err(ExitReason::MemoryFault)?;
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str);
+    let times = objects
+        .file_times
+        .get(times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    for (slot, offset) in [4u64, 12, 20].into_iter().enumerate() {
+        memory
+            .write_u64(output + offset, times[slot])
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    memory
+        .write_u32(output + 28, (size >> 32) as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(output + 32, size as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn set_file_attributes_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    attributes: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if attributes != 0x80 && attributes != 0x20 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    if !objects.files.contains_key(&path)
+        && !objects.hardlinks.contains_key(&path)
+        && !objects.directories.contains(&path)
+    {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_attributes_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_ATTRIBUTES);
+    };
+    let objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&path) {
+        return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
+    }
+    if objects.symlinks.contains_key(&path) {
+        return Ok(0x80 | 0x400); // normal bits under FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
+        return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
+    }
+    let parent = parent(&path);
+    let error = if parent.is_empty() || objects.directories.contains(parent) {
+        FILE_NOT_FOUND
+    } else {
+        PATH_NOT_FOUND
+    };
+    state.fail(teb, error, INVALID_ATTRIBUTES)
+}
+
+pub(super) fn set_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation: u64,
+    access: u64,
+    write: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let path = file.path.clone();
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str)
+        .to_owned();
+    let mut times = objects
+        .file_times
+        .get(&times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    let mut read_error = false;
+    for (index, pointer) in [creation, access, write].into_iter().enumerate() {
+        if pointer == 0 {
+            continue;
+        }
+        match memory.read_u64(pointer) {
+            Ok(value) => times[index] = value,
+            Err(_) => read_error = true,
+        }
+    }
+    if read_error {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    objects.file_times.insert(times_key, times);
+    drop(objects);
+    Ok(1)
+}
+
+pub(super) fn set_system_time_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+pub(super) fn find_close_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    objects.handles.remove(&handle);
+    Ok(1)
 }

@@ -552,7 +552,15 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                 }
             }
             Insn::Branch(target) => index_of(program, target, offset).map(Some),
-            Insn::Barrier => Ok(None),
+            Insn::Barrier => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on a data-share barrier"),
+                    ));
+                }
+                Ok(None)
+            }
             Insn::Ds(shape, a, x, y, off0, off1) => {
                 if execution_mask != u32::MAX {
                     return Err(wave_error(
@@ -566,11 +574,32 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                     }
                     Ok((address < 1024).then_some((address / 4) as usize))
                 };
+                let mut writes = [false; 256];
+                let write = |lds: &mut [u32; 256], writes: &mut [bool; 256], address, value| {
+                    if let Some(index) = access(address)? {
+                        if std::mem::replace(&mut writes[index], true) {
+                            return Err(format!("{offset:#x}: overlapping ordinary data-share writes"));
+                        }
+                        lds[index] = value;
+                    }
+                    Ok(())
+                };
                 for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
-                    let vgpr = |reg: u8| {
-                        lane.vgpr[reg as usize]
-                            .ok_or_else(|| format!("{offset:#x}: uninitialized v{reg}"))
-                    };
+                    if matches!(shape, 2 | 3 | 5) {
+                        if lane.pending_ds.is_some() {
+                            lane.error = Some(format!("{offset:#x}: overlapping data-share return"));
+                            continue;
+                        }
+                        let destinations = if shape == 3 { [Some(x), x.checked_add(1)] } else { [Some(x), None] };
+                        let invalid = destinations.into_iter().flatten().find_map(|dst| {
+                            check_destination(dst, lane.pending_read, lane.pending_ds, offset).err()
+                        });
+                        if let Some(error) = invalid {
+                            lane.error = Some(error);
+                            continue;
+                        }
+                    }
+                    let vgpr = |reg: u8| read_vgpr(lane, reg, offset);
                     let base = match vgpr(a) {
                         Ok(v) => v,
                         Err(e) => {
@@ -588,11 +617,16 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                                 }
                             };
                             let at = base.wrapping_add(u32::from(off0));
-                            match access(at) {
-                                Ok(Some(i)) if shape == 0 => lds[i] = value,
-                                Ok(Some(i)) => lds[i] = lds[i].wrapping_add(value),
-                                Ok(None) => {}
-                                Err(e) => lane.error = Some(e),
+                            if shape == 0 {
+                                if let Err(error) = write(&mut lds, &mut writes, at, value) {
+                                    lane.error = Some(error);
+                                }
+                            } else {
+                                match access(at) {
+                                    Ok(Some(i)) => lds[i] = lds[i].wrapping_add(value),
+                                    Ok(None) => {}
+                                    Err(e) => lane.error = Some(e),
+                                }
                             }
                         }
                         1 => {
@@ -603,21 +637,26 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                                     continue;
                                 }
                             };
-                            let v1 = match vgpr(y) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    lane.error = Some(e);
-                                    continue;
-                                }
-                            };
                             let first = base.wrapping_add(u32::from(off0) * 4);
                             let second = base.wrapping_add(u32::from(off1) * 4);
-                            if let Err(e) = access(first).map(|i| i.map(|i| lds[i] = v0)) {
+                            // Equal offsets issue only one access and use DATA0.
+                            let v1 = if first == second {
+                                v0
+                            } else {
+                                match vgpr(y) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        lane.error = Some(e);
+                                        continue;
+                                    }
+                                }
+                            };
+                            if let Err(e) = write(&mut lds, &mut writes, first, v0) {
                                 lane.error = Some(e);
                                 continue;
                             }
                             if first != second
-                                && let Err(e) = access(second).map(|i| i.map(|i| lds[i] = v1))
+                                && let Err(e) = write(&mut lds, &mut writes, second, v1)
                             {
                                 lane.error = Some(e);
                             }
@@ -642,12 +681,6 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                                             continue;
                                         }
                                     };
-                                    if lane.pending_ds.is_some() || x == 0 {
-                                        lane.error = Some(format!(
-                                            "{offset:#x}: overlapping or invalid data-share return"
-                                        ));
-                                        continue;
-                                    }
                                     match access(at) {
                                         Ok(Some(i)) => {
                                             let old = lds[i];
@@ -663,12 +696,6 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                                     }
                                 }
                                 2 => {
-                                    if lane.pending_ds.is_some() || x == 0 {
-                                        lane.error = Some(format!(
-                                            "{offset:#x}: overlapping or invalid data-share return"
-                                        ));
-                                        continue;
-                                    }
                                     match read(at) {
                                         Ok(v) => {
                                             lane.vgpr[x as usize] = None;
@@ -679,13 +706,9 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                                 }
                                 _ => {
                                     let second_at = base.wrapping_add(u32::from(off1) * 4);
-                                    if lane.pending_ds.is_some() || x == 0 {
-                                        lane.error = Some(format!(
-                                            "{offset:#x}: overlapping or invalid data-share return"
-                                        ));
-                                        continue;
-                                    }
-                                    match (read(at), read(second_at)) {
+                                    let first = read(at);
+                                    let second = if at == second_at { first.clone() } else { read(second_at) };
+                                    match (first, second) {
                                         (Ok(v0), Ok(v1)) => {
                                             lane.vgpr[x as usize] = None;
                                             lane.vgpr[(x as usize) + 1] = None;
@@ -1624,6 +1647,7 @@ fn lane_step(
             if data == 0 || pending_read.is_some() {
                 return Err(format!("{offset:#x}: invalid or overlapping load"));
             }
+            check_destination(data, pending_read, lane.pending_ds, offset)?;
             lane.pending_read = Some((data, width));
             return Ok(());
         }
@@ -1887,20 +1911,26 @@ fn lane_step(
             )
         }
         Insn::VPackedMad(opcode, dst, src0, src1, src2, select_low, select_high, clamp) => {
-            let value = packed_multiply_add(
-                opcode,
-                read_v(src0)?,
-                read_v(src1)?,
-                read_v(src2)?,
-                select_low,
-                select_high,
-                clamp,
-            );
-            (dst, value)
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
+            (
+                dst,
+                packed_multiply_add(
+                    opcode,
+                    read_v(src0)?,
+                    read_v(src1)?,
+                    read_v(src2)?,
+                    select_low,
+                    select_high,
+                    clamp,
+                ),
+            )
         }
         Insn::VPackedDot(opcode, dst, src0, src1, src2) => {
-            let value = packed_dot(opcode, read_v(src0)?, read_v(src1)?, read_v(src2)?);
-            (dst, value)
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
+            (
+                dst,
+                packed_dot(opcode, read_v(src0)?, read_v(src1)?, read_v(src2)?),
+            )
         }
         Insn::VPackedF16(
             opcode,
@@ -1913,6 +1943,7 @@ fn lane_step(
             select_high,
             clamp,
         ) => {
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let value = packed_f16(
                 opcode,
                 read_v(src0)?,
@@ -1938,6 +1969,7 @@ fn lane_step(
             select_high,
             clamp,
         ) => {
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let value = packed_f16(
                 14,
                 read_v(src0)?,
@@ -1953,6 +1985,7 @@ fn lane_step(
             (dst, value)
         }
         Insn::VPkrtz(dst, src0, src1) => {
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let a = match src0 {
                 CmpSrc::Sgpr(reg) => read_s(reg)?,
                 CmpSrc::Vcc => read_vcc()?,
@@ -3014,6 +3047,33 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let insn = Insn::VInt(vop2_op, (first >> 17) as u8, src0, (first >> 9) as u8);
         return Ok((insn, len));
     }
+    // VOP2 binary16 forms: same fields as the integer forms; inline integer
+    // constants are refused for the float source.
+    if first >> 31 == 0
+        && matches!(vop2_op, 50..=54 | 57 | 58)
+        && (128..=208).contains(&(first & 0x1ff))
+    {
+        return Err(fail("integer inline constant as a binary16 source"));
+    }
+    if first >> 31 == 0 && matches!(vop2_op, 50..=54 | 57 | 58) {
+        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
+        return Ok((
+            Insn::VF16(vop2_op, (first >> 17) as u8, src0, (first >> 9) as u8),
+            len,
+        ));
+    }
+    // VOP2 packed binary16 conversion: integer inline constants are refused
+    // for the binary32 sources.
+    if first >> 31 == 0 && vop2_op == 47 && (128..=208).contains(&(first & 0x1ff)) {
+        return Err(fail("integer inline constant as a binary32 source"));
+    }
+    if first >> 31 == 0 && vop2_op == 47 {
+        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
+        return Ok((
+            Insn::VPkrtz((first >> 17) as u8, src0, (first >> 9) as u8),
+            len,
+        ));
+    }
     // VOP3P (guide 13.3.6, printed pages 263-265): ENCODING 0b110011 in
     // bits 31:26, VDST in bits 7:0, OP[6:0] in bits 22:16, the three 9-bit
     // source selectors and the per-half selection, negate and clamp fields.
@@ -3092,6 +3152,9 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             ));
         }
         if dot {
+            if src2 < 256 {
+                return Err(fail("unsupported VOP3P source"));
+            }
             return Ok((
                 Insn::VPackedDot(opcode, dst, src0 as u8, src1 as u8, src2 as u8),
                 8,
@@ -3101,6 +3164,9 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             return Err(fail("unsupported VOP3P opcode"));
         }
         if matches!(opcode, 0 | 9) {
+            if src2 < 256 {
+                return Err(fail("unsupported VOP3P source"));
+            }
             return Ok((
                 Insn::VPackedMad(
                     opcode,
@@ -3126,33 +3192,6 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 clamp,
             ),
             8,
-        ));
-    }
-    // VOP2 binary16 forms: same fields as the integer forms; inline integer
-    // constants are refused for the float source.
-    if first >> 31 == 0
-        && matches!(vop2_op, 50..=54 | 57 | 58)
-        && (128..=208).contains(&(first & 0x1ff))
-    {
-        return Err(fail("integer inline constant as a binary16 source"));
-    }
-    if first >> 31 == 0 && matches!(vop2_op, 50..=54 | 57 | 58) {
-        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
-        return Ok((
-            Insn::VF16(vop2_op, (first >> 17) as u8, src0, (first >> 9) as u8),
-            len,
-        ));
-    }
-    // VOP2 packed binary16 conversion: integer inline constants are refused
-    // for the binary32 sources.
-    if first >> 31 == 0 && vop2_op == 47 && (128..=208).contains(&(first & 0x1ff)) {
-        return Err(fail("integer inline constant as a binary32 source"));
-    }
-    if first >> 31 == 0 && vop2_op == 47 {
-        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
-        return Ok((
-            Insn::VPkrtz((first >> 17) as u8, src0, (first >> 9) as u8),
-            len,
         ));
     }
     if first >> 26 == 0b110101 {

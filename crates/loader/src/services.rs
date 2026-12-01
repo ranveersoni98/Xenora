@@ -491,6 +491,18 @@ pub struct ServicesState {
     /// shared with the public heap services so they never accept it.
     pub(crate) local_heap_backing: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) crypto_providers: Mutex<advapi::CryptoProviders>,
+    /// The legacy CRT's `rand` seeds per thread, independent of the UCRT's —
+    /// the two libraries are separate CRT instances on Windows.
+    pub(crate) crt_rand_legacy: crt_legacy::RandState,
+    /// The UCRT's `rand` seeds per thread.
+    pub(crate) crt_rand_ucrt: crt_legacy::RandState,
+    /// The legacy CRT's file creation mask: state without effect today,
+    /// which is what makes `_umask` partial.
+    pub(crate) crt_umask: Mutex<u64>,
+    /// The live CNG random-generation provider tokens of the process. The
+    /// token values come from a machine-wide atomic so a handle from one
+    /// process can never equal a handle in another's table.
+    pub(crate) cng_providers: Mutex<std::collections::BTreeSet<u64>>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
@@ -577,7 +589,7 @@ pub struct ServicesState {
     /// package preparation assigns the process-global indexes. Every created
     /// worker replicates them into independent per-thread storage; empty in
     /// synthetic startup and module-free runs.
-    static_tls_templates: Mutex<Vec<crate::module_tls::StaticTlsTemplate>>,
+    static_tls_templates: std::sync::Arc<Mutex<Vec<crate::module_tls::StaticTlsTemplate>>>,
 }
 
 /// The console state: the mode bits round-tripping per handle and the
@@ -615,6 +627,36 @@ impl ServicesState {
     }
 
     /// The templates every created worker replicates, in package order.
+    /// Shared handle to the replication list, for callback tasks that must
+    /// withdraw templates when a load fails after publication.
+    pub(crate) fn static_tls_templates_shared(
+        &self,
+    ) -> std::sync::Arc<Mutex<Vec<crate::module_tls::StaticTlsTemplate>>> {
+        self.static_tls_templates.clone()
+    }
+
+    /// Append runtime-loaded module templates so workers created afterwards
+    /// replicate correct static TLS storage. Publication ordering matches the
+    /// catalog: templates appear only after the whole preparation succeeded.
+    pub(crate) fn append_static_tls_templates(
+        &self,
+        templates: Vec<crate::module_tls::StaticTlsTemplate>,
+    ) {
+        self.static_tls_templates
+            .lock()
+            .expect("static TLS templates")
+            .extend(templates);
+    }
+
+    /// Drop every template owned by one module image base, so workers created
+    /// after an unload never replicate storage into released image memory.
+    pub(crate) fn remove_static_tls_templates_for(&self, owner_base: u64) {
+        self.static_tls_templates
+            .lock()
+            .expect("static TLS templates")
+            .retain(|template| template.owner_base != owner_base || owner_base == 0);
+    }
+
     pub(crate) fn static_tls_templates(&self) -> Vec<crate::module_tls::StaticTlsTemplate> {
         self.static_tls_templates
             .lock()
@@ -666,6 +708,10 @@ impl ServicesState {
             },
             local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
+            cng_providers: Mutex::new(std::collections::BTreeSet::new()),
+            crt_rand_legacy: crt_legacy::RandState::default(),
+            crt_rand_ucrt: crt_legacy::RandState::default(),
+            crt_umask: Mutex::new(0),
             crt_strtok_position: Mutex::new(0),
             safer_levels: Mutex::new(advapi::SaferLevels::default()),
             provisioned_modules: Mutex::new(None),
@@ -717,7 +763,7 @@ impl ServicesState {
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             xaudio2: Mutex::default(),
-            static_tls_templates: Mutex::default(),
+            static_tls_templates: std::sync::Arc::new(Mutex::default()),
         }
     }
 
@@ -823,8 +869,10 @@ impl ServicesState {
     }
 
     /// Register a finished `_P_NOWAIT` child, returning its synthetic
-    /// process handle.
-    pub(crate) fn finish_spawn_child(&self, status: u32) -> u64 {
+    /// process handle. Public for the integration tests that dispatch the
+    /// wait services directly, exactly as `set_spawn_image` is public for
+    /// the spawn fixtures.
+    pub fn finish_spawn_child(&self, status: u32) -> u64 {
         // The child becomes a real object-table handle: waitable, closeable
         // and re-openable through OpenProcess like any Windows process.
         let mut objects = self.objects.lock().expect("guest object state");
@@ -1198,13 +1246,20 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crate::runtime_table::register(registry, &state);
     xaudio2::register(registry, &state);
     registry.hooks = Some(Arc::clone(&state.hooks));
+    threads::register(registry, &state);
+    static_cxx::register(registry);
+    msvc_stl::register(registry, &state);
+    msvc_thread::register(registry, &state);
+    msvc_mutex::register(registry, &state);
+    msvc_condition::register(registry, &state);
+    msvc_thread_create::register(registry, &state);
+    msvc_xnotify::register(registry, &state);
     let locale_state = Arc::clone(&state.msvc_locale_shared);
     let ios_storage = Arc::clone(&state.msvc_ios_storage);
-    msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
-    msvc_stl::register_atomic_deadlines(registry, &state);
+    msvc_streambuf::register(registry, locale_state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
 
@@ -1333,22 +1388,33 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.alias(HANDLE_API, KERNEL32, "DuplicateHandle");
     registry.set_status(KERNEL32, "DuplicateHandle", ServiceStatus::Partial);
 
+    synch::register(registry, &state);
+    console::register(registry, &state);
+    graphics::register(registry, &state);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
-    crt::register_errno(registry);
-    crt::register_conversions(registry);
-    crt::register_conio(registry);
+    crt_float::register(registry);
 
-    crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
+    files::register(registry, &state);
+    crt_fpenv::register(registry);
     crt::register_directories(registry, &state);
+    crt_callbacks::register(registry, &state);
+    environment::register(registry, &state);
+    errors::register(registry, &state);
+    registry::register(registry, &state);
+    file_mapping::register(registry, &state);
+    user32::register(registry, &state);
+    xinput::register(registry, &state);
     iocp::register(registry, &state);
     advapi::register_tokens(registry, &state);
     advapi::register_safer(registry, &state);
-    advapi::register_security_query(registry, &state);
     // The legacy CRT's printf family, which the variadic calling convention
     // keeps out of the typed table (#459).
     crt_streams::register_legacy(registry, &state);
+    crt_legacy::register(registry, &state);
+    heap::register(registry, &state);
+    cxx::register(registry, &state);
 
     let s = state.clone();
     registry.register(
@@ -1670,6 +1736,13 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         "SubmitGuestDraw",
         ServiceStatus::Implemented,
     );
+    winsock::register(registry, &state);
+    winhttp::register(registry, &state);
+    task_fixture::register(registry, &state);
+    gdk_queue::register(registry, &state);
+    xasync::register(registry, &state);
+    process::register(registry, &state);
+    threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
     modules::register(registry, &state);
 }
@@ -2449,6 +2522,503 @@ pub(crate) mod handlers {
         xinput_get_state, xinput_set_state,
     };
 
+    /// __std_atomic_wait_get_deadline: the uptime deadline for a relative timeout.
+    pub fn atomic_wait_get_deadline(
+        context: &mut ServiceContext<'_>,
+        timeout: u64,
+    ) -> Outcome<u64> {
+        super::msvc_stl::atomic_wait_get_deadline_typed(context.state, timeout)
+    }
+
+    /// __std_atomic_wait_get_remaining_timeout: remaining milliseconds to a deadline.
+    pub fn atomic_wait_get_remaining_timeout(
+        context: &mut ServiceContext<'_>,
+        deadline: u64,
+    ) -> Outcome<u64> {
+        super::msvc_stl::atomic_wait_get_remaining_timeout_typed(context.state, deadline)
+    }
+
+    /// ios_base constructor.
+    pub fn ios_base_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::ios_base_ctor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_ios constructor, narrow and wide spellings.
+    pub fn basic_ios_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_ios_ctor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_ios::init, binding the stream buffer.
+    pub fn basic_ios_init(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        noinit: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_ios_init_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+            noinit,
+        )
+    }
+
+    /// ios_base destructor, releasing the sparse storage nodes.
+    pub fn ios_base_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::ios_base_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_ios destructor, narrow and wide spellings.
+    pub fn basic_ios_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_ios_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_istream constructor.
+    pub fn basic_istream_ctor(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        noinit: u64,
+        vbase: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_istream_ctor_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+            noinit,
+            vbase,
+        )
+    }
+
+    /// basic_istream destructor.
+    pub fn basic_istream_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_istream_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_istream virtual-base destructor.
+    pub fn basic_istream_vbase_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_istream_vbase_dtor_typed(
+            context.state,
+            context.memory,
+            object,
+        )
+    }
+
+    /// basic_iostream constructor, narrow spelling.
+    pub fn basic_iostream_ctor(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_iostream_ctor_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+        )
+    }
+
+    /// basic_iostream constructor, wide spelling.
+    pub fn wide_basic_iostream_ctor(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::wide_basic_iostream_ctor_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+        )
+    }
+
+    /// basic_iostream destructor, narrow and wide spellings.
+    pub fn basic_iostream_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_iostream_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// rdbuf query.
+    pub fn ios_rdbuf_get(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::rdbuf_get_typed(context.state, context.memory, object)
+    }
+
+    /// rdbuf replacement.
+    pub fn ios_rdbuf_set(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::rdbuf_set_typed(context.state, context.memory, object, buffer)
+    }
+
+    /// set_rdbuf overwrite.
+    pub fn ios_set_rdbuf(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::set_rdbuf_typed(context.state, context.memory, object, buffer)
+    }
+
+    /// strtol parses the integer and reports through errno.
+    pub fn crt_strtol(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtol(context.memory, teb, text, end, radix)
+    }
+
+    /// strtoul parses the integer and reports through errno.
+    pub fn crt_strtoul(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoul(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstol parses the integer and reports through errno.
+    pub fn crt_wcstol(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstol(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstoul parses the integer and reports through errno.
+    pub fn crt_wcstoul(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoul(context.memory, teb, text, end, radix)
+    }
+
+    /// strtoll parses the integer and reports through errno.
+    pub fn crt_strtoll(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoll(context.memory, teb, text, end, radix)
+    }
+
+    /// strtoull parses the integer and reports through errno.
+    pub fn crt_strtoull(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoull(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstoll parses the integer and reports through errno.
+    pub fn crt_wcstoll(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoll(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstoull parses the integer and reports through errno.
+    pub fn crt_wcstoull(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoull(context.memory, teb, text, end, radix)
+    }
+
+    /// _strtoi64 parses the integer and reports through errno.
+    pub fn crt_strtoi64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoi64(context.memory, teb, text, end, radix)
+    }
+
+    /// _strtoui64 parses the integer and reports through errno.
+    pub fn crt_strtoui64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoui64(context.memory, teb, text, end, radix)
+    }
+
+    /// _wcstoi64 parses the integer and reports through errno.
+    pub fn crt_wcstoi64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoi64(context.memory, teb, text, end, radix)
+    }
+
+    /// _wcstoui64 parses the integer and reports through errno.
+    pub fn crt_wcstoui64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoui64(context.memory, teb, text, end, radix)
+    }
+
+    /// _errno answers the thread errno address.
+    pub fn crt_errno(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_errno_address_typed(context.memory, teb)
+    }
+
+    /// _set_errno stores the errno value.
+    pub fn crt_set_errno(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_set_errno_typed(context.memory, teb, value)
+    }
+
+    /// _get_errno copies the errno value through the out pointer.
+    pub fn crt_get_errno(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_get_errno_typed(context.memory, teb, out)
+    }
+
+    /// _getcwd answers the working directory.
+    pub fn crt_getcwd(context: &mut ServiceContext<'_>, buffer: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_getcwd(context.state, context.memory, teb, buffer, size)
+    }
+
+    /// _chdir changes the working directory.
+    pub fn crt_chdir(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_chdir(context.state, context.memory, teb, path)
+    }
+
+    /// _getch stops the guest honestly: no keyboard exists.
+    pub fn crt_getch(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt::crt_console_key()
+    }
+
+    /// _getche stops the guest honestly: no keyboard exists.
+    pub fn crt_getche(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt::crt_console_key()
+    }
+
+    /// _umask: set the file creation mask, answering the previous one.
+    pub fn umask(context: &mut ServiceContext<'_>, mask: u64) -> Outcome<u64> {
+        super::crt_legacy::umask_typed(context.state, mask)
+    }
+
+    /// rand (msvcrt): advance the legacy CRT's per-thread seed.
+    pub fn rand_legacy(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::rand_typed(context.state, &context.state.crt_rand_legacy, context.teb)
+    }
+
+    /// srand (msvcrt): reset the legacy CRT's per-thread seed.
+    pub fn srand_legacy(context: &mut ServiceContext<'_>, seed: u64) -> Outcome<u64> {
+        super::crt_legacy::srand_typed(
+            context.state,
+            &context.state.crt_rand_legacy,
+            context.teb,
+            seed,
+        )
+    }
+
+    /// rand (UCRT): advance the UCRT's per-thread seed.
+    pub fn rand_ucrt(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::rand_typed(context.state, &context.state.crt_rand_ucrt, context.teb)
+    }
+
+    /// srand (UCRT): reset the UCRT's per-thread seed.
+    pub fn srand_ucrt(context: &mut ServiceContext<'_>, seed: u64) -> Outcome<u64> {
+        super::crt_legacy::srand_typed(
+            context.state,
+            &context.state.crt_rand_ucrt,
+            context.teb,
+            seed,
+        )
+    }
+
+    /// Sleep suspends the calling thread for the requested milliseconds.
+    pub fn sleep(context: &mut ServiceContext<'_>, millis: u32) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::sleep_typed(context.state, teb, millis)
+    }
+
+    /// SleepEx is the alertable form; no APCs can be queued, so it always
+    /// runs to completion exactly as documented.
+    pub fn sleep_ex(
+        context: &mut ServiceContext<'_>,
+        millis: u32,
+        _alertable: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::sleep_typed(context.state, teb, millis)
+    }
+
+    /// FlushProcessWriteBuffers records one synthetic barrier of hardware
+    /// memory ordering.
+    pub fn flush_process_write_buffers(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::process::flush_process_write_buffers_typed(context.state)
+    }
+
+    /// BCryptOpenAlgorithmProvider opens the RNG provider.
+    pub fn bcrypt_open_algorithm_provider(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+        algorithm: u64,
+        implementation: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_open_algorithm_provider_typed(
+            context.state,
+            context.memory,
+            output,
+            algorithm,
+            implementation,
+            flags,
+        )
+    }
+
+    /// BCryptGenRandom fills the buffer with real host entropy.
+    pub fn bcrypt_gen_random(
+        context: &mut ServiceContext<'_>,
+        provider: u64,
+        buffer: u64,
+        length: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_gen_random_typed(
+            context.state,
+            context.memory,
+            provider,
+            buffer,
+            length,
+            flags,
+        )
+    }
+
+    /// BCryptCloseAlgorithmProvider ends the provider's life.
+    pub fn bcrypt_close_algorithm_provider(
+        context: &mut ServiceContext<'_>,
+        provider: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_close_algorithm_provider_typed(context.state, provider, flags)
+    }
+
+    /// CreateToolhelp32Snapshot opens the process enumeration.
+    pub fn create_toolhelp32_snapshot(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        pid: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::create_toolhelp32_snapshot_typed(context.state, teb, flags, pid)
+    }
+
+    /// Process32FirstW packs the one process entry in the wide width.
+    pub fn process32_first_w(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            true,
+            true,
+        )
+    }
+
+    /// Process32NextW ends the one-process enumeration in the wide width.
+    pub fn process32_next_w(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            false,
+            true,
+        )
+    }
+
+    /// Process32First packs the one process entry in the narrow width.
+    pub fn process32_first(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            true,
+            false,
+        )
+    }
+
+    /// Process32Next ends the one-process enumeration in the narrow width.
+    pub fn process32_next(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            false,
+            false,
+        )
+    }
+
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
     pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::synch::tls_alloc(context.state, context.teb)
@@ -2804,6 +3374,68 @@ pub(crate) mod handlers {
         _flags: u32,
     ) -> Outcome<i32> {
         Ok(0)
+
+    }
+
+    /// InitializeConditionVariable: zero the caller's cell.
+    pub fn initialize_condition_variable(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+    ) -> Outcome<()> {
+        super::synch::initialize_condition_variable(context.memory, variable)
+    }
+
+    /// WakeConditionVariable: wake one sleeper parked on the variable.
+    pub fn wake_condition_variable(context: &mut ServiceContext<'_>, variable: u64) -> Outcome<()> {
+        super::synch::wake_condition_variable(context.state, context.memory, variable, false)
+    }
+
+    /// WakeAllConditionVariable: wake every sleeper parked on the variable.
+    pub fn wake_all_condition_variable(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+    ) -> Outcome<()> {
+        super::synch::wake_condition_variable(context.state, context.memory, variable, true)
+    }
+
+    /// SleepConditionVariableCS: sleep on the variable, releasing one entry
+    /// of the caller's critical section.
+    pub fn sleep_condition_variable_cs(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+        section: u64,
+        timeout: u32,
+    ) -> Outcome<u32> {
+        super::synch::sleep_condition_variable_cs(
+            context.state,
+            context.memory,
+            context.teb,
+            variable,
+            section,
+            timeout,
+        )
+        .map(|result| result as u32)
+    }
+
+    /// SleepConditionVariableSRW: sleep on the variable, releasing the
+    /// caller's SRW entry in the mode the flags carry.
+    pub fn sleep_condition_variable_srw(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+        lock: u64,
+        timeout: u32,
+        flags: u32,
+    ) -> Outcome<u32> {
+        super::synch::sleep_condition_variable_srw(
+            context.state,
+            context.memory,
+            context.teb,
+            variable,
+            lock,
+            timeout,
+            flags,
+        )
+        .map(|result| result as u32)
     }
 
     /// istream extraction operator, Ptr output form.
@@ -3305,6 +3937,28 @@ pub(crate) mod handlers {
     /// _Thrd_hardware_concurrency: the documented processor-count answer.
     pub fn thrd_hardware_concurrency(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::msvc_thread::thrd_hardware_concurrency_typed(context.state)
+    }
+
+    /// `_cwait`: collect a `_P_NOWAIT` child exactly once, CRT argument order
+    /// (status pointer first, handle second).
+    pub fn cwait(
+        context: &mut ServiceContext<'_>,
+        status: u64,
+        handle: u64,
+        _action: u32,
+    ) -> Outcome<u64> {
+        super::crt::cwait_collect(context.state, context.memory, context.teb, status, handle)
+    }
+
+    /// `waitpid`: the POSIX-order spelling of the same collection, handle
+    /// first, as the legacy CRT exposes it.
+    pub fn waitpid(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        status: u64,
+        _options: u32,
+    ) -> Outcome<u64> {
+        super::crt::cwait_collect(context.state, context.memory, context.teb, status, handle)
     }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
@@ -6570,11 +7224,12 @@ pub(crate) mod handlers {
 
     // The rest of math.h (#468); `crt_math.rs` says which are exact.
     pub use super::crt_math::{
-        acos, asin, atan, atan2, atan2f, cbrt, ceil, ceilf, copysign, cos, cosf, cosh, erf, exp,
-        exp2, expf, expm1, fdim, floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp,
-        llround, log, log1p, log2, log10, logf, lround, lroundf, modf, modff, nearbyint,
-        nextafterf, nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf,
-        sinh, tan, tanf, tanh, tgamma, trunc,
+        acos, acosf, asin, asinf, atan, atan2, atan2f, atanf, cbrt, cbrtf, ceil, ceilf, copysign,
+        cos, cosf, cosh, dtest, erf, erff, exp, exp2, exp2f, expf, expm1, fdim, fdsign, fdtest,
+        floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp, llround, log, log1p, log2,
+        log2f, log10, log10f, logf, lround, lroundf, modf, modff, nearbyint, nextafterf,
+        nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf, sinh, sinhf,
+        tan, tanf, tanh, tgamma, trunc,
     };
 
     pub fn release_srw_lock_shared(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
@@ -7551,6 +8206,173 @@ pub(crate) mod handlers {
         super::sysinfo::get_version_ex_w_typed(context.state, context.memory, teb, address)
     }
 
+    pub fn create_semaphore_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        count: i32,
+        maximum: i32,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            attributes,
+            count,
+            maximum,
+            name,
+            false,
+        )
+    }
+
+    pub fn create_semaphore_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        count: i32,
+        maximum: i32,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            attributes,
+            count,
+            maximum,
+            name,
+            true,
+        )
+    }
+
+    pub fn create_semaphore_ex_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        count: i32,
+        maximum: i32,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_semaphore_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            attributes,
+            count,
+            maximum,
+            name,
+            false,
+            flags,
+            access,
+        )
+    }
+
+    pub fn create_semaphore_ex_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        count: i32,
+        maximum: i32,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_semaphore_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            attributes,
+            count,
+            maximum,
+            name,
+            true,
+            flags,
+            access,
+        )
+    }
+
+    pub fn open_semaphore_a(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        inherit: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::open_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            access,
+            inherit,
+            name,
+            false,
+        )
+    }
+
+    pub fn open_semaphore_w(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        inherit: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::open_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            access,
+            inherit,
+            name,
+            true,
+        )
+    }
+
+    pub fn release_semaphore(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        amount: i32,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::release_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            amount,
+            output,
+        )
+    }
+
+    pub fn get_security_info(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        _object_type: u64,
+        requested: u64,
+        owner_out: u64,
+        group_out: u64,
+        dacl_out: u64,
+        sacl_out: u64,
+        descriptor_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::get_security_info_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            requested,
+            owner_out,
+            group_out,
+            dacl_out,
+            sacl_out,
+            descriptor_out,
+        )
+    }
+
     pub fn create_event_ex(
         context: &mut ServiceContext<'_>,
         attributes: u64,
@@ -8497,5 +9319,218 @@ pub(crate) mod handlers {
             out_size,
             returned,
         )
+    }
+
+    pub fn fls_free(
+        state: &Arc<ServicesState>,
+        _memory: &mut GuestMemory,
+        teb: u64,
+        _scratch: u64,
+        index: u32,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::synch::fls_free(state, teb, index)
+    }
+
+    pub fn qsort(
+        _state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        base: u64,
+        count: u64,
+        width: u64,
+        compare: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::qsort_typed(memory, base, count, width, compare)
+    }
+
+    pub fn qsort_s(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        teb: u64,
+        scratch: u64,
+        base: u64,
+        count: u64,
+        width: u64,
+        compare: u64,
+        context: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::qsort_s_typed(
+            state, memory, teb, scratch, base, count, width, compare, context,
+        )
+    }
+
+    pub fn bsearch(
+        _state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        key: u64,
+        base: u64,
+        count: u64,
+        width: u64,
+        compare: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::bsearch_typed(memory, key, base, count, width, compare)
+    }
+
+    pub fn bsearch_s(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        teb: u64,
+        scratch: u64,
+        key: u64,
+        base: u64,
+        count: u64,
+        width: u64,
+        compare: u64,
+        context: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::bsearch_s_typed(
+            state, memory, teb, scratch, key, base, count, width, compare, context,
+        )
+    }
+
+    pub fn cexit(
+        state: &Arc<ServicesState>,
+        _memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::cexit_typed(state)
+    }
+
+    pub fn exit(
+        state: &Arc<ServicesState>,
+        _memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        status: u32,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::exit_typed(state, status)
+    }
+
+    pub fn initterm(
+        _state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        first: u64,
+        last: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::initterm_typed(memory, first, last, false)
+    }
+
+    pub fn initterm_e(
+        _state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        first: u64,
+        last: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::initterm_typed(memory, first, last, true)
+    }
+
+    /// InitOnceInitialize: zero the caller's cell.
+    pub fn init_once_initialize(context: &mut ServiceContext<'_>, once: u64) -> Outcome<()> {
+        super::synch::init_once_initialize(context.state, context.memory, once)
+    }
+
+    /// InitOnceBeginInitialize: begin or observe the initialization.
+    pub fn init_once_begin_initialize(
+        context: &mut ServiceContext<'_>,
+        once: u64,
+        flags: u32,
+        pending: u64,
+        context_out: u64,
+    ) -> Outcome<u32> {
+        super::synch::init_once_begin_initialize(
+            context.state,
+            context.memory,
+            context.teb,
+            once,
+            flags,
+            pending,
+            context_out,
+        )
+    }
+
+    /// InitOnceComplete: finish the pending initialization the caller owns.
+    pub fn init_once_complete(
+        context: &mut ServiceContext<'_>,
+        once: u64,
+        flags: u32,
+        context_value: u64,
+    ) -> Outcome<u32> {
+        super::synch::init_once_complete(
+            context.state,
+            context.memory,
+            context.teb,
+            once,
+            flags,
+            context_value,
+        )
+    }
+
+    /// InitOnceExecuteOnce: the callback form - run the initializer through
+    /// the task machinery when the cell is fresh.
+    pub fn init_once_execute_once(
+        state: &Arc<ServicesState>,
+        memory: &mut crate::memory::GuestMemory,
+        teb: u64,
+        scratch: u64,
+        once: u64,
+        initializer: u64,
+        parameter: u64,
+        context_out: u64,
+    ) -> Result<crate::imports::CallbackStart, crate::cpu::ExitReason> {
+        super::synch::init_once_execute_once(
+            state,
+            memory,
+            teb,
+            scratch,
+            once,
+            initializer,
+            parameter,
+            context_out,
+        )
+    }
+
+    /// InitializeSListHead resets the header.
+    pub fn initialize_slist_head(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
+        super::synch::initialize_slist_head_typed(context.memory, header)
+    }
+
+    /// QueryDepthSList answers the depth field.
+    pub fn query_depth_slist(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
+        super::synch::query_depth_slist_typed(context.memory, header)
+    }
+
+    /// InterlockedPushEntrySList pushes one entry.
+    pub fn interlocked_push_entry_slist(
+        context: &mut ServiceContext<'_>,
+        header: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        super::synch::interlocked_push_entry_slist_typed(
+            context.state,
+            context.memory,
+            header,
+            entry,
+        )
+    }
+
+    /// InterlockedPopEntrySList pops one entry, answering null when empty.
+    pub fn interlocked_pop_entry_slist(
+        context: &mut ServiceContext<'_>,
+        header: u64,
+    ) -> Outcome<u64> {
+        super::synch::interlocked_pop_entry_slist_typed(context.state, context.memory, header)
+    }
+
+    /// InterlockedFlushSList removes every entry.
+    pub fn interlocked_flush_slist(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
+        super::synch::interlocked_flush_slist_typed(context.state, context.memory, header)
     }
 }

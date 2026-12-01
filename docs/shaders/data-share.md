@@ -4,7 +4,7 @@
 `ds_add_rtn_u32` and `s_barrier` implement a deliberately bounded Local Data
 Share (LDS) subset for the synthetic gfx1030 compute ABI. The instruction
 rules come from the public AMD "RDNA 2" Instruction Set Architecture Reference
-Guide, sections 7.3, 12.3, 12.13 and 13.11. This is not evidence about the
+Guide, sections 3.6.1, 4.3–4.4, 10.4.3, 12.5, 12.13 and 13.5.1. This is not evidence about the
 layout or size of an Xbox or AMD hardware workgroup.
 
 ## Memory contract
@@ -19,8 +19,8 @@ rejected rather than clamped.
 
 For `ds_write_b32`, `ds_read_b32` and the atomic forms, the immediate offset is
 added in bytes. For `ds_write2_b32` and `ds_read2_b32`, OFFSET0 and OFFSET1 are
-scaled by four bytes. Equal write2 offsets perform only the first write; equal
-read2 offsets return the same word in both destinations.
+scaled by four bytes. Equal write2 offsets use only DATA0 and issue one write;
+equal read2 offsets issue one read and return the same word in both destinations.
 
 DS instructions and `s_barrier` require full Wave32 EXEC. GDS mode, signed or
 swizzled forms, other widths and other DS operations remain unsupported.
@@ -46,13 +46,27 @@ most 512 threads. The validation fixtures use the native backend's default
 width of 64. Other widths are outside the fixture ABI, because an RDNA wave
 could otherwise span two Metal threadgroups or exceed the backing allocation.
 
-Kernels without DS atomics use plain `threadgroup uint` words. Kernels with a
-DS atomic use `threadgroup atomic_uint` for the whole allocation and perform
-ordinary reads and writes with explicit atomic load/store operations, so a
-word is never accessed both atomically and non-atomically. `ds_add_u32` and
-`ds_add_rtn_u32` lower to `atomic_fetch_add_explicit` with relaxed memory
-order; ordering across lanes comes from `threadgroup_barrier(mem_flags::
-mem_threadgroup)`, emitted for `s_barrier`.
+All LDS kernels use `threadgroup atomic_uint` for the allocation, including
+ordinary word reads and writes, which use relaxed atomic load/store
+operations. Input-dependent lane addresses are not proven disjoint by the
+compiler, so plain non-atomic Metal memory operations could race. The atomic
+representation avoids that Metal data race. `ds_add_u32` and `ds_add_rtn_u32`
+use relaxed `atomic_fetch_add_explicit`; `s_barrier` emits a threadgroup
+memory barrier and is refused inside runtime-divergent control flow. Vector compares and
+carry-producing operations after DS are also refused because the lane-mask
+emitter re-evaluates operands and cannot reproduce the earlier LDS snapshot. See
+[Metal Shading Language Specification, sections 2.6, 6.10 and 6.16](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
+
+Deterministic fixture inputs must give ordinary writes disjoint LDS word
+addresses across lanes and separate cross-lane dependencies with `s_barrier`.
+The CPU references explicitly refuse overlapping ordinary writes in one DS
+instruction. The compiler proves alignment and bounds, but the caller remains
+responsible for the input-dependent disjointness and synchronization contract
+when dispatching translated Metal. The public AMD guide describes integer LDS
+atomics as unordered, so the old values assigned to contending lanes need not
+match a fixed lane order. The CPU references evaluate one serial ordering;
+only disjoint returning atomics and order-independent reductions are used for
+exact per-lane comparisons. See [AMD RDNA 2 ISA guide, sections 2.3.1, 10.4.3 and 12.13](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf).
 
 The 4096-word backing is a conservative synthetic bound observed to remain
 inside the 32 KiB threadgroup-memory limit validated on the Apple GPU used for
@@ -68,6 +82,9 @@ write-drop/read-zero behaviour, which the compiler intentionally rejects as
 unproven. The same cases run
 on the production CPU reference, the independent interpreter and, in the
 ignored native test, Apple Metal with API and shader validation. The fixtures
-`data-share` and `data-share-atomic` are assembled by LLVM for gfx1030 and also
-have tracked IR and MSL goldens. Nothing was compared with Xbox or AMD
-hardware.
+`data-share`, `data-share-pair` and `data-share-atomic` are assembled by LLVM for gfx1030 and also
+have tracked IR and MSL goldens. The updated atomic-storage implementation passed the six independent DS
+cases and three assembled fixture programs on an Apple M1 Max, with Metal API
+and shader validation enabled (class A local readback). CPU references and
+compiler fixtures also passed locally. Independent acceptance is pending;
+nothing was compared with Xbox or AMD hardware.

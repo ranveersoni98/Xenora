@@ -55,6 +55,7 @@ compile -DTHROW_WITNESS -o "$out/typed-throw.obj"
 compile -DRETHROW_WITNESS -o rethrow.obj
 compile -DCLASS_WITNESS -o class.obj
 compile -DCLASS_VALUE_WITNESS -o class-value.obj
+compile -DCLASS_COPY_WITNESS -o class-copy.obj
 compile -o normal.obj
 
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
@@ -63,5 +64,7 @@ link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/class.exe" class.obj type-info.obj kernel32.lib vcruntime140.lib
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/class-value.exe" class-value.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/class-copy.exe" class-copy.obj type-info.obj kernel32.lib vcruntime140.lib
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/normal.exe" normal.obj kernel32.lib

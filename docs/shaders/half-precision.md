@@ -201,6 +201,14 @@ The suite extends to 220 CPU cases per interpreter (108 VOP3 cases) and 220
 native Metal cases in 164 programs; the fixture and three-way comparison reach
 1,985 comparisons across 282 forms.
 
+The compute fixture `vop3-f16` combines all 13 operation results with wrapping
+32-bit addition. The operand setup keeps the add and subtract destinations
+live through the final store. The fixture readback tests in
+`tests/validation/tests/vop3p_f16.rs` compare both CPU references and native
+Metal against independently computed expected values for all 36,866 binary16
+encodings with magnitude at most 8. Omitting any one of the 13 terms changes
+the expected output for at least one of 12 directed inputs.
+
 ## Graphics stages
 
 The translated vertex and pixel stages accept the three half-precision

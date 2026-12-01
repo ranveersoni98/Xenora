@@ -5,10 +5,10 @@
 //! `ds_add_u32`, `ds_add_rtn_u32` and `s_barrier`.
 //!
 //! The expectations are derived only from the public AMD "RDNA 2" Instruction
-//! Set Architecture Reference Guide: section 7.3 for LGKM_CNT, section 12.13
-//! for the data-share operations (including the write2/read2 offset scaling,
-//! equal-offset write2 rule and out-of-range behaviour), section 12.3 for
-//! `s_barrier`, and section 13.11 for the DS encoding. The compiler subset is
+//! Set Architecture Reference Guide: section 4.4 for LGKM_CNT, sections
+//! 10.4.3 and 12.13 for the DS operations (including paired offsets), section
+//! 3.6.1 for out-of-range behaviour, sections 4.3 and 12.5 for `s_barrier`,
+//! and section 13.5.1 for the DS encoding. The compiler subset is
 //! deliberately narrower: it accepts only accesses it can prove aligned and in
 //! the 1024-byte synthetic allocation, and at most one outstanding returning
 //! DS operation.
@@ -70,7 +70,7 @@ fn finish(register: u32) -> [u32; 4] {
 
 /// A DS instruction word pair. OP is bits 18-25 of word zero; OFFSET0 and
 /// OFFSET1 are its low bytes. Word one is ADDR, DATA0, DATA1, DST in bytes
-/// 0, 1, 2 and 3 respectively (guide section 13.11).
+/// 0, 1, 2 and 3 respectively (guide section 13.5.1).
 fn ds(
     op: u32,
     offset0: u32,
@@ -397,9 +397,170 @@ fn out_of_range_write_is_dropped_and_read_returns_zero_in_both_cpu_oracles() {
 
 #[test]
 fn invalid_data_share_programs_are_rejected() {
-    let rejections = rejections();
-    harness::check_rejected(&rejections).assert_none("data-share rejections");
+    let mut rejections = rejections();
+    // The barriers themselves require full Wave32 EXEC.
+    rejections.push(rejection(
+        "ds barrier",
+        "barrier with empty EXEC",
+        vec![0xbefe_0380, BARRIER, END],
+        4,
+    ));
+    // Both orders of overlapping vector load and DS return must be rejected
+    // before either can publish to the destination register.
+    let mut first = vec![vmov_inline(2, 0), 0xe030_2000, 0x8000_0100];
+    first.extend(ds_read(1, 2, 0));
+    first.extend([WAIT_VECTOR, WAIT_LGKM]);
+    first.extend(finish(1));
+    rejections.push(rejection(
+        "ds return hazards",
+        "DS read overlaps a pending vector load",
+        first,
+        12,
+    ));
+    let mut second = vec![vmov_inline(2, 0)];
+    second.extend(ds_read(1, 2, 0));
+    second.extend([0xe030_2000, 0x8000_0100, WAIT_VECTOR, WAIT_LGKM]);
+    second.extend(finish(1));
+    rejections.push(rejection(
+        "ds return hazards",
+        "vector load overlaps a pending DS read",
+        second,
+        12,
+    ));
+    for rejection in &rejections {
+        // Keep ordinary-write addresses disjoint so the later hazard witness
+        // reaches its intended offset. The misalignment control intentionally
+        // uses an unaligned second input.
+        let input = if rejection.label == "address is not provably dword-aligned" {
+            [0, 1]
+        } else {
+            [0, 4]
+        };
+        let error = xenora_shader::compile(xenora_shader::Architecture::Gfx1030, &rejection.code)
+            .unwrap_err();
+        let (offset, truncated) = match error {
+            xenora_shader::CompileError::Verify { offset, .. } => (offset, false),
+            xenora_shader::CompileError::Decode(error) => (
+                error.offset,
+                format!("{:?}", error.kind).starts_with("Truncated "),
+            ),
+            other => panic!("{}: {other:?}", rejection.label),
+        };
+        assert_eq!(offset, rejection.offset, "{}: compiler", rejection.label);
+        assert_eq!(
+            truncated, rejection.truncated,
+            "{}: compiler truncation",
+            rejection.label
+        );
+        let reference = xenora_ref::execute(&rejection.code, &input).unwrap_err();
+        assert_eq!(
+            reference.offset, rejection.offset,
+            "{}: reference {reference:?}",
+            rejection.label
+        );
+        assert_eq!(
+            reference.detail.starts_with("truncated"),
+            rejection.truncated,
+            "{}: reference truncation",
+            rejection.label
+        );
+        let independent = independent_ref::execute(&rejection.code, &input).unwrap_err();
+        assert!(
+            independent.starts_with(&format!("{:#x}:", rejection.offset)),
+            "{}: independent {independent}",
+            rejection.label
+        );
+    }
     eprintln!("data_share: {} rejections", rejections.len());
+}
+
+#[test]
+fn highest_return_registers_are_valid_and_equal_offsets_read_once() {
+    let input = [0, 4];
+    let mut scalar = vec![vmov_inline(2, 0)];
+    scalar.extend(ds_read(255, 2, 0));
+    scalar.push(WAIT_LGKM);
+    scalar.extend(finish(255));
+    let mut pair = vec![vmov_inline(2, 0)];
+    pair.extend(ds_read2(254, 2, 0, 0));
+    pair.push(WAIT_LGKM);
+    pair.push(vadd_nc(3, 254, 255));
+    pair.extend(finish(3));
+    for code in [&scalar, &pair] {
+        let code = words(code);
+        let compiled = xenora_shader::compile(xenora_shader::Architecture::Gfx1030, &code).unwrap();
+        assert_eq!(
+            compiled
+                .msl
+                .matches("atomic_load_explicit(&xenora_lds[")
+                .count(),
+            1
+        );
+        assert_eq!(xenora_ref::execute(&code, &input), Ok(vec![0, 0]));
+        assert_eq!(independent_ref::execute(&code, &input), Ok(vec![0, 0]));
+    }
+}
+
+#[test]
+fn carry_masks_cannot_recompute_data_share_values() {
+    // LLVM gfx1030 assembled both encodings of v_add_co_ci_u32 v3,
+    // vcc_lo, v8, v1, vcc_lo. The carry-mask emitter recomputes per-lane
+    // operands; re-reading an LDS value in that expression is unsupported.
+    for carry in [&[0x5006_0308_u32][..], &[0xd528_6a03, 0x01aa_0308][..]] {
+        let mut code = load_lane().to_vec();
+        code.extend([vmov_inline(2, 0), 0xbeea_0380]); // s_mov_b32 vcc_lo, 0
+        code.extend(ds_read(8, 2, 0));
+        code.push(WAIT_LGKM);
+        let offset = code.len() * 4;
+        code.extend(carry);
+        code.extend(finish(3));
+        let error = xenora_shader::compile(xenora_shader::Architecture::Gfx1030, &words(&code))
+            .unwrap_err();
+        assert!(
+            matches!(error, xenora_shader::CompileError::Verify { offset: rejected, reason: "vector carry after data-share memory is outside the bounded subset" } if rejected == offset)
+        );
+    }
+}
+
+#[test]
+fn equal_write2_offsets_do_not_read_unused_data1() {
+    let mut code = vec![vmov_inline(2, 0), vmov_inline(3, 7)];
+    code.extend(ds_write2(2, 3, 99, 0, 0)); // v99 is uninitialized, and unused.
+    code.push(BARRIER);
+    code.extend(ds_read(4, 2, 0));
+    code.push(WAIT_LGKM);
+    code.extend(finish(4));
+    let code = words(&code);
+    assert!(xenora_shader::compile(xenora_shader::Architecture::Gfx1030, &code).is_ok());
+    assert_eq!(xenora_ref::execute(&code, &[0]), Ok(vec![7]));
+    assert_eq!(independent_ref::execute(&code, &[0]), Ok(vec![7]));
+}
+
+#[test]
+fn overlapping_ordinary_writes_are_outside_the_deterministic_oracle_domain() {
+    for (code, input) in [(round_trip(0x3fc), [0, 1]), (write2_read2(), [0, 4])] {
+        let offset = code
+            .iter()
+            .position(|word| matches!(*word >> 18 & 0xff, 13 | 14) && *word >> 26 == 0b110110)
+            .unwrap()
+            * 4;
+        let code = words(&code);
+        let compiled = xenora_shader::compile(xenora_shader::Architecture::Gfx1030, &code).unwrap();
+        // Even outside the deterministic input domain, generated Metal does
+        // not use a non-atomic threadgroup store.
+        assert!(
+            compiled
+                .msl
+                .contains("threadgroup atomic_uint xenora_lds[4096]")
+        );
+        let reference = xenora_ref::execute(&code, &input).unwrap_err();
+        assert_eq!(reference.offset, offset);
+        assert_eq!(reference.detail, "overlapping ordinary data-share writes");
+        let independent = independent_ref::execute(&code, &input).unwrap_err();
+        assert!(independent.starts_with(&format!(
+            "{offset:#x}: overlapping ordinary data-share writes"
+        )));
+    }
 }
 
 #[test]

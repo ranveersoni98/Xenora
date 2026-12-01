@@ -3986,11 +3986,15 @@ fn ds_index(address: u32, offset: usize) -> Result<Option<usize>, ReferenceError
 
 fn ds_write(
     lds: &mut [u32; 256],
+    writes: &mut [bool; 256],
     address: u32,
     value: u32,
     offset: usize,
 ) -> Result<(), ReferenceError> {
     if let Some(index) = ds_index(address, offset)? {
+        if std::mem::replace(&mut writes[index], true) {
+            return Err(error(offset, "overlapping ordinary data-share writes"));
+        }
         lds[index] = value;
     }
     Ok(())
@@ -4085,7 +4089,9 @@ fn execute_wave(
             if pending_ds_return.is_some() {
                 return Err(error(offset, "overlapping data-share return"));
             }
-            for register in dst..dst + width {
+            for slot in usize::from(dst)..usize::from(dst) + width {
+                let register = u8::try_from(slot)
+                    .map_err(|_| error(offset, "data-share destination exceeds v255"))?;
                 if register == 0 || pending_read.is_some_and(|(pending, _)| pending == register) {
                     return Err(error(
                         offset,
@@ -4131,8 +4137,9 @@ fn execute_wave(
                 | Op::DataShareRead { .. }
                 | Op::DataShareRead2 { .. }
                 | Op::DataShareAtomicAdd { .. }
-                | Op::DataShareAtomicAddReturn { .. } => {
-                    return Err(error(offset, "data-share memory requires full Wave32 EXEC"));
+                | Op::DataShareAtomicAddReturn { .. }
+                | Op::Barrier => {
+                    return Err(error(offset, "data-share memory or barrier requires full Wave32 EXEC"));
                 }
                 _ => {}
             }
@@ -4145,11 +4152,16 @@ fn execute_wave(
             Op::Load {
                 data: dst, width, ..
             } => {
+                let ds_pending = pending_ds_return.as_ref().is_some_and(|returned| {
+                    returned.iter().flatten().any(|(first, _, second)| {
+                        *first == dst || second.is_some_and(|(register, _)| register == dst)
+                    })
+                });
                 if dst == 0 || pending_read.is_some() {
-                    return Err(error(
-                        offset,
-                        "invalid load destination or overlapping load",
-                    ));
+                    return Err(error(offset, "invalid load destination or overlapping load"));
+                }
+                if ds_pending {
+                    return Err(error(offset, "load overlaps an outstanding data-share return"));
                 }
                 pending_read = Some((dst, width));
             }
@@ -4203,7 +4215,7 @@ fn execute_wave(
                     scalars[slot] = Some(value);
                     loaded[slot] = true;
                 }
-                // LGKM_CNT also returns LDS read/atomic values (guide 7.3).
+                // LGKM_CNT also returns LDS read/atomic values (guide 4.4).
                 if let Some(returned) = pending_ds_return.take() {
                     for (lane, entry) in returned.into_iter().enumerate() {
                         if let Some((dst, value, second)) = entry {
@@ -4227,10 +4239,11 @@ fn execute_wave(
                 data0,
                 offset: immediate,
             } => {
+                let mut writes = [false; 256];
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let address = read(lane, addr)?.wrapping_add(u32::from(immediate));
                     let value = read(lane, data0)?;
-                    ds_write(&mut lds, address, value, offset)?;
+                    ds_write(&mut lds, &mut writes, address, value, offset)?;
                 }
             }
             Op::DataShareWrite2 {
@@ -4240,14 +4253,15 @@ fn execute_wave(
                 offset0,
                 offset1,
             } => {
+                let mut writes = [false; 256];
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let base = read(lane, addr)?;
                     let first = base.wrapping_add(u32::from(offset0) * 4);
                     let second = base.wrapping_add(u32::from(offset1) * 4);
-                    ds_write(&mut lds, first, read(lane, data0)?, offset)?;
+                    ds_write(&mut lds, &mut writes, first, read(lane, data0)?, offset)?;
                     // Guide 12.13: equal OFFSET0/OFFSET1 perform only the first access.
                     if first != second {
-                        ds_write(&mut lds, second, read(lane, data1)?, offset)?;
+                        ds_write(&mut lds, &mut writes, second, read(lane, data1)?, offset)?;
                     }
                 }
             }
@@ -4271,9 +4285,13 @@ fn execute_wave(
                     let base = read(lane, addr)?;
                     let first = base.wrapping_add(u32::from(offset0) * 4);
                     let second = base.wrapping_add(u32::from(offset1) * 4);
-                    results[lane] = Some((dst, ds_read(&lds, first, offset)?));
-                    let second_value =
-                        ds_read(&lds, if first == second { first } else { second }, offset)?;
+                    let first_value = ds_read(&lds, first, offset)?;
+                    results[lane] = Some((dst, first_value));
+                    let second_value = if first == second {
+                        first_value
+                    } else {
+                        ds_read(&lds, second, offset)?
+                    };
                     second_results[lane] = Some((dst + 1, second_value));
                 }
             }

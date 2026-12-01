@@ -15,9 +15,7 @@ use xenora_loader::dbt::{DbtEngine, DbtMetrics};
 use xenora_loader::memory::{GuestMemory, MemoryError, MemoryPermissions};
 use xenora_loader::pe::ParsedPe;
 
-pub use crate::cpu_faults::{
-    AVX2_ISSUE, FAULTS, FORMS, Fault, Form, PUSHF_ISSUE, check_fault, check_form,
-};
+pub use crate::cpu_faults::{FAULTS, FORMS, Fault, Form, PUSHF_ISSUE, check_fault, check_form};
 use crate::cpu_oracle::{self, Inputs, OUTPUTS, Outputs, UNWRITTEN};
 use crate::record::{Failure, FailureClass, Record, digest};
 

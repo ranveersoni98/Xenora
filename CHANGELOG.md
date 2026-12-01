@@ -215,8 +215,9 @@ exact revision and known limitations.
   null-block inheritance (#1823).
 
 ### Added
-- The MSVCP Yarn string-helper surface moved into the typed runtime-service catalog as partial-status entries: the constructor, assignment, destruction and accessor families across the narrow and wide element specializations, the owned-copy semantics moving verbatim. The typed catalog now admits mangled C++ export names as valid symbols.
+- The MSVCP stream-state and exception-mask surface (the `rdstate`/`good`/`eof`/`fail`/`bad` queries, the `clear`/`setstate` mutations across both object families, and the `exceptions` mask accessors) moved into the typed runtime-service catalog as partial-status entries, the bit machinery and buffer mirroring moving verbatim.
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+- The MSVCP Yarn string-helper surface moved into the typed runtime-service catalog as partial-status entries: the constructor, assignment, destruction and accessor families across the narrow and wide element specializations, the owned-copy semantics moving verbatim. The typed catalog now admits mangled C++ export names as valid symbols.
 - Added 1,024 runtime SOPC cases covering every bit index, ignored upper index bits and every single-bit difference in 64-bit comparisons. Both CPU interpreters and local Metal readback passed (#2112).
 - An original freestanding Peterson/futex mutex guest now stress-tests fine-grained critical-section interleaving, WaitOnAddress blocking, WakeByAddressSingle handoff, exact protected counter totals and thread cleanup through the cooperative scheduler at quanta 1, 64 and 1024. The evidence covers deterministic one-host-thread interleaving only, not host-parallel x86 TSO certification (#2202).
 - An original freestanding lock-free ring-buffer guest now stress-tests SPSC and MPMC once-only delivery, per-producer ordering and thread completion through the cooperative scheduler at quanta 1, 64 and 1024. The evidence covers deterministic one-host-thread interleaving only, not host-parallel x86 TSO certification (#2188).
@@ -307,7 +308,7 @@ exact revision and known limitations.
   compute-copy-render-compute readback, resource lifetime, failure cases,
   concurrent cross-queue stress and bounded retirement; this is a low-level
   scheduling primitive, not guest graphics or a benchmark result (#2182).
-- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+
 - The compute and graphics MSL emitters now append only the binary16 helper
   blocks an operation needs instead of a monolithic preamble: classification
   and rounding, arithmetic, packed templates, conversions and integer-to-half

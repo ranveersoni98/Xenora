@@ -366,6 +366,8 @@ exact revision and known limitations.
 
 - The pointer encoding pair `EncodePointer` and `DecodePointer` now generates from the runtime catalog, preserving the contract exactly: a deterministic synthetic cookie derived from the guest process id, exactly invertible inside one process without claiming Windows cookie compatibility. Verified locally against the synthetic fixtures of `runtime_services`.
 
+- Both widths of `CreateFile` now generate from the typed runtime catalog and share their existing bounded drive-open logic, including sharing, link resolution, dispositions and the immediate IOCP-compatible overlapped flag (#2175).
+
 - `ReadFile` and `WriteFile` now generate from the typed runtime catalog using their existing shared transfer implementation. Synchronous file, pipe, standard-input and NUL behavior and bounded offset-based immediate IOCP completions are preserved (#2166).
 
 - The CRT `_fullpath` service now generates from the typed runtime catalog. The existing bounded synthetic path resolution, heap-copy and errno behavior is covered by a focused guest fixture (#2161).

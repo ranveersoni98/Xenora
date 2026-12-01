@@ -10,6 +10,7 @@ const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "GetLastError"),
     (KERNEL32, "CreateFileW"),
+    (KERNEL32, "CreateFileA"),
     (KERNEL32, "CreateIoCompletionPort"),
     (KERNEL32, "WriteFile"),
     (KERNEL32, "ReadFile"),
@@ -180,6 +181,36 @@ fn overlapped_file_boundaries_are_explicit_errors() {
     assert_eq!(guest.call("WriteFile", &[file, source, 4, count, ov]), 1);
     assert_eq!(dequeue(&mut guest, port, SCRATCH + 0x400), (4, 7, ov));
 
+    assert_eq!(guest.call("CloseHandle", &[file]), 1);
+    assert_eq!(guest.call("CloseHandle", &[port]), 1);
+}
+
+#[test]
+fn narrow_open_preserves_overlapped_completion() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    guest.memory.write_bytes(SCRATCH, b"narrow.bin\0").unwrap();
+    let file = guest.call(
+        "CreateFileA",
+        &[
+            SCRATCH,
+            GENERIC_READ | GENERIC_WRITE,
+            3,
+            0,
+            CREATE_ALWAYS,
+            FILE_FLAG_OVERLAPPED,
+            0,
+        ],
+    );
+    assert_ne!(file, INVALID_HANDLE_VALUE);
+    let port = guest.call("CreateIoCompletionPort", &[file, 0, 0x123, 0]);
+    assert_ne!(port, 0);
+    let data = SCRATCH + 0x200;
+    let count = SCRATCH + 0x240;
+    guest.memory.write_bytes(data, b"abc").unwrap();
+    let ov = overlapped(&mut guest, SCRATCH + 0x300, 4);
+    assert_eq!(guest.call("WriteFile", &[file, data, 3, count, ov]), 1);
+    assert_eq!(guest.u32_at(count), 3);
+    assert_eq!(dequeue(&mut guest, port, SCRATCH + 0x400), (3, 0x123, ov));
     assert_eq!(guest.call("CloseHandle", &[file]), 1);
     assert_eq!(guest.call("CloseHandle", &[port]), 1);
 }

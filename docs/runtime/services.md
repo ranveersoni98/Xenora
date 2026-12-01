@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 975 |
+| Services with a declared ABI | 977 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 960 |
-| Unique handler implementations | 885 |
+| Generated adapters | 962 |
+| Unique handler implementations | 887 |
 | Implemented | 208 |
-| Partial | 760 |
+| Partial | 762 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 975 |
-| API-set aliases (not services) | 827 |
+| Conformance-tested through guest dispatch | 977 |
+| API-set aliases (not services) | 828 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -994,3 +994,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!WriteConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
 | `kernel32.dll!ReadConsoleOutputW` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
 | `kernel32.dll!ReadConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
+| `kernel32.dll!CreateFileW` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model |
+| `kernel32.dll!CreateFileA` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model |

@@ -1782,7 +1782,7 @@ pub(crate) mod handlers {
     pub(crate) use super::modules::{
         get_module_file_name_a, get_module_file_name_w, get_module_handle_a,
         get_module_handle_ex_a, get_module_handle_ex_w, get_module_handle_w, get_proc_address,
-        k32_get_module_information, load_library_ex_a, load_library_ex_w, rtl_pc_to_file_header,
+        k32_get_module_information, rtl_pc_to_file_header,
     };
 
     /// GetProcessHeap answers the process heap handle.

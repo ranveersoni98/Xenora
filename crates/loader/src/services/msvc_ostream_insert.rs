@@ -347,7 +347,7 @@ fn insert_value(
     Ok(ostream)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
+pub(super) fn register_wide(registry: &mut ImportRegistry) {
     // The narrow specializations are entries in the typed runtime-service
     // catalog. The wide specializations share the same formatter but are
     // registered here until the catalog gains a character-width parameter.
@@ -893,7 +893,7 @@ mod tests {
     #[test]
     fn wide_exports_are_registered_as_partial() {
         let mut registry = ImportRegistry::new();
-        register(&mut registry);
+        register_wide(&mut registry);
         let mut symbols = Vec::new();
         for (suffix, _) in VALUE_EXPORTS {
             symbols.push(format!("{WIDE_PREFIX}{suffix}@Z"));

@@ -9,7 +9,8 @@
 //! that would block returns `ERROR_NOT_SUPPORTED`. The synchronization state is
 //! locked before the thread table.
 
-use super::threads::{AddressWait, ConditionSleep, Pending, SleepLock, SleepPhase, SrwMode};
+pub(super) use super::threads::SrwMode;
+use super::threads::{AddressWait, ConditionSleep, Pending, SleepLock, SleepPhase};
 use super::{
     ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, KERNEL32, ServicesState,
 };
@@ -674,53 +675,23 @@ fn register_critical_sections(registry: &mut ImportRegistry, state: &Arc<Service
     }
 }
 
-fn register_srw_and_conditions(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "InitializeSRWLock", move |args, _, mem| {
-        check_word(mem, args.rcx)?;
-        let synch = s.synch.lock().expect("guest synchronization state");
-        if synch.srw.get(&args.rcx).is_some_and(|lock| !lock.is_free()) {
-            return unsupported();
-        }
-        mem.write_u64(args.rcx, 0).map_err(fault)?;
-        Ok(0)
-    });
-
-    for (acquire, try_acquire, release, mode) in [
-        (
-            "AcquireSRWLockExclusive",
-            "TryAcquireSRWLockExclusive",
-            "ReleaseSRWLockExclusive",
-            SrwMode::Exclusive,
-        ),
-        (
-            "AcquireSRWLockShared",
-            "TryAcquireSRWLockShared",
-            "ReleaseSRWLockShared",
-            SrwMode::Shared,
-        ),
-    ] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, acquire, move |args, cpu, mem| {
-            acquire_srw(&s, mem, args.rcx, cpu.gs_base, mode)
-        });
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, try_acquire, move |args, cpu, mem| {
-            Ok(u64::from(try_acquire_srw(
-                &s,
-                mem,
-                args.rcx,
-                cpu.gs_base,
-                mode,
-            )?))
-        });
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, release, move |args, cpu, mem| {
-            release_srw(&s, mem, args.rcx, cpu.gs_base, mode)?;
-            Ok(0)
-        });
+/// `InitializeSRWLock`: zero the caller's cell. A lock with live state is
+/// the documented unsupported reinitialization; a free one reinitializes.
+pub(super) fn initialize_srw(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Result<(), ExitReason> {
+    check_word(memory, address)?;
+    let synch = state.synch.lock().expect("guest synchronization state");
+    if synch.srw.get(&address).is_some_and(|lock| !lock.is_free()) {
+        return unsupported();
     }
+    memory.write_u64(address, 0).map_err(fault)?;
+    Ok(())
+}
 
+fn register_srw_and_conditions(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register(KERNEL32, "InitializeConditionVariable", |args, _, mem| {
         check_word(mem, args.rcx)?;
         mem.write_u64(args.rcx, 0).map_err(fault)?;
@@ -792,18 +763,6 @@ fn register_srw_and_conditions(registry: &mut ImportRegistry, state: &Arc<Servic
         },
     );
 
-    for symbol in [
-        "InitializeSRWLock",
-        "AcquireSRWLockExclusive",
-        "AcquireSRWLockShared",
-        "TryAcquireSRWLockExclusive",
-        "TryAcquireSRWLockShared",
-        "ReleaseSRWLockExclusive",
-        "ReleaseSRWLockShared",
-    ] {
-        registry.alias(SYNCH_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
     for symbol in [
         "InitializeConditionVariable",
         "WakeConditionVariable",

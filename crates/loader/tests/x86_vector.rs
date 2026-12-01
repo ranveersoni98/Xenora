@@ -751,17 +751,26 @@ fn ptest_sets_zero_and_carry_and_clears_the_rest() {
             },
         ] {
             machine.flags = start;
-            let code = [0x66, 0x0F, 0x38, 0x17, 0xCA]; // ptest xmm1, xmm2
-            for native in [false, true] {
-                let (cpu, mut memory) = load(&machine, &code, MemoryPermissions::READ_WRITE);
-                let result = run(native, &cpu, &mut memory, 1);
-                let wanted = RFlags {
-                    zf,
-                    cf,
-                    ..RFlags::default()
-                };
-                assert_eq!(result.final_state.flags, wanted, "{target:x} {source:x}");
-                assert_eq!(result.final_state.xmm, cpu.xmm);
+            machine.operand = source.to_le_bytes();
+            machine.gpr[2] = OPERAND;
+            // ptest xmm1, xmm2 or ptest xmm1, [rdx]
+            for modrm in [0xCA, 0x0A] {
+                let code = [0x66, 0x0F, 0x38, 0x17, modrm];
+                for native in [false, true] {
+                    let (cpu, mut memory) = load(&machine, &code, MemoryPermissions::READ_WRITE);
+                    let original_memory = data(&memory);
+                    let result = run(native, &cpu, &mut memory, 1);
+                    let wanted = RFlags {
+                        zf,
+                        cf,
+                        ..RFlags::default()
+                    };
+                    assert_eq!(result.final_state.rip, ENTRY + 5);
+                    assert_eq!(result.final_state.flags, wanted, "{target:x} {source:x}");
+                    assert_eq!(result.final_state.xmm, cpu.xmm);
+                    assert_eq!(result.final_state.gpr, cpu.gpr);
+                    assert_eq!(data(&memory), original_memory);
+                }
             }
         }
     }
@@ -1162,8 +1171,8 @@ fn flags_around_a_register_ptest_are_exact() {
             }
         }
     }
-    // Only the register form lets the flags before it go: the memory form can
-    // fault and leave the block with them.
+    // Both forms are native; the memory form is larger because it calls the
+    // checked 128-bit load helper before committing any flags.
     let size = |modrm: u8| {
         // add eax, ecx; ptest xmm1, xmm2 or [rdx]; hlt
         let code = [0x01, 0xC8, 0x66, 0x0F, 0x38, 0x17, modrm, 0xF4];
@@ -1173,7 +1182,7 @@ fn flags_around_a_register_ptest_are_exact() {
         let mut engine = DbtEngine::new(64 * 1024).unwrap();
         let result = engine.run(&mut cpu, &mut memory, 16);
         assert_eq!(result.exit_reason, ExitReason::Halt);
-        assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
         engine.metrics.native_bytes_emitted
     };
     assert!(size(0xCA) < size(0x0A), "{} {}", size(0xCA), size(0x0A));

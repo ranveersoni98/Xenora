@@ -60,3 +60,69 @@ fn masked_float_reductions_match_host() {
         }
     }
 }
+
+const HALF_MASKED_MINMAX: &str = r"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void masked_half_minmax(device const uint* input [[buffer(0)]],
+                               device uint* output [[buffer(1)]],
+                               uint id [[thread_position_in_grid]],
+                               uint width [[threads_per_simdgroup]]) {
+    const uint row = input[id];
+    if (row == 0xffffffffu) {
+        output[id] = width;
+        return;
+    }
+    const half v = as_type<half>(ushort(row));
+    const bool active = (row & 0x10000u) != 0u;
+    const bool is_min = (row & 0x20000u) == 0u;
+    half inp = active ? v : (is_min ? as_type<half>(ushort(0x7c00u)) : as_type<half>(ushort(0xfc00u)));
+    half r = is_min ? simd_min(inp) : simd_max(inp);
+    output[id] = uint(as_type<ushort>(r));
+}
+";
+
+#[test]
+fn masked_half_minmax_matches_expected_words() {
+    let native = NativeCompute::new().expect("native Metal device and queue");
+    let width = native
+        .run_words(HALF_MASKED_MINMAX, "masked_half_minmax", &[u32::MAX])
+        .expect("query SIMD width from the masked half pipeline")[0] as usize;
+    assert!(
+        (2..=64).contains(&width),
+        "width must be 2..=64, got {width}"
+    );
+
+    eprintln!("device={} width={width}", native.device_name());
+    let mut input = Vec::with_capacity(4 * width);
+    for group in 0..4 {
+        let maximum = group >= 2;
+        let (even_word, odd_word) = if maximum {
+            (0x4000, 0xb800)
+        } else {
+            (0xc000, 0x3400)
+        };
+        for lane in 0..width {
+            let odd = lane % 2 == 1;
+            let active = group % 2 == 0 || odd;
+            let word = if odd { odd_word } else { even_word };
+            input.push(word | (u32::from(active) << 16) | (u32::from(maximum) << 17));
+        }
+    }
+
+    let output = native
+        .run_words_with_group_width(HALF_MASKED_MINMAX, "masked_half_minmax", &input, width)
+        .expect("completed masked Metal half reduction")
+        .output;
+    assert_eq!(output.len(), input.len());
+    let expected = [0xc000, 0x3400, 0x4000, 0xb800];
+    for (group, (words, expected_word)) in output.chunks_exact(width).zip(expected).enumerate() {
+        for (lane, &word) in words.iter().enumerate() {
+            assert_eq!(
+                word, expected_word,
+                "group {group}, lane {lane}, width {width}"
+            );
+        }
+    }
+}

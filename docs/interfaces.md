@@ -2722,10 +2722,25 @@ table, a real file fails honestly with ERROR_NOT_SUPPORTED rather than
 serving content writes could not reach. `MapViewOfFile` allocates the
 zero-filled view fresh pages document; views from offsets or at chosen
 addresses are not modelled. `UnmapViewOfFile` releases the view.
-`CreateProcessA/W` fail honestly with ERROR_NOT_SUPPORTED and zero the
-process information structure, because the guest is the only process.
-This is implemented behaviour verified through the unit tests. Nothing
-here was compared with Windows or with an Xbox console.
+
+`CreateProcessA/W` support one bounded re-execution shape. The child image
+must name the retained root executable; another image fails honestly rather
+than inventing a second program. The call captures the command line, selected
+standard handles and environment, returns process and thread handles, and
+does not run the child immediately. Execution is deferred until the parent
+waits on the child or consumes a pipe it feeds. `STARTF_USESTDHANDLES`
+selects redirected standard handles; otherwise the parent's defaults are
+used. `CREATE_UNICODE_ENVIRONMENT` selects UTF-16 for an explicit
+environment block independently of the narrow or wide entry point, while a
+narrow block is used when the flag is clear. An explicit block replaces the
+child's inherited environment; a null block pointer preserves inheritance.
+Xenora reads at most 32,768 bytes of that block, including terminators, and
+rejects an unterminated or oversized block. The original portable guests in
+`crates/loader/tests/guest_createprocess.rs` and
+`crates/xtre/tests/self_spawn.rs` verify redirected pipes, child status,
+explicit environment selection and null-block inheritance. This remains a
+synthetic process model, not general Windows process creation. Nothing here
+was compared with Windows or with an Xbox console.
 
 ## XNetworking connectivity, statistics, configuration and preferred-port queries
 

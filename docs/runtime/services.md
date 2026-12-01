@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 904 |
+| Services with a declared ABI | 939 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 889 |
-| Unique handler implementations | 816 |
+| Generated adapters | 924 |
+| Unique handler implementations | 850 |
 | Implemented | 208 |
-| Partial | 692 |
-| Stub | 4 |
-| Conformance-tested through guest dispatch | 904 |
-| API-set aliases (not services) | 757 |
+| Partial | 724 |
+| Stub | 7 |
+| Conformance-tested through guest dispatch | 939 |
+| API-set aliases (not services) | 791 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -763,7 +763,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Thrd_sleep` | `(duration: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |
 | `msvcp140.dll!_Thrd_abort` | `() -> u64` | partial | never of its own: the service never returns, ending the process exactly as the contract requires |
 | `msvcp140.dll!_Thrd_hardware_concurrency` | `() -> u64` | partial | never: the clamped processor count is always available |
-| `kernel32.dll!WerRegisterFile` | `(file: ptr, kind: u32, flags: u32) -> i32` | stub | never: registration is accepted and forgotten, since no host WER integration exists |
+| `kernel32.dll!WerRegisterFile` | `(file: ptr, kind: u32, flags: u32) -> i32` | partial | never: registration is accepted and forgotten, since no host WER integration exists |
 | `ucrtbase.dll!_spawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
 | `ucrtbase.dll!_wspawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
 | `ucrtbase.dll!atoll` | `(input: ptr) -> u64` | implemented | never of its own: a non-numeric input answers zero; stops the guest for memory it cannot read |
@@ -923,3 +923,38 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!asinf` | `(x: f32) -> f32` | partial | the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input |
 | `kernel32.dll!Sleep` | `(millis: u32) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |
 | `kernel32.dll!SleepEx` | `(millis: u32, alertable: u64) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |
+| `kernel32.dll!FlushProcessWriteBuffers` | `() -> u64` | partial | never of its own |
+| `bcrypt.dll!BCryptOpenAlgorithmProvider` | `(output: ptr, algorithm: ptr, implementation: ptr, flags: u64) -> u64` | partial | with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented |
+| `bcrypt.dll!BCryptGenRandom` | `(provider: ptr, buffer: ptr, length: u64, flags: u64) -> u64` | partial | with STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable buffer or a system-preferred misuse, STATUS_INVALID_HANDLE for a foreign provider and STATUS_UNSUCCESSFUL when the host entropy source fails, exactly as documented |
+| `bcrypt.dll!BCryptCloseAlgorithmProvider` | `(provider: ptr, flags: u64) -> u64` | partial | with STATUS_INVALID_PARAMETER for nonzero flags and STATUS_INVALID_HANDLE for a foreign or already-closed provider, exactly as documented |
+| `kernel32.dll!CreateToolhelp32Snapshot` | `(flags: u64, pid: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for a snapshot kind other than the process enumeration, ERROR_INVALID_PARAMETER for a process id that is neither zero nor the one process, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented |
+| `kernel32.dll!Process32FirstW` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented |
+| `kernel32.dll!Process32NextW` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented |
+| `kernel32.dll!Process32First` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented |
+| `kernel32.dll!Process32Next` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented |
+| `kernel32.dll!ExpandEnvironmentStringsW` | `(source: ptr, target: ptr, capacity: u64) -> u64` | partial | 0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented |
+| `kernel32.dll!ExpandEnvironmentStringsA` | `(source: ptr, target: ptr, capacity: u64) -> u64` | partial | 0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented |
+| `kernel32.dll!GetEnvironmentStringsW` | `() -> u64` | partial | 0 when the process heap cannot hold the copy or the copy cannot be written, exactly as documented |
+| `kernel32.dll!GetEnvironmentStrings` | `() -> u64` | partial | 0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented |
+| `kernel32.dll!GetEnvironmentStringsA` | `() -> u64` | partial | 0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented |
+| `kernel32.dll!FreeEnvironmentStringsW` | `(block: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a block the process heap does not own, exactly as documented |
+| `kernel32.dll!FreeEnvironmentStringsA` | `(block: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a block the narrow copies owner does not own, exactly as documented |
+| `kernel32.dll!SetEnvironmentVariableW` | `(name: ptr, value: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented |
+| `kernel32.dll!SetEnvironmentVariableA` | `(name: ptr, value: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented |
+| `kernel32.dll!FormatMessageW` | `(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented |
+| `kernel32.dll!FormatMessageA` | `(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented |
+| `kernel32.dll!CreateRemoteThread` | `(process: ptr, security: ptr, stack: u64, start: ptr, parameter: ptr, flags: u64, id_out: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process |
+| `kernel32.dll!ReadDirectoryChangesW` | `(directory: ptr, buffer: ptr, length: u64, subtree: u64, filter: u64, returned: ptr, overlapped: ptr, completion: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine |
+| `kernel32.dll!CreateNamedPipeA` | `(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process |
+| `kernel32.dll!UnhandledExceptionFilter` | `(exception_pointers: ptr) -> u64` | stub | never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act |
+| `kernel32.dll!CreateFileMappingW` | `(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices |
+| `kernel32.dll!CreateFileMappingA` | `(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices |
+| `kernel32.dll!MapViewOfFile` | `(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented |
+| `kernel32.dll!MapViewOfFileEx` | `(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64, base_address: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset and placed views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented |
+| `kernel32.dll!FlushViewOfFile` | `(base_address: ptr, size: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a range no live view contains, exactly as documented; paging-file-backed views have no file to write back, but the backing store observes the flush |
+| `kernel32.dll!UnmapViewOfFile` | `(base_address: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for an address no live view starts at, exactly as documented; the view copies out to its backing store before its memory releases |
+| `kernel32.dll!VirtualQueryEx` | `(process: ptr, address: ptr, information: out<48>, length: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is no process, and ERROR_NOT_SUPPORTED for another process whose address space is not live on a machine where one process executes at a time, exactly as documented |
+| `kernel32.dll!SwitchToThread` | `() -> u64` | partial | never: the answer is whether another thread is ready and not suspended, with the turn yielded exactly when one exists, as documented |
+| `kernel32.dll!CopyFileW` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
+| `kernel32.dll!CopyFileA` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
+| `kernel32.dll!GetTempFileNameA` | `(directory: ptr, prefix: ptr, unique: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented |

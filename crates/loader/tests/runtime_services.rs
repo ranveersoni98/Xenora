@@ -4301,12 +4301,22 @@ fn crt_rounding_services_translate_modes_to_the_real_guest_mxcsr() {
     assert_eq!(call("fegetround", &mut fresh, 0), 0);
 }
 
-/// `__C_specific_handler` (a partial service) resolves by the module and
-/// symbol pairs a program built with mingw-w64 14.0.0 (UCRT) imports it by.
+/// `WerRegisterFile` (werapi.h) returns `S_OK` for files the synthetic guest
+/// registers. The registration is forgotten because Xenora has no host WER
+/// integration. The canonical and API-set names share this partial service.
 #[test]
 fn wer_register_file_accepts_and_forgets_the_registration() {
     let mut guest = Guest::new();
-    assert_eq!(guest.call("WerRegisterFile", &[SCRATCH, 1, 0]), 0);
+    let path = place_wide(&mut guest, SCRATCH, r"C:\xenora\report.txt");
+    // WerRegFileTypeUserDocument (1), WerRegFileTypeOther (2), and
+    // WER_FILE_DELETE_WHEN_DONE (1).
+    for (kind, flags) in [(1, 0), (2, 1)] {
+        assert_eq!(
+            guest.call("WerRegisterFile", &[path, kind, flags]),
+            0,
+            "{kind} {flags}"
+        );
+    }
     let (registry, _) = standard(0);
     let canonical = registry
         .resolve("kernel32.dll", &named("WerRegisterFile"))
@@ -4318,8 +4328,11 @@ fn wer_register_file_accepts_and_forgets_the_registration() {
         )
         .unwrap();
     assert!(std::ptr::eq(api_set, canonical));
+    assert_eq!(canonical.status, ServiceStatus::Partial);
 }
 
+/// `__C_specific_handler` (a partial service) resolves by the module and
+/// symbol pairs a program built with mingw-w64 14.0.0 (UCRT) imports it by.
 #[test]
 fn memory_and_exception_services_bind_and_are_declared() {
     let (registry, _) = standard(0);

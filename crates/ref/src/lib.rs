@@ -230,6 +230,48 @@ pub enum Op {
     VectorUnary(VectorUnary, u8, CompareSource),
     /// VOP1 `v_swap_b32` (opcode 101): exchanges VDST and the SRC0 VGPR.
     Swap(u8, u8),
+    /// DS indexed dword write. `offset` is the combined byte offset.
+    DataShareWrite {
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
+    /// DS indexed pair of dword writes at two byte offsets scaled by four.
+    DataShareWrite2 {
+        addr: u8,
+        data0: u8,
+        data1: u8,
+        offset0: u8,
+        offset1: u8,
+    },
+    /// DS indexed dword read.
+    DataShareRead {
+        dst: u8,
+        addr: u8,
+        offset: u16,
+    },
+    /// DS indexed pair of dword reads into consecutive VGPRs.
+    DataShareRead2 {
+        dst: u8,
+        addr: u8,
+        offset0: u8,
+        offset1: u8,
+    },
+    /// DS indexed wrapping unsigned add without a return value.
+    DataShareAtomicAdd {
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
+    /// DS indexed wrapping unsigned add returning the previous memory value.
+    DataShareAtomicAddReturn {
+        dst: u8,
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
+    /// Threadgroup barrier; a no-op in the production one-wave workgroup model.
+    Barrier,
     /// MIMG 2D image sample (IMAGE_SAMPLE_LZ or IMAGE_SAMPLE_L) writing one
     /// VGPR per DMASK-selected component; `explicit_lod` reads the LOD from
     /// `coord + 2` instead of level zero.
@@ -1714,6 +1756,10 @@ pub enum VectorUnary {
     ConvertF32ToU32,
     /// 8: D.i = (int)S0.f, truncation with saturation, NaN to zero.
     ConvertF32ToI32,
+    /// 12: D.i = floor(S0.f + 0.5), ties toward positive infinity.
+    ConvertRpiF32ToI32,
+    /// 13: D.i = (int)floor(S0.f), saturation, NaN to zero.
+    ConvertFlrF32ToI32,
     /// 14: D.f = the exact 4-bit signed offset of S0[3:0].
     ConvertI4ToF32,
     /// 93: D.f16 = trunc(S0.f16), toward zero.
@@ -1764,6 +1810,8 @@ impl VectorUnary {
             83 => Self::ConvertF16ToI16,
             7 => Self::ConvertF32ToU32,
             8 => Self::ConvertF32ToI32,
+            12 => Self::ConvertRpiF32ToI32,
+            13 => Self::ConvertFlrF32ToI32,
             14 => Self::ConvertI4ToF32,
             93 => Self::TruncateF16,
             91 => Self::FloorF16,
@@ -1795,6 +1843,8 @@ impl VectorUnary {
                 | Self::ConvertF16ToI16
                 | Self::ConvertF32ToU32
                 | Self::ConvertF32ToI32
+                | Self::ConvertRpiF32ToI32
+                | Self::ConvertFlrF32ToI32
                 | Self::TruncateF16
                 | Self::FloorF16
                 | Self::CeilingF16
@@ -1828,6 +1878,23 @@ impl VectorUnary {
             // exactly that contract on IEEE hardware.
             Self::ConvertF32ToU32 => Some(f32::from_bits(s0) as u32),
             Self::ConvertF32ToI32 => Some(f32::from_bits(s0) as i32 as u32),
+            Self::ConvertRpiF32ToI32 => {
+                // Guide 12.8: nearest integer, with ties toward +infinity.
+                // Compare the exact fractional part instead of adding 0.5
+                // in binary32, which could round at large integral inputs.
+                let value = f32::from_bits(s0);
+                let integral = value.trunc() as i32;
+                let fraction = value.fract();
+                let rounded = if fraction >= 0.5 {
+                    integral.saturating_add(1)
+                } else if fraction < -0.5 {
+                    integral.saturating_sub(1)
+                } else {
+                    integral
+                };
+                Some(rounded as u32)
+            }
+            Self::ConvertFlrF32ToI32 => Some(f32::from_bits(s0).floor() as i32 as u32),
             Self::ConvertI4ToF32 => Some(i4_to_f32_bits(s0)),
             Self::TruncateF16 => f16_integral((s0 & 0xffff) as u16, 0).map(u32::from),
             Self::FloorF16 => f16_integral((s0 & 0xffff) as u16, 1).map(u32::from),
@@ -3427,7 +3494,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     0xd5 if modifiers_valid
                         && abs == 0
                         && neg == 0
-                        && matches!(op, 133 | 134 | 145..=148 | 161..=164 | 183..=187)
+                        && matches!(
+                            op,
+                            133 | 134 | 138..=141 | 145..=148 | 161..=164 | 183..=187
+                                | 208..=211 | 217..=223
+                        )
                         && middle >> 1 == 0
                         && hi & 3 == 1 =>
                     {
@@ -3741,6 +3812,53 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     }
                 }
             }
+            // DS indexed forms (guide 13.5): bit 16 is reserved clear and bit
+            // 17 GDS is outside the LDS subset. The second word is byte-wise
+            // ADDR, DATA0, DATA1, VDST.
+            [offset0, offset1, op_lo, 0xd8, addr, data0, data1, vdst, ..] if op_lo & 3 == 0 => {
+                let opcode = op_lo >> 2;
+                let combined = u16::from_le_bytes([*offset0, *offset1]);
+                let op = match opcode {
+                    0 => Op::DataShareAtomicAdd {
+                        addr: *addr,
+                        data0: *data0,
+                        offset: combined,
+                    },
+                    13 => Op::DataShareWrite {
+                        addr: *addr,
+                        data0: *data0,
+                        offset: combined,
+                    },
+                    14 => Op::DataShareWrite2 {
+                        addr: *addr,
+                        data0: *data0,
+                        data1: *data1,
+                        offset0: *offset0,
+                        offset1: *offset1,
+                    },
+                    32 => Op::DataShareAtomicAddReturn {
+                        dst: *vdst,
+                        addr: *addr,
+                        data0: *data0,
+                        offset: combined,
+                    },
+                    54 => Op::DataShareRead {
+                        dst: *vdst,
+                        addr: *addr,
+                        offset: combined,
+                    },
+                    55 if *vdst != u8::MAX => Op::DataShareRead2 {
+                        dst: *vdst,
+                        addr: *addr,
+                        offset0: *offset0,
+                        offset1: *offset1,
+                    },
+                    _ => return Err(error(offset, "unsupported DS opcode or destination")),
+                };
+                (op, 8)
+            }
+            [_, _, _, 0xd8, ..] => return Err(error(offset, "unsupported DS encoding")),
+            [0, 0, 0x8a, 0xbf, ..] => (Op::Barrier, 4),
             // MIMG (guide 8.2 and 13.9 Table 100, printed page 277): byte 3
             // carries the ENCODING 0b111100 and the opcode's high bit; byte 2
             // its low six bits and byte 0 its low bit. Non-NSA is two dwords.
@@ -3879,6 +3997,44 @@ const VCC_LO: usize = 106;
 const VCC_HI: usize = 107;
 const EXEC_LO: usize = 126;
 
+/// Translates a byte address in the bounded 1024-byte LDS allocation. Guide
+/// 3.6.1: out-of-range writes are discarded and reads return zero. The bounded
+/// Xenora contract rejects a non-dword-aligned b32 access because the guide's
+/// trap behaviour for misaligned indexed DS access is outside this subset.
+type PendingDsReturn = Vec<Option<(u8, u32, Option<(u8, u32)>)>>;
+
+fn ds_index(address: u32, offset: usize) -> Result<Option<usize>, ReferenceError> {
+    if address & 3 != 0 {
+        return Err(error(offset, "misaligned data-share address"));
+    }
+    if address >= 1024 {
+        return Ok(None);
+    }
+    Ok(Some((address / 4) as usize))
+}
+
+fn ds_write(
+    lds: &mut [u32; 256],
+    writes: &mut [bool; 256],
+    address: u32,
+    value: u32,
+    offset: usize,
+) -> Result<(), ReferenceError> {
+    if let Some(index) = ds_index(address, offset)? {
+        if std::mem::replace(&mut writes[index], true) {
+            return Err(error(offset, "overlapping ordinary data-share writes"));
+        }
+        lds[index] = value;
+    }
+    Ok(())
+}
+
+fn ds_read(lds: &[u32; 256], address: u32, offset: usize) -> Result<u32, ReferenceError> {
+    Ok(ds_index(address, offset)?
+        .map(|index| lds[index])
+        .unwrap_or(0))
+}
+
 /// Runs one Wave32 wave in lockstep. Scalar state is shared by the lanes;
 /// VGPRs, transfers and outputs are per lane.
 /// `input` is the wave's words and `buffer` those of the whole dispatch, which a
@@ -3905,7 +4061,13 @@ fn execute_wave(
     // Destinations of scalar loads without a completed wait, and their values.
     let mut pending_scalars: Vec<(usize, u32)> = Vec::new();
     let mut pending_write = vec![None; lanes];
+    // Per-lane values of one outstanding returning DS instruction, completed
+    // by `s_waitcnt lgkmcnt(0)`. The first tuple is the first destination.
+    let mut pending_ds_return: Option<PendingDsReturn> = None;
     let mut output = vec![None; lanes];
+    // The bounded synthetic workgroup has one 1024-byte LDS allocation,
+    // zero-initialized before the wave starts.
+    let mut lds = [0_u32; 256];
     for (position, &DecodedInstruction { offset, op, .. }) in program.iter().enumerate() {
         if offset < target {
             continue;
@@ -3939,6 +4101,34 @@ fn execute_wave(
         };
         // Lanes that execute a vector ALU instruction under the current EXEC.
         let executes = |lane: usize| exec & (1 << lane) != 0;
+        let ds_returning = matches!(
+            op,
+            Op::DataShareRead { .. }
+                | Op::DataShareRead2 { .. }
+                | Op::DataShareAtomicAddReturn { .. }
+        );
+        if ds_returning {
+            let (dst, width) = match op {
+                Op::DataShareRead { dst, .. } | Op::DataShareAtomicAddReturn { dst, .. } => {
+                    (dst, 1)
+                }
+                Op::DataShareRead2 { dst, .. } => (dst, 2),
+                _ => unreachable!(),
+            };
+            if pending_ds_return.is_some() {
+                return Err(error(offset, "overlapping data-share return"));
+            }
+            for slot in usize::from(dst)..usize::from(dst) + width {
+                let register = u8::try_from(slot)
+                    .map_err(|_| error(offset, "data-share destination exceeds v255"))?;
+                if register == 0 || pending_read.is_some_and(|(pending, _)| pending == register) {
+                    return Err(error(
+                        offset,
+                        "data-share return writes immutable or pending VGPR",
+                    ));
+                }
+            }
+        }
         if exec != u32::MAX {
             match op {
                 Op::Move(dst, _)
@@ -3971,20 +4161,36 @@ fn execute_wave(
                 Op::Load { .. } | Op::Store { .. } => {
                     return Err(error(offset, "vector memory requires full Wave32 EXEC"));
                 }
+                Op::DataShareWrite { .. }
+                | Op::DataShareWrite2 { .. }
+                | Op::DataShareRead { .. }
+                | Op::DataShareRead2 { .. }
+                | Op::DataShareAtomicAdd { .. }
+                | Op::DataShareAtomicAddReturn { .. }
+                | Op::Barrier => {
+                    return Err(error(offset, "data-share memory or barrier requires full Wave32 EXEC"));
+                }
                 _ => {}
             }
         }
         // Per-lane results of a vector ALU instruction, applied after all lanes read.
         let mut results: Vec<Option<(u8, u32)>> = vec![None; lanes];
+        // DS_READ2 writes a second consecutive VGPR in the same instruction.
+        let mut second_results: Vec<Option<(u8, u32)>> = vec![None; lanes];
         match op {
             Op::Load {
                 data: dst, width, ..
             } => {
+                let ds_pending = pending_ds_return.as_ref().is_some_and(|returned| {
+                    returned.iter().flatten().any(|(first, _, second)| {
+                        *first == dst || second.is_some_and(|(register, _)| register == dst)
+                    })
+                });
                 if dst == 0 || pending_read.is_some() {
-                    return Err(error(
-                        offset,
-                        "invalid load destination or overlapping load",
-                    ));
+                    return Err(error(offset, "invalid load destination or overlapping load"));
+                }
+                if ds_pending {
+                    return Err(error(offset, "load overlaps an outstanding data-share return"));
                 }
                 pending_read = Some((dst, width));
             }
@@ -4038,6 +4244,17 @@ fn execute_wave(
                     scalars[slot] = Some(value);
                     loaded[slot] = true;
                 }
+                // LGKM_CNT also returns LDS read/atomic values (guide 4.4).
+                if let Some(returned) = pending_ds_return.take() {
+                    for (lane, entry) in returned.into_iter().enumerate() {
+                        if let Some((dst, value, second)) = entry {
+                            registers[lane][usize::from(dst)] = Some(value);
+                            if let Some((dst, value)) = second {
+                                registers[lane][usize::from(dst)] = Some(value);
+                            }
+                        }
+                    }
+                }
             }
             Op::WaitWrite => {
                 for lane in 0..lanes {
@@ -4046,6 +4263,99 @@ fn execute_wave(
                     }
                 }
             }
+            Op::DataShareWrite {
+                addr,
+                data0,
+                offset: immediate,
+            } => {
+                let mut writes = [false; 256];
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let address = read(lane, addr)?.wrapping_add(u32::from(immediate));
+                    let value = read(lane, data0)?;
+                    ds_write(&mut lds, &mut writes, address, value, offset)?;
+                }
+            }
+            Op::DataShareWrite2 {
+                addr,
+                data0,
+                data1,
+                offset0,
+                offset1,
+            } => {
+                let mut writes = [false; 256];
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let base = read(lane, addr)?;
+                    let first = base.wrapping_add(u32::from(offset0) * 4);
+                    let second = base.wrapping_add(u32::from(offset1) * 4);
+                    ds_write(&mut lds, &mut writes, first, read(lane, data0)?, offset)?;
+                    // Guide 12.13: equal OFFSET0/OFFSET1 perform only the first access.
+                    if first != second {
+                        ds_write(&mut lds, &mut writes, second, read(lane, data1)?, offset)?;
+                    }
+                }
+            }
+            Op::DataShareRead {
+                dst,
+                addr,
+                offset: immediate,
+            } => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let address = read(lane, addr)?.wrapping_add(u32::from(immediate));
+                    results[lane] = Some((dst, ds_read(&lds, address, offset)?));
+                }
+            }
+            Op::DataShareRead2 {
+                dst,
+                addr,
+                offset0,
+                offset1,
+            } => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let base = read(lane, addr)?;
+                    let first = base.wrapping_add(u32::from(offset0) * 4);
+                    let second = base.wrapping_add(u32::from(offset1) * 4);
+                    let first_value = ds_read(&lds, first, offset)?;
+                    results[lane] = Some((dst, first_value));
+                    let second_value = if first == second {
+                        first_value
+                    } else {
+                        ds_read(&lds, second, offset)?
+                    };
+                    second_results[lane] = Some((dst + 1, second_value));
+                }
+            }
+            Op::DataShareAtomicAdd {
+                addr,
+                data0,
+                offset: immediate,
+            } => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let address = read(lane, addr)?.wrapping_add(u32::from(immediate));
+                    if let Some(index) = ds_index(address, offset)? {
+                        lds[index] = lds[index].wrapping_add(read(lane, data0)?);
+                    }
+                }
+            }
+            Op::DataShareAtomicAddReturn {
+                dst,
+                addr,
+                data0,
+                offset: immediate,
+            } => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let address = read(lane, addr)?.wrapping_add(u32::from(immediate));
+                    let addend = read(lane, data0)?;
+                    let old = if let Some(index) = ds_index(address, offset)? {
+                        let old = lds[index];
+                        lds[index] = old.wrapping_add(addend);
+                        old
+                    } else {
+                        0
+                    };
+                    results[lane] = Some((dst, old));
+                }
+            }
+            Op::Barrier => {}
             Op::Move(dst, source) => {
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = match source {
@@ -4922,7 +5232,9 @@ fn execute_wave(
                         &registers,
                         &scalars,
                         exec,
-                        pending_read.is_some() || !pending_scalars.is_empty(),
+                        pending_read.is_some()
+                            || !pending_scalars.is_empty()
+                            || pending_ds_return.is_some(),
                         tests_runtime_scc,
                         offset,
                     )?;
@@ -4943,6 +5255,7 @@ fn execute_wave(
             Op::End => {
                 if !pending_scalars.is_empty()
                     || pending_read.is_some()
+                    || pending_ds_return.is_some()
                     || pending_write.iter().any(Option::is_some)
                 {
                     return Err(error(offset, "outstanding transfer at termination"));
@@ -5028,9 +5341,34 @@ fn execute_wave(
                 }
             }
         }
-        for (lane, result) in results.into_iter().enumerate() {
-            if let Some((dst, value)) = result {
-                if dst == 0 || pending_read.is_some_and(|(pending, _)| pending == dst) {
+        if ds_returning {
+            let mut returned = Vec::with_capacity(lanes);
+            for (lane, (result, second)) in results.into_iter().zip(second_results).enumerate() {
+                if let Some((dst, value)) = result {
+                    registers[lane][usize::from(dst)] = None;
+                    let second = second.map(|(register, value)| {
+                        registers[lane][usize::from(register)] = None;
+                        (register, value)
+                    });
+                    returned.push(Some((dst, value, second)));
+                } else {
+                    returned.push(None);
+                }
+            }
+            pending_ds_return = Some(returned);
+            continue;
+        }
+        for (lane, (result, second)) in results.into_iter().zip(second_results).enumerate() {
+            for (dst, value) in [result, second].into_iter().flatten() {
+                let ds_pending = pending_ds_return
+                    .as_ref()
+                    .and_then(|returned| returned.get(lane))
+                    .and_then(|entry| *entry)
+                    .is_some_and(|(first, _, second)| {
+                        first == dst || second.is_some_and(|(register, _)| register == dst)
+                    });
+                if dst == 0 || pending_read.is_some_and(|(pending, _)| pending == dst) || ds_pending
+                {
                     return Err(error(offset, "write to immutable or pending VGPR"));
                 }
                 registers[lane][usize::from(dst)] = Some(value);

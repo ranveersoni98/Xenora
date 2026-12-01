@@ -1,0 +1,8 @@
+0000: t0 = const.u32 0x00000000
+0004: t1 = const.u32 0x00000001
+0008: ds.atomic_add.u32 t0, t1 offset=0
+0010: barrier.threadgroup
+0014: ds.atomic_add.rtn.u32 t0, t1 offset=0
+0020: barrier.threadgroup
+0024: t6 = ds.read.b32 t0 offset=0
+0030: store.u32 output[index], t6

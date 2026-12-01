@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 453 |
+| Services with a declared ABI | 457 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 438 |
-| Unique handler implementations | 394 |
+| Generated adapters | 442 |
+| Unique handler implementations | 398 |
 | Implemented | 141 |
-| Partial | 312 |
+| Partial | 316 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 453 |
-| API-set aliases (not services) | 398 |
+| Conformance-tested through guest dispatch | 457 |
+| API-set aliases (not services) | 402 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -472,3 +472,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!UnlockFile` | `(handle: ptr, offset_low: u64, offset_high: u64, length_low: u64, length_high: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented |
 | `kernel32.dll!LockFileEx` | `(handle: ptr, flags: u64, reserved: u64, length_low: u64, length_high: u64, overlapped: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented |
 | `kernel32.dll!UnlockFileEx` | `(handle: ptr, reserved: u64, length_low: u64, length_high: u64, overlapped: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

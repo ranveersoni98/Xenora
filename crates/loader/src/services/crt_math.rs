@@ -22,14 +22,10 @@
 
 use std::num::FpCategory;
 
-use super::{
-    crt::{UCRT, set_errno},
-    crt_files::ERANGE,
-};
+use super::{crt::set_errno, crt_files::ERANGE};
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::GuestMemory;
-use crate::runtime::{Call, Float32, Float64, OutPtr, Return, ServiceContext};
+use crate::runtime::{Float32, Float64, OutPtr, ServiceContext};
 
 type Outcome<T> = Result<T, ExitReason>;
 
@@ -53,113 +49,81 @@ fn classification(category: FpCategory) -> u64 {
     u64::from(code as u16)
 }
 
-pub(super) fn register_math_primitives(registry: &mut ImportRegistry) {
-    const MATH_API: &str = "api-ms-win-crt-math-l1-1-0.dll";
-    registry.register_with_status(
-        UCRT,
-        "_fdsign",
-        ServiceStatus::Implemented,
-        |args, cpu, memory| {
-            let bits = Call::new(args, cpu, memory).f32(0)?.0;
-            Ok(u64::from((bits >> 16) & 0x8000))
-        },
-    );
-    registry.register_with_status(
-        UCRT,
-        "_fdtest",
-        ServiceStatus::Implemented,
-        |args, _, memory| {
-            let bits = memory.read_u32(args.rcx).map_err(ExitReason::MemoryFault)?;
-            Ok(classification(f32::from_bits(bits).classify()))
-        },
-    );
-    registry.register_with_status(
-        UCRT,
-        "_dtest",
-        ServiceStatus::Implemented,
-        |args, _, memory| {
-            let bits = memory.read_u64(args.rcx).map_err(ExitReason::MemoryFault)?;
-            Ok(classification(f64::from_bits(bits).classify()))
-        },
-    );
-    for symbol in ["_fdsign", "_fdtest", "_dtest"] {
-        registry.alias(MATH_API, UCRT, symbol);
-    }
-    for (symbol, function) in [("atanf", f32::atan as fn(f32) -> f32), ("cbrtf", f32::cbrt)] {
-        registry.register_with_status(
-            UCRT,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, cpu, memory| {
-                let input = Call::new(args, cpu, memory).f32(0)?;
-                Ok(result32(&[input], function(value32(input))).place(cpu))
-            },
-        );
-        registry.alias(MATH_API, UCRT, symbol);
-    }
-    for (symbol, function) in [
-        (
-            "erff",
-            (|x| host::erf(f64::from(x)) as f32) as fn(f32) -> f32,
-        ),
-        ("exp2f", f32::exp2),
-        ("log10f", f32::log10),
-        ("log2f", f32::log2),
-        ("sinhf", f32::sinh),
-    ] {
-        registry.register_with_status(
-            UCRT,
-            symbol,
-            ServiceStatus::Implemented,
-            move |args, cpu, memory| {
-                let input = Call::new(args, cpu, memory).f32(0)?;
-                Ok(result32(&[input], function(value32(input))).place(cpu))
-            },
-        );
-        registry.alias(MATH_API, UCRT, symbol);
-    }
-    for (symbol, function) in [("acosf", f32::acos as fn(f32) -> f32), ("asinf", f32::asin)] {
-        registry.register_with_status(
-            UCRT,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, cpu, memory| {
-                let input = Call::new(args, cpu, memory).f32(0)?;
+pub fn fdsign(_: &mut ServiceContext<'_>, x: Float32) -> Outcome<u64> {
+    Ok(u64::from((x.0 >> 16) & 0x8000))
+}
+
+/// `_fdtest` classifies the single-precision value stored at the pointer, as
+/// the Win64 short answer in the low bits.
+pub fn fdtest(context: &mut ServiceContext<'_>, input: u64) -> Outcome<u64> {
+    let bits = context
+        .memory
+        .read_u32(input)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(classification(f32::from_bits(bits).classify()))
+}
+
+/// `_dtest` classifies the double-precision value stored at the pointer.
+pub fn dtest(context: &mut ServiceContext<'_>, input: u64) -> Outcome<u64> {
+    let bits = context
+        .memory
+        .read_u64(input)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(classification(f64::from_bits(bits).classify()))
+}
+
+macro_rules! unary_host32 {
+    ($($name:ident => $function:expr),+ $(,)?) => {
+        $(
+            pub fn $name(_: &mut ServiceContext<'_>, x: Float32) -> Outcome<Float32> {
+                let function: fn(f32) -> f32 = $function;
+                Ok(result32(&[x], function(value32(x))))
+            }
+        )+
+    };
+}
+
+// The host-result forms: the C standard does not fix these to the last
+// place, so they can differ from the Universal CRT's by one unit in the
+// last place, exactly as the module documentation says.
+unary_host32!(
+    atanf => f32::atan,
+    cbrtf => f32::cbrt,
+    exp2f => f32::exp2,
+    log10f => f32::log10,
+    log2f => f32::log2,
+    sinhf => f32::sinh,
+);
+
+pub fn erff(_: &mut ServiceContext<'_>, x: Float32) -> Outcome<Float32> {
+    Ok(result32(&[x], host::erf(f64::from(value32(x))) as f32))
+}
+
+macro_rules! unary_domain32 {
+    ($($name:ident => $function:expr),+ $(,)?) => {
+        $(
+            pub fn $name(context: &mut ServiceContext<'_>, x: Float32) -> Outcome<Float32> {
+                let function: fn(f32) -> f32 = $function;
                 // Quiet input NaNs without comparing or evaluating a signaling
                 // operand in the host floating-point environment.
-                let magnitude_bits = input.0 & 0x7fff_ffff;
+                let magnitude_bits = x.0 & 0x7fff_ffff;
                 if magnitude_bits > f32::INFINITY.to_bits() {
-                    return Ok(Float32(input.0 | QUIET32).place(cpu));
+                    return Ok(Float32(x.0 | QUIET32));
                 }
                 if magnitude_bits > 1.0_f32.to_bits() {
-                    set_errno(memory, cpu.gs_base, EDOM)?;
-                    return Ok(Float32(DEFAULT_NAN32).place(cpu));
+                    set_errno(context.memory, context.teb, EDOM)?;
+                    return Ok(Float32(DEFAULT_NAN32));
                 }
-                Ok(result32(&[input], function(value32(input))).place(cpu))
-            },
-        );
-        registry.alias(MATH_API, UCRT, symbol);
-    }
-    registry.register_with_status(
-        MATH_API,
-        "nexttowardf",
-        ServiceStatus::Partial,
-        |args, cpu, memory| {
-            let call = Call::new(args, cpu, memory);
-            let from = call.f32(0)?;
-            // Microsoft x64 represents long double as binary64. Narrowing this
-            // direction before the comparison can turn a real step into equality.
-            let toward = value64(call.f64(1)?);
-            let next = next_after32(memory, cpu.gs_base, value32(from), toward)?;
-            let answer = if next.is_nan() && !value32(from).is_nan() {
-                Float32((toward as f32).to_bits() | QUIET32)
-            } else {
-                result32(&[from], next)
-            };
-            Ok(answer.place(cpu))
-        },
-    );
+                Ok(result32(&[x], function(value32(x))))
+            }
+        )+
+    };
 }
+
+unary_domain32!(
+    acosf => f32::acos,
+    asinf => f32::asin,
+);
 
 /// Host functions the Rust standard library does not offer on a stable
 /// toolchain. On macOS they come from libSystem, which is native ARM64.
@@ -323,6 +287,25 @@ pub fn nextafterf(context: &mut ServiceContext<'_>, x: Float32, y: Float32) -> O
         f64::from(value32(y)),
     )?;
     Ok(result32(&[x, y], next))
+}
+
+/// `nexttowardf`: the binary32 neighbour toward the binary64 direction.
+/// Microsoft x64 represents long double as binary64. Narrowing the direction
+/// before the comparison can turn a real step into equality, so the step is
+/// taken against the wide value; a direction that itself is not representable
+/// quiets into the answer exactly as the manual implementation documented.
+pub fn nexttowardf(
+    context: &mut ServiceContext<'_>,
+    from: Float32,
+    toward: Float64,
+) -> Outcome<Float32> {
+    let toward = value64(toward);
+    let next = next_after32(context.memory, context.teb, value32(from), toward)?;
+    Ok(if next.is_nan() && !value32(from).is_nan() {
+        Float32((toward as f32).to_bits() | QUIET32)
+    } else {
+        result32(&[from], next)
+    })
 }
 
 // Host library: correct to within an ulp or so, not to the last place.

@@ -114,10 +114,11 @@ Each refusal is an explicit error, not a silent success and not a use-after-free
 
 ## Vertex layout
 
-A vertex record is `stride` bytes. A flat draw reads three consecutive `float4`
-positions from the bound offset and ignores the stride, so a flat guest may
-bind 16-byte records. A textured draw reads a `float4` texture coordinate after
-each position and therefore needs a stride of at least 32 bytes.
+A vertex record is `stride` bytes. A flat draw is a triangle list: it starts at
+the start vertex, reads a `float4` position per vertex at the bound stride and
+draws every complete triangle, so a flat guest may bind 16-byte records. A
+textured draw reads a `float4` texture coordinate after each position and
+therefore needs a stride of at least 32 bytes.
 
 ## Textured draws
 
@@ -161,7 +162,11 @@ reference rasteriser remains the default on hosts without a GPU.
 
 ## Limits
 
-- One triangle per draw, one instance, no primitive restart.
+- No primitive restart. A flat draw is a triangle list with a discarded
+  trailing partial triangle. Any positive instance count draws the image of
+  one instance, and zero instances draw nothing. The guest service uses start
+  instance zero. Textured non-indexed and indexed draws accept one
+  instance of a triangle list, discarding a trailing partial triangle.
 - Vertex records are a `float4` position, plus a `float4` texture coordinate
   for a textured draw.
 - Render targets and textures are `R8G8B8A8_UNORM`, at most 64 by 64.

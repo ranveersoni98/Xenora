@@ -23,7 +23,15 @@ fn name_of(values: &[u32]) -> (&'static str, usize) {
 fn source_mnemonics(source: &str) -> Vec<String> {
     source
         .lines()
-        .map(|line| line.split("//").next().unwrap().trim())
+        .map(|line| {
+            line.split("//")
+                .next()
+                .unwrap()
+                .split('#')
+                .next()
+                .unwrap()
+                .trim()
+        })
         .filter(|line| !line.is_empty() && !line.starts_with('.') && !line.ends_with(':'))
         .map(|line| {
             let mnemonic = line.split_whitespace().next().unwrap().to_ascii_uppercase();
@@ -33,6 +41,14 @@ fn source_mnemonics(source: &str) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+#[test]
+fn source_mnemonics_ignores_both_llvm_comment_styles() {
+    let source = "# LLVM assembly comment\n.text\nentry:\n\
+                  v_mov_b32_e32 v0, 1 # inline comment\n\
+                  s_endpgm // another comment\n";
+    assert_eq!(source_mnemonics(source), ["V_MOV_B32", "S_ENDPGM"]);
 }
 
 #[test]

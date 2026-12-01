@@ -25,6 +25,26 @@ pub enum AddressMode {
     /// Mirror coordinates around the texture edges: the texel index repeats
     /// with the period of twice the texture size, reflected at the edges.
     Mirror,
+    /// Mirror coordinates once around zero and then clamp: the absolute value
+    /// of the coordinate selects the texel, and coordinates past the far edge
+    /// clamp to the last texel.
+    MirrorOnce,
+    /// Read the border colour for coordinates outside the texture.
+    ClampToBorder,
+}
+
+/// Border colour for a sampler whose address mode reads outside the texture.
+///
+/// The three colours are the ones a native Metal sampler can hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BorderColor {
+    /// Transparent black: red, green, blue and alpha are all zero.
+    #[default]
+    TransparentBlack,
+    /// Opaque black: red, green and blue are zero and alpha is one.
+    OpaqueBlack,
+    /// Opaque white: red, green, blue and alpha are all one.
+    OpaqueWhite,
 }
 
 /// Errors returned when constructing or validating a sampler descriptor.
@@ -104,6 +124,9 @@ pub struct SamplerDesc {
     pub min_lod: f32,
     pub max_lod: f32,
     pub explicit_mip: Option<u32>,
+    /// The colour read outside the texture when an address mode reads the
+    /// border.
+    pub border_color: BorderColor,
 }
 
 impl Default for SamplerDesc {
@@ -124,6 +147,7 @@ impl SamplerDesc {
             min_lod: 0.0,
             max_lod: f32::MAX,
             explicit_mip: None,
+            border_color: BorderColor::TransparentBlack,
         }
     }
 

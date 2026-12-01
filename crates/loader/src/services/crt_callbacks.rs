@@ -14,7 +14,6 @@ use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::sync::Arc;
 
 const UCRT: &str = "ucrtbase.dll";
-const CRT_UTILITY_API: &str = "api-ms-win-crt-utility-l1-1-0.dll";
 const CRT_RUNTIME_API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
 /// The legacy CRT, served with the ucrtbase implementations as the
 /// compatibility mapping documented in `xenora-import-gen`'s `apiset.rs`.
@@ -715,34 +714,10 @@ fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState
     }
     registry.alias("api-ms-win-crt-runtime-l1-1-0.dll", UCRT, "_onexit");
 
-    let s = Arc::clone(state);
-    registry.register_callback_task(UCRT, "_cexit", ServiceStatus::Partial, move |_, _, _, _| {
-        let pending = std::mem::take(&mut *s.atexit.lock().expect("guest atexit functions"));
-        Ok(ExitFunctions { pending }.start())
-    });
-
     // The void quick-cleanup form returns with exit registrations and open
     // streams intact. The hosted CRT has no additional quick-cleanup state.
     registry.register(UCRT, "_c_exit", |_, _, _| Ok(0));
     registry.alias(CRT_RUNTIME_API, UCRT, "_c_exit");
-
-    // exit does not return. It is partial: no stream is flushed, because
-    // there are none, and thread-local destructors are not run.
-    let s = Arc::clone(state);
-    registry.register_callback_task(
-        UCRT,
-        "exit",
-        ServiceStatus::Partial,
-        move |args, _, _, _| {
-            // The status is an int, the low half of the first argument.
-            Exit {
-                state: Arc::clone(&s),
-                status: args.rcx as u32,
-            }
-            .start()
-        },
-    );
-    registry.alias(CRT_RUNTIME_API, UCRT, "exit");
 
     for symbol in [
         "_initialize_onexit_table",
@@ -757,14 +732,11 @@ fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState
         "_register_onexit_function",
         "_execute_onexit_table",
         "_crt_atexit",
-        "_cexit",
     ] {
         registry.alias(CRT_RUNTIME_API, UCRT, symbol);
     }
     registry.alias(CRT_RUNTIME_API, UCRT, "atexit");
-    for symbol in ["exit", "atexit", "_cexit"] {
-        registry.alias(MSVCRT, UCRT, symbol);
-    }
+    registry.alias(MSVCRT, UCRT, "atexit");
 }
 
 fn reject_search_sort_parameter(
@@ -777,80 +749,123 @@ fn reject_search_sort_parameter(
     start_invalid_parameter(state, memory, scratch, false)
 }
 
+/// `_cexit`: run the registered exit functions in reverse order through the
+/// task machinery, leaving the process alive.
+pub(super) fn cexit_typed(state: &Arc<ServicesState>) -> Result<CallbackStart, ExitReason> {
+    let pending = std::mem::take(&mut *state.atexit.lock().expect("guest atexit functions"));
+    Ok(ExitFunctions { pending }.start())
+}
+
+/// `exit`: run the exit functions and end the process. Partial: no stream is
+/// flushed, because there are none, and thread-local destructors do not run.
+pub(super) fn exit_typed(
+    state: &Arc<ServicesState>,
+    status: u32,
+) -> Result<CallbackStart, ExitReason> {
+    // The status is an int, the low half of the first argument.
+    Exit {
+        state: Arc::clone(state),
+        status,
+    }
+    .start()
+}
+
+/// `_initterm`/`_initterm_e`: walk the initializer table through the task
+/// machinery, the `_e` form stopping at the first failure.
+pub(super) fn initterm_typed(
+    memory: &mut GuestMemory,
+    first: u64,
+    last: u64,
+    stop_on_error: bool,
+) -> Result<CallbackStart, ExitReason> {
+    start_initializers(memory, first, last, stop_on_error)
+}
+
+/// `qsort`: sort in place through the caller's comparator, run inside the
+/// task machinery. The null shapes the CRT leaves undefined stay exactly as
+/// the handwritten service treated them.
+pub(super) fn qsort_typed(
+    memory: &mut GuestMemory,
+    base: u64,
+    count: u64,
+    width: u64,
+    compare: u64,
+) -> Result<CallbackStart, ExitReason> {
+    let compare = Comparator {
+        entry: compare,
+        context: None,
+    };
+    start_sort(memory, base, count, width, compare)
+}
+
+/// `qsort_s`: the context-carrying form, rejecting the documented null
+/// shapes through the invalid-parameter machinery.
+#[allow(clippy::too_many_arguments)] // Mirrors the guest callback ABI.
+pub(super) fn qsort_s_typed(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+    base: u64,
+    count: u64,
+    width: u64,
+    compare: u64,
+    context: u64,
+) -> Result<CallbackStart, ExitReason> {
+    if (base == 0 && count != 0) || width == 0 || compare == 0 {
+        return reject_search_sort_parameter(state, memory, teb, scratch);
+    }
+    let compare = Comparator {
+        entry: compare,
+        context: Some(context),
+    };
+    start_sort(memory, base, count, width, compare)
+}
+
+/// `bsearch`: the binary search through the caller's comparator.
+pub(super) fn bsearch_typed(
+    _memory: &mut GuestMemory,
+    key: u64,
+    base: u64,
+    count: u64,
+    width: u64,
+    compare: u64,
+) -> Result<CallbackStart, ExitReason> {
+    let compare = Comparator {
+        entry: compare,
+        context: None,
+    };
+    start_search(key, base, count, width, compare)
+}
+
+/// `bsearch_s`: the context-carrying form, rejecting the documented null
+/// shapes through the invalid-parameter machinery.
+#[allow(clippy::too_many_arguments)] // Mirrors the guest callback ABI.
+pub(super) fn bsearch_s_typed(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+    key: u64,
+    base: u64,
+    count: u64,
+    width: u64,
+    compare: u64,
+    context: u64,
+) -> Result<CallbackStart, ExitReason> {
+    if key == 0 || (base == 0 && count != 0) || width == 0 || compare == 0 {
+        return reject_search_sort_parameter(state, memory, teb, scratch);
+    }
+    let compare = Comparator {
+        entry: compare,
+        context: Some(context),
+    };
+    start_search(key, base, count, width, compare)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     register_exit_tables(registry, state);
     register_invalid_parameter(registry, state);
-    registry.register_callback_task(UCRT, "qsort", ServiceStatus::Partial, |args, _, mem, _| {
-        let compare = Comparator {
-            entry: args.r9,
-            context: None,
-        };
-        start_sort(mem, args.rcx, args.rdx, args.r8, compare)
-    });
-    let sort_state = Arc::clone(state);
-    registry.register_callback_task(
-        UCRT,
-        "qsort_s",
-        ServiceStatus::Partial,
-        move |args, teb, mem, scratch| {
-            if (args.rcx == 0 && args.rdx != 0) || args.r8 == 0 || args.r9 == 0 {
-                return reject_search_sort_parameter(&sort_state, mem, teb, scratch);
-            }
-            let context = args.get(4, mem).map_err(fault)?;
-            let compare = Comparator {
-                entry: args.r9,
-                context: Some(context),
-            };
-            start_sort(mem, args.rcx, args.rdx, args.r8, compare)
-        },
-    );
-    registry.register_callback_task(
-        UCRT,
-        "bsearch",
-        ServiceStatus::Partial,
-        |args, _, mem, _| {
-            let compare = Comparator {
-                entry: args.get(4, mem).map_err(fault)?,
-                context: None,
-            };
-            start_search(args.rcx, args.rdx, args.r8, args.r9, compare)
-        },
-    );
-    let search_state = Arc::clone(state);
-    registry.register_callback_task(
-        UCRT,
-        "bsearch_s",
-        ServiceStatus::Partial,
-        move |args, teb, mem, scratch| {
-            if args.rcx == 0 || (args.rdx == 0 && args.r8 != 0) || args.r9 == 0 {
-                return reject_search_sort_parameter(&search_state, mem, teb, scratch);
-            }
-            let entry = args.get(4, mem).map_err(fault)?;
-            if entry == 0 {
-                return reject_search_sort_parameter(&search_state, mem, teb, scratch);
-            }
-            let compare = Comparator {
-                entry,
-                context: Some(args.get(5, mem).map_err(fault)?),
-            };
-            start_search(args.rcx, args.rdx, args.r8, args.r9, compare)
-        },
-    );
-    for (symbol, stop_on_error) in [("_initterm", false), ("_initterm_e", true)] {
-        registry.register_callback_task(
-            UCRT,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, mem, _| start_initializers(mem, args.rcx, args.rdx, stop_on_error),
-        );
-        registry.alias(CRT_RUNTIME_API, UCRT, symbol);
-    }
-    registry.alias(MSVCRT, UCRT, "_initterm");
-    for symbol in ["qsort", "qsort_s", "bsearch", "bsearch_s"] {
-        registry.alias(CRT_UTILITY_API, UCRT, symbol);
-        // The legacy CRT exports the sorting forms under the same names.
-        registry.alias(MSVCRT, UCRT, symbol);
-    }
 }
 
 #[cfg(test)]

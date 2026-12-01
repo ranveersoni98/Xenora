@@ -112,15 +112,15 @@ and lld-link.
 
 ### Blocked V1 cases
 
-Each blocked form runs on one input set.
-
-| Cases | Issue |
-| --- | --- |
-| `vex256-logic`, `vpmovzxbw-ymm`, `vpmovsxbw-ymm`, `vpalignr-ymm`, `vpblendw-ymm` | [#1602](https://github.com/ranveersoni98/Xenora/issues/1602): AVX2 256-bit forms are illegal instructions |
+None. Every form in the V1 form table now executes correctly on all four input
+sets.
 
 `pushfq` was promoted in place when `PUSHFQ` and `POPFQ` began executing
 ([#1603](https://github.com/ranveersoni98/Xenora/issues/1603)); its entry stays in
-the form table and now runs on all four input sets.
+the form table and now runs on all four input sets. The VEX.256 integer cases
+formerly listed under
+[#1602](https://github.com/ranveersoni98/Xenora/issues/1602) were promoted in
+place as well. Their oracle and compiled fixture remain unchanged.
 
 ### Not covered by V1
 
@@ -149,8 +149,10 @@ live allocation.
 | `shapes.dll` without `XsMake` | Two imports unresolved, named by the loader's diagnostics |
 | Import directory outside the image | Refused at module-graph inspection |
 | `plugin.dll` returns `FALSE` | No entry; the journal stops at the refusal |
-| Two DLLs importing each other | Refused as a cycle before any guest code |
 | A DLL as the root | Refused by configuration validation |
+
+The circular import fixture loads two mutually importing DLLs, calls their
+cross-imports during process attach and verifies root exit 41.
 
 After every refusal the working package runs again in the same process and must
 produce the identical journal with no open handle.
@@ -249,6 +251,13 @@ mask that composes each draw covered both sides of a shared edge. The mask now
 follows the top-left rule; `crates/cli/tests/shared_edge_coverage.rs` draws
 seven tilings with centres on their shared edges in every order on both
 backends.
+
+Two further cases split a 16 by 16 square along a diagonal through sixteen
+pixel centres and draw both halves in one list, in each order, on the software
+reference and on the hosted Metal backend. Every pixel must be covered whatever
+the fill rule. The same-color oracle verifies coverage of the union. Both
+orders now pass on the hosted Metal backend. They are driven through the host
+graphics context, not a guest.
 
 ### Blocked V5 cases
 

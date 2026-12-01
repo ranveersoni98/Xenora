@@ -7,15 +7,16 @@ use std::sync::Arc;
 
 use xenora_loader::ServicesState;
 use xenora_loader::graphics::{
-    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+    D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
     D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation, GraphicsBackendId, GraphicsError, NativeFence,
-    TextureFormat, TexturedDraw,
+    SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
 };
 use xenora_metal::NativeCompute;
 use xenora_metal::sampler::MetalSampler;
 use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
 use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
-use xenora_texture::{AddressMode, Bc1Upload, Bc1UploadDesc, SamplerDesc};
+use xenora_texture::{AddressMode, Bc1Upload, Bc1UploadDesc, BorderColor, SamplerDesc};
 
 #[derive(Clone, Copy)]
 pub enum Backend {
@@ -125,11 +126,14 @@ fn render_sampled(
         D3D12_TEXTURE_ADDRESS_MODE_CLAMP => Ok(AddressMode::ClampToEdge),
         D3D12_TEXTURE_ADDRESS_MODE_WRAP => Ok(AddressMode::Wrap),
         D3D12_TEXTURE_ADDRESS_MODE_MIRROR => Ok(AddressMode::Mirror),
+        D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => Ok(AddressMode::MirrorOnce),
+        D3D12_TEXTURE_ADDRESS_MODE_BORDER => Ok(AddressMode::ClampToBorder),
         _ => Err(GraphicsError::Unsupported("sampler address mode")),
     };
     let mut sampler_desc = SamplerDesc::nearest_clamp();
     sampler_desc.address_u = address(draw.sampler.address_u)?;
     sampler_desc.address_v = address(draw.sampler.address_v)?;
+    sampler_desc.border_color = border_color(&draw.sampler)?;
     let sampler = MetalSampler::new(gpu.device(), sampler_desc).map_err(backend_error)?;
     let entries = [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT];
     let extent = [draw.viewport.0, draw.viewport.1];
@@ -185,6 +189,31 @@ fn backend_error(error: impl std::fmt::Display) -> GraphicsError {
     GraphicsError::BackendError(error.to_string())
 }
 
+/// The border colour a native Metal sampler can hold. The loader refuses a
+/// colour Metal cannot represent when an axis reads the border, and D3D12
+/// ignores the colour when no axis does.
+fn border_color(sampler: &GuestSamplerDesc) -> Result<BorderColor, GraphicsError> {
+    let colour = sampler.border_color;
+    if colour == [0.0, 0.0, 0.0, 0.0] {
+        return Ok(BorderColor::TransparentBlack);
+    }
+    if colour == [0.0, 0.0, 0.0, 1.0] {
+        return Ok(BorderColor::OpaqueBlack);
+    }
+    if colour == [1.0, 1.0, 1.0, 1.0] {
+        return Ok(BorderColor::OpaqueWhite);
+    }
+    if [sampler.address_u, sampler.address_v, sampler.address_w]
+        .contains(&D3D12_TEXTURE_ADDRESS_MODE_BORDER)
+    {
+        return Err(GraphicsError::Unsupported(
+            "sampler border colour other than transparent black, opaque black or opaque white",
+        ));
+    }
+    // No axis reads the border, so D3D12 ignores the colour.
+    Ok(BorderColor::TransparentBlack)
+}
+
 pub fn trace(state: &ServicesState) {
     let Ok(graphics) = state.graphics.lock() else {
         return;
@@ -217,10 +246,12 @@ mod sampler_tests {
         let msl = compile_sampled_shader().expect("translated shader");
         let rgba = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
         for vertical in [false, true] {
-            for (mode, expected) in [
-                (D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 10),
-                (D3D12_TEXTURE_ADDRESS_MODE_WRAP, 40),
-                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR, 10),
+            for (mode, coordinate, expected) in [
+                (D3D12_TEXTURE_ADDRESS_MODE_CLAMP, -0.375, 10),
+                (D3D12_TEXTURE_ADDRESS_MODE_WRAP, -0.375, 30),
+                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR, -0.375, 20),
+                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, -0.375, 20),
+                (D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, -1.375, 40),
             ] {
                 let mut guest_sampler = GuestSampler::point_clamp();
                 if vertical {
@@ -229,9 +260,9 @@ mod sampler_tests {
                     guest_sampler.address_u = mode;
                 }
                 let coord = if vertical {
-                    [0.5, -0.125, 0.0, 0.0]
+                    [0.5, coordinate, 0.0, 0.0]
                 } else {
-                    [-0.125, 0.5, 0.0, 0.0]
+                    [coordinate, 0.5, 0.0, 0.0]
                 };
                 let draw = TexturedDraw {
                     positions: [
@@ -255,6 +286,60 @@ mod sampler_tests {
                     [expected, 0, 0, 255],
                     "mode {mode}, vertical {vertical}"
                 );
+            }
+        }
+    }
+
+    /// BORDER (#2085): coordinate -0.375 is texel index -2, outside the
+    /// four-texel texture, so it reads the border colour; 0.375 is texel 1.
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn hosted_sampler_reads_each_border_colour_outside_the_texture() {
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let msl = compile_sampled_shader().expect("translated shader");
+        let rgba = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
+        for vertical in [false, true] {
+            for (colour, outside) in [
+                ([0.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]),
+                ([0.0, 0.0, 0.0, 1.0], [0, 0, 0, 255]),
+                ([1.0, 1.0, 1.0, 1.0], [255, 255, 255, 255]),
+            ] {
+                for (coordinate, expected) in [(-0.375, outside), (0.375, [20, 0, 0, 255])] {
+                    let mut guest_sampler = GuestSampler::point_clamp();
+                    guest_sampler.border_color = colour;
+                    if vertical {
+                        guest_sampler.address_v = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+                    } else {
+                        guest_sampler.address_u = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+                    }
+                    let coord = if vertical {
+                        [0.5, coordinate, 0.0, 0.0]
+                    } else {
+                        [coordinate, 0.5, 0.0, 0.0]
+                    };
+                    let draw = TexturedDraw {
+                        positions: [
+                            [-1.0, 1.0, 0.5, 1.0],
+                            [3.0, 1.0, 0.5, 1.0],
+                            [-1.0, -3.0, 0.5, 1.0],
+                        ],
+                        texcoords: [coord; 3],
+                        viewport: (1, 1),
+                        clear_color: [0, 0, 255, 255],
+                        texture: TextureView {
+                            format: TextureFormat::Rgba8Unorm,
+                            width: if vertical { 1 } else { 4 },
+                            height: if vertical { 4 } else { 1 },
+                            bytes: &rgba,
+                        },
+                        sampler: guest_sampler,
+                    };
+                    assert_eq!(
+                        render_sampled(&gpu, &msl, &draw).unwrap(),
+                        expected,
+                        "{colour:?} at {coordinate}, vertical {vertical}"
+                    );
+                }
             }
         }
     }

@@ -94,6 +94,11 @@ impl Arm64Assembler {
         self.emit(0xd503201f);
     }
 
+    /// DMB ISH (data memory barrier, inner shareable domain)
+    pub fn dmb_ish(&mut self) {
+        self.emit(0xd5033bbf);
+    }
+
     /// BR Xn (Branch to register)
     pub fn br(&mut self, xn: u8) {
         self.emit(0xd61f0000 | ((xn as u32 & 0x1f) << 5));
@@ -297,6 +302,11 @@ impl Arm64Assembler {
         );
     }
 
+    /// REV16 Wd, Wn: reverse the bytes in each 16-bit halfword.
+    pub fn rev16_32(&mut self, d: u8, n: u8) {
+        self.emit(0x5ac0_0400 | ((u32::from(n) & 0x1f) << 5) | (u32::from(d) & 0x1f));
+    }
+
     /// REV Xd, Xn, or REV Wd, Wn when not `wide`
     pub fn rev(&mut self, d: u8, n: u8, wide: bool) {
         self.emit(
@@ -320,14 +330,108 @@ impl Arm64Assembler {
         self.emit(0xdac0_1000 | (u32::from(xn) << 5) | u32::from(xd));
     }
 
+    /// MUL Xd, Xn, Xm: the low 64 bits of an integer product.
+    /// Panics if a register number exceeds 31.
+    pub fn mul_64(&mut self, xd: u8, xn: u8, xm: u8) {
+        assert!(
+            xd <= XZR && xn <= XZR && xm <= XZR,
+            "MUL register must be in 0..=31"
+        );
+        self.emit(
+            0x9b00_7c00
+                | ((u32::from(xm) & 0x1f) << 16)
+                | ((u32::from(xn) & 0x1f) << 5)
+                | (u32::from(xd) & 0x1f),
+        );
+    }
+
+    /// UMULH Xd, Xn, Xm: the high 64 bits of an unsigned 64-bit product.
+    /// Panics if a register number exceeds 31.
+    pub fn umulh_64(&mut self, xd: u8, xn: u8, xm: u8) {
+        assert!(
+            xd <= XZR && xn <= XZR && xm <= XZR,
+            "UMULH register must be in 0..=31"
+        );
+        self.emit(
+            0x9bc0_7c00
+                | ((u32::from(xm) & 0x1f) << 16)
+                | ((u32::from(xn) & 0x1f) << 5)
+                | (u32::from(xd) & 0x1f),
+        );
+    }
+
+    /// CRC32C checksum over 1, 2, 4 or 8 bytes. `wn` is the initial CRC and
+    /// `wm`/`xm` is the data operand, matching AArch64 CRC32CB/CH/CW/CX.
+    /// Panics if a register number or width is unsupported.
+    pub fn crc32c(&mut self, wd: u8, wn: u8, wm: u8, bytes: u8) {
+        assert!(
+            wd <= XZR && wn <= XZR && wm <= XZR,
+            "CRC32C register must be in 0..=31"
+        );
+        let base = match bytes {
+            1 => 0x1ac0_5000,
+            2 => 0x1ac0_5400,
+            4 => 0x1ac0_5800,
+            8 => 0x9ac0_5c00,
+            _ => panic!("CRC32C width must be 1, 2, 4 or 8 bytes"),
+        };
+        self.emit(
+            base | ((u32::from(wm) & 0x1f) << 16)
+                | ((u32::from(wn) & 0x1f) << 5)
+                | (u32::from(wd) & 0x1f),
+        );
+    }
+
     /// LSLV Xd, Xn, Xm: shift the source left by the amount in Xm.
     /// Panics if a register number exceeds 31.
     pub fn lslv_64(&mut self, xd: u8, xn: u8, xm: u8) {
+        self.lslv(xd, xn, xm, true);
+    }
+
+    /// A data-processing two-source shift. `kind` is 0 for LSLV, 1 for LSRV,
+    /// 2 for ASRV and 3 for RORV.
+    fn variable_shift(&mut self, wide: bool, kind: u32, xd: u8, xn: u8, xm: u8) {
         assert!(
             xd <= XZR && xn <= XZR && xm <= XZR,
-            "LSLV register must be in 0..=31"
+            "variable-shift register must be in 0..=31"
         );
-        self.emit(0x9ac0_2000 | (u32::from(xm) << 16) | (u32::from(xn) << 5) | u32::from(xd));
+        self.emit(
+            (if wide { 0x9ac0_2000 } else { 0x1ac0_2000 })
+                | (kind << 10)
+                | ((u32::from(xm) & 0x1f) << 16)
+                | ((u32::from(xn) & 0x1f) << 5)
+                | (u32::from(xd) & 0x1f),
+        );
+    }
+
+    /// LSLV or LSLV Wd/Wn/Wm when not `wide`.
+    pub fn lslv(&mut self, xd: u8, xn: u8, xm: u8, wide: bool) {
+        self.variable_shift(wide, 0, xd, xn, xm);
+    }
+
+    /// LSRV or LSRV Wd/Wn/Wm when not `wide`.
+    pub fn lsrv(&mut self, xd: u8, xn: u8, xm: u8, wide: bool) {
+        self.variable_shift(wide, 1, xd, xn, xm);
+    }
+
+    /// ASRV or ASRV Wd/Wn/Wm when not `wide`.
+    pub fn asrv(&mut self, xd: u8, xn: u8, xm: u8, wide: bool) {
+        self.variable_shift(wide, 2, xd, xn, xm);
+    }
+
+    /// ROR (immediate), an EXTR alias. The shift must be nonzero and below the
+    /// register width; a zero rotate is a move.
+    pub fn ror_imm(&mut self, xd: u8, xn: u8, shift: u8, wide: bool) {
+        let bits = if wide { 64 } else { 32 };
+        assert!(xd <= XZR && xn <= XZR, "ROR register must be in 0..=31");
+        assert!(shift > 0 && shift < bits, "ROR shift is outside the width");
+        self.emit(
+            (if wide { 0x93c0_0000 } else { 0x1380_0000 })
+                | ((u32::from(xn) & 0x1f) << 16)
+                | ((u32::from(shift) & 0x3f) << 10)
+                | ((u32::from(xn) & 0x1f) << 5)
+                | (u32::from(xd) & 0x1f),
+        );
     }
 
     /// LDR Qt, [Xn, #offset] (offset a multiple of 16)

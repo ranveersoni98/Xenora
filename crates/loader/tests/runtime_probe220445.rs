@@ -133,6 +133,9 @@ fn locale_name_and_geo_answers_are_bounded() {
     for offset in 0..8 {
         guest.memory.write_u8(BUFFER + offset, 0xAA).unwrap();
     }
+    // This bounded implementation does not yet support the Windows size query.
+    assert_eq!(guest.call("GetUserDefaultGeoName", &[0, 0]), 0);
+    assert_eq!(guest.call("GetUserDefaultGeoName", &[BUFFER, u64::MAX]), 0);
     assert_eq!(guest.call("GetUserDefaultGeoName", &[BUFFER, 2]), 0);
     assert_eq!(guest.u64_at(BUFFER), 0xAAAA_AAAA_AAAA_AAAA);
     assert_eq!(guest.call("GetUserDefaultGeoName", &[BUFFER, 3]), 3);

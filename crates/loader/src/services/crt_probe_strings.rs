@@ -3,19 +3,11 @@
 //! UCRT string and conversion exports (`api-ms-win-crt-convert-l1-1-0.dll` and
 //! `api-ms-win-crt-string-l1-1-0.dll`) from the probe missing-import set.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::cpu::{CpuState, ExitReason, Register};
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::cpu::ExitReason;
 use crate::memory::GuestMemory;
-use crate::services::crt::UCRT;
 
-const CONVERT_API: &str = "api-ms-win-crt-convert-l1-1-0.dll";
-const STRING_API: &str = "api-ms-win-crt-string-l1-1-0.dll";
 const EINVAL: u64 = 22;
 const ERANGE: u64 = 34;
-
-static STRTOK_NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn read_cstr(memory: &GuestMemory, ptr: u64) -> Result<Vec<u8>, ExitReason> {
     let mut out = Vec::new();
@@ -111,12 +103,7 @@ fn atoll(memory: &GuestMemory, ptr: u64) -> Result<u64, ExitReason> {
     })
 }
 
-fn strtof(
-    memory: &mut GuestMemory,
-    cpu: &mut CpuState,
-    ptr: u64,
-    endptr: u64,
-) -> Result<u64, ExitReason> {
+fn strtof(memory: &mut GuestMemory, ptr: u64, endptr: u64) -> Result<f32, ExitReason> {
     let bytes = read_cstr(memory, ptr)?;
     let s = String::from_utf8_lossy(&bytes);
     let trimmed_len = s.len() - s.trim_start().len();
@@ -140,8 +127,7 @@ fn strtof(
             .write_u64(endptr, final_ptr)
             .map_err(ExitReason::MemoryFault)?;
     }
-    cpu.xmm[0] = u128::from(val.to_bits());
-    Ok(0)
+    Ok(val)
 }
 
 fn wcsicoll(memory: &GuestMemory, a: u64, b: u64) -> Result<u64, ExitReason> {
@@ -228,14 +214,12 @@ fn strtok_impl(
     memory: &mut GuestMemory,
     s: u64,
     delim: u64,
-    ctx_ptr: Option<u64>,
+    ctx_ptr: u64,
 ) -> Result<u64, ExitReason> {
     let mut cur = if s != 0 {
         s
-    } else if let Some(cp) = ctx_ptr {
-        memory.read_u64(cp).map_err(ExitReason::MemoryFault)?
     } else {
-        STRTOK_NEXT.load(Ordering::Relaxed)
+        memory.read_u64(ctx_ptr).map_err(ExitReason::MemoryFault)?
     };
     if cur == 0 {
         return Ok(0);
@@ -244,11 +228,9 @@ fn strtok_impl(
     loop {
         let b = memory.read_u8(cur).map_err(ExitReason::MemoryFault)?;
         if b == 0 {
-            if let Some(cp) = ctx_ptr {
-                memory.write_u64(cp, 0).map_err(ExitReason::MemoryFault)?;
-            } else {
-                STRTOK_NEXT.store(0, Ordering::Relaxed);
-            }
+            memory
+                .write_u64(ctx_ptr, 0)
+                .map_err(ExitReason::MemoryFault)?;
             return Ok(0);
         }
         if !delims.contains(&b) {
@@ -260,23 +242,17 @@ fn strtok_impl(
     loop {
         let b = memory.read_u8(cur).map_err(ExitReason::MemoryFault)?;
         if b == 0 {
-            if let Some(cp) = ctx_ptr {
-                memory.write_u64(cp, cur).map_err(ExitReason::MemoryFault)?;
-            } else {
-                STRTOK_NEXT.store(cur, Ordering::Relaxed);
-            }
+            memory
+                .write_u64(ctx_ptr, cur)
+                .map_err(ExitReason::MemoryFault)?;
             return Ok(start);
         }
         if delims.contains(&b) {
             memory.write_u8(cur, 0).map_err(ExitReason::MemoryFault)?;
             let next = cur.wrapping_add(1);
-            if let Some(cp) = ctx_ptr {
-                memory
-                    .write_u64(cp, next)
-                    .map_err(ExitReason::MemoryFault)?;
-            } else {
-                STRTOK_NEXT.store(next, Ordering::Relaxed);
-            }
+            memory
+                .write_u64(ctx_ptr, next)
+                .map_err(ExitReason::MemoryFault)?;
             return Ok(start);
         }
         cur = cur.wrapping_add(1);
@@ -319,83 +295,76 @@ fn wcsncpy(memory: &mut GuestMemory, dst: u64, src: u64, count: usize) -> Result
     Ok(dst)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
-    registry.register_with_status(
-        UCRT,
-        "atoll",
-        ServiceStatus::Implemented,
-        |args, _, memory| atoll(memory, args.rcx),
-    );
-    registry.alias(CONVERT_API, UCRT, "atoll");
+// Typed implementations behind the generated catalog adapters.
 
-    registry.register_with_status(
-        UCRT,
-        "strtof",
-        ServiceStatus::Implemented,
-        |args, cpu, memory| strtof(memory, cpu, args.rcx, args.rdx),
-    );
-    registry.alias(CONVERT_API, UCRT, "strtof");
+use crate::runtime::{Float32, ServiceContext};
 
-    registry.register_with_status(
-        UCRT,
-        "_wcsicoll",
-        ServiceStatus::Implemented,
-        |args, _, memory| wcsicoll(memory, args.rcx, args.rdx),
-    );
-    registry.register_with_status(
-        UCRT,
-        "strcpy_s",
-        ServiceStatus::Implemented,
-        |args, _, memory| strcpy_s(memory, args.rcx, args.rdx as usize, args.r8),
-    );
-    registry.register_with_status(
-        UCRT,
-        "strcat_s",
-        ServiceStatus::Implemented,
-        |args, _, memory| strcat_s(memory, args.rcx, args.rdx as usize, args.r8),
-    );
-    registry.register_with_status(
-        UCRT,
-        "strncpy_s",
-        ServiceStatus::Implemented,
-        |args, _, memory| {
-            let count = memory
-                .read_u64(args.rsp.wrapping_add(0x28))
-                .map_err(ExitReason::MemoryFault)? as usize;
-            strncpy_s(memory, args.rcx, args.rdx as usize, args.r8, count)
-        },
-    );
-    registry.register_with_status(
-        UCRT,
-        "strtok_s",
-        ServiceStatus::Implemented,
-        |args, _, memory| strtok_impl(memory, args.rcx, args.rdx, Some(args.r8)),
-    );
-    registry.register_with_status(
-        UCRT,
-        "wcscat_s",
-        ServiceStatus::Implemented,
-        |args, _, memory| wcscat_s(memory, args.rcx, args.rdx as usize, args.r8),
-    );
-    registry.register_with_status(
-        UCRT,
-        "wcsncpy",
-        ServiceStatus::Implemented,
-        |args, _, memory| wcsncpy(memory, args.rcx, args.rdx, args.r8 as usize),
-    );
+type Outcome<T> = Result<T, ExitReason>;
 
-    for sym in [
-        "_wcsicoll",
-        "strcat_s",
-        "strcpy_s",
-        "strncpy_s",
-        "strtok_s",
-        "wcscat_s",
-        "wcsncpy",
-    ] {
-        registry.alias(STRING_API, UCRT, sym);
-    }
-    let _ = Register::Rax;
+pub fn atoll_s(context: &mut ServiceContext<'_>, input: u64) -> Outcome<u64> {
+    atoll(context.memory, input)
+}
+
+/// strtof: the parse result travels in xmm0 as the float return; the end
+/// pointer, when not null, receives the first unconverted address.
+pub fn strtof_s(context: &mut ServiceContext<'_>, input: u64, endptr: u64) -> Outcome<Float32> {
+    Ok(Float32(strtof(context.memory, input, endptr)?.to_bits()))
+}
+
+pub fn wcsicoll_s(context: &mut ServiceContext<'_>, a: u64, b: u64) -> Outcome<u64> {
+    wcsicoll(context.memory, a, b)
+}
+
+pub fn strcpy_s_s(
+    context: &mut ServiceContext<'_>,
+    dst: u64,
+    dstsz: u64,
+    src: u64,
+) -> Outcome<u64> {
+    strcpy_s(context.memory, dst, dstsz as usize, src)
+}
+
+pub fn strcat_s_s(
+    context: &mut ServiceContext<'_>,
+    dst: u64,
+    dstsz: u64,
+    src: u64,
+) -> Outcome<u64> {
+    strcat_s(context.memory, dst, dstsz as usize, src)
+}
+
+/// strncpy_s: the count is the fifth argument — the probe binaries pass it
+/// past the register four, so it travels on the stack exactly as the
+/// handwritten registration read it.
+pub fn strncpy_s_s(
+    context: &mut ServiceContext<'_>,
+    dst: u64,
+    dstsz: u64,
+    src: u64,
+    _unused: u64,
+    count: u64,
+) -> Outcome<u64> {
+    strncpy_s(context.memory, dst, dstsz as usize, src, count as usize)
+}
+
+/// strtok_s: the context is the caller-owned pointer the CRT documents; the
+/// legacy static fallback never fired because the registration always
+/// passed it.
+pub fn strtok_s_s(context: &mut ServiceContext<'_>, s: u64, delim: u64, ctx: u64) -> Outcome<u64> {
+    strtok_impl(context.memory, s, delim, ctx)
+}
+
+pub fn wcscat_s_s(
+    context: &mut ServiceContext<'_>,
+    dst: u64,
+    dstsz: u64,
+    src: u64,
+) -> Outcome<u64> {
+    wcscat_s(context.memory, dst, dstsz as usize, src)
+}
+
+pub fn wcsncpy_s(context: &mut ServiceContext<'_>, dst: u64, src: u64, count: u64) -> Outcome<u64> {
+    wcsncpy(context.memory, dst, src, count as usize)
 }
 
 #[cfg(test)]

@@ -14,8 +14,9 @@ use crate::consts::{
 };
 use crate::format::WaveFormat;
 use crate::hresult::Error;
+use crate::operations::Operation;
 use crate::runtime::Runtime;
-use crate::voice::{MasteringState, SourceState, Voice, VoiceId, VoiceKind};
+use crate::voice::{MasteringState, SourceState, SubmixState, Voice, VoiceId, VoiceKind};
 use crate::{MAX_ENGINES, MAX_SOURCE_VOICES};
 
 /// A handle to an engine.
@@ -30,7 +31,7 @@ pub struct EngineId {
 
 impl EngineId {
     /// Builds the handle of the engine in a slot with a generation.
-    fn new(slot: u32, generation: u32) -> Self {
+    pub(crate) fn new(slot: u32, generation: u32) -> Self {
         EngineId { slot, generation }
     }
 
@@ -57,6 +58,13 @@ pub(crate) struct Engine {
     pub mastering: Option<VoiceId>,
     /// The source voices of the engine.
     pub sources: Vec<VoiceId>,
+    pub submixes: Vec<VoiceId>,
+    pub pending: Vec<(u32, Operation)>,
+    /// Committed commands waiting for the next processing pass.
+    pub next_pass: Vec<Operation>,
+    pub processing_pass: bool,
+    /// Device-rate timeline retained across render spans.
+    pub rendered_frames: u64,
 }
 
 impl Runtime {
@@ -77,6 +85,11 @@ impl Runtime {
             clock_running: true,
             mastering: None,
             sources: Vec::new(),
+            submixes: Vec::new(),
+            pending: Vec::new(),
+            next_pass: Vec::new(),
+            processing_pass: false,
+            rendered_frames: 0,
         };
         let (slot, generation) = self.engines.insert(engine);
         Ok(EngineId::new(slot, generation))
@@ -84,14 +97,18 @@ impl Runtime {
 
     /// Releases an engine and every voice and buffer it owns.
     pub fn release_engine(&mut self, engine: EngineId) -> Result<(), Error> {
-        let (sources, mastering) = {
+        let (sources, submixes, mastering) = {
             let state = self
                 .engines
                 .get(engine.slot, engine.generation)
                 .ok_or(Error::InvalidCall("the engine handle is no longer valid"))?;
-            (state.sources.clone(), state.mastering)
+            (
+                state.sources.clone(),
+                state.submixes.clone(),
+                state.mastering,
+            )
         };
-        for source in sources {
+        for source in sources.into_iter().chain(submixes) {
             self.voices.remove(source.slot());
         }
         if let Some(mastering) = mastering {
@@ -124,10 +141,10 @@ impl Runtime {
         }
         let channels = match channels {
             0 => 2,
-            1 | 2 => channels,
-            3..=XAUDIO2_MAX_AUDIO_CHANNELS => {
+            1 | 2 | 6 => channels,
+            3..=5 | 7..=XAUDIO2_MAX_AUDIO_CHANNELS => {
                 return Err(Error::NotImplemented(
-                    "only mono and stereo mastering voices are modelled",
+                    "only mono, stereo and 5.1 mastering voices are modelled",
                 ));
             }
             _ => return Err(Error::InvalidArg("the channel count is out of range")),
@@ -157,12 +174,10 @@ impl Runtime {
             channels,
             sample_rate,
             stream_category,
-            volume: 1.0,
         };
-        let (slot, generation) = self.voices.insert(Voice {
-            kind: VoiceKind::Mastering(state),
-            engine,
-        });
+        let (slot, generation) =
+            self.voices
+                .insert(Voice::new(VoiceKind::Mastering(state), engine, channels));
         let handle = VoiceId::new(slot, generation);
         engine_state.mastering = Some(handle);
         Ok(handle)
@@ -185,6 +200,7 @@ impl Runtime {
         send_list: u64,
         effect_chain: u64,
     ) -> Result<VoiceId, Error> {
+        format.validate()?;
         let engine_state = self
             .engines
             .get_mut(engine.slot, engine.generation)
@@ -223,50 +239,110 @@ impl Runtime {
         let state = SourceState {
             format: *format,
             max_frequency_ratio,
-            volume: 1.0,
-            frequency_ratio: 1.0,
+            frequency_ratio: 1.0f32.min(max_frequency_ratio),
+            requested_frequency_ratio: 1.0f32.min(max_frequency_ratio),
             started: false,
             samples_played: 0,
             frame_remainder: 0,
+            mix_phase: 0,
+            mix_rate: crate::mixer::OUTPUT_RATE,
+            callbacks_enabled: false,
+            pending_advance: 0,
+            previous_frame: None,
             queue: VecDeque::new(),
         };
-        let (slot, generation) = self.voices.insert(Voice {
-            kind: VoiceKind::Source(state),
+        let (slot, generation) = self.voices.insert(Voice::new(
+            VoiceKind::Source(state),
             engine,
-        });
+            u32::from(format.channels),
+        ));
         let handle = VoiceId::new(slot, generation);
         engine_state.sources.push(handle);
+        self.set_output_voices(handle, None)?;
         Ok(handle)
     }
 
-    /// Destroys a voice and the buffers it holds.
-    ///
-    /// A mastering voice cannot go away while the engine still has source
-    /// voices, because those voices would lose their destination.
-    pub fn destroy_voice(&mut self, voice: VoiceId) -> Result<(), Error> {
-        let (engine, mastering) = {
-            let state = self
-                .voices
-                .get(voice.slot(), voice.generation())
-                .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
-            (state.engine, matches!(state.kind, VoiceKind::Mastering(_)))
+    /// Creates a submix voice. The default output is the mastering voice.
+    pub fn create_submix_voice(
+        &mut self,
+        engine: EngineId,
+        channels: u32,
+        sample_rate: u32,
+        flags: u32,
+        stage: u32,
+    ) -> Result<VoiceId, Error> {
+        if flags != 0 {
+            return Err(Error::NotImplemented("submix flags are not implemented"));
+        }
+        if channels == 0
+            || channels > XAUDIO2_MAX_AUDIO_CHANNELS
+            || !(XAUDIO2_MIN_SAMPLE_RATE..=XAUDIO2_MAX_SAMPLE_RATE).contains(&sample_rate)
+            || !sample_rate.is_multiple_of(XAUDIO2_QUANTUM_DENOMINATOR)
+        {
+            return Err(Error::InvalidArg("invalid submix format"));
+        }
+        if !matches!(channels, 1 | 2 | 6) {
+            return Err(Error::NotImplemented("unsupported submix channel count"));
+        }
+        let state = self
+            .engines
+            .get_mut(engine.slot, engine.generation)
+            .ok_or(Error::InvalidCall("the engine handle is no longer valid"))?;
+        if state.mastering.is_none() {
+            return Err(Error::InvalidCall("the engine has no mastering voice"));
+        }
+        if state.submixes.len() >= crate::MAX_SUBMIX_VOICES {
+            return Err(Error::OutOfMemory("the submix voice limit is reached"));
+        }
+        let submix = SubmixState {
+            channels,
+            sample_rate,
+            stage,
         };
-        if mastering {
-            let engine_state = self
-                .engines
-                .get(engine.slot, engine.generation)
-                .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
-            if !engine_state.sources.is_empty() {
-                return Err(Error::InvalidCall("the engine still has source voices"));
-            }
+        let (slot, generation) =
+            self.voices
+                .insert(Voice::new(VoiceKind::Submix(submix), engine, channels));
+        let handle = VoiceId::new(slot, generation);
+        state.submixes.push(handle);
+        self.set_output_voices(handle, None)?;
+        Ok(handle)
+    }
+
+    /// Destroys an unreferenced voice and discards its pending operations.
+    pub fn destroy_voice(&mut self, voice: VoiceId) -> Result<(), Error> {
+        let state = self
+            .voices
+            .get(voice.slot(), voice.generation())
+            .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
+        let (engine, mastering) = (state.engine, matches!(state.kind, VoiceKind::Mastering(_)));
+        let engine_state = self
+            .engines
+            .get_mut(engine.slot, engine.generation)
+            .ok_or(Error::InvalidCall("the engine handle is no longer valid"))?;
+        if mastering && (!engine_state.sources.is_empty() || !engine_state.submixes.is_empty()) {
+            return Err(Error::InvalidCall("the engine still has other voices"));
+        }
+        if self
+            .voices
+            .values()
+            .any(|state| state.sends.iter().any(|send| send.destination == voice))
+        {
+            return Err(Error::InvalidCall(
+                "a live voice still sends to this destination",
+            ));
         }
         self.voices.remove(voice.slot());
-        if let Some(engine_state) = self.engines.get_mut(engine.slot, engine.generation) {
-            if mastering {
-                engine_state.mastering = None;
-            } else {
-                engine_state.sources.retain(|source| *source != voice);
-            }
+        engine_state
+            .pending
+            .retain(|(_, operation)| !operation.references(voice));
+        engine_state
+            .next_pass
+            .retain(|operation| !operation.references(voice));
+        if mastering {
+            engine_state.mastering = None;
+        } else {
+            engine_state.sources.retain(|source| *source != voice);
+            engine_state.submixes.retain(|submix| *submix != voice);
         }
         Ok(())
     }
@@ -288,7 +364,7 @@ impl Runtime {
             .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
         match &state.kind {
             VoiceKind::Mastering(mastering) => Ok((mastering.channels, mastering.sample_rate)),
-            VoiceKind::Source(_) => Err(Error::InvalidCall("the voice is not a mastering voice")),
+            _ => Err(Error::InvalidCall("the voice is not a mastering voice")),
         }
     }
 
@@ -303,6 +379,7 @@ impl Runtime {
             .ok_or(Error::InvalidCall("the voice handle is no longer valid"))?;
         Ok(match &state.kind {
             VoiceKind::Mastering(mastering) => (mastering.channels, mastering.sample_rate),
+            VoiceKind::Submix(submix) => (submix.channels, submix.sample_rate),
             VoiceKind::Source(source) => {
                 (u32::from(source.format.channels), source.format.sample_rate)
             }

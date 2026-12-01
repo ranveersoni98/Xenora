@@ -129,6 +129,9 @@ def cases():
                     f"{op} {reg(10, bits)}, {reg(12, bits)}, {mem(bits)}",
                     f"{op} {reg(2, bits)}, {reg(2, bits)}, {reg(2, bits)}",
                     f"{op} {reg(3, bits)}, {reg(9, bits)}, {reg(15, bits)}"]
+    for bits in (16, 32, 64):
+        out += [f"movbe {reg(3, bits)}, {mem(bits)}", f"movbe {reg(10, bits)}, {mem(bits)}",
+                f"movbe {mem(bits)}, {reg(2, bits)}"]
     for bits in (8, 16, 32, 64):
         out += [f"mov {reg(3, bits)}, {reg(9, bits)}", f"mov {reg(10, bits)}, {mem(bits)}",
                 f"mov {mem(bits)}, {reg(2, bits)}", f"mov {reg(14, bits)}, 0x5a",
@@ -161,11 +164,12 @@ def cases():
     out += ["mov ah, bl", "mov dl, ch", "mov bh, 0x21", "xchg ah, bl", "mov sil, dil",
             "movabs r15, 0x8877665544332211", "mov rcx, -2", "bswap ebx", "bswap r9",
             "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo", "clc", "stc", "cmc", "lahf", "sahf",
-            "nop", "cpuid", "rdtsc", "nop dword ptr [rax + 8]", "pause", "lfence", "mfence", "sfence", "fninit",
+            "nop", "endbr32", "endbr64", "cpuid", "rdtsc", "rdtscp", "nop dword ptr [rax + 8]", "pause", "lfence", "mfence", "sfence", "fninit",
             *[f"{name} {mem(8)}" for name in ("prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2")],
             f"movnti {mem(32)}, ebx", f"movnti {mem(64)}, rbx",
             f"movnti {mem(32)}, r9d", f"movnti {mem(64)}, r14", "push r9", "push rbx", "push -5", "push 0x12345678",
-            f"push {mem(64)}", "pop rbx", "pop r12", f"pop {mem(64)}", "leave"]
+            f"push {mem(64)}", "pop rbx", "pop r12", f"pop {mem(64)}", "leave",
+            "pushfq", "popfq"]
     # The accumulator short form of XCHG: 91..97, and 90 with REX.B.
     for index in range(1, 16):
         bits = (16, 32, 64)[index % 3]
@@ -530,6 +534,21 @@ def avx2_cases():
     whole = {"xmm": "xmmword" + place, "ymm": "ymmword" + place}
     byte, word, dword, quad = (w + place for w in ("byte", "word", "dword", "qword"))
     out = []
+
+    for op in ("vpand", "vpandn", "vpor", "vpxor"):
+        out += [f"{op} ymm3, ymm9, ymm10", f"{op} ymm3, ymm9, {whole['ymm']}",
+                f"{op} ymm3, ymm9, ymm3"]
+    for family in ("vpmovsx", "vpmovzx"):
+        for suffix, width in (("bw", whole["xmm"]), ("bd", quad), ("bq", dword),
+                              ("wd", whole["xmm"]), ("wq", quad), ("dq", whole["xmm"])):
+            op = family + suffix
+            out += [f"{op} ymm3, xmm9", f"{op} ymm3, {width}", f"{op} ymm3, xmm3"]
+    for op, controls in (("vpalignr", (0, 5, 15, 16, 31, 32, 255)),
+                         ("vpblendw", (0, 0xA5, 255)),
+                         ("vmpsadbw", (0, 7, 0x38, 0x15, 63, 255))):
+        for imm in controls:
+            out += [f"{op} ymm3, ymm9, ymm10, {imm}",
+                    f"{op} ymm3, ymm9, {whole['ymm']}, {imm}"]
 
     for op in ("vpermd", "vpermps"):
         out += [f"{op} ymm3, ymm9, ymm10", f"{op} ymm3, ymm9, {whole['ymm']}",

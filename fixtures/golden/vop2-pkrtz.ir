@@ -1,0 +1,7 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = const.u32 0x3f800000
+0010: t2 = cvt.pkrtz.f16.f32 t0, t1
+0014: t3 = const.u32 0x477ff000
+001c: t4 = cvt.pkrtz.f16.f32 t3, t1
+0020: t5 = xor.b32 t2, t4
+0024: store.u32 output[index], t5

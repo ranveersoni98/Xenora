@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Added an original LLVM-linked PE32+ delay-import witness for named and ordinal exports through the existing provisioned-module runtime. The guest-owned helper checks first-use loading and import address table caching, with unused and missing dependency controls and a missing-export control. Stock Microsoft helper compatibility, Windows and Xbox execution, and independent acceptance remain unverified (#2368).
+
 - `LoadLibraryExA/W` now uses the ordinary provisioned DLL lifecycle for zero flags, supports synthetic application and system search locations, and maps immutable data-file or image-resource snapshots independently without executing or registering their code. `FreeLibrary` releases each non-executable mapping separately and unsupported flags produce explicit errors. Independent source review accepted the bounded behavior (#2406).
 
 - Normal synthetic guest process shutdown notifies initialized runtime-loaded DLLs in reverse completion order, including pinned modules and shared providers, before releasing their images, TLS storage and references. Abrupt self-termination releases runtime ownership without detach notifications. The completed Win32 process-shutdown path refuses new owning module loads, signals its caller and preserves the first explicit exit status. Independent source review accepted the bounded Win32 path; callbacks that fault can leave shutdown incomplete (#2384).

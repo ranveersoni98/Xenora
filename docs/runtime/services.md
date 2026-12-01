@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 452 |
+| Services with a declared ABI | 456 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 437 |
-| Unique handler implementations | 393 |
+| Generated adapters | 441 |
+| Unique handler implementations | 397 |
 | Implemented | 141 |
-| Partial | 311 |
+| Partial | 315 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 452 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 456 |
+| API-set aliases (not services) | 400 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -471,3 +471,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!FileTimeToSystemTime` | `(filetime: ptr, system_time: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented |
 | `kernel32.dll!SystemTimeToFileTime` | `(system_time: ptr, filetime: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented |
 | `kernel32.dll!QueryUnbiasedInterruptTime` | `(out: ptr) -> u64` | partial | never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

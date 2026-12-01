@@ -4,13 +4,9 @@
 
 use super::{ERROR_ACCESS_DENIED, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ServicesState};
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
 
-const ADVAPI32: &str = "advapi32.dll";
-const REGISTRY_API: &str = "api-ms-win-core-registry-l1-1-0.dll";
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -146,11 +142,17 @@ struct OpenKey {
     access: u32,
 }
 
-struct GuestRegistry {
+pub(crate) struct GuestRegistry {
     keys: BTreeMap<String, BTreeMap<String, u32>>,
     handles: BTreeMap<u64, OpenKey>,
     next_handle: u32,
     value_count: usize,
+}
+
+impl Default for GuestRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GuestRegistry {
@@ -187,28 +189,33 @@ impl GuestRegistry {
         self.next_handle = (handle - HANDLE_BASE) as u32;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open(
         &mut self,
-        args: &Win64Args,
         memory: &mut GuestMemory,
+        key: u64,
+        subkey_ptr: u64,
+        reserved: u64,
+        sam: u64,
+        output: u64,
         legacy: bool,
         wide: bool,
     ) -> RegistryResult<()> {
-        let (output, access) = if legacy {
-            (args.r8, LEGACY_ACCESS)
+        let access = if legacy {
+            LEGACY_ACCESS
         } else {
-            if args.r8 as u32 != 0 {
+            if reserved as u32 != 0 {
                 return Err(ERROR_INVALID_PARAMETER.into());
             }
-            (args.get(4, memory)?, requested_access(args.r9 as u32)?)
+            requested_access(sam as u32)?
         };
         if output == 0 {
             return Err(ERROR_INVALID_PARAMETER.into());
         }
-        let (root, parent, _) = self.key(args.rcx)?;
-        let subkey = read_name(memory, args.rdx, wide)?;
-        if subkey.is_empty() && (legacy || predefined_root(args.rcx).is_some()) {
-            memory.write_u64(output, args.rcx)?;
+        let (root, parent, _) = self.key(key)?;
+        let subkey = read_name(memory, subkey_ptr, wide)?;
+        if subkey.is_empty() && (legacy || predefined_root(key).is_some()) {
+            memory.write_u64(output, key)?;
             return Ok(());
         }
         if root != HKCU {
@@ -224,14 +231,23 @@ impl GuestRegistry {
         Ok(())
     }
 
-    fn create(&mut self, args: &Win64Args, memory: &mut GuestMemory) -> RegistryResult<()> {
-        let (root, parent, _) = self.key(args.rcx)?;
-        let options = args.get(4, memory)? as u32;
-        let access = requested_access(args.get(5, memory)? as u32)?;
-        let security = args.get(6, memory)?;
-        let output = args.get(7, memory)?;
-        let disposition = args.get(8, memory)?;
-        if args.rdx == 0 || args.r8 as u32 != 0 || output == 0 {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        &mut self,
+        memory: &mut GuestMemory,
+        key: u64,
+        subkey_ptr: u64,
+        reserved: u64,
+        options: u64,
+        access_mask: u64,
+        security: u64,
+        output: u64,
+        disposition: u64,
+    ) -> RegistryResult<()> {
+        let (root, parent, _) = self.key(key)?;
+        let options = options as u32;
+        let access = requested_access(access_mask as u32)?;
+        if subkey_ptr == 0 || reserved as u32 != 0 || output == 0 {
             return Err(ERROR_INVALID_PARAMETER.into());
         }
         if root != HKCU {
@@ -241,7 +257,7 @@ impl GuestRegistry {
         if options > 1 || security != 0 {
             return Err(ERROR_NOT_SUPPORTED.into());
         }
-        let path = relative_path(parent, &read_name(memory, args.rdx, true)?)?;
+        let path = relative_path(parent, &read_name(memory, subkey_ptr, true)?)?;
         let mut missing = Vec::new();
         if !self.keys.contains_key(&path) {
             for (offset, _) in path.match_indices('\\') {
@@ -276,19 +292,28 @@ impl GuestRegistry {
         Ok(())
     }
 
-    fn set(&mut self, args: &Win64Args, memory: &GuestMemory) -> RegistryResult<()> {
-        let (root, path, access) = self.key(args.rcx)?;
+    #[allow(clippy::too_many_arguments)]
+    fn set(
+        &mut self,
+        memory: &GuestMemory,
+        key: u64,
+        name_ptr: u64,
+        reserved: u64,
+        value_type: u64,
+        data: u64,
+        size: u64,
+    ) -> RegistryResult<()> {
+        let (root, path, access) = self.key(key)?;
         if root != HKCU || access & KEY_SET_VALUE == 0 {
             return Err(ERROR_ACCESS_DENIED.into());
         }
-        if args.r9 as u32 != REG_DWORD {
+        if value_type as u32 != REG_DWORD {
             return Err(ERROR_NOT_SUPPORTED.into());
         }
-        let data = args.get(4, memory)?;
-        if args.r8 as u32 != 0 || data == 0 || args.get(5, memory)? as u32 != DWORD_BYTES {
+        if reserved as u32 != 0 || data == 0 || size as u32 != DWORD_BYTES {
             return Err(ERROR_INVALID_PARAMETER.into());
         }
-        let name = canonical_name(&read_name(memory, args.rdx, true)?);
+        let name = canonical_name(&read_name(memory, name_ptr, true)?);
         let value = memory.read_u32(data)?;
         let path = path.to_owned();
         let values = self.keys.get_mut(&path).expect("open registry key");
@@ -302,21 +327,30 @@ impl GuestRegistry {
         Ok(())
     }
 
-    fn query(&self, args: &Win64Args, memory: &mut GuestMemory, wide: bool) -> RegistryResult<()> {
-        let (root, path, access) = self.key(args.rcx)?;
+    #[allow(clippy::too_many_arguments)]
+    fn query(
+        &self,
+        memory: &mut GuestMemory,
+        key: u64,
+        name_ptr: u64,
+        reserved: u64,
+        type_out: u64,
+        data: u64,
+        size: u64,
+        wide: bool,
+    ) -> RegistryResult<()> {
+        let (root, path, access) = self.key(key)?;
         if access & KEY_QUERY_VALUE == 0 {
             return Err(ERROR_ACCESS_DENIED.into());
         }
-        let name = canonical_name(&read_name(memory, args.rdx, wide)?);
+        let name = canonical_name(&read_name(memory, name_ptr, wide)?);
         if root != HKCU {
             return Err(ERROR_FILE_NOT_FOUND.into());
         }
         let values = self.keys.get(path).expect("open registry key");
         let value = *values.get(&name).ok_or(ERROR_FILE_NOT_FOUND)?;
 
-        let data = args.get(4, memory)?;
-        let size = args.get(5, memory)?;
-        if args.r8 != 0 || data != 0 && size == 0 {
+        if reserved != 0 || data != 0 && size == 0 {
             return Err(ERROR_INVALID_PARAMETER.into());
         }
         let short = data != 0 && memory.read_u32(size)? < DWORD_BYTES;
@@ -326,8 +360,8 @@ impl GuestRegistry {
         if size != 0 {
             memory.check_write(size, 4)?;
         }
-        if args.r9 != 0 {
-            memory.write_u32(args.r9, REG_DWORD)?;
+        if type_out != 0 {
+            memory.write_u32(type_out, REG_DWORD)?;
         }
         if size != 0 {
             memory.write_u32(size, DWORD_BYTES)?;
@@ -358,90 +392,122 @@ fn status(state: &ServicesState, teb: u64, result: RegistryResult<()>) -> Result
     }
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let store = Arc::new(Mutex::new(GuestRegistry::new()));
-    for (symbol, legacy, wide) in [
-        ("RegOpenKeyW", true, true),
-        ("RegOpenKeyExA", false, false),
-        ("RegOpenKeyExW", false, true),
-    ] {
-        let state = Arc::clone(state);
-        let store = Arc::clone(&store);
-        registry.register_with_status(
-            ADVAPI32,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, cpu, memory| {
-                let result = store
-                    .lock()
-                    .expect("guest registry")
-                    .open(args, memory, legacy, wide);
-                status(&state, cpu.gs_base, result)
-            },
+/// Open a registry key. The legacy form has a three-argument ABI and
+/// uses its third argument for the output handle. The Ex forms use the
+/// fifth argument and validate the access mask and reserved argument.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reg_open_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    key: u64,
+    subkey: u64,
+    reserved: u64,
+    sam: u64,
+    output: u64,
+    legacy: bool,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let result = state
+        .guest_registry()
+        .lock()
+        .expect("guest registry")
+        .open(memory, key, subkey, reserved, sam, output, legacy, wide);
+    status(state, teb, result)
+}
+
+/// RegCreateKeyExW creates the missing keys of the path inside the
+/// current-user hive and answers whether the key was new.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reg_create_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    key: u64,
+    subkey: u64,
+    reserved: u64,
+    options: u64,
+    access: u64,
+    security: u64,
+    output: u64,
+    disposition: u64,
+) -> Result<u64, ExitReason> {
+    let result = state
+        .guest_registry()
+        .lock()
+        .expect("guest registry")
+        .create(
+            memory,
+            key,
+            subkey,
+            reserved,
+            options,
+            access,
+            security,
+            output,
+            disposition,
         );
-    }
-    for (symbol, wide) in [("RegQueryValueExA", false), ("RegQueryValueExW", true)] {
-        let state = Arc::clone(state);
-        let store = Arc::clone(&store);
-        registry.register_with_status(
-            ADVAPI32,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, cpu, memory| {
-                let result = store
-                    .lock()
-                    .expect("guest registry")
-                    .query(args, memory, wide);
-                status(&state, cpu.gs_base, result)
-            },
-        );
-    }
+    status(state, teb, result)
+}
 
-    let create_state = Arc::clone(state);
-    let create_store = Arc::clone(&store);
-    registry.register_with_status(
-        ADVAPI32,
-        "RegCreateKeyExW",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let result = create_store
-                .lock()
-                .expect("guest registry")
-                .create(args, memory);
-            status(&create_state, cpu.gs_base, result)
-        },
+/// RegSetValueExW stores the one supported value form — a dword — under
+/// the canonicalized name.
+#[allow(clippy::too_many_arguments)] // Preserves the Win32 RegSetValueEx arguments and guest context.
+pub(super) fn reg_set_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    key: u64,
+    name: u64,
+    reserved: u64,
+    value_type: u64,
+    data: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    let memory_read: &GuestMemory = memory;
+    let result = state.guest_registry().lock().expect("guest registry").set(
+        memory_read,
+        key,
+        name,
+        reserved,
+        value_type,
+        data,
+        size,
     );
+    status(state, teb, result)
+}
 
-    let set_state = Arc::clone(state);
-    let set_store = Arc::clone(&store);
-    registry.register_with_status(
-        ADVAPI32,
-        "RegSetValueExW",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let result = set_store.lock().expect("guest registry").set(args, memory);
-            status(&set_state, cpu.gs_base, result)
-        },
-    );
+/// The query of a registry value: type, size and data beside the
+/// documented short-buffer answer.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reg_query_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    key: u64,
+    name: u64,
+    reserved: u64,
+    type_out: u64,
+    data: u64,
+    size: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let result = state
+        .guest_registry()
+        .lock()
+        .expect("guest registry")
+        .query(memory, key, name, reserved, type_out, data, size, wide);
+    status(state, teb, result)
+}
 
-    registry.register_with_status(
-        ADVAPI32,
-        "RegCloseKey",
-        ServiceStatus::Partial,
-        move |args, _, _| {
-            Ok(u64::from(
-                store.lock().expect("guest registry").close(args.rcx),
-            ))
-        },
-    );
-
-    for symbol in [
-        "RegOpenKeyExA",
-        "RegOpenKeyExW",
-        "RegQueryValueExA",
-        "RegQueryValueExW",
-        "RegCloseKey",
-    ] {
-        registry.alias(REGISTRY_API, ADVAPI32, symbol);
-    }
+/// RegCloseKey releases the handle and answers the error directly as its
+/// return value rather than through the last-error channel.
+pub(super) fn reg_close_typed(state: &ServicesState, key: u64) -> u64 {
+    u64::from(
+        state
+            .guest_registry()
+            .lock()
+            .expect("guest registry")
+            .close(key),
+    )
 }

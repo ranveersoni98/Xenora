@@ -1269,6 +1269,8 @@ pub(super) fn sb_init_typed(
 }
 
 /// the six-field _Init form writes the documented ranges.
+// Keep the documented object pointer and six range fields explicit.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sb_init_fields_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,

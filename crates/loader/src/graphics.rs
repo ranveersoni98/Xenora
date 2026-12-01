@@ -665,6 +665,9 @@ pub struct TextureView<'a> {
     pub bytes: &'a [u8],
 }
 
+// Positions and texture coordinates returned together for one triangle.
+type TexturedTriangleVertices = ([[f32; 4]; 3], [[f32; 4]; 3]);
+
 /// One triangle that samples a bound texture in the pixel stage.
 ///
 /// Each vertex supplies a float4 position and a float4 texture coordinate,
@@ -3085,7 +3088,7 @@ impl GraphicsContext {
         memory: &GuestMemory,
         (vertex_resource, vertex_offset, vertex_stride): (Option<GraphicsHandle>, usize, usize),
         vertex_indices: [usize; 3],
-    ) -> Result<([[f32; 4]; 3], [[f32; 4]; 3]), GraphicsError> {
+    ) -> Result<TexturedTriangleVertices, GraphicsError> {
         let vertex_res = vertex_resource
             .and_then(|handle| self.resources.get(&handle))
             .ok_or(GraphicsError::InvalidResourceHandle)?;

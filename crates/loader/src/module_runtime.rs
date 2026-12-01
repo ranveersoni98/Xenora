@@ -24,7 +24,7 @@ use crate::imports::{CallbackStep, DynamicTrampolines, ImportRegistry, ServiceSt
 use crate::memory::GuestMemory;
 use crate::module_binding::{ModuleBindingError, ModuleBindingPlan};
 use crate::module_exceptions::{ModuleExceptionError, register_module_exception_directories};
-use crate::module_graph::{DependencyComponent, ModuleGraph, ModuleGraphError, PackageModule};
+use crate::module_graph::{ModuleGraph, ModuleGraphError, PackageModule};
 use crate::module_iat::{ModuleIatError, bind_module_iat};
 use crate::module_init::{
     ModuleInitializationComponent, ModuleInitializationEntry, ModuleInitializationError,
@@ -94,9 +94,6 @@ pub(crate) enum RuntimeLoadError {
         name: String,
     },
     Graph(ModuleGraphError),
-    CircularDependency {
-        modules: Vec<String>,
-    },
     Pe(PeError),
     Layout(ModuleLayoutError),
     ImageNotPlaced {
@@ -141,9 +138,6 @@ impl fmt::Display for RuntimeLoadError {
                 write!(f, "no provisioned module is named {name:?}")
             }
             Self::Graph(error) => write!(f, "module graph rejected: {error}"),
-            Self::CircularDependency { modules } => {
-                write!(f, "circular module dependency: {}", modules.join(", "))
-            }
             Self::Pe(error) => write!(f, "image parse failed: {error}"),
             Self::Layout(error) => write!(f, "module layout rejected: {error}"),
             Self::ImageNotPlaced {
@@ -203,6 +197,8 @@ pub(crate) struct InitializerCall {
 pub(crate) struct RuntimeLoadPreparation {
     /// Handle of the requested root module: its image base.
     pub root_handle: u64,
+    /// A circular component requires all non-root members to remain batch-owned.
+    pub cyclic_batch: bool,
     /// `(file name, base, size_of_image, parsed export table)` for every
     /// newly mapped module, in graph order.
     pub registrations: Vec<(String, u64, u32, Option<crate::export_table::ExportTable>)>,
@@ -320,16 +316,6 @@ pub(crate) fn prepare_runtime_module_load(
         })
         .collect();
     let graph = ModuleGraph::build(&selected_package).map_err(RuntimeLoadError::Graph)?;
-    for component in graph.dependency_order() {
-        if let DependencyComponent::Circular(indexes) = component {
-            return Err(RuntimeLoadError::CircularDependency {
-                modules: indexes
-                    .iter()
-                    .map(|&index| graph.modules()[index].file_name.clone())
-                    .collect(),
-            });
-        }
-    }
 
     let parsed: Vec<ParsedPe> = selected_package
         .iter()
@@ -504,27 +490,36 @@ pub(crate) fn prepare_runtime_module_load(
         }
     };
 
+    let cyclic_batch = init_plan
+        .components
+        .iter()
+        .any(|component| matches!(component, ModuleInitializationComponent::Circular(_)));
     let mut initializers = Vec::new();
     for component in &init_plan.components {
-        let ModuleInitializationComponent::Acyclic(metadata) = component else {
-            // The graph-level circular check above rejects these first, so a
-            // circular component here means the plan disagrees with the graph.
-            return Err(RuntimeLoadError::CircularDependency { modules: vec![] });
+        // Circular strongly connected components initialize in package-index
+        // member order, deterministic per batch. Import binding completes
+        // for the whole batch before any of these initializers runs. The
+        // chosen member order is a Xenora policy.
+        let members: Vec<&crate::module_init::ModuleInitializationMetadata> = match component {
+            ModuleInitializationComponent::Acyclic(metadata) => vec![metadata],
+            ModuleInitializationComponent::Circular(members) => members.iter().collect(),
         };
-        let base = bases[metadata.image_index];
-        for &callback in &metadata.tls_callbacks {
-            initializers.push(InitializerCall {
-                entry: callback,
-                args: [base, 1, 0, 0],
-                dll_main: false,
-            });
-        }
-        if let ModuleInitializationEntry::DllMain { address } = metadata.entry {
-            initializers.push(InitializerCall {
-                entry: address,
-                args: [base, 1, 0, 0],
-                dll_main: true,
-            });
+        for metadata in members {
+            let base = bases[metadata.image_index];
+            for &callback in &metadata.tls_callbacks {
+                initializers.push(InitializerCall {
+                    entry: callback,
+                    args: [base, 1, 0, 0],
+                    dll_main: false,
+                });
+            }
+            if let ModuleInitializationEntry::DllMain { address } = metadata.entry {
+                initializers.push(InitializerCall {
+                    entry: address,
+                    args: [base, 1, 0, 0],
+                    dll_main: true,
+                });
+            }
         }
     }
 
@@ -546,6 +541,7 @@ pub(crate) fn prepare_runtime_module_load(
         .expect("root is in the selected graph");
     Ok(RuntimeLoadPreparation {
         root_handle: bases[root_position],
+        cyclic_batch,
         registrations,
         initializers,
         tls_templates: crate::module_tls::static_tls_templates_with_owners(&tls, &bases),
@@ -688,8 +684,8 @@ pub(crate) struct RuntimeUnloadTask {
     /// into released image memory.
     pub tls_templates: std::sync::Arc<std::sync::Mutex<Vec<crate::module_tls::StaticTlsTemplate>>>,
     /// Remaining batch members to cascade through, in registration order;
-    /// the cascade pops from the end, a valid reverse topological order
-    /// because registration is dependency-first. Each member's batch
+    /// the cascade pops from the end. For circular components this is
+    /// a deterministic batch order. Each member's batch
     /// reference drops once; a member reaching zero detaches and unloads in
     /// turn, while one the guest separately counted stays resident.
     pub cascade: Vec<u64>,

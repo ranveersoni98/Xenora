@@ -28,11 +28,8 @@ fn generated_tables_match_the_schema_and_the_metadata_forms() {
 }
 
 /// Every word of `family` that the XML metadata identifies selects an operation
-
 /// exactly when the registry declares that form, and no 32-bit word of another
-
 /// family selects one.
-
 fn dispatch_selects_exactly(family: EncodingFamily, select: impl Fn(u32) -> Option<&'static str>) {
     let declared: Vec<_> = FORMS.iter().filter(|row| row.family == family).collect();
     let mut selected = 0;
@@ -59,7 +56,6 @@ fn dispatch_selects_exactly(family: EncodingFamily, select: impl Fn(u32) -> Opti
 }
 
 #[test]
-
 fn scalar_alu_dispatch_selects_exactly_the_registry_sop2_forms() {
     for op in ScalarAluOp::ALL {
         let row = op.semantics();
@@ -416,11 +412,8 @@ fn vop3_variant_dispatch_selects_exactly_the_registry_vop3_rows() {
 }
 
 /// VOPC binary32 compares (#786): the per-lane test against IEEE 754 order on
-
 /// NaNs (quiet, signalling, either sign), both zeros, both infinities,
-
 /// subnormals and ordinary values; guide 12.9 Table 61, pages 152-153.
-
 fn check_binary32_compare(op: VectorCompareOp) {
     use std::cmp::Ordering;
     const VALUES: [u32; 14] = [

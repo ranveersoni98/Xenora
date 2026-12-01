@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 953 |
+| Services with a declared ABI | 965 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 938 |
-| Unique handler implementations | 864 |
+| Generated adapters | 950 |
+| Unique handler implementations | 875 |
 | Implemented | 208 |
-| Partial | 738 |
+| Partial | 750 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 953 |
-| API-set aliases (not services) | 805 |
+| Conformance-tested through guest dispatch | 965 |
+| API-set aliases (not services) | 817 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -972,3 +972,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!CopyFileW` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
 | `kernel32.dll!CopyFileA` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
 | `kernel32.dll!GetTempFileNameA` | `(directory: ptr, prefix: ptr, unique: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented |
+| `kernel32.dll!FindFirstVolumeW` | `(buffer: ptr, capacity: u64) -> u64` | partial | with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model |
+| `kernel32.dll!FindFirstVolumeA` | `(buffer: ptr, capacity: u64) -> u64` | partial | with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model |
+| `kernel32.dll!FindNextVolumeW` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model |
+| `kernel32.dll!FindNextVolumeA` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model |
+| `kernel32.dll!GetVolumeInformationW` | `(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model |
+| `kernel32.dll!GetVolumeInformationA` | `(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model |
+| `kernel32.dll!GetVolumeNameForVolumeMountPointW` | `(point: ptr, out: ptr, capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model |
+| `kernel32.dll!GetVolumeNameForVolumeMountPointA` | `(point: ptr, out: ptr, capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model |
+| `kernel32.dll!GetVolumePathNamesForVolumeNameW` | `(name: ptr, out: ptr, capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model |
+| `kernel32.dll!GetVolumePathNamesForVolumeNameA` | `(name: ptr, out: ptr, capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model |
+| `kernel32.dll!GetDiskFreeSpaceA` | `(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64` | partial | 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter |
+| `kernel32.dll!GetDiskFreeSpaceW` | `(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64` | partial | 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter |

@@ -4956,47 +4956,47 @@ pub static SERVICES: [ServiceMetadata; 457] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "LockFile",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
+        symbol: "SetFilePointer",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "low", kind: "u64" }, Parameter { name: "high", kind: "ptr" }, Parameter { name: "method", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
-        reference: "fileapi.h LockFile",
-        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+        failure: "with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_INVALID_PARAMETER for an unknown method and ERROR_NEGATIVE_SEEK for a negative result, answering the documented low word of -1 with the last error telling it apart from a real position",
+        reference: "fileapi.h SetFilePointer",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "UnlockFile",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
-        reference: "fileapi.h UnlockFile",
-        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "LockFileEx",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
+        symbol: "SetFilePointerEx",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "distance", kind: "u64" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "method", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
-        reference: "fileapi.h LockFileEx",
-        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, ERROR_INVALID_PARAMETER for an unknown method or an overflowing result, ERROR_NEGATIVE_SEEK for a negative result and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "fileapi.h SetFilePointerEx",
+        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "UnlockFileEx",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
+        symbol: "SetEndOfFile",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
-        reference: "fileapi.h UnlockFileEx",
-        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write access and ERROR_DISK_FULL beyond the drive budget, exactly as documented",
+        reference: "fileapi.h SetEndOfFile",
+        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "PeekNamedPipe",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "buffer_size", kind: "u64" }, Parameter { name: "copied_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }, Parameter { name: "left_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented",
+        reference: "namedpipeapi.h PeekNamedPipe",
+        tests: &["runtime_pipes::peek_reports_without_taking"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -8901,31 +8901,37 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "LockFile", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "SetFilePointer", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
-        let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::lock_file(&mut context, a0, a1, a2, a3, a4)?;
+        let result: u64 = handlers::set_file_pointer(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "UnlockFile", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "SetFilePointerEx", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
-        let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::unlock_file(&mut context, a0, a1, a2, a3, a4)?;
+        let result: u64 = handlers::set_file_pointer_ex(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "LockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "SetEndOfFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_end_of_file(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "PeekNamedPipe", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -8934,19 +8940,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a4 = call.u64(4)?;
         let a5 = call.u64(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::lock_file_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "UnlockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let a3 = call.u64(3)?;
-        let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::unlock_file_ex(&mut context, a0, a1, a2, a3, a4)?;
+        let result: u64 = handlers::peek_named_pipe(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

@@ -11352,13 +11352,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "PeekNamedPipe"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "Process32First"
       },
       {
@@ -14725,9 +14718,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "PeekNamedPipe"
     },
     {
@@ -15155,7 +15148,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEndOfFile"
@@ -15245,7 +15238,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFilePointer"
@@ -15255,7 +15248,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFilePointerEx"
@@ -25667,12 +25660,12 @@
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 322,
-    "implicit_status_services": 78,
+    "implemented": 321,
+    "implicit_status_services": 77,
     "libraries": 33,
     "manual_services": 935,
     "ordinal_aliases": 35,
-    "partial": 1070,
+    "partial": 1071,
     "structural_consistency_findings": 8,
     "stub": 0,
     "typed_registry_entries": 457,

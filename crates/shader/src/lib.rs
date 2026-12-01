@@ -11,9 +11,9 @@ pub use graphics::{PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
 pub use xenora_decoder::Architecture;
 use xenora_decoder::{CompareRelation, Signedness, SoppControlOp};
 use xenora_decoder::{
-    DecodeError, DecodedInstruction, Instruction, ScalarSource, ScalarUnaryOp, VectorAluOp,
-    VectorAluVop3Op, VectorBinary, VectorCompareOp, VectorLowering, VectorSource, VectorTernary,
-    VectorUnary, VectorVcc,
+    DecodeError, DecodedInstruction, Instruction, PackedSelect, ScalarSource, ScalarUnaryOp,
+    VectorAluOp, VectorAluVop3Op, VectorBinary, VectorCompareOp, VectorF16TernaryVop3Op,
+    VectorLowering, VectorPacked, VectorSource, VectorTernary, VectorUnary, VectorVcc,
 };
 
 /// SGPR index of `vcc_lo`.
@@ -139,6 +139,45 @@ enum Op {
     Constant(u32),
     Binary(Binary, Value, Value),
     Ternary(VectorTernary, Value, Value, Value),
+    /// VOP3P packed 16-bit operation on two dword operands, with the per-half
+    /// OP_SEL selection and CLAMP fields.
+    Packed {
+        op: VectorPacked,
+        first: Value,
+        second: Value,
+        select: PackedSelect,
+    },
+    /// VOP3P packed 16-bit multiply-add on three dword operands.
+    PackedMad {
+        op: VectorPacked,
+        first: Value,
+        second: Value,
+        third: Value,
+        select: PackedSelect,
+    },
+    /// VOP3P integer dot product on two lane source dwords and a 32-bit
+    /// accumulator, producing one dword.
+    PackedDot(VectorPacked, Value, Value, Value),
+    /// VOP3P packed binary16 form on two dword operands, with the low-half and
+    /// high-half negate masks transported from the encoding.
+    PackedF16 {
+        op: VectorPacked,
+        first: Value,
+        second: Value,
+        low_neg: u8,
+        high_neg: u8,
+        select: PackedSelect,
+    },
+    /// VOP3P packed binary16 fused multiply-add on three dword operands.
+    PackedF16Fma {
+        op: VectorPacked,
+        first: Value,
+        second: Value,
+        third: Value,
+        low_neg: u8,
+        high_neg: u8,
+        select: PackedSelect,
+    },
     Unary(VectorUnary, Value),
     MergeLanes {
         mask: u32,
@@ -229,6 +268,21 @@ impl Op {
             Self::ScalarLoad { old, .. } => vec![old],
             Self::Binary(_, left, right) => vec![left, right],
             Self::Ternary(_, first, second, third) => vec![first, second, third],
+            Self::Packed { first, second, .. } => vec![first, second],
+            Self::PackedMad {
+                first,
+                second,
+                third,
+                ..
+            } => vec![first, second, third],
+            Self::PackedDot(_, first, second, third) => vec![first, second, third],
+            Self::PackedF16 { first, second, .. } => vec![first, second],
+            Self::PackedF16Fma {
+                first,
+                second,
+                third,
+                ..
+            } => vec![first, second, third],
             Self::Unary(_, source) => vec![source],
             Self::MergeLanes {
                 active, inactive, ..
@@ -270,31 +324,7 @@ impl Op {
                 format!("{word}u < grid ? input[{word}u] : {}", name(old))
             }
             Self::Constant(value) => format!("0x{value:08x}u"),
-            Self::Unary(op, source) => {
-                let src = name(source);
-                // AMD guide 12.8: all three scans return -1 if no bit matches.
-                match op {
-                    VectorUnary::Not => format!("~{src}"),
-                    VectorUnary::ReverseBits => format!("reverse_bits({src})"),
-                    VectorUnary::FindHighUnsigned => {
-                        format!("{src} == 0u ? 0xffffffffu : clz({src})")
-                    }
-                    VectorUnary::FindLow => format!("{src} == 0u ? 0xffffffffu : ctz({src})"),
-                    VectorUnary::FindHighSigned => format!(
-                        "({src} == 0u || {src} == 0xffffffffu) ? 0xffffffffu : clz({src} ^ (0u - ({src} >> 31u)))"
-                    ),
-                    VectorUnary::TruncateF32
-                    | VectorUnary::CeilingF32
-                    | VectorUnary::RoundNearestEvenF32
-                    | VectorUnary::FloorF32 => float_rounding_expression(op, &src),
-                    VectorUnary::ConvertI32ToF32
-                    | VectorUnary::ConvertU32ToF32
-                    | VectorUnary::ConvertUbyte0ToF32
-                    | VectorUnary::ConvertUbyte1ToF32
-                    | VectorUnary::ConvertUbyte2ToF32
-                    | VectorUnary::ConvertUbyte3ToF32 => int_to_f32_expression(op, &src),
-                }
-            }
+            Self::Unary(op, source) => unary_expression(op, &name(source)),
             Self::Binary(operator, left, right) => {
                 let (left, right) = (name(left), name(right));
                 let Binary::Vector(operation) = operator;
@@ -306,8 +336,77 @@ impl Op {
                     VectorTernary::Med3F32 => {
                         format!("xenora_med3_f32({first}, {second}, {third})")
                     }
+                    VectorTernary::FmaF16 => format!(
+                        "xenora_f16_fma(({first}) & 0xffffu, ({second}) & 0xffffu, ({third}) & 0xffffu)"
+                    ),
+                    VectorTernary::Min3F16 => format!(
+                        "xenora_f16_min(xenora_f16_min(({first}) & 0xffffu, ({second}) & 0xffffu), ({third}) & 0xffffu)"
+                    ),
+                    VectorTernary::Max3F16 => format!(
+                        "xenora_f16_max(xenora_f16_max(({first}) & 0xffffu, ({second}) & 0xffffu), ({third}) & 0xffffu)"
+                    ),
+                    VectorTernary::Med3F16 => format!(
+                        "xenora_f16_med3(({first}) & 0xffffu, ({second}) & 0xffffu, ({third}) & 0xffffu)"
+                    ),
                 }
             }
+            Self::Packed {
+                op,
+                first,
+                second,
+                select,
+            } => packed_expression(op, &name(first), &name(second), select),
+            Self::PackedMad {
+                op,
+                first,
+                second,
+                third,
+                select,
+            } => packed_mad_expression(op, &name(first), &name(second), &name(third), select),
+            Self::PackedDot(operation, first, second, third) => format!(
+                "xenora_{}({}, {}, {})",
+                dot_helper_name(operation),
+                name(first),
+                name(second),
+                name(third)
+            ),
+            Self::PackedF16 {
+                op,
+                first,
+                second,
+                low_neg,
+                high_neg,
+                select,
+            } => format!(
+                "xenora_pk_f16_{}({}, {}, {}u, {}u, {}u, {}u, {}u)",
+                f16_helper_name(op),
+                name(first),
+                name(second),
+                low_neg,
+                high_neg,
+                select.low,
+                select.high,
+                if select.clamp { 1 } else { 0 }
+            ),
+            Self::PackedF16Fma {
+                first,
+                second,
+                third,
+                low_neg,
+                high_neg,
+                select,
+                ..
+            } => format!(
+                "xenora_pk_f16_fma({}, {}, {}, {}u, {}u, {}u, {}u, {}u)",
+                name(first),
+                name(second),
+                name(third),
+                low_neg,
+                high_neg,
+                select.low,
+                select.high,
+                if select.clamp { 1 } else { 0 }
+            ),
             Self::MergeLanes {
                 mask,
                 active,
@@ -519,6 +618,15 @@ impl Binary {
                     VectorBinary::ArithmeticShiftRight => "ashr.i32",
                     VectorBinary::MinF32 => "min.f32",
                     VectorBinary::MaxF32 => "max.f32",
+                    VectorBinary::AddF16 => "add.f16",
+                    VectorBinary::SubF16 => "sub.f16",
+                    VectorBinary::MulF16 => "mul.f16",
+                    VectorBinary::MinF16 => "min.f16",
+                    VectorBinary::MaxF16 => "max.f16",
+                    VectorBinary::FmacF16 => "fmac.f16",
+                    VectorBinary::CvtPkrtzF16F32 => "cvt.pkrtz.f16.f32",
+                    VectorBinary::PackB32F16 => "pack.b32.f16",
+                    VectorBinary::LdexpF16 => "ldexp.f16",
                     VectorBinary::AddF32
                     | VectorBinary::SubF32
                     | VectorBinary::MulF32
@@ -535,11 +643,101 @@ impl Binary {
 /// The MSL template of each per-lane registry operation. Integer arithmetic is
 /// on `uint` (wrapping); signed forms reinterpret with `as_type`, and the
 /// 24-bit forms sign-extend bit 23 with a shift pair or mask to 24 bits first.
+/// The MSL expression of a one-source vector operation on the raw dword bits.
+///
+/// The compute and graphics emitters share this builder so the VOP1 unary
+/// semantics have a single implementation; callers keep the value in a dword
+/// slot and reinterpret it with `as_type` when a floating-point result is
+/// needed.
+fn unary_expression(operation: VectorUnary, src: &str) -> String {
+    // AMD guide 12.8: all three scans return -1 if no bit matches.
+    match operation {
+        VectorUnary::Not => format!("~{src}"),
+        VectorUnary::ReverseBits => format!("reverse_bits({src})"),
+        VectorUnary::FindHighUnsigned => {
+            format!("{src} == 0u ? 0xffffffffu : clz({src})")
+        }
+        VectorUnary::FindLow => format!("{src} == 0u ? 0xffffffffu : ctz({src})"),
+        VectorUnary::FindHighSigned => format!(
+            "({src} == 0u || {src} == 0xffffffffu) ? 0xffffffffu : clz({src} ^ (0u - ({src} >> 31u)))"
+        ),
+        VectorUnary::TruncateF32
+        | VectorUnary::CeilingF32
+        | VectorUnary::RoundNearestEvenF32
+        | VectorUnary::FloorF32 => float_rounding_expression(operation, src),
+        VectorUnary::ConvertI32ToF32
+        | VectorUnary::ConvertU32ToF32
+        | VectorUnary::ConvertUbyte0ToF32
+        | VectorUnary::ConvertUbyte1ToF32
+        | VectorUnary::ConvertUbyte2ToF32
+        | VectorUnary::ConvertUbyte3ToF32 => int_to_f32_expression(operation, src),
+        VectorUnary::ConvertF16ToF32 => format!("xenora_f16_to_f32({src})"),
+        VectorUnary::ConvertF32ToF16 => format!("xenora_f32_to_f16({src})"),
+        VectorUnary::ConvertU16ToF16 => format!("xenora_u16_to_f16({src})"),
+        VectorUnary::ConvertI16ToF16 => format!("xenora_i16_to_f16({src})"),
+        VectorUnary::ConvertF16ToU16 => format!("xenora_f16_to_u16({src})"),
+        VectorUnary::ConvertF16ToI16 => format!("xenora_f16_to_i16({src})"),
+        VectorUnary::ConvertF32ToU32 => format!("xenora_f32_to_u32({src})"),
+        VectorUnary::ConvertF32ToI32 => format!("xenora_f32_to_i32({src})"),
+        VectorUnary::ConvertI4ToF32 => format!("xenora_i4_to_f32({src})"),
+        VectorUnary::TruncateF16 => format!("xenora_f16_integral({src}, 0u)"),
+        VectorUnary::FloorF16 => format!("xenora_f16_integral({src}, 1u)"),
+        VectorUnary::CeilingF16 => format!("xenora_f16_integral({src}, 2u)"),
+        VectorUnary::RoundNearestEvenF16 => format!("xenora_f16_integral({src}, 3u)"),
+        VectorUnary::SatPackU8I16 => format!(
+            "(uint(as_type<uchar>(char(clamp(int(as_type<short>(ushort({src} & 0xffffu))), -128, 127)))) | (uint(as_type<uchar>(char(clamp(int(as_type<short>(ushort({src} >> 16u))), -128, 127)))) << 8u))"
+        ),
+        VectorUnary::FractF16 => format!("xenora_f16_fract({src})"),
+        VectorUnary::FrexpMantF16 => format!("xenora_f16_frexp_mant({src})"),
+        VectorUnary::FrexpExpI16F16 => format!("xenora_f16_frexp_exp({src})"),
+        VectorUnary::FractF32 => format!("xenora_f32_fract({src})"),
+        VectorUnary::FrexpMantF32 => format!("xenora_f32_frexp_mant({src})"),
+        VectorUnary::FrexpExpI32F32 => format!("xenora_f32_frexp_exp({src})"),
+    }
+}
+
 fn vector_expression(operation: VectorBinary, left: &str, right: &str) -> String {
+    let f16 = |value: &str| format!("(({value}) & 0xffffu)");
+    match operation {
+        VectorBinary::AddF16 => {
+            return format!("xenora_f16_add({}, {})", f16(left), f16(right));
+        }
+        VectorBinary::SubF16 => {
+            return format!("xenora_f16_add({}, ({}) ^ 0x8000u)", f16(left), f16(right));
+        }
+        VectorBinary::MulF16 => {
+            return format!("xenora_f16_mul({}, {})", f16(left), f16(right));
+        }
+        VectorBinary::MinF16 => {
+            return format!("xenora_f16_min({}, {})", f16(left), f16(right));
+        }
+        VectorBinary::MaxF16 => {
+            return format!("xenora_f16_max({}, {})", f16(left), f16(right));
+        }
+        VectorBinary::CvtPkrtzF16F32 => {
+            return format!("xenora_pkrtz_f16({left}, {right})");
+        }
+        VectorBinary::PackB32F16 => {
+            return format!("(({left}) & 0xffffu) | ((({right}) & 0xffffu) << 16u)");
+        }
+        VectorBinary::LdexpF16 => {
+            return format!("xenora_f16_ldexp(({left}) & 0xffffu, ({right}) & 0xffffu)");
+        }
+        _ => {}
+    }
     let int = |value: &str| format!("as_type<int>({value})");
     let i24 = |value: &str| format!("(as_type<int>({value} << 8u) >> 8)");
     let u24 = |value: &str| format!("({value} & 0x00ffffffu)");
     match operation {
+        VectorBinary::AddF16
+        | VectorBinary::SubF16
+        | VectorBinary::MulF16
+        | VectorBinary::MinF16
+        | VectorBinary::MaxF16
+        | VectorBinary::FmacF16
+        | VectorBinary::CvtPkrtzF16F32
+        | VectorBinary::PackB32F16
+        | VectorBinary::LdexpF16 => unreachable!("binary16 operations are handled above"),
         VectorBinary::Add => format!("{left} + {right}"),
         VectorBinary::Sub => format!("{left} - {right}"),
         VectorBinary::Xnor => format!("~({left} ^ {right})"),
@@ -579,6 +777,222 @@ fn vector_expression(operation: VectorBinary, left: &str, right: &str) -> String
         VectorBinary::MinF32 => float_select_expression(true, left, right),
         VectorBinary::MaxF32 => float_select_expression(false, left, right),
     }
+}
+
+/// One 16-bit lane of a dword operand: the low half, or the high half moved
+/// down. The shift is on the unsigned word so the conversion only truncates.
+fn packed_half(operand: &str, high: bool) -> String {
+    if high {
+        format!("ushort({operand} >> 16u)")
+    } else {
+        format!("ushort({operand})")
+    }
+}
+
+/// The IR mnemonic of a packed operation (guide 12.10 naming).
+fn packed_ir_name(operation: VectorPacked) -> &'static str {
+    match operation {
+        VectorPacked::AddU16 => "add.u16",
+        VectorPacked::AddI16 => "add.i16",
+        VectorPacked::SubU16 => "sub.u16",
+        VectorPacked::SubI16 => "sub.i16",
+        VectorPacked::MultiplyLowU16 => "mul_lo.u16",
+        VectorPacked::MultiplyAddI16 => "mad.i16",
+        VectorPacked::MultiplyAddU16 => "mad.u16",
+        VectorPacked::MinU16 => "min.u16",
+        VectorPacked::MinI16 => "min.i16",
+        VectorPacked::MaxU16 => "max.u16",
+        VectorPacked::MaxI16 => "max.i16",
+        VectorPacked::ShiftLeftB16 => "lshlrev.b16",
+        VectorPacked::ShiftRightB16 => "lshrrev.b16",
+        VectorPacked::ArithmeticShiftRightI16 => "ashrrev.i16",
+        VectorPacked::Dot2I16 => "dot2.i16",
+        VectorPacked::Dot2U16 => "dot2.u16",
+        VectorPacked::Dot4I8 => "dot4.i8",
+        VectorPacked::Dot4U8 => "dot4.u8",
+        VectorPacked::Dot8I4 => "dot8.i4",
+        VectorPacked::Dot8U4 => "dot8.u4",
+        VectorPacked::AddF16 => "add.f16",
+        VectorPacked::MulF16 => "mul.f16",
+        VectorPacked::MinF16 => "min.f16",
+        VectorPacked::MaxF16 => "max.f16",
+        VectorPacked::FmaF16 => "fma.f16",
+    }
+}
+
+/// The extra IR text of a packed binary16 negate modifier pair, or nothing
+/// when both masks are clear.
+fn packed_neg_suffix(low_neg: u8, high_neg: u8) -> String {
+    let mut suffix = String::new();
+    if low_neg != 0 {
+        suffix.push_str(&format!(" neg_lo={low_neg}"));
+    }
+    if high_neg != 0 {
+        suffix.push_str(&format!(" neg_hi={high_neg}"));
+    }
+    suffix
+}
+
+/// The IR text of the non-default VOP3P selection and clamp fields.
+fn packed_select_ir_suffix(select: PackedSelect) -> String {
+    let mut suffix = String::new();
+    if select.low != 0 {
+        suffix.push_str(&format!(" sel_lo={}", select.low));
+    }
+    if select.high != 0b111 {
+        suffix.push_str(&format!(" sel_hi={}", select.high));
+    }
+    if select.clamp {
+        suffix.push_str(" clamp");
+    }
+    suffix
+}
+
+/// MSL helper suffix of a packed binary16 form (guide 12.10, page 164).
+fn f16_helper_name(operation: VectorPacked) -> &'static str {
+    match operation {
+        VectorPacked::AddF16 => "add",
+        VectorPacked::MulF16 => "mul",
+        VectorPacked::MinF16 => "min",
+        VectorPacked::MaxF16 => "max",
+        VectorPacked::FmaF16 => "fma",
+        _ => unreachable!("only the packed binary16 forms use the binary16 template"),
+    }
+}
+
+/// MSL helper suffix of a dot product (guide 12.10, printed pages 164-165).
+fn dot_helper_name(operation: VectorPacked) -> &'static str {
+    match operation {
+        VectorPacked::Dot2I16 => "dot2_i16",
+        VectorPacked::Dot2U16 => "dot2_u16",
+        VectorPacked::Dot4I8 => "dot4_i8",
+        VectorPacked::Dot4U8 => "dot4_u8",
+        VectorPacked::Dot8I4 => "dot8_i4",
+        VectorPacked::Dot8U4 => "dot8_u4",
+        _ => unreachable!("only the six dot products use the dot template"),
+    }
+}
+
+/// The MSL expression of a two-source VOP3P packed operation on the raw dword
+/// words, honouring the OP_SEL/OP_SEL_HI half selection and CLAMP.
+///
+/// Every half is computed on `ushort` or a wider integer, so the 16-bit
+/// results wrap at 16 bits unless CLAMP is set, in which case the integer
+/// add and subtract forms saturate to their signed or unsigned range (guide
+/// 6.5, printed page 48). The shifts read the low-half count from S0[3:0] and
+/// the high-half count from S0[19:16] of the selected count half.
+fn packed_expression(
+    operation: VectorPacked,
+    left: &str,
+    right: &str,
+    select: PackedSelect,
+) -> String {
+    let half = |high: bool| {
+        let mask = if high { select.high } else { select.low };
+        let first = packed_half(left, mask & 1 != 0);
+        let second = packed_half(right, (mask >> 1) & 1 != 0);
+        match operation {
+            VectorPacked::AddI16 => {
+                if select.clamp {
+                    format!(
+                        "xenora_sat_i16(int(as_type<short>(ushort({first}))) + int(as_type<short>(ushort({second}))))"
+                    )
+                } else {
+                    format!("ushort({first} + {second})")
+                }
+            }
+            VectorPacked::AddU16 => {
+                if select.clamp {
+                    format!("xenora_sat_u16(ulong({first}) + ulong({second}))")
+                } else {
+                    format!("ushort({first} + {second})")
+                }
+            }
+            VectorPacked::SubI16 => {
+                if select.clamp {
+                    format!(
+                        "xenora_sat_i16(int(as_type<short>(ushort({first}))) - int(as_type<short>(ushort({second}))))"
+                    )
+                } else {
+                    format!("ushort({first} - {second})")
+                }
+            }
+            VectorPacked::SubU16 => {
+                if select.clamp {
+                    format!("xenora_sat_u16_signed(long({first}) - long({second}))")
+                } else {
+                    format!("ushort({first} - {second})")
+                }
+            }
+            VectorPacked::MultiplyLowU16 => {
+                format!("ushort(uint({first}) * uint({second}))")
+            }
+            // Guide 12.10: MIN keeps S0 on a strict compare, MAX keeps S0 when
+            // S0 >= S1. The operands are 16-bit integers, so equal halves have
+            // identical bits and the tie direction only matters as documentation.
+            VectorPacked::MinU16 => format!("({first} < {second} ? {first} : {second})"),
+            VectorPacked::MaxU16 => format!("({first} >= {second} ? {first} : {second})"),
+            VectorPacked::MinI16 => {
+                format!("as_type<short>({first}) < as_type<short>({second}) ? {first} : {second}")
+            }
+            VectorPacked::MaxI16 => {
+                format!("as_type<short>({first}) >= as_type<short>({second}) ? {first} : {second}")
+            }
+            VectorPacked::ShiftLeftB16 => format!("ushort(uint({second}) << ({first} & 0xfu))"),
+            VectorPacked::ShiftRightB16 => format!("ushort(uint({second}) >> ({first} & 0xfu))"),
+            VectorPacked::ArithmeticShiftRightI16 => {
+                format!("ushort(as_type<short>({second}) >> ({first} & 0xfu))")
+            }
+            VectorPacked::MultiplyAddI16
+            | VectorPacked::MultiplyAddU16
+            | VectorPacked::Dot2I16
+            | VectorPacked::Dot2U16
+            | VectorPacked::Dot4I8
+            | VectorPacked::Dot4U8
+            | VectorPacked::Dot8I4
+            | VectorPacked::Dot8U4
+            | VectorPacked::FmaF16
+            | VectorPacked::AddF16
+            | VectorPacked::MulF16
+            | VectorPacked::MinF16
+            | VectorPacked::MaxF16 => {
+                unreachable!("this operation has a dedicated three-source or binary16 template")
+            }
+        }
+    };
+    format!("(uint({}) | (uint({}) << 16u))", half(false), half(true))
+}
+
+/// The MSL expression of a VOP3P packed multiply-add, honouring OP_SEL and
+/// CLAMP. The product and the sum wrap at 16 bits, or saturate to the signed or
+/// unsigned 16-bit range when CLAMP is set.
+fn packed_mad_expression(
+    operation: VectorPacked,
+    first: &str,
+    second: &str,
+    third: &str,
+    select: PackedSelect,
+) -> String {
+    debug_assert!(operation.is_multiply_add());
+    let signed = matches!(operation, VectorPacked::MultiplyAddI16);
+    let half = |high: bool| {
+        let mask = if high { select.high } else { select.low };
+        let a = packed_half(first, mask & 1 != 0);
+        let b = packed_half(second, (mask >> 1) & 1 != 0);
+        let c = packed_half(third, (mask >> 2) & 1 != 0);
+        if select.clamp {
+            if signed {
+                format!(
+                    "xenora_sat_i16(int(as_type<short>(ushort({a}))) * int(as_type<short>(ushort({b}))) + int(as_type<short>(ushort({c}))))"
+                )
+            } else {
+                format!("xenora_sat_u16(ulong({a}) * ulong({b}) + ulong({c}))")
+            }
+        } else {
+            format!("ushort(uint({a}) * uint({b}) + uint({c}))")
+        }
+    };
+    format!("(uint({}) | (uint({}) << 16u))", half(false), half(true))
 }
 
 fn float_arithmetic(left: &str, symbol: &str, right: &str) -> String {
@@ -721,12 +1135,163 @@ pub fn compile_with(
     let ternaries = operations
         .iter()
         .any(|(_, operation)| matches!(operation, Op::Ternary(_, _, _, _)));
-    let helpers = match (ternaries, samples) {
-        (true, true) => format!("{MED3_F32_HELPERS}{SAMPLE_DOMAIN_HELPERS}"),
-        (true, false) => MED3_F32_HELPERS.to_string(),
-        (false, true) => SAMPLE_DOMAIN_HELPERS.to_string(),
-        (false, false) => String::new(),
-    };
+    let dots = operations
+        .iter()
+        .any(|(_, operation)| matches!(operation, Op::PackedDot(..)));
+    // Helper blocks are emitted only when the operations need them, so a
+    // shader that just widens binary16 does not carry the packed arithmetic and
+    // packed templates.
+    let packed_f16 = operations
+        .iter()
+        .any(|(_, operation)| matches!(operation, Op::PackedF16 { .. } | Op::PackedF16Fma { .. }));
+    let half_conversion = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::ConvertF16ToF32
+                    | VectorUnary::ConvertF32ToF16
+                    | VectorUnary::ConvertF16ToU16
+                    | VectorUnary::ConvertF16ToI16,
+                _
+            )
+        )
+    });
+    let integer_to_half = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::ConvertU16ToF16 | VectorUnary::ConvertI16ToF16,
+                _
+            )
+        )
+    });
+    let mut helpers = String::new();
+    if ternaries {
+        helpers.push_str(MED3_F32_HELPERS);
+    }
+    if samples {
+        helpers.push_str(SAMPLE_DOMAIN_HELPERS);
+    }
+    if dots {
+        helpers.push_str(DOT_HELPERS);
+    }
+    let med3_f16 = operations
+        .iter()
+        .any(|(_, operation)| matches!(operation, Op::Ternary(VectorTernary::Med3F16, _, _, _)));
+    let ldexp_f16 = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Binary(Binary::Vector(operation), _, _) if operation.is_ldexp_f16()
+        )
+    });
+    let half_binary = operations.iter().any(|(_, operation)| match operation {
+        Op::Binary(Binary::Vector(operation), _, _) => operation.is_f16(),
+        Op::Ternary(
+            VectorTernary::FmaF16 | VectorTernary::Min3F16 | VectorTernary::Max3F16,
+            _,
+            _,
+            _,
+        ) => true,
+        _ => false,
+    });
+    let pkrtz = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Binary(Binary::Vector(operation), _, _) if operation.is_pkrtz()
+        )
+    });
+    let half_fract = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::FractF16 | VectorUnary::FrexpMantF16 | VectorUnary::FrexpExpI16F16,
+                _
+            )
+        )
+    });
+    if packed_f16 || integer_to_half || half_fract || half_binary || med3_f16 {
+        helpers.push_str(F16_CLASSIFY_HELPERS);
+    }
+    if packed_f16 || half_binary || med3_f16 {
+        helpers.push_str(F16_ARITHMETIC_HELPERS);
+    }
+    if packed_f16 {
+        helpers.push_str(F16_PACKED_HELPERS);
+    }
+    if integer_to_half {
+        helpers.push_str(F16_INTEGER_HELPERS);
+    }
+    if half_conversion {
+        helpers.push_str(F16_CONVERSION_HELPERS);
+    }
+    let half_rounding = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::TruncateF16
+                    | VectorUnary::FloorF16
+                    | VectorUnary::CeilingF16
+                    | VectorUnary::RoundNearestEvenF16,
+                _
+            )
+        )
+    });
+    if half_rounding {
+        helpers.push_str(F16_ROUNDING_HELPERS);
+    }
+    if half_fract {
+        helpers.push_str(F16_FRACT_HELPERS);
+    }
+    if pkrtz {
+        helpers.push_str(PKRTZ_HELPERS);
+    }
+    if ldexp_f16 {
+        helpers.push_str(F16_LDEXP_HELPERS);
+    }
+    if med3_f16 {
+        helpers.push_str(F16_MED3_HELPERS);
+    }
+    let f32_fract = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::FractF32 | VectorUnary::FrexpMantF32 | VectorUnary::FrexpExpI32F32,
+                _
+            )
+        )
+    });
+    if f32_fract {
+        helpers.push_str(F32_FRACT_HELPERS);
+    }
+    let float_int = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Unary(
+                VectorUnary::ConvertF32ToU32
+                    | VectorUnary::ConvertF32ToI32
+                    | VectorUnary::ConvertI4ToF32,
+                _
+            )
+        )
+    });
+    if float_int {
+        helpers.push_str(FLOAT_INT_HELPERS);
+    }
+    let saturating = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Packed {
+                select: PackedSelect { clamp: true, .. },
+                ..
+            } | Op::PackedMad {
+                select: PackedSelect { clamp: true, .. },
+                ..
+            }
+        )
+    });
+    if saturating {
+        helpers.push_str(PACKED_SAT_HELPERS);
+    }
     let mut msl = format!(
         "#include <metal_stdlib>\nusing namespace metal;\n{helpers}kernel void {ENTRY_POINT}(\n    device const uint* input [[buffer(0)]],\n    device uint* output [[buffer(1)]],\n{sampled}    uint index [[thread_position_in_grid]]{grid}) {{\n"
     );
@@ -790,6 +1355,26 @@ pub fn compile_with(
                     VectorUnary::ConvertUbyte1ToF32 => "cvt.f32.ubyte1",
                     VectorUnary::ConvertUbyte2ToF32 => "cvt.f32.ubyte2",
                     VectorUnary::ConvertUbyte3ToF32 => "cvt.f32.ubyte3",
+                    VectorUnary::ConvertF16ToF32 => "cvt.f32.f16",
+                    VectorUnary::ConvertF32ToF16 => "cvt.f16.f32",
+                    VectorUnary::ConvertU16ToF16 => "cvt.f16.u16",
+                    VectorUnary::ConvertI16ToF16 => "cvt.f16.i16",
+                    VectorUnary::ConvertF16ToU16 => "cvt.u16.f16",
+                    VectorUnary::ConvertF16ToI16 => "cvt.i16.f16",
+                    VectorUnary::ConvertF32ToU32 => "cvt.u32.f32",
+                    VectorUnary::ConvertF32ToI32 => "cvt.i32.f32",
+                    VectorUnary::ConvertI4ToF32 => "cvt.f32.i4",
+                    VectorUnary::TruncateF16 => "trunc.f16",
+                    VectorUnary::FloorF16 => "floor.f16",
+                    VectorUnary::CeilingF16 => "ceil.f16",
+                    VectorUnary::RoundNearestEvenF16 => "rndne.f16",
+                    VectorUnary::SatPackU8I16 => "sat.pk.u8.i16",
+                    VectorUnary::FractF16 => "fract.f16",
+                    VectorUnary::FrexpMantF16 => "frexp.mant.f16",
+                    VectorUnary::FrexpExpI16F16 => "frexp.exp.i16.f16",
+                    VectorUnary::FractF32 => "fract.f32",
+                    VectorUnary::FrexpMantF32 => "frexp.mant.f32",
+                    VectorUnary::FrexpExpI32F32 => "frexp.exp.i32.f32",
                 };
                 (
                     format!("{dest} = {mnemonic} {source}"),
@@ -801,9 +1386,93 @@ pub fn compile_with(
                 format!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::Ternary(kind, first, second, third) => (
-                format!("{dest} = ternary.{kind:?} {first}, {second}, {third}"),
+                format!(
+                    "{dest} = {} {first}, {second}, {third}",
+                    match kind {
+                        VectorTernary::Med3F32 => "ternary.Med3F32",
+                        VectorTernary::FmaF16 => "fmac.f16",
+                        VectorTernary::Min3F16 => "min3.f16",
+                        VectorTernary::Max3F16 => "max3.f16",
+                        VectorTernary::Med3F16 => "med3.f16",
+                    }
+                ),
                 format!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
+            Op::Packed {
+                op,
+                first,
+                second,
+                select,
+            } => {
+                let suffix = packed_select_ir_suffix(select);
+                (
+                    format!(
+                        "{dest} = packed.{} {first}, {second}{suffix}",
+                        packed_ir_name(op)
+                    ),
+                    format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                )
+            }
+            Op::PackedMad {
+                op,
+                first,
+                second,
+                third,
+                select,
+            } => {
+                let suffix = packed_select_ir_suffix(select);
+                (
+                    format!(
+                        "{dest} = packed.{} {first}, {second}, {third}{suffix}",
+                        packed_ir_name(op)
+                    ),
+                    format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                )
+            }
+            Op::PackedDot(kind, first, second, third) => (
+                format!(
+                    "{dest} = packed.{} {first}, {second}, {third}",
+                    packed_ir_name(kind)
+                ),
+                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            ),
+            Op::PackedF16 {
+                op,
+                first,
+                second,
+                low_neg,
+                high_neg,
+                select,
+            } => {
+                let suffix =
+                    packed_neg_suffix(low_neg, high_neg) + &packed_select_ir_suffix(select);
+                (
+                    format!(
+                        "{dest} = packed.{} {first}, {second}{suffix}",
+                        packed_ir_name(op)
+                    ),
+                    format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                )
+            }
+            Op::PackedF16Fma {
+                op,
+                first,
+                second,
+                third,
+                low_neg,
+                high_neg,
+                select,
+            } => {
+                let suffix =
+                    packed_neg_suffix(low_neg, high_neg) + &packed_select_ir_suffix(select);
+                (
+                    format!(
+                        "{dest} = packed.{} {first}, {second}, {third}{suffix}",
+                        packed_ir_name(op)
+                    ),
+                    format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                )
+            }
             Op::ScalarBranch { target, taken } => {
                 let _ = writeln!(
                     ir,
@@ -1157,6 +1826,727 @@ static inline uint xenora_med3_f32(uint a, uint b, uint c) {
 /// is -0.0 or the exact binary32 value of a level below `levels`, the domain
 /// `xenora_ref::texture_sampling::lod_to_mip` accepts.
 const SAMPLE_DOMAIN_HELPERS: &str = "static inline bool xenora_finite(uint bits) {\n    return (bits & 0x7f800000u) != 0x7f800000u;\n}\nstatic inline bool xenora_whole_level(uint bits, uint levels) {\n    if (bits == 0x80000000u) { return true; }\n    for (uint level = 0u; level < levels; ++level) {\n        if (bits == as_type<uint>(float(level))) { return true; }\n    }\n    return false;\n}\n";
+
+/// MSL helpers for the integer CLAMP saturation of the packed forms (guide
+/// 6.5, printed page 48): signed and unsigned 16-bit saturation of an exact
+/// integer result.
+const PACKED_SAT_HELPERS: &str = "static inline uint xenora_sat_i16(int v) {
+    int clamped = v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
+    return uint(as_type<ushort>(short(clamped)));
+}
+static inline uint xenora_sat_u16(ulong v) {
+    return v > ulong(65535) ? 65535u : uint(v);
+}
+static inline uint xenora_sat_u16_signed(long v) {
+    if (v < 0) { return 0u; }
+    return v > 65535 ? 65535u : uint(v);
+}
+";
+
+/// MSL helpers for the integer dot products (guide 12.10, printed pages
+/// 164-165). Every lane is extracted with masks and sign-extended by an
+/// unsigned multiply by an all-ones mask, then the products and the 32-bit
+/// accumulator are added with wrapping `uint` arithmetic. No floating-point
+/// operation is involved, so Metal math modes cannot change the result.
+const DOT_HELPERS: &str = "static inline uint xenora_sext16(uint v) {
+    return (v & 0xffffu) | (0xffff0000u * ((v >> 15u) & 1u));
+}
+static inline uint xenora_sext8(uint v) {
+    return (v & 0xffu) | (0xffffff00u * ((v >> 7u) & 1u));
+}
+static inline uint xenora_sext4(uint v) {
+    return (v & 0xfu) | (0xfffffff0u * ((v >> 3u) & 1u));
+}
+static inline uint xenora_dot2_i16(uint a, uint b, uint c) {
+    return xenora_sext16(a) * xenora_sext16(b)
+        + xenora_sext16(a >> 16u) * xenora_sext16(b >> 16u) + c;
+}
+static inline uint xenora_dot2_u16(uint a, uint b, uint c) {
+    return (a & 0xffffu) * (b & 0xffffu) + (a >> 16u) * (b >> 16u) + c;
+}
+static inline uint xenora_dot4_i8(uint a, uint b, uint c) {
+    return xenora_sext8(a) * xenora_sext8(b)
+        + xenora_sext8(a >> 8u) * xenora_sext8(b >> 8u)
+        + xenora_sext8(a >> 16u) * xenora_sext8(b >> 16u)
+        + xenora_sext8(a >> 24u) * xenora_sext8(b >> 24u) + c;
+}
+static inline uint xenora_dot4_u8(uint a, uint b, uint c) {
+    return (a & 0xffu) * (b & 0xffu)
+        + ((a >> 8u) & 0xffu) * ((b >> 8u) & 0xffu)
+        + ((a >> 16u) & 0xffu) * ((b >> 16u) & 0xffu)
+        + ((a >> 24u) & 0xffu) * ((b >> 24u) & 0xffu) + c;
+}
+static inline uint xenora_dot8_i4(uint a, uint b, uint c) {
+    return xenora_sext4(a) * xenora_sext4(b)
+        + xenora_sext4(a >> 4u) * xenora_sext4(b >> 4u)
+        + xenora_sext4(a >> 8u) * xenora_sext4(b >> 8u)
+        + xenora_sext4(a >> 12u) * xenora_sext4(b >> 12u)
+        + xenora_sext4(a >> 16u) * xenora_sext4(b >> 16u)
+        + xenora_sext4(a >> 20u) * xenora_sext4(b >> 20u)
+        + xenora_sext4(a >> 24u) * xenora_sext4(b >> 24u)
+        + xenora_sext4(a >> 28u) * xenora_sext4(b >> 28u) + c;
+}
+static inline uint xenora_dot8_u4(uint a, uint b, uint c) {
+    return (a & 0xfu) * (b & 0xfu)
+        + ((a >> 4u) & 0xfu) * ((b >> 4u) & 0xfu)
+        + ((a >> 8u) & 0xfu) * ((b >> 8u) & 0xfu)
+        + ((a >> 12u) & 0xfu) * ((b >> 12u) & 0xfu)
+        + ((a >> 16u) & 0xfu) * ((b >> 16u) & 0xfu)
+        + ((a >> 20u) & 0xfu) * ((b >> 20u) & 0xfu)
+        + ((a >> 24u) & 0xfu) * ((b >> 24u) & 0xfu)
+        + ((a >> 28u) & 0xfu) * ((b >> 28u) & 0xfu) + c;
+}
+";
+
+/// MSL helpers for the binary16 rounding-to-integral forms (guide 12.8,
+/// printed page 148): the printed trunc/floor/ceil/round-to-nearest-even
+/// pseudocode evaluated exactly on the binary16 fields.
+const F16_ROUNDING_HELPERS: &str =
+    "static inline uint xenora_f16_from_integer(uint sign, uint magnitude) {
+    if (magnitude == 0u) { return sign; }
+    uint top = 31u - clz(magnitude);
+    uint fraction = top <= 10u ? ((magnitude << (10u - top)) & 0x3ffu) : 0u;
+    return sign | ((top + 15u) << 10u) | fraction;
+}
+static inline uint xenora_f16_integral(uint h, uint mode) {
+    uint bits = h & 0xffffu;
+    uint sign = bits & 0x8000u;
+    uint e = (bits >> 10u) & 0x1fu;
+    uint f = bits & 0x3ffu;
+    if (e == 31u) { return f != 0u ? 0x7e00u : bits; }
+    if (e == 0u) {
+        if (f == 0u) { return bits; }
+        if (mode == 0u) { return sign; }
+        if (mode == 1u) { return sign != 0u ? 0xbc00u : 0x0000u; }
+        if (mode == 2u) { return sign != 0u ? 0x8000u : 0x3c00u; }
+        return sign;
+    }
+    int eu = int(e) - 15;
+    if (eu >= 11) { return bits; }
+    uint drop = uint(10 - eu);
+    uint mag = f | 0x400u;
+    uint whole = mag >> drop;
+    uint frac = mag & ((1u << drop) - 1u);
+    if (frac == 0u) { return bits; }
+    uint negative = sign != 0u;
+    uint magnitude;
+    if (mode == 0u) {
+        magnitude = whole;
+    } else if (mode == 1u) {
+        magnitude = negative ? whole + 1u : whole;
+    } else if (mode == 2u) {
+        magnitude = negative ? whole : whole + 1u;
+    } else {
+        uint mid = 1u << (drop - 1u);
+        magnitude = whole + ((frac > mid || (frac == mid && (whole & 1u) == 1u)) ? 1u : 0u);
+    }
+    uint result_sign = negative ? 0x8000u : 0u;
+    return xenora_f16_from_integer(result_sign, magnitude);
+}
+";
+
+/// MSL helper for the packed binary32-to-binary16 conversion with
+/// round-toward-zero (guide 12.7, printed page 135).
+const PKRTZ_HELPERS: &str = "static inline uint xenora_f32_to_f16_rtz(uint bits) {
+    uint sign = bits >> 31u;
+    uint e = (bits >> 23u) & 0xffu;
+    uint f = bits & 0x7fffffu;
+    if (e == 255u) {
+        if (f != 0u) { return 0x7e00u; }
+        return (sign << 15u) | 0x7c00u;
+    }
+    if (e == 0u) { return sign << 15u; }
+    int eu = int(e) - 127;
+    if (eu > 15) { return (sign << 15u) | 0x7c00u; }
+    uint sig = f | 0x800000u;
+    if (eu >= -14) {
+        uint e16 = uint(eu + 15);
+        uint mant = (sig >> 13u) & 0x3ffu;
+        return (sign << 15u) | (e16 << 10u) | mant;
+    }
+    int shift = -eu - 1;
+    uint value = shift >= 32 ? 0u : (sig >> uint(shift));
+    return (sign << 15u) | (value & 0xffffu);
+}
+static inline uint xenora_pkrtz_f16(uint first, uint second) {
+    return xenora_f32_to_f16_rtz(first) | (xenora_f32_to_f16_rtz(second) << 16u);
+}
+";
+
+/// MSL helpers for the binary16 fractional part and free-exponent forms (guide
+/// 12.8, printed pages 148-149): the exact residual rounded once through the
+/// shared binary16 round kernel, the normalized binary significant and the
+/// two's-complement free exponent.
+const F16_FRACT_HELPERS: &str = "static inline uint xenora_f16_fract(uint h) {
+    uint bits = h & 0xffffu;
+    uint sign = bits & 0x8000u;
+    uint e = (bits >> 10u) & 0x1fu;
+    uint f = bits & 0x3ffu;
+    if (e == 31u) { return 0x7e00u; }
+    if (e == 0u) {
+        if (f == 0u) { return 0u; }
+        if (sign == 0u) { return bits; }
+        return xenora_f16_round(0u, ulong((1u << 24u) - f), -24);
+    }
+    int eu = int(e) - 15;
+    if (eu >= 11) { return 0u; }
+    uint drop = uint(10 - eu);
+    uint mag = f | 0x400u;
+    uint rem = mag & ((1u << drop) - 1u);
+    if (rem == 0u) { return 0u; }
+    if (sign == 0u) { return xenora_f16_round(0u, ulong(rem), eu - 10); }
+    return xenora_f16_round(0u, ulong((1u << drop) - rem), eu - 10);
+}
+static inline uint xenora_f16_frexp_mant(uint h) {
+    uint bits = h & 0xffffu;
+    uint sign = bits & 0x8000u;
+    uint e = (bits >> 10u) & 0x1fu;
+    uint f = bits & 0x3ffu;
+    if (e == 31u) { return bits; }
+    if (e == 0u) {
+        if (f == 0u) { return bits; }
+        uint sig = f;
+        while ((sig & 0x400u) == 0u) { sig <<= 1u; }
+        return sign | (14u << 10u) | (sig & 0x3ffu);
+    }
+    return sign | (14u << 10u) | f;
+}
+static inline uint xenora_f16_frexp_exp(uint h) {
+    uint bits = h & 0xffffu;
+    uint e = (bits >> 10u) & 0x1fu;
+    uint f = bits & 0x3ffu;
+    if (e == 31u) { return 0u; }
+    if (e == 0u) {
+        if (f == 0u) { return 0u; }
+        int shift = 0;
+        while ((f & 0x400u) == 0u) { f <<= 1u; shift += 1; }
+        int exponent = -13 - shift;
+        return uint(exponent) & 0xffffu;
+    }
+    int exponent = int(e) - 14;
+    return uint(exponent) & 0xffffu;
+}
+";
+
+/// MSL helpers for the binary32 fractional part and free-exponent forms (guide
+/// 12.8, printed page 148): the exact residual rounded once through an
+/// integer-only binary32 round-to-nearest-even kernel, the normalized binary
+/// significant and the two's-complement free exponent.
+const F32_FRACT_HELPERS: &str =
+    "static inline uint xenora_f32_from_parts(uint sign, ulong mag, int exp) {
+    if (mag == 0ul) { return sign; }
+    int h = 63 - clz(mag);
+    int e = exp + h;
+    if (e > 127) { return sign | 0x7f800000u; }
+    if (e >= -126) {
+        int drop = h - 23;
+        ulong mant;
+        if (drop > 0) {
+            uint d = uint(drop);
+            mant = mag >> d;
+            ulong rem = mag & ((1ul << d) - 1ul);
+            ulong mid = 1ul << (d - 1u);
+            if (rem > mid || (rem == mid && (mant & 1ul) == 1ul)) { mant += 1ul; }
+        } else {
+            mant = mag << uint(-drop);
+        }
+        if (mant == (1ul << 24)) { mant >>= 1; e += 1; }
+        if (e > 127) { return sign | 0x7f800000u; }
+        return sign | (uint(e + 127) << 23) | (uint(mant) & 0x7fffffu);
+    }
+    int shift = exp + 149;
+    if (shift < 0 || shift >= 64) { return sign; }
+    ulong value = mag >> uint(shift);
+    if (shift > 0) {
+        ulong rem = mag & ((1ul << uint(shift)) - 1ul);
+        ulong mid = 1ul << uint(shift - 1);
+        if (rem > mid || (rem == mid && (value & 1ul) == 1ul)) { value += 1ul; }
+    }
+    return sign | uint(value);
+}
+static inline uint xenora_f32_fract(uint bits) {
+    uint sign = bits >> 31u;
+    uint e = (bits >> 23u) & 0xffu;
+    uint f = bits & 0x7fffffu;
+    if (e == 255u) { return 0x7fc00000u; }
+    if (e == 0u) {
+        if (f == 0u) { return 0u; }
+        if (sign == 0u) { return bits; }
+        return 0x3f800000u;
+    }
+    int eu = int(e) - 127;
+    if (eu >= 23) { return 0u; }
+    ulong mag = ulong(f | 0x800000u);
+    if (sign == 0u) {
+        if (eu < 0) { return bits; }
+        uint drop = uint(23 - eu);
+        ulong rem = mag & ((1ul << drop) - 1ul);
+        if (rem == 0ul) { return 0u; }
+        return xenora_f32_from_parts(0u, rem, eu - 23);
+    }
+    if (eu <= -26) { return 0x3f800000u; }
+    uint drop = uint(23 - eu);
+    ulong rem = mag & ((1ul << drop) - 1ul);
+    if (rem == 0ul) { return 0u; }
+    ulong residual = (1ul << drop) - rem;
+    return xenora_f32_from_parts(0u, residual, eu - 23);
+}
+static inline uint xenora_f32_frexp_mant(uint bits) {
+    uint sign = bits & 0x80000000u;
+    uint e = (bits >> 23u) & 0xffu;
+    uint f = bits & 0x7fffffu;
+    if (e == 255u) { return bits; }
+    if (e == 0u) {
+        if (f == 0u) { return bits; }
+        uint sig = f;
+        while ((sig & 0x800000u) == 0u) { sig <<= 1u; }
+        return sign | (126u << 23u) | (sig & 0x7fffffu);
+    }
+    return sign | (126u << 23u) | f;
+}
+static inline uint xenora_f32_frexp_exp(uint bits) {
+    uint e = (bits >> 23u) & 0xffu;
+    uint f = bits & 0x7fffffu;
+    if (e == 255u) { return 0u; }
+    if (e == 0u) {
+        if (f == 0u) { return 0u; }
+        int shift = 0;
+        while ((f & 0x800000u) == 0u) { f <<= 1u; shift += 1; }
+        return uint(-125 - shift);
+    }
+    return uint(int(e) - 126);
+}
+";
+
+/// MSL helpers for the binary32-to-integer and 4-bit offset conversions
+/// (guide 12.8, printed pages 138-139): truncation toward zero, saturation of
+/// out-of-range values and infinity, NaN to zero, and the exact 4-bit table.
+const FLOAT_INT_HELPERS: &str = "static inline uint xenora_f32_to_i32(uint bits) {
+    uint sign = bits >> 31u;
+    uint raw_exp = (bits >> 23u) & 0xffu;
+    uint fraction = bits & 0x7fffffu;
+    if (raw_exp == 255u) {
+        if (fraction != 0u) { return 0u; }
+        return sign != 0u ? 0x80000000u : 0x7fffffffu;
+    }
+    if (raw_exp == 0u) { return 0u; }
+    int exponent = int(raw_exp) - 127;
+    if (exponent < 0) { return 0u; }
+    // Every value with this weight is at or beyond the signed limit.
+    if (exponent >= 31) { return sign != 0u ? 0x80000000u : 0x7fffffffu; }
+    ulong magnitude = ulong(fraction | 0x800000u);
+    ulong value = exponent >= 23
+        ? magnitude << uint(exponent - 23)
+        : magnitude >> uint(23 - exponent);
+    if (sign != 0u) {
+        if (value >= 0x80000000ul) { return 0x80000000u; }
+        return uint(0x100000000ul - value);
+    }
+    if (value > 0x7ffffffful) { return 0x7fffffffu; }
+    return uint(value);
+}
+static inline uint xenora_f32_to_u32(uint bits) {
+    uint sign = bits >> 31u;
+    uint raw_exp = (bits >> 23u) & 0xffu;
+    uint fraction = bits & 0x7fffffu;
+    if (raw_exp == 255u) {
+        if (fraction != 0u) { return 0u; }
+        return sign != 0u ? 0u : 0xffffffffu;
+    }
+    if (raw_exp == 0u || sign != 0u) { return 0u; }
+    int exponent = int(raw_exp) - 127;
+    if (exponent < 0) { return 0u; }
+    if (exponent >= 32) { return 0xffffffffu; }
+    ulong magnitude = ulong(fraction | 0x800000u);
+    ulong value = exponent >= 23
+        ? magnitude << uint(exponent - 23)
+        : magnitude >> uint(23 - exponent);
+    return value > 0xfffffffful ? 0xffffffffu : uint(value);
+}
+static inline uint xenora_i4_to_f32(uint v) {
+    uint nibble = v & 0xfu;
+    if (nibble == 0u) { return 0u; }
+    uint sign = (nibble & 0x8u) << 28u;
+    uint magnitude = (nibble & 0x8u) != 0u ? (0x10u - nibble) : nibble;
+    uint top = 31u - clz(magnitude);
+    uint exponent = uint(123 + int(top));
+    uint fraction = (magnitude << (23u - top)) & 0x7fffffu;
+    return sign | (exponent << 23u) | fraction;
+}
+";
+
+/// MSL helpers for the packed binary16 forms (guide 12.10, printed page 164).
+///
+/// Every operation is implemented with integer code on the binary16 bits: the
+/// significand and exponent are unpacked, the exact result is formed in 64-bit
+/// integers, and one round-to-nearest-even step produces the binary16 bits. The
+/// pinned modes are the guide's half-precision round-to-nearest-even and
+/// allow-denormals settings (guide 6.4, printed page 47), so no Metal
+/// floating-point operation or math mode can change the result. NaN operands
+/// and NaN results are outside the verified domain (the CPU references refuse
+/// them); the kernels still return a canonical quiet NaN for them.
+/// MSL classification and round-to-nearest-even helpers for binary16 values: sign, magnitude, exponent, NaN/infinity/zero tests and the shared rounding kernel.
+const F16_CLASSIFY_HELPERS: &str = "static inline bool xenora_f16_nan(uint h) {
+    return ((h >> 10u) & 0x1fu) == 0x1fu && (h & 0x3ffu) != 0u;
+}
+static inline bool xenora_f16_inf(uint h) {
+    return ((h >> 10u) & 0x1fu) == 0x1fu && (h & 0x3ffu) == 0u;
+}
+static inline bool xenora_f16_zero(uint h) {
+    return (h & 0x7fffu) == 0u;
+}
+static inline uint xenora_f16_sign(uint h) {
+    return h & 0x8000u;
+}
+static inline ulong xenora_f16_mag(uint h) {
+    uint e = (h >> 10u) & 0x1fu;
+    uint f = h & 0x3ffu;
+    return e == 0u ? ulong(f) : ulong(1024u + f);
+}
+static inline int xenora_f16_expval(uint h) {
+    uint e = (h >> 10u) & 0x1fu;
+    return e == 0u ? -24 : int(e) - 25;
+}
+static inline uint xenora_f16_msb(ulong v) {
+    ulong hi = v >> 32;
+    if (hi != ulong(0)) { return 32u + 31u - clz(uint(hi)); }
+    return 31u - clz(uint(v));
+}
+static inline uint xenora_f16_round(uint sign, ulong mag, int exp) {
+    uint s = sign != 0u ? 0x8000u : 0u;
+    if (mag == ulong(0)) { return s; }
+    uint h = xenora_f16_msb(mag);
+    int e = exp + int(h);
+    if (e > 15) { return s | 0x7c00u; }
+    if (e >= -14) {
+        int drop = int(h) - 10;
+        ulong mant;
+        if (drop > 0) {
+            uint d = uint(drop);
+            mant = mag >> d;
+            ulong rem = mag & ((ulong(1) << d) - ulong(1));
+            ulong mid = ulong(1) << (d - 1u);
+            if (rem > mid || (rem == mid && (mant & ulong(1)) == ulong(1))) { mant += ulong(1); }
+        } else {
+            mant = mag << uint(-drop);
+        }
+        if (mant == ulong(0x800)) { mant = ulong(0x400); e += 1; }
+        if (e > 15) { return s | 0x7c00u; }
+        return s | (uint(e + 15) << 10u) | uint(mant & ulong(0x3ff));
+    }
+    int shift = exp + 24;
+    ulong value = ulong(0);
+    if (shift >= 0) {
+        value = mag << uint(shift);
+    } else {
+        uint d = uint(-shift);
+        if (d < 64u) {
+            ulong v = mag >> d;
+            ulong rem = mag & ((ulong(1) << d) - ulong(1));
+            ulong mid = ulong(1) << (d - 1u);
+            if (rem > mid || (rem == mid && (v & ulong(1)) == ulong(1))) { v += ulong(1); }
+            value = v;
+        }
+    }
+    if (value > ulong(1023)) { return s | 0x0400u; }
+    return s | uint(value);
+}";
+
+/// MSL exact binary16 arithmetic helpers (add, multiply, fused multiply-add, ordered compare, minimum and maximum) built on the classification/rounding block.
+const F16_LDEXP_HELPERS: &str =
+    "static inline uint xenora_f16_ldexp(uint bits, uint exponent_bits) {
+    uint sign = bits & 0x8000u;
+    uint raw = (bits >> 10u) & 0x1fu;
+    uint fraction = bits & 0x3ffu;
+    if (raw == 31u) { return bits; }
+    if (raw == 0u && fraction == 0u) { return sign; }
+    uint mag = raw == 0u ? fraction : 1024u + fraction;
+    int exp = (raw == 0u ? -24 : int(raw) - 25)
+        + ((exponent_bits & 0x8000u) != 0u ? int(exponent_bits | 0xffff0000u)
+                                          : int(exponent_bits));
+    if (exp > 5) { return sign | 0x7c00u; }
+    while (mag < 1024u && exp > -24) { mag <<= 1u; exp -= 1; }
+    if (mag >= 1024u && exp >= -24) {
+        return sign | (uint(exp + 25) << 10u) | (mag - 1024u);
+    }
+    int shift = -(exp + 24);
+    uint q = 0u;
+    if (shift == 0) {
+        q = mag;
+    } else if (shift < 32) {
+        q = mag >> uint(shift);
+        uint mask = (1u << uint(shift)) - 1u;
+        uint remainder = mag & mask;
+        uint halfway = 1u << uint(shift - 1);
+        if (remainder > halfway || (remainder == halfway && (q & 1u) != 0u)) {
+            q += 1u;
+        }
+    }
+    if (q >= 1024u) { return sign | 0x0400u; }
+    return sign | q;
+}
+";
+
+/// MSL helpers for the packed binary16 forms: per-half negate and selection, the [0.0, 1.0] clamp and the two- and three-source packed templates.
+const F16_ARITHMETIC_HELPERS: &str = "static inline uint xenora_f16_add(uint a, uint b) {
+    if (xenora_f16_nan(a) || xenora_f16_nan(b)) { return 0x7e00u; }
+    if (xenora_f16_inf(a) || xenora_f16_inf(b)) {
+        if (xenora_f16_inf(a) && xenora_f16_inf(b) && xenora_f16_sign(a) != xenora_f16_sign(b)) { return 0x7e00u; }
+        return xenora_f16_inf(a) ? a : b;
+    }
+    if (xenora_f16_zero(a) && xenora_f16_zero(b)) {
+        return (xenora_f16_sign(a) != 0u && xenora_f16_sign(b) != 0u) ? 0x8000u : 0u;
+    }
+    if (xenora_f16_zero(a)) { return b; }
+    if (xenora_f16_zero(b)) { return a; }
+    int ea = xenora_f16_expval(a);
+    int eb = xenora_f16_expval(b);
+    int e = ea < eb ? ea : eb;
+    ulong ma = xenora_f16_mag(a) << uint(ea - e);
+    ulong mb = xenora_f16_mag(b) << uint(eb - e);
+    bool sa = xenora_f16_sign(a) != 0u;
+    bool sb = xenora_f16_sign(b) != 0u;
+    if (sa == sb) { return xenora_f16_round(sa ? 1u : 0u, ma + mb, e); }
+    if (ma == mb) { return 0u; }
+    if (ma > mb) { return xenora_f16_round(sa ? 1u : 0u, ma - mb, e); }
+    return xenora_f16_round(sb ? 1u : 0u, mb - ma, e);
+}
+static inline uint xenora_f16_mul(uint a, uint b) {
+    if (xenora_f16_nan(a) || xenora_f16_nan(b)) { return 0x7e00u; }
+    bool sign = (xenora_f16_sign(a) != 0u) != (xenora_f16_sign(b) != 0u);
+    if (xenora_f16_inf(a) || xenora_f16_inf(b)) {
+        if (xenora_f16_zero(a) || xenora_f16_zero(b)) { return 0x7e00u; }
+        return sign ? 0xfc00u : 0x7c00u;
+    }
+    if (xenora_f16_zero(a) || xenora_f16_zero(b)) { return sign ? 0x8000u : 0u; }
+    return xenora_f16_round(sign ? 1u : 0u, xenora_f16_mag(a) * xenora_f16_mag(b),
+                            xenora_f16_expval(a) + xenora_f16_expval(b));
+}
+static inline uint xenora_f16_fma(uint a, uint b, uint c) {
+    if (xenora_f16_nan(a) || xenora_f16_nan(b) || xenora_f16_nan(c)) { return 0x7e00u; }
+    bool psign = (xenora_f16_sign(a) != 0u) != (xenora_f16_sign(b) != 0u);
+    if (xenora_f16_inf(a) || xenora_f16_inf(b)) {
+        if (xenora_f16_zero(a) || xenora_f16_zero(b)) { return 0x7e00u; }
+        if (xenora_f16_inf(c) && (xenora_f16_sign(c) != 0u) != psign) { return 0x7e00u; }
+        return psign ? 0xfc00u : 0x7c00u;
+    }
+    if (xenora_f16_inf(c)) { return c; }
+    if (xenora_f16_zero(a) || xenora_f16_zero(b)) {
+        return xenora_f16_add(psign ? 0x8000u : 0u, c);
+    }
+    ulong pm = xenora_f16_mag(a) * xenora_f16_mag(b);
+    int pe = xenora_f16_expval(a) + xenora_f16_expval(b);
+    if (xenora_f16_zero(c)) { return xenora_f16_round(psign ? 1u : 0u, pm, pe); }
+    int ce = xenora_f16_expval(c);
+    int e = pe < ce ? pe : ce;
+    ulong pv = pm << uint(pe - e);
+    ulong cv = xenora_f16_mag(c) << uint(ce - e);
+    bool csign = xenora_f16_sign(c) != 0u;
+    if (psign == csign) { return xenora_f16_round(psign ? 1u : 0u, pv + cv, e); }
+    if (pv == cv) { return 0u; }
+    if (pv > cv) { return xenora_f16_round(psign ? 1u : 0u, pv - cv, e); }
+    return xenora_f16_round(csign ? 1u : 0u, cv - pv, e);
+}
+static inline bool xenora_f16_mag_less(uint a, uint b) {
+    if (xenora_f16_inf(a)) { return false; }
+    if (xenora_f16_inf(b)) { return true; }
+    ulong ma = xenora_f16_mag(a);
+    ulong mb = xenora_f16_mag(b);
+    if (ma == ulong(0) || mb == ulong(0)) { return ma < mb; }
+    int ea = xenora_f16_expval(a);
+    int eb = xenora_f16_expval(b);
+    if (ea == eb) { return ma < mb; }
+    if (ea > eb) { return (ma << uint(ea - eb)) < mb; }
+    return ma < (mb << uint(eb - ea));
+}
+static inline bool xenora_f16_less(uint a, uint b) {
+    if (xenora_f16_zero(a) && xenora_f16_zero(b)) { return false; }
+    bool sa = xenora_f16_sign(a) != 0u;
+    bool sb = xenora_f16_sign(b) != 0u;
+    if (sa != sb) { return sa; }
+    if (sa) { return xenora_f16_mag_less(b, a); }
+    return xenora_f16_mag_less(a, b);
+}
+static inline uint xenora_f16_min(uint a, uint b) {
+    if (xenora_f16_nan(a) || xenora_f16_nan(b)) { return 0x7e00u; }
+    if (xenora_f16_zero(a) && xenora_f16_zero(b)) { return a | b; }
+    return xenora_f16_less(a, b) ? a : b;
+}
+static inline uint xenora_f16_max(uint a, uint b) {
+    if (xenora_f16_nan(a) || xenora_f16_nan(b)) { return 0x7e00u; }
+    if (xenora_f16_zero(a) && xenora_f16_zero(b)) { return a & b; }
+    return xenora_f16_less(a, b) ? b : a;
+}";
+
+const F16_MED3_HELPERS: &str = "static inline uint xenora_f16_med3(uint a, uint b, uint c) {
+    uint high = xenora_f16_max(xenora_f16_max(a, b), c);
+    if (high == a) { return xenora_f16_max(b, c); }
+    if (high == b) { return xenora_f16_max(a, c); }
+    return xenora_f16_max(a, b);
+}
+";
+
+const F16_PACKED_HELPERS: &str = "static inline uint xenora_f16_neg(uint v, uint neg) {
+    return neg != 0u ? (v ^ 0x8000u) : v;
+}
+static inline uint xenora_f16_pick(uint v, uint high) {
+    return high != 0u ? (v >> 16u) : (v & 0xffffu);
+}
+static inline uint xenora_f16_clamp01(uint v) {
+    uint raised = xenora_f16_max(0x0000u, v);
+    return xenora_f16_min(0x3c00u, raised);
+}
+static inline uint xenora_pk_f16_add(uint a, uint b, uint lo, uint hi, uint sel_lo, uint sel_hi, uint clamp01) {
+    uint al = xenora_f16_neg(xenora_f16_pick(a, sel_lo & 1u), lo & 1u);
+    uint bl = xenora_f16_neg(xenora_f16_pick(b, (sel_lo >> 1u) & 1u), (lo >> 1u) & 1u);
+    uint ah = xenora_f16_neg(xenora_f16_pick(a, sel_hi & 1u), hi & 1u);
+    uint bh = xenora_f16_neg(xenora_f16_pick(b, (sel_hi >> 1u) & 1u), (hi >> 1u) & 1u);
+    uint low = xenora_f16_add(al, bl);
+    uint high = xenora_f16_add(ah, bh);
+    if (clamp01 != 0u) { low = xenora_f16_clamp01(low); high = xenora_f16_clamp01(high); }
+    return low | (high << 16u);
+}
+static inline uint xenora_pk_f16_mul(uint a, uint b, uint lo, uint hi, uint sel_lo, uint sel_hi, uint clamp01) {
+    uint al = xenora_f16_neg(xenora_f16_pick(a, sel_lo & 1u), lo & 1u);
+    uint bl = xenora_f16_neg(xenora_f16_pick(b, (sel_lo >> 1u) & 1u), (lo >> 1u) & 1u);
+    uint ah = xenora_f16_neg(xenora_f16_pick(a, sel_hi & 1u), hi & 1u);
+    uint bh = xenora_f16_neg(xenora_f16_pick(b, (sel_hi >> 1u) & 1u), (hi >> 1u) & 1u);
+    uint low = xenora_f16_mul(al, bl);
+    uint high = xenora_f16_mul(ah, bh);
+    if (clamp01 != 0u) { low = xenora_f16_clamp01(low); high = xenora_f16_clamp01(high); }
+    return low | (high << 16u);
+}
+static inline uint xenora_pk_f16_min(uint a, uint b, uint lo, uint hi, uint sel_lo, uint sel_hi, uint clamp01) {
+    uint al = xenora_f16_neg(xenora_f16_pick(a, sel_lo & 1u), lo & 1u);
+    uint bl = xenora_f16_neg(xenora_f16_pick(b, (sel_lo >> 1u) & 1u), (lo >> 1u) & 1u);
+    uint ah = xenora_f16_neg(xenora_f16_pick(a, sel_hi & 1u), hi & 1u);
+    uint bh = xenora_f16_neg(xenora_f16_pick(b, (sel_hi >> 1u) & 1u), (hi >> 1u) & 1u);
+    uint low = xenora_f16_min(al, bl);
+    uint high = xenora_f16_min(ah, bh);
+    if (clamp01 != 0u) { low = xenora_f16_clamp01(low); high = xenora_f16_clamp01(high); }
+    return low | (high << 16u);
+}
+static inline uint xenora_pk_f16_max(uint a, uint b, uint lo, uint hi, uint sel_lo, uint sel_hi, uint clamp01) {
+    uint al = xenora_f16_neg(xenora_f16_pick(a, sel_lo & 1u), lo & 1u);
+    uint bl = xenora_f16_neg(xenora_f16_pick(b, (sel_lo >> 1u) & 1u), (lo >> 1u) & 1u);
+    uint ah = xenora_f16_neg(xenora_f16_pick(a, sel_hi & 1u), hi & 1u);
+    uint bh = xenora_f16_neg(xenora_f16_pick(b, (sel_hi >> 1u) & 1u), (hi >> 1u) & 1u);
+    uint low = xenora_f16_max(al, bl);
+    uint high = xenora_f16_max(ah, bh);
+    if (clamp01 != 0u) { low = xenora_f16_clamp01(low); high = xenora_f16_clamp01(high); }
+    return low | (high << 16u);
+}
+static inline uint xenora_pk_f16_fma(uint a, uint b, uint c, uint lo, uint hi, uint sel_lo, uint sel_hi, uint clamp01) {
+    uint al = xenora_f16_neg(xenora_f16_pick(a, sel_lo & 1u), lo & 1u);
+    uint bl = xenora_f16_neg(xenora_f16_pick(b, (sel_lo >> 1u) & 1u), (lo >> 1u) & 1u);
+    uint cl = xenora_f16_neg(xenora_f16_pick(c, (sel_lo >> 2u) & 1u), (lo >> 2u) & 1u);
+    uint ah = xenora_f16_neg(xenora_f16_pick(a, sel_hi & 1u), hi & 1u);
+    uint bh = xenora_f16_neg(xenora_f16_pick(b, (sel_hi >> 1u) & 1u), (hi >> 1u) & 1u);
+    uint ch = xenora_f16_neg(xenora_f16_pick(c, (sel_hi >> 2u) & 1u), (hi >> 2u) & 1u);
+    uint low = xenora_f16_fma(al, bl, cl);
+    uint high = xenora_f16_fma(ah, bh, ch);
+    if (clamp01 != 0u) { low = xenora_f16_clamp01(low); high = xenora_f16_clamp01(high); }
+    return low | (high << 16u);
+}";
+
+/// MSL integer-only binary16/binary32 and binary16/integer conversion helpers (guide 12.8).
+const F16_CONVERSION_HELPERS: &str = "static inline uint xenora_f16_to_f32(uint h) {
+    uint bits = h & 0xffffu;
+    uint sign = (bits & 0x8000u) << 16u;
+    uint e = (bits >> 10u) & 0x1fu;
+    uint f = bits & 0x3ffu;
+    if (e == 0u) {
+        if (f == 0u) { return sign; }
+        int exp = -14;
+        while ((f & 0x400u) == 0u) { f <<= 1u; exp -= 1; }
+        return sign | (uint(exp + 127) << 23u) | ((f & 0x3ffu) << 13u);
+    }
+    if (e == 31u) { return sign | 0x7f800000u | (f << 13u); }
+    return sign | ((e + 127u - 15u) << 23u) | (f << 13u);
+}
+static inline uint xenora_f32_to_f16(uint bits) {
+    uint sign = (bits >> 16u) & 0x8000u;
+    uint e = (bits >> 23u) & 0xffu;
+    uint m = bits & 0x7fffffu;
+    if (e == 255u) { return m != 0u ? 0x7e00u : (sign | 0x7c00u); }
+    if (e == 0u) { return sign; }
+    int exp = int(e) - 127;
+    uint significand = m | 0x800000u;
+    if (exp > 15) { return sign | 0x7c00u; }
+    if (exp >= -14) {
+        uint e16 = uint(exp + 15);
+        uint mant = (significand >> 13u) & 0x3ffu;
+        uint round = significand & 0x1fffu;
+        if (round > 0x1000u || (round == 0x1000u && (mant & 1u) == 1u)) { mant += 1u; }
+        if (mant == 0x400u) { mant = 0u; e16 += 1u; }
+        if (e16 >= 31u) { return sign | 0x7c00u; }
+        return sign | (e16 << 10u) | mant;
+    }
+    int shift = -exp - 1;
+    uint value = 0u;
+    bool guard = false;
+    bool sticky = false;
+    if (shift >= 32) {
+        sticky = significand != 0u;
+    } else {
+        uint sh = uint(shift);
+        value = significand >> sh;
+        if (sh > 0u) {
+            guard = ((significand >> (sh - 1u)) & 1u) == 1u;
+            sticky = (significand & ((1u << (sh - 1u)) - 1u)) != 0u;
+        }
+    }
+    if (guard && (sticky || (value & 1u) == 1u)) { value += 1u; }
+    return sign | (value & 0xffffu);
+}
+static inline uint xenora_f16_to_u16(uint h) {
+    uint bits = h & 0xffffu;
+    uint raw_exp = (bits >> 10u) & 0x1fu;
+    uint fraction = bits & 0x3ffu;
+    if (raw_exp == 31u) {
+        if (fraction != 0u) { return 0u; }
+        return (bits & 0x8000u) != 0u ? 0u : 65535u;
+    }
+    if ((bits & 0x8000u) != 0u) { return 0u; }
+    if (raw_exp == 0u) { return 0u; }
+    int exp = int(raw_exp) - 15;
+    ulong magnitude = ulong(fraction | 0x400u);
+    int shift = 10 - exp;
+    ulong value = shift > 0 ? (magnitude >> uint(shift)) : (magnitude << uint(-shift));
+    return value > 65535ul ? 65535u : uint(value);
+}
+static inline uint xenora_f16_to_i16(uint h) {
+    uint bits = h & 0xffffu;
+    uint raw_exp = (bits >> 10u) & 0x1fu;
+    uint fraction = bits & 0x3ffu;
+    bool negative = (bits & 0x8000u) != 0u;
+    if (raw_exp == 31u) {
+        if (fraction != 0u) { return 0u; }
+        return negative ? 0x8000u : 0x7fffu;
+    }
+    long value = 0;
+    if (raw_exp != 0u) {
+        int exp = int(raw_exp) - 15;
+        long magnitude = long(fraction | 0x400u);
+        int shift = 10 - exp;
+        value = shift > 0 ? (magnitude >> uint(shift)) : (magnitude << uint(-shift));
+        if (negative) { value = -value; }
+    }
+    if (value > 32767) { value = 32767; }
+    if (value < -32768) { value = -32768; }
+    return uint(value) & 0xffffu;
+}";
+
+/// MSL 16-bit integer to binary16 helpers; they use the shared rounding kernel from the classification block.
+const F16_INTEGER_HELPERS: &str = "static inline uint xenora_u16_to_f16(uint v) {
+    return xenora_f16_round(0u, ulong(v & 0xffffu), 0);
+}
+static inline uint xenora_i16_to_f16(uint v) {
+    uint bits = v & 0xffffu;
+    uint sign = bits & 0x8000u;
+    ulong mag = sign != 0u ? ulong((~bits + 1u) & 0xffffu) : ulong(bits);
+    return xenora_f16_round(sign, mag, 0);
+}";
 
 /// The synthetic binding ABI load that may provide descriptor register `slot`.
 fn descriptor_load(slot: usize) -> Option<(usize, u32, &'static str)> {
@@ -1679,6 +3069,73 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 };
                 (Some(dst), Op::Binary(Binary::Vector(binary), left, right))
             }
+            Instruction::VectorF16AluVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+            } => {
+                let left = read_vector(src0, &mut operations, &mut facts)?;
+                let right = read_vector(src1, &mut operations, &mut facts)?;
+                let VectorLowering::Binary(binary) = op.base().lowering() else {
+                    return Err(error(
+                        "VOP3 binary16 form with a lane condition is unsupported",
+                    ));
+                };
+                if binary.is_accumulator() {
+                    let accumulator = read(dst)?;
+                    (
+                        Some(dst),
+                        Op::Ternary(VectorTernary::FmaF16, left, right, accumulator),
+                    )
+                } else {
+                    (Some(dst), Op::Binary(Binary::Vector(binary), left, right))
+                }
+            }
+            Instruction::VectorLdexpF16Vop3 {
+                op: _,
+                dst,
+                src0,
+                src1,
+            } => {
+                let first = read_vector(src0, &mut operations, &mut facts)?;
+                let second = read_vector(src1, &mut operations, &mut facts)?;
+                (
+                    Some(dst),
+                    Op::Binary(Binary::Vector(VectorBinary::LdexpF16), first, second),
+                )
+            }
+            Instruction::VectorPackF16Vop3 {
+                op: _,
+                dst,
+                src0,
+                src1,
+            } => {
+                let first = read_vector(src0, &mut operations, &mut facts)?;
+                let second = read_vector(src1, &mut operations, &mut facts)?;
+                (
+                    Some(dst),
+                    Op::Binary(Binary::Vector(VectorBinary::PackB32F16), first, second),
+                )
+            }
+            Instruction::VectorF16TernaryVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+                src2,
+            } => {
+                let first = read_vector(src0, &mut operations, &mut facts)?;
+                let second = read_vector(src1, &mut operations, &mut facts)?;
+                let third = read_vector(src2, &mut operations, &mut facts)?;
+                let operation = match op {
+                    VectorF16TernaryVop3Op::FmaF16 => VectorTernary::FmaF16,
+                    VectorF16TernaryVop3Op::Min3F16 => VectorTernary::Min3F16,
+                    VectorF16TernaryVop3Op::Max3F16 => VectorTernary::Max3F16,
+                    VectorF16TernaryVop3Op::Med3F16 => VectorTernary::Med3F16,
+                };
+                (Some(dst), Op::Ternary(operation, first, second, third))
+            }
             Instruction::VectorFloatAluVop3 {
                 op,
                 dst,
@@ -1753,6 +3210,112 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     neg & 4 != 0,
                 );
                 (Some(dst), Op::Ternary(op.lowering(), first, second, third))
+            }
+            Instruction::VectorPackedVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+                select,
+            } => {
+                let left = read(src0)?;
+                let right = read(src1)?;
+                (
+                    Some(dst),
+                    Op::Packed {
+                        op: op.lowering(),
+                        first: left,
+                        second: right,
+                        select,
+                    },
+                )
+            }
+            Instruction::VectorPackedMadVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+                src2,
+                select,
+            } => {
+                let first = read(src0)?;
+                let second = read(src1)?;
+                let third = read(src2)?;
+                (
+                    Some(dst),
+                    Op::PackedMad {
+                        op: op.lowering(),
+                        first,
+                        second,
+                        third,
+                        select,
+                    },
+                )
+            }
+            Instruction::VectorPackedDotVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+                src2,
+                ..
+            } => {
+                let first = read(src0)?;
+                let second = read(src1)?;
+                let third = read(src2)?;
+                (
+                    Some(dst),
+                    Op::PackedDot(op.lowering(), first, second, third),
+                )
+            }
+            Instruction::VectorPackedFloatVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+                low_neg,
+                high_neg,
+                select,
+            } => {
+                let first = read(src0)?;
+                let second = read(src1)?;
+                (
+                    Some(dst),
+                    Op::PackedF16 {
+                        op: op.lowering(),
+                        first,
+                        second,
+                        low_neg,
+                        high_neg,
+                        select,
+                    },
+                )
+            }
+            Instruction::VectorPackedFloatTernaryVop3 {
+                op,
+                dst,
+                src0,
+                src1,
+                src2,
+                low_neg,
+                high_neg,
+                select,
+            } => {
+                let first = read(src0)?;
+                let second = read(src1)?;
+                let third = read(src2)?;
+                (
+                    Some(dst),
+                    Op::PackedF16Fma {
+                        op: op.lowering(),
+                        first,
+                        second,
+                        third,
+                        low_neg,
+                        high_neg,
+                        select,
+                    },
+                )
             }
             Instruction::ScalarUnary {
                 op: op @ ScalarUnaryOp::MovB32,
@@ -2132,6 +3695,13 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     (src0, src1)
                 };
                 match op.lowering() {
+                    VectorLowering::Binary(binary) if binary.is_accumulator() => {
+                        let accumulator = read(dst)?;
+                        (
+                            Some(dst),
+                            Op::Ternary(VectorTernary::FmaF16, left, right, accumulator),
+                        )
+                    }
                     VectorLowering::Binary(binary) => {
                         (Some(dst), Op::Binary(Binary::Vector(binary), left, right))
                     }
@@ -2399,6 +3969,65 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             Op::Ternary(operator, map(first), map(second), map(third))
         }
         Op::Unary(operator, source) => Op::Unary(operator, map(source)),
+        Op::Packed {
+            op,
+            first,
+            second,
+            select,
+        } => Op::Packed {
+            op,
+            first: map(first),
+            second: map(second),
+            select,
+        },
+        Op::PackedMad {
+            op,
+            first,
+            second,
+            third,
+            select,
+        } => Op::PackedMad {
+            op,
+            first: map(first),
+            second: map(second),
+            third: map(third),
+            select,
+        },
+        Op::PackedDot(operator, first, second, third) => {
+            Op::PackedDot(operator, map(first), map(second), map(third))
+        }
+        Op::PackedF16 {
+            op,
+            first,
+            second,
+            low_neg,
+            high_neg,
+            select,
+        } => Op::PackedF16 {
+            op,
+            first: map(first),
+            second: map(second),
+            low_neg,
+            high_neg,
+            select,
+        },
+        Op::PackedF16Fma {
+            op,
+            first,
+            second,
+            third,
+            low_neg,
+            high_neg,
+            select,
+        } => Op::PackedF16Fma {
+            op,
+            first: map(first),
+            second: map(second),
+            third: map(third),
+            low_neg,
+            high_neg,
+            select,
+        },
         Op::MergeLanes {
             mask,
             active,
@@ -2647,7 +4276,27 @@ fn eval_unary(operator: VectorUnary, source: u32) -> Option<u32> {
         | VectorUnary::ConvertUbyte0ToF32
         | VectorUnary::ConvertUbyte1ToF32
         | VectorUnary::ConvertUbyte2ToF32
-        | VectorUnary::ConvertUbyte3ToF32 => return None,
+        | VectorUnary::ConvertUbyte3ToF32
+        | VectorUnary::ConvertF16ToF32
+        | VectorUnary::ConvertF32ToF16
+        | VectorUnary::ConvertU16ToF16
+        | VectorUnary::ConvertI16ToF16
+        | VectorUnary::ConvertF16ToU16
+        | VectorUnary::ConvertF16ToI16
+        | VectorUnary::ConvertF32ToU32
+        | VectorUnary::ConvertF32ToI32
+        | VectorUnary::ConvertI4ToF32
+        | VectorUnary::TruncateF16
+        | VectorUnary::FloorF16
+        | VectorUnary::CeilingF16
+        | VectorUnary::RoundNearestEvenF16
+        | VectorUnary::SatPackU8I16
+        | VectorUnary::FractF16
+        | VectorUnary::FrexpMantF16
+        | VectorUnary::FrexpExpI16F16
+        | VectorUnary::FractF32
+        | VectorUnary::FrexpMantF32
+        | VectorUnary::FrexpExpI32F32 => return None,
         VectorUnary::Not => !source,
         VectorUnary::ReverseBits => source.reverse_bits(),
         VectorUnary::FindHighUnsigned => {
@@ -2678,7 +4327,7 @@ fn eval_binary(operator: Binary, left: u32, right: u32) -> Option<u32> {
     match operator {
         // Binary32 results are not folded on the CPU: the MSL is the only
         // translator path for them.
-        Binary::Vector(operation) if operation.is_float() => None,
+        Binary::Vector(operation) if operation.is_float() || operation.is_f16() => None,
         Binary::Vector(operation) => Some(eval_vector_binary(operation, left, right)),
     }
 }
@@ -2687,6 +4336,17 @@ fn eval_vector_binary(operation: VectorBinary, left: u32, right: u32) -> u32 {
     let i24 = |value: u32| ((value as i32) << 8) >> 8;
     let u24 = |value: u32| value & 0x00ff_ffff;
     match operation {
+        VectorBinary::AddF16
+        | VectorBinary::SubF16
+        | VectorBinary::MulF16
+        | VectorBinary::MinF16
+        | VectorBinary::MaxF16
+        | VectorBinary::FmacF16
+        | VectorBinary::CvtPkrtzF16F32
+        | VectorBinary::PackB32F16
+        | VectorBinary::LdexpF16 => {
+            unreachable!("binary16 operations are not constant-folded")
+        }
         VectorBinary::Add => left.wrapping_add(right),
         VectorBinary::Sub => left.wrapping_sub(right),
         VectorBinary::Xnor => !(left ^ right),

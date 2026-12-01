@@ -12,8 +12,6 @@ use super::crt::{EINVAL, set_errno};
 use super::crt_callbacks::{start_invalid_parameter, start_invalid_parameter_errno};
 use super::crt_clock::{MAX_UCRT_TIME64, SecureTimeResult, convert_time_s, format_wide_time};
 
-/// The legacy CRT module that pre-UCRT mingw binaries import directly.
-const MSVCRT: &str = "msvcrt.dll";
 const UCRT: &str = "ucrtbase.dll";
 const VCRUNTIME: &str = "vcruntime140.dll";
 const UCRT_TIME_API: &str = "api-ms-win-crt-time-l1-1-0.dll";

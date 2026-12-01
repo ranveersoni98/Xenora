@@ -452,6 +452,7 @@ pub(super) fn reg_create_typed(
 
 /// RegSetValueExW stores the one supported value form — a dword — under
 /// the canonicalized name.
+#[allow(clippy::too_many_arguments)] // Preserves the Win32 RegSetValueEx arguments and guest context.
 pub(super) fn reg_set_typed(
     state: &ServicesState,
     teb: u64,

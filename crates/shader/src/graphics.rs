@@ -303,6 +303,8 @@ fn graphics_unary(op: VectorUnaryOp) -> bool {
             | VectorUnaryOp::ConvertF16ToI16
             | VectorUnaryOp::ConvertF32ToU32
             | VectorUnaryOp::ConvertF32ToI32
+            | VectorUnaryOp::ConvertRpiF32ToI32
+            | VectorUnaryOp::ConvertFlrF32ToI32
             | VectorUnaryOp::ConvertI4ToF32
             | VectorUnaryOp::TruncateF16
             | VectorUnaryOp::FloorF16
@@ -440,6 +442,8 @@ fn uses_float_int(stage: &StageIr) -> bool {
             Op::Unary(
                 VectorUnary::ConvertF32ToU32
                     | VectorUnary::ConvertF32ToI32
+                    | VectorUnary::ConvertRpiF32ToI32
+                    | VectorUnary::ConvertFlrF32ToI32
                     | VectorUnary::ConvertI4ToF32,
                 _
             )
@@ -480,6 +484,15 @@ fn lift(
                 .ok_or_else(|| error("source VGPR is uninitialized or reserved"))
         };
         match instruction {
+            Instruction::VectorUnaryVop3 { op, dst, src }
+                if !exporting && graphics_unary(op.base()) =>
+            {
+                if stage == Stage::Pixel && dst < 2 {
+                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                }
+                registers[usize::from(dst)] =
+                    Some(ir.push(Some(offset), Op::Unary(op.base().lowering(), read(src)?)));
+            }
             Instruction::VectorUnary {
                 op,
                 dst,
@@ -715,6 +728,9 @@ fn lift(
                     }
                     VectorSource::Scalar(_) => {
                         return Err(error("graphics move from an SGPR is unsupported"));
+                    }
+                    VectorSource::Dpp(_) => {
+                        return Err(error("DPP-modified source is unsupported in MSL"));
                     }
                 };
                 registers[usize::from(dst)] = Some(value);

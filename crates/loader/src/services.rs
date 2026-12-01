@@ -4236,6 +4236,32 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// _findfirst64i32 opens the CRT search snapshot in the mingw layout.
+    pub fn crt_findfirst(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findfirst_typed(context.state, teb, context.memory, input, output)
+    }
+
+    /// _findnext64i32 answers the next entry of the CRT search snapshot.
+    pub fn crt_findnext(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findnext_typed(context.state, teb, context.memory, handle, output)
+    }
+
+    /// _findclose releases the CRT search snapshot.
+    pub fn crt_findclose(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findclose_typed(context.state, teb, context.memory, handle)
+    }
+
     /// FindFirstFileW opens a search snapshot of the directory, wide form.
     pub fn find_first_file_w(
         context: &mut ServiceContext<'_>,

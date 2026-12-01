@@ -832,6 +832,89 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
 
 // ---- typed find-files services, one per catalog handler ----
 
+/// _findclose releases the search snapshot, a bad handle ending with -1
+/// and EBADF.
+pub(super) fn crt_findclose_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+        drop(objects);
+        super::crt::set_errno(memory, teb, super::crt_files::EBADF)?;
+        return Ok(u64::MAX);
+    }
+    objects.handles.remove(&handle);
+    Ok(0)
+}
+
+/// The CRT search is the same snapshot the kernel32 search hands out; only
+/// the record layout and the error channel differ: errno and -1 instead of
+/// GetLastError and INVALID_HANDLE_VALUE. A search that finds nothing sets
+/// ENOENT.
+pub(super) fn crt_findfirst_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = read_guest_path_a(memory, input).map_err(ExitReason::MemoryFault)? else {
+        super::crt::set_errno(memory, teb, super::crt_files::EINVAL)?;
+        return Ok(u64::MAX);
+    };
+    match find_first(state, memory, &path, output, crt_write_finddata64i32, 0) {
+        Ok(handle) => Ok(handle),
+        Err(code) => {
+            let errno = match code {
+                FILE_NOT_FOUND | PATH_NOT_FOUND => super::crt_files::ENOENT,
+                ERROR_NOACCESS => super::crt_files::EACCES,
+                ERROR_NOT_ENOUGH_MEMORY => super::crt_files::ENOMEM,
+                _ => super::crt_files::EINVAL,
+            };
+            super::crt::set_errno(memory, teb, errno)?;
+            Ok(u64::MAX)
+        }
+    }
+}
+
+/// _findnext64i32 answers the next entry of the CRT search snapshot,
+/// ending with -1 and ENOENT when it is exhausted.
+pub(super) fn crt_findnext_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let error = {
+        let mut objects = state.objects.lock().expect("guest object state");
+        let Some(GuestObject::Search(search)) = objects.handles.get_mut(&handle) else {
+            drop(objects);
+            super::crt::set_errno(memory, teb, super::crt_files::EINVAL)?;
+            return Ok(u64::MAX);
+        };
+        let Some(entry) = search.entries.get(search.next) else {
+            drop(objects);
+            super::crt::set_errno(memory, teb, super::crt_files::ENOENT)?;
+            return Ok(u64::MAX);
+        };
+        if crt_write_finddata64i32(memory, output, entry).is_err() {
+            Some(super::crt_files::EACCES)
+        } else {
+            search.next += 1;
+            None
+        }
+    };
+    if let Some(error) = error {
+        super::crt::set_errno(memory, teb, error)?;
+        return Ok(u64::MAX);
+    }
+    Ok(0)
+}
+
 /// FindFirstFile of either width: the search root resolves exactly as
 /// opening a file does, and only the trailing component is the wildcard
 /// pattern.
@@ -2279,87 +2362,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(buffer)
     });
 
-    // The CRT search is the same snapshot the kernel32 search hands out;
-    // only the record layout and the error channel differ: errno and -1
-    // instead of GetLastError and INVALID_HANDLE_VALUE. A search that finds
-    // nothing sets ENOENT.
-    let crt_first = Arc::clone(state);
-    registry.register(UCRT, "_findfirst64i32", move |args, cpu, memory| {
-        let Some(path) = read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            super::crt::set_errno(memory, cpu.gs_base, super::crt_files::EINVAL)?;
-            return Ok(u64::MAX);
-        };
-        match find_first(
-            &crt_first,
-            memory,
-            &path,
-            args.rdx,
-            crt_write_finddata64i32,
-            0,
-        ) {
-            Ok(handle) => Ok(handle),
-            Err(code) => {
-                let errno = match code {
-                    FILE_NOT_FOUND | PATH_NOT_FOUND => super::crt_files::ENOENT,
-                    ERROR_NOACCESS => super::crt_files::EACCES,
-                    ERROR_NOT_ENOUGH_MEMORY => super::crt_files::ENOMEM,
-                    _ => super::crt_files::EINVAL,
-                };
-                super::crt::set_errno(memory, cpu.gs_base, errno)?;
-                Ok(u64::MAX)
-            }
-        }
-    });
-
-    let crt_next = Arc::clone(state);
-    registry.register(UCRT, "_findnext64i32", move |args, cpu, memory| {
-        let error = {
-            let mut objects = crt_next.objects.lock().expect("guest object state");
-            let Some(GuestObject::Search(search)) = objects.handles.get_mut(&args.rcx) else {
-                super::crt::set_errno(memory, cpu.gs_base, super::crt_files::EINVAL)?;
-                return Ok(u64::MAX);
-            };
-            let Some(entry) = search.entries.get(search.next) else {
-                drop(objects);
-                super::crt::set_errno(memory, cpu.gs_base, super::crt_files::ENOENT)?;
-                return Ok(u64::MAX);
-            };
-            if crt_write_finddata64i32(memory, args.rdx, entry).is_err() {
-                Some(super::crt_files::EACCES)
-            } else {
-                search.next += 1;
-                None
-            }
-        };
-        if let Some(error) = error {
-            super::crt::set_errno(memory, cpu.gs_base, error)?;
-            return Ok(u64::MAX);
-        }
-        Ok(0)
-    });
-
-    let crt_close = Arc::clone(state);
-    registry.register(UCRT, "_findclose", move |args, cpu, memory| {
-        let mut objects = crt_close.objects.lock().expect("guest object state");
-        if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
-            drop(objects);
-            super::crt::set_errno(memory, cpu.gs_base, super::crt_files::EBADF)?;
-            return Ok(u64::MAX);
-        }
-        objects.handles.remove(&args.rcx);
-        Ok(0)
-    });
-
-    for symbol in [
-        "_fullpath",
-        "_findfirst64i32",
-        "_findnext64i32",
-        "_findclose",
-    ] {
-        registry.alias(CRT_FILESYSTEM_API, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
-    }
+    registry.alias(CRT_FILESYSTEM_API, UCRT, "_fullpath");
+    registry.set_status(UCRT, "_fullpath", ServiceStatus::Partial);
 
     let peek = Arc::clone(state);
 

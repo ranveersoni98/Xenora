@@ -165,9 +165,8 @@ reference rasteriser remains the default on hosts without a GPU.
 - No primitive restart. A flat draw is a triangle list with a discarded
   trailing partial triangle. Any positive instance count draws the image of
   one instance, and zero instances draw nothing. The guest service uses start
-  instance zero. A textured non-indexed draw is one instance of one
-  triangle. Indexed draws accept one instance of a triangle list, including
-  textured indexed draws.
+  instance zero. Textured non-indexed and indexed draws accept one
+  instance of a triangle list, discarding a trailing partial triangle.
 - Vertex records are a `float4` position, plus a `float4` texture coordinate
   for a textured draw.
 - Render targets and textures are `R8G8B8A8_UNORM`, at most 64 by 64.

@@ -41,15 +41,30 @@ Both classes support `IUnknown` and their factories support `IClassFactory`.
 successful request. The final `Release` frees the checked guest allocation.
 The two classes share a 256-live-object limit and the synthetic module's
 server lock count. `DllCanUnloadNow` reports eligibility. Activation requires
-COM initialization and an in-process class context. Aggregation and remote
-activation remain unsupported. The registry currently contains these two
+COM initialization and an in-process class context. Each object and factory
+belongs to its creating apartment generation. Multiple MTA members along with
+independent STA generations are tracked until their last member exits or
+uninitializes. Calls with an HRESULT on live interfaces refuse uninitialized
+or wrong-apartment callers. Invalid AddRef and Release calls terminate guest
+execution explicitly. An explicit final COM uninitialization reclaims abandoned allocations when the
+owning apartment ends. Following guest thread exit, cleanup occurs on the next
+classic COM fixture service. Aggregation and remote activation remain
+unsupported. The registry currently contains these two
 original classes, with no installed Windows classes, registry-based server
 discovery or guest-provided class factory registration.
 
 ### Windows Runtime
 
 `RoInitialize` and `RoUninitialize` share the base COM initialization calls.
-The extension tracks its own balanced successful Windows Runtime initializations.
+The extension tracks its own balanced successful Windows Runtime initializations,
+while object lifetime follows the shared COM apartment generation. A COM-only
+MTA member can preserve that generation when a WinRT MTA member departs.
+WinRT interface use and activation still require a successful `RoInitialize`
+for the calling thread. The fixture preserves the underlying COM initialization
+HRESULT, so its first Ro call after a matching Co-only initialization returns
+`S_FALSE`. Public documentation does not establish that mixed API result
+sequence. WinRT abandoned objects are reclaimed on the next WinRT service after
+their underlying COM apartment ends.
 `RoGetActivationFactory` and `RoActivateInstance` recognize the case-sensitive
 runtime class name `Xenora.Runtime.Object`. Factories implement
 `IUnknown`, `IInspectable` and `IActivationFactory`; instances implement
@@ -107,8 +122,10 @@ claims result in explicit refusals.
   interface identity, reference lifetime, unsupported IIDs, unregistered classes,
   and initialization of a main STA and worker MTA at two scheduler quanta. It
   also shares one retained reference to the immutable, host-dispatched `Value`
-  object between threads in the same MTA. The COM class model still needs
-  general apartment checks and marshaling to handle other classes. The separately
+  object between threads in the same MTA, checks HRESULT refusals from
+  uninitialized and wrong-apartment workers, and verifies reclamation of 256
+  objects left by a retired STA worker. General proxy marshaling remains
+  unsupported. The separately
   compiled `stale.exe` probes immediately freed object storage and must terminate
   with a memory fault. Addresses may be reused by later allocations. The test
   also attempts to start without fixture opt-in.
@@ -119,10 +136,11 @@ claims result in explicit refusals.
   nested initialization and transfers one retained reference to an MTA worker.
   It also consumes a reference transferred from a worker that leaves the MTA
   and verifies that abandoned STA worker objects do not exhaust the runtime.
-  The WinRT model assigns generations to initialized apartments and shares an
-  MTA generation between tracked RoInitialize members. Calls outside the
-  owning generation are refused. Mixed COM/WinRT apartment lifetimes, general
-  proxy marshaling, system class activation and metadata discovery remain
+  It also preserves a transferred object through a COM-only MTA member until
+  that member initializes WinRT. The WinRT model uses the shared COM apartment
+  generation, including COM-only members. Interface calls require successful
+  `RoInitialize` and the owning generation. General proxy marshaling, system
+  class activation and metadata discovery remain
   unsupported. The fixture supports at most 256 active strings and 256 active
   interface objects, and 4096 UTF-16 code units per HSTRING.
 - `automation.cpp` exercises BSTR embedded NUL and byte length, deep copying and

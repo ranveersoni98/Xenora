@@ -7,6 +7,7 @@ mod automation;
 mod winrt;
 
 use super::ServicesState;
+use super::com::{ApartmentIdentity, CO_E_NOTINITIALIZED};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError};
@@ -29,6 +30,7 @@ pub const IID_VALUE: [u8; 16] = [
 const IID_UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const IID_FACTORY: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+const RPC_E_WRONG_THREAD: u64 = 0x8001_010e;
 const E_UNEXPECTED: u64 = 0x8000_ffff;
 const E_POINTER: i32 = 0x8000_4003u32 as i32;
 const E_OUTOFMEMORY: i32 = 0x8007_000eu32 as i32;
@@ -50,6 +52,7 @@ struct Object {
     kind: Kind,
     class: Class,
     references: u32,
+    apartment: ApartmentIdentity,
 }
 #[derive(Default)]
 pub(super) struct Fixture {
@@ -79,6 +82,7 @@ impl Fixture {
         memory: &mut GuestMemory,
         kind: Kind,
         class: Class,
+        apartment: ApartmentIdentity,
     ) -> Result<u64, ExitReason> {
         let methods = self.methods.ok_or(UNSUPPORTED)?;
         if self.objects.len() == LIMIT {
@@ -124,6 +128,7 @@ impl Fixture {
                 kind,
                 class,
                 references: 1,
+                apartment,
             },
         );
         Ok(address)
@@ -138,15 +143,28 @@ impl Fixture {
         Ok(())
     }
 
+    fn caller_error(
+        &self,
+        address: u64,
+        apartment: Option<ApartmentIdentity>,
+    ) -> Result<Option<u64>, ExitReason> {
+        let Some(apartment) = apartment else {
+            return Ok(Some(CO_E_NOTINITIALIZED as u32 as u64));
+        };
+        let object = self.objects.get(&address).ok_or(UNSUPPORTED)?;
+        Ok((object.apartment != apartment).then_some(RPC_E_WRONG_THREAD))
+    }
+
     fn create(
         &mut self,
         memory: &mut GuestMemory,
         kind: Kind,
         class: Class,
+        apartment: ApartmentIdentity,
         output: u64,
     ) -> Result<i32, ExitReason> {
         memory.check_write(output, 8).map_err(fault)?;
-        let address = self.allocate(memory, kind, class)?;
+        let address = self.allocate(memory, kind, class, apartment)?;
         if address == 0 {
             return Ok(E_OUTOFMEMORY);
         }
@@ -158,6 +176,36 @@ impl Fixture {
     }
 }
 
+/// Retire synthetic objects when their apartment has ended. The snapshot
+/// releases the COM lock before taking the fixture lock. The guest scheduler
+/// serializes service calls and memory operations.
+pub(super) fn retire_inactive(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+) -> Result<(), ExitReason> {
+    let active = state.com().active_identities();
+    let mut fixture = state.com_fixture.lock().expect("COM fixture");
+    let retired: Vec<u64> = fixture
+        .objects
+        .iter()
+        .filter(|(_, object)| !active.contains(&object.apartment))
+        .map(|(&address, _)| address)
+        .collect();
+    for address in retired {
+        fixture.destroy(memory, address)?;
+    }
+    Ok(())
+}
+
+fn caller_identity(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+) -> Result<Option<ApartmentIdentity>, ExitReason> {
+    retire_inactive(state, memory)?;
+    Ok(state.com().identity(teb))
+}
+
 /// Returns `None` when the opt-in fixture does not own this class ID.
 pub(super) struct Activation<'a> {
     pub clsid: &'a [u8; 16],
@@ -166,6 +214,7 @@ pub(super) struct Activation<'a> {
     pub output: u64,
     pub factory: bool,
     pub class_context: u32,
+    pub apartment: ApartmentIdentity,
 }
 
 pub(super) fn activate(
@@ -173,6 +222,7 @@ pub(super) fn activate(
     memory: &mut GuestMemory,
     request: Activation<'_>,
 ) -> Result<Option<i32>, ExitReason> {
+    retire_inactive(state, memory)?;
     let mut fixture = state.com_fixture.lock().expect("COM fixture");
     let Some(&class) = fixture.classes.get(request.clsid) else {
         return Ok(None);
@@ -192,7 +242,7 @@ pub(super) fn activate(
         return Ok(Some(E_NOINTERFACE));
     }
     fixture
-        .create(memory, kind, class, request.output)
+        .create(memory, kind, class, request.apartment, request.output)
         .map(Some)
 }
 
@@ -203,6 +253,7 @@ pub(super) struct MultiActivation<'a> {
     pub output: u64,
     pub records: Vec<u8>,
     pub iids: Vec<[u8; 16]>,
+    pub apartment: ApartmentIdentity,
 }
 
 pub(super) fn activate_multiple(
@@ -210,6 +261,7 @@ pub(super) fn activate_multiple(
     memory: &mut GuestMemory,
     mut request: MultiActivation<'_>,
 ) -> Result<Option<i32>, ExitReason> {
+    retire_inactive(state, memory)?;
     let mut fixture = state.com_fixture.lock().expect("COM fixture");
     let Some(&class) = fixture.classes.get(request.clsid) else {
         return Ok(None);
@@ -220,6 +272,9 @@ pub(super) fn activate_multiple(
     if request.outer != 0 {
         return Ok(Some(CLASS_E_NOAGGREGATION));
     }
+    memory
+        .check_write(request.output, request.records.len())
+        .map_err(fault)?;
     let supported = request
         .iids
         .iter()
@@ -228,7 +283,7 @@ pub(super) fn activate_multiple(
     let address = if supported == 0 {
         0
     } else {
-        fixture.allocate(memory, Kind::Object, class)?
+        fixture.allocate(memory, Kind::Object, class, request.apartment)?
     };
     if supported != 0 && address == 0 {
         return Ok(Some(E_OUTOFMEMORY));
@@ -271,13 +326,17 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         MODULE,
         "QueryInterface",
         ServiceStatus::Partial,
-        move |args, _, memory| {
+        move |args, cpu, memory| {
+            let apartment = caller_identity(&state_query, memory, cpu.gs_base)?;
             if args.r8 == 0 {
                 return Ok(E_POINTER as u32 as u64);
             }
             memory.write_u64(args.r8, 0).map_err(fault)?;
             let iid = read_guid(memory, args.rdx)?;
             let mut fixture = state_query.com_fixture.lock().expect("COM fixture");
+            if let Some(error) = fixture.caller_error(args.rcx, apartment)? {
+                return Ok(error);
+            }
             let object = fixture.objects.get_mut(&args.rcx).ok_or(UNSUPPORTED)?;
             if !supports(object.kind, object.class, &iid) {
                 return Ok(E_NOINTERFACE as u32 as u64);
@@ -293,8 +352,12 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         MODULE,
         "AddRef",
         ServiceStatus::Partial,
-        move |args, _, _| {
+        move |args, cpu, memory| {
+            let apartment = caller_identity(&state_add, memory, cpu.gs_base)?;
             let mut fixture = state_add.com_fixture.lock().expect("COM fixture");
+            if fixture.caller_error(args.rcx, apartment)?.is_some() {
+                return Err(UNSUPPORTED);
+            }
             let object = fixture.objects.get_mut(&args.rcx).ok_or(UNSUPPORTED)?;
             object.references = object.references.checked_add(1).ok_or(UNSUPPORTED)?;
             Ok(u64::from(object.references))
@@ -305,8 +368,12 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         MODULE,
         "Release",
         ServiceStatus::Partial,
-        move |args, _, memory| {
+        move |args, cpu, memory| {
+            let apartment = caller_identity(&state_release, memory, cpu.gs_base)?;
             let mut fixture = state_release.com_fixture.lock().expect("COM fixture");
+            if fixture.caller_error(args.rcx, apartment)?.is_some() {
+                return Err(UNSUPPORTED);
+            }
             let object = fixture.objects.get_mut(&args.rcx).ok_or(UNSUPPORTED)?;
             let remaining = object.references.checked_sub(1).ok_or(UNSUPPORTED)?;
             if remaining == 0 {
@@ -322,22 +389,28 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         MODULE,
         "CreateInstance",
         ServiceStatus::Partial,
-        move |args, _, memory| {
+        move |args, cpu, memory| {
+            let apartment = caller_identity(&state_create, memory, cpu.gs_base)?;
             if args.r9 == 0 {
                 return Ok(E_POINTER as u32 as u64);
             }
             memory.write_u64(args.r9, 0).map_err(fault)?;
             let iid = read_guid(memory, args.r8)?;
             let mut fixture = state_create.com_fixture.lock().expect("COM fixture");
+            if let Some(error) = fixture.caller_error(args.rcx, apartment)? {
+                return Ok(error);
+            }
             let Some(Object {
                 kind: Kind::Factory,
                 class,
+                apartment,
                 ..
             }) = fixture.objects.get(&args.rcx)
             else {
                 return Err(UNSUPPORTED);
             };
             let class = *class;
+            let apartment = *apartment;
             if args.rdx != 0 {
                 return Ok(CLASS_E_NOAGGREGATION as u32 as u64);
             }
@@ -345,7 +418,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
                 return Ok(E_NOINTERFACE as u32 as u64);
             }
             fixture
-                .create(memory, Kind::Object, class, args.r9)
+                .create(memory, Kind::Object, class, apartment, args.r9)
                 .map(|hr| hr as u32 as u64)
         },
     );
@@ -354,11 +427,16 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         MODULE,
         "GetValue",
         ServiceStatus::Partial,
-        move |args, _, memory| {
+        move |args, cpu, memory| {
+            let apartment = caller_identity(&state_value, memory, cpu.gs_base)?;
             if args.rdx == 0 {
                 return Ok(E_POINTER as u32 as u64);
             }
+            memory.check_write(args.rdx, 4).map_err(fault)?;
             let fixture = state_value.com_fixture.lock().expect("COM fixture");
+            if let Some(error) = fixture.caller_error(args.rcx, apartment)? {
+                return Ok(error);
+            }
             if !fixture
                 .objects
                 .get(&args.rcx)
@@ -375,8 +453,12 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         MODULE,
         "LockServer",
         ServiceStatus::Partial,
-        move |args, _, _| {
+        move |args, cpu, memory| {
+            let apartment = caller_identity(&state_lock, memory, cpu.gs_base)?;
             let mut fixture = state_lock.com_fixture.lock().expect("COM fixture");
+            if let Some(error) = fixture.caller_error(args.rcx, apartment)? {
+                return Ok(error);
+            }
             if !fixture
                 .objects
                 .get(&args.rcx)
@@ -402,7 +484,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         MODULE,
         "DllCanUnloadNow",
         ServiceStatus::Partial,
-        move |_, _, _| {
+        move |_, _, memory| {
+            retire_inactive(&state_unload, memory)?;
             let fixture = state_unload.com_fixture.lock().expect("COM fixture");
             Ok(u64::from(
                 fixture.server_locks != 0 || !fixture.objects.is_empty(),

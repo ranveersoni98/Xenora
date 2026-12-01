@@ -28,6 +28,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::ServicesState;
 use super::msvc_ios_storage::Storage;
 use super::msvc_locale::{Shared as LocaleShared, delete_locale, new_default_locale};
 use crate::Win64Args;
@@ -36,22 +37,6 @@ use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, MemoryPermissions, PROCESS_HEAP};
 
 const MODULE: &str = "msvcp140.dll";
-const BASIC_IOS_CTOR: &str = "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ";
-const BASIC_IOS_DTOR: &str = "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ";
-const WIDE_BASIC_IOS_CTOR: &str = "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ";
-const WIDE_BASIC_IOS_DTOR: &str = "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ";
-const BASIC_IOS_INIT: &str = "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z";
-const BASIC_ISTREAM_CTOR: &str = "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z";
-const BASIC_ISTREAM_DTOR: &str = "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ";
-const BASIC_IOSTREAM_CTOR: &str = "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z";
-const BASIC_IOSTREAM_DTOR: &str = "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ";
-const WIDE_BASIC_IOSTREAM_CTOR: &str = "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z";
-const WIDE_BASIC_IOSTREAM_DTOR: &str = "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ";
-const IOS_BASE_CTOR: &str = "??0ios_base@std@@IEAA@XZ";
-const IOS_BASE_DTOR: &str = "??1ios_base@std@@UEAA@XZ";
-const RDBUF_GET: &str = "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ";
-const RDBUF_SET: &str = "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z";
-const SET_RDBUF: &str = "?set_rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@@Z";
 
 // Virtual-table data imports of the `basic_ios` family. These are the symbols
 // the public Microsoft runtime exports as data and that any compiled guest
@@ -486,144 +471,169 @@ pub(super) fn register_vftables(registry: &mut ImportRegistry, storage: &Arc<Sto
     }
 }
 
-pub(super) fn register(
-    registry: &mut ImportRegistry,
-    locale_state: LocaleShared,
-    storage: &Arc<Storage>,
-) {
-    registry.register_with_status(
-        MODULE,
-        IOS_BASE_CTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| construct_ios_base(memory, args.rcx),
-    );
-    registry.register_with_status(
-        MODULE,
-        BASIC_IOS_CTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| construct_basic_ios(memory, args.rcx),
-    );
-    let shared = Arc::clone(&locale_state);
-    registry.register_with_status(
-        MODULE,
-        BASIC_IOS_INIT,
-        ServiceStatus::Partial,
-        move |args, _, memory| initialize(memory, args.rcx, args.rdx, args.r8 != 0, false, &shared),
-    );
-    let shared = Arc::clone(storage);
-    registry.register_with_status(
-        MODULE,
-        IOS_BASE_DTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| destroy_base(memory, &shared, args.rcx),
-    );
-    let shared = Arc::clone(storage);
-    registry.register_with_status(
-        MODULE,
-        BASIC_IOS_DTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_ios(memory, &shared, args.rcx),
-    );
-    registry.register_with_status(
-        MODULE,
-        WIDE_BASIC_IOS_CTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| construct_basic_ios(memory, args.rcx),
-    );
-    let shared = Arc::clone(storage);
-    registry.register_with_status(
-        MODULE,
-        WIDE_BASIC_IOS_DTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_ios(memory, &shared, args.rcx),
-    );
-    let shared = Arc::clone(&locale_state);
-    registry.register_with_status(
-        MODULE,
-        BASIC_ISTREAM_CTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            construct_basic_istream(
-                memory,
-                args.rcx,
-                args.rdx,
-                args.r8 != 0,
-                args.r9 != 0,
-                &shared,
-            )
-        },
-    );
-    registry.register_with_status(
-        MODULE,
-        BASIC_ISTREAM_DTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_istream(memory, args.rcx),
-    );
-    let shared = Arc::clone(storage);
-    registry.register_with_status(
-        MODULE,
-        "??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
-        ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_istream_vbase(memory, &shared, args.rcx),
-    );
-    let shared = Arc::clone(&locale_state);
-    registry.register_with_status(
-        MODULE,
-        BASIC_IOSTREAM_CTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, false, &shared),
-    );
-    let shared = Arc::clone(storage);
-    registry.register_with_status(
-        MODULE,
-        BASIC_IOSTREAM_DTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_iostream(memory, &shared, args.rcx),
-    );
-    let shared = Arc::clone(&locale_state);
-    registry.register_with_status(
-        MODULE,
-        WIDE_BASIC_IOSTREAM_CTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| construct_basic_iostream(memory, args.rcx, args.rdx, true, &shared),
-    );
-    let shared = Arc::clone(storage);
-    registry.register_with_status(
-        MODULE,
-        WIDE_BASIC_IOSTREAM_DTOR,
-        ServiceStatus::Partial,
-        move |args, _, memory| destroy_basic_iostream(memory, &shared, args.rcx),
-    );
-    // The narrow buffer accessors. `rdbuf()` answers the borrowed pointer,
-    // `rdbuf(new)` runs the replacement with the documented `clear()` update
-    // and `set_rdbuf` changes the pointer silently.
-    registry.register_with_status(
-        MODULE,
-        RDBUF_GET,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            memory
-                .read_u64(field(args.rcx, 72)?)
-                .map_err(ExitReason::MemoryFault)
-        },
-    );
-    registry.register_with_status(
-        MODULE,
-        RDBUF_SET,
-        ServiceStatus::Partial,
-        move |args, _, memory| rdbuf_replace(memory, args.rcx, args.rdx),
-    );
-    registry.register_with_status(
-        MODULE,
-        SET_RDBUF,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            memory
-                .write_u64(field(args.rcx, 72)?, args.rdx)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(0)
-        },
-    );
+// ---- typed implementations, one per catalog handler ----
+
+/// ios_base constructor: initialize the base subobject exactly as the
+/// handwritten body did.
+pub(super) fn ios_base_ctor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    construct_ios_base(memory, object)
+}
+
+/// basic_ios constructors, both narrow and wide spellings.
+pub(super) fn basic_ios_ctor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    construct_basic_ios(memory, object)
+}
+
+/// basic_ios::init, binding the stream buffer through the shared locale state.
+pub(super) fn basic_ios_init_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+    noinit: u64,
+) -> Result<u64, ExitReason> {
+    initialize(
+        memory,
+        object,
+        buffer,
+        noinit != 0,
+        false,
+        &state.msvc_locale_shared,
+    )
+}
+
+/// ios_base destructor: release the sparse storage nodes exactly as the
+/// handwritten body did.
+pub(super) fn ios_base_dtor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    destroy_base(memory, &state.msvc_ios_storage, object)
+}
+
+/// basic_ios destructors, both narrow and wide spellings.
+pub(super) fn basic_ios_dtor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    destroy_basic_ios(memory, &state.msvc_ios_storage, object)
+}
+
+/// basic_istream constructor, with the initialization and virtual-base flags
+/// the public constructor form carries.
+pub(super) fn basic_istream_ctor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+    noinit: u64,
+    vbase: u64,
+) -> Result<u64, ExitReason> {
+    construct_basic_istream(
+        memory,
+        object,
+        buffer,
+        noinit != 0,
+        vbase != 0,
+        &state.msvc_locale_shared,
+    )
+}
+
+/// basic_istream destructor.
+pub(super) fn basic_istream_dtor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    destroy_basic_istream(memory, object)
+}
+
+/// basic_istream virtual-base destructor, releasing the sparse storage.
+pub(super) fn basic_istream_vbase_dtor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    destroy_basic_istream_vbase(memory, &state.msvc_ios_storage, object)
+}
+
+/// basic_iostream constructor, narrow spelling.
+pub(super) fn basic_iostream_ctor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+) -> Result<u64, ExitReason> {
+    construct_basic_iostream(memory, object, buffer, false, &state.msvc_locale_shared)
+}
+
+/// basic_iostream constructor, wide spelling.
+pub(super) fn wide_basic_iostream_ctor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+) -> Result<u64, ExitReason> {
+    construct_basic_iostream(memory, object, buffer, true, &state.msvc_locale_shared)
+}
+
+/// basic_iostream destructors, both narrow and wide spellings.
+pub(super) fn basic_iostream_dtor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    destroy_basic_iostream(memory, &state.msvc_ios_storage, object)
+}
+
+/// rdbuf query: the stream buffer pointer field.
+pub(super) fn rdbuf_get_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    memory
+        .read_u64(field(object, 72)?)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// rdbuf replacement, answering the previous buffer.
+pub(super) fn rdbuf_set_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    rdbuf_replace(memory, object, buffer)
+}
+
+/// set_rdbuf: overwrite the stream buffer pointer field.
+pub(super) fn set_rdbuf_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    memory
+        .write_u64(field(object, 72)?, buffer)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(0)
 }
 
 #[cfg(test)]

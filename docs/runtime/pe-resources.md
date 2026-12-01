@@ -197,7 +197,24 @@ overwrites its fifth slot before returning. Both language leaves reach the
 callback with the full restored context. Every call checks native DBT
 dispatch with zero interpreter fallback instructions.
 
+The independently compiled [resource API package](../../fixtures/pe/resources/api/README.md)
+adds real PE imports, an exported DLL function returning its relocated
+image base, and resource compiler output. The normal package startup path
+binds the executable's resource and version APIs and that DLL export.
+Both images are rebased, with one applied DIR64 relocation each. The
+compiled guest exits zero after 19 numbered checks. Changing the final
+byte of its DLL's French payload reaches exit code 9, rather than an import
+or loader refusal. On the local native ARM64 run, the successful compiled
+guest retired 1,080 instructions (114 interpreter fallbacks, 298 native
+DBT dispatches), and the negative control retired 724 instructions
+(78 fallbacks, 199 native dispatches). These counts describe the measured
+synthetic runs. The explicit ABI witnesses retain their zero-fallback
+checks. Both package tests still supply the resource lifecycle hooks
+explicitly.
+
+
 ```sh
+fixtures/pe/resources/api/build.sh --check
 cargo test --locked -p xenora-loader --test guest_pe_resources --target aarch64-apple-darwin
 ```
 

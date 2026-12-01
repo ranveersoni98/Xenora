@@ -36,6 +36,7 @@ Xenora is an independent, open-source compatibility research project built prima
 | Guest CPU | Bounded x86-64 execution and partial ARM64 recompilation |
 | PE loader | Synthetic PE execution and static inspection |
 | Runtime | Partial imports, memory, threading and system services |
+| Audio | [Guest XAudio2 and WASAPI PCM rendering, with opt-in CoreAudio](docs/runtime/xaudio2.md) |
 | GPU | Partial RDNA 2 → Metal shader translation |
 | Graphics | Offscreen rendering, blending, depth and indexed draws |
 | Textures | Block-compressed texture upload, readback and partial decoding |
@@ -55,6 +56,18 @@ open build/Xenora.app
 ```
 
 Select **Run trusted fixture** to verify the guest display using an original test program.
+
+Play the original combined XAudio2 and WASAPI audio fixture on the default
+macOS output device:
+
+```sh
+XENORA_AUDIO_OUTPUT=coreaudio cargo run --locked -p xenora -- \
+    run --experimental --pe fixtures/pe/audio-stream/audio-stream.exe --max-steps 2000000
+```
+
+The guest audio pipeline uses headless PCM capture by default. See the
+[guest audio contract](docs/runtime/xaudio2.md) for supported formats and
+interfaces.
 
 Run a persistent synthetic session from the terminal:
 

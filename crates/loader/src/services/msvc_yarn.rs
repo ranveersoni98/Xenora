@@ -31,6 +31,7 @@
 //! boundary must not turn them into successful no-ops.
 
 use crate::cpu::ExitReason;
+#[cfg(test)]
 use crate::imports::ImportRegistry;
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 
@@ -169,13 +170,6 @@ fn assign_pointer(
             .map_err(ExitReason::MemoryFault)?;
     }
     Ok(object)
-}
-
-/// Register all eleven exported members of one `_Yarn` specialization.
-pub(super) fn register(_registry: &mut ImportRegistry) {
-    // Every service in this module lives in the typed runtime-service
-    // catalog: the Yarn string helper lifetimes, assignments and accessors
-    // across the narrow and wide element families.
 }
 
 // ---- typed implementations, one per catalog handler ----

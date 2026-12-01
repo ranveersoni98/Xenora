@@ -1011,6 +1011,61 @@ fn reference_op(instruction: Instruction) -> Op {
                 BufferStoreWidth::Dword => RefStoreWidth::Dword,
             },
         },
+        Instruction::DataShareWrite {
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareWrite {
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareWrite2 {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+        } => Op::DataShareWrite2 {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+        },
+        Instruction::DataShareRead { dst, addr, offset } => Op::DataShareRead { dst, addr, offset },
+        Instruction::DataShareRead2 {
+            dst,
+            addr,
+            offset0,
+            offset1,
+        } => Op::DataShareRead2 {
+            dst,
+            addr,
+            offset0,
+            offset1,
+        },
+        Instruction::DataShareAtomicAdd {
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicAdd {
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareAtomicAddReturn {
+            dst,
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicAddReturn {
+            dst,
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::Barrier => Op::Barrier,
         Instruction::WaitLoad => Op::WaitRead,
         Instruction::WaitScalarLoad => Op::WaitScalar,
         Instruction::ScalarBufferLoad {
@@ -2101,6 +2156,23 @@ fn compares_fixture_instructions_against_llvm() {
         "{count} three-way instruction comparisons across {} forms",
         forms.len()
     );
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn data_share_fixtures_match_llvm() {
+    let fixtures: [(&[u8], usize); 3] = [
+        (include_bytes!("../../../fixtures/rdna2/data-share.bin"), 15),
+        (include_bytes!("../../../fixtures/rdna2/data-share-pair.bin"), 16),
+        (include_bytes!("../../../fixtures/rdna2/data-share-atomic.bin"), 12),
+    ];
+    let mut forms = std::collections::BTreeSet::new();
+    for (fixture, count) in fixtures {
+        assert_eq!(compare_against_llvm(fixture, &mut forms), count);
+    }
+    for form in ["ds_write_b32", "ds_write2_b32", "ds_read_b32", "ds_read2_b32", "ds_add_u32", "ds_add_rtn_u32", "s_barrier"] {
+        assert!(forms.contains(form), "missing {form}");
+    }
 }
 
 #[test]

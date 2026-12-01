@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 470 |
+| Services with a declared ABI | 461 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 455 |
-| Unique handler implementations | 411 |
-| Implemented | 150 |
-| Partial | 320 |
+| Generated adapters | 446 |
+| Unique handler implementations | 402 |
+| Implemented | 143 |
+| Partial | 318 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 470 |
+| Conformance-tested through guest dispatch | 461 |
 | API-set aliases (not services) | 442 |
 | Independently accepted | 0 |
 
@@ -354,17 +354,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Cnd_register_at_thread_exit` | `(cnd: ptr, mtx: ptr, res: ptr) -> u64` | implemented | never: recording the notification always succeeds |
 | `msvcp140.dll!_Cnd_unregister_at_thread_exit` | `(mtx: ptr) -> u64` | implemented | never: dropping the registrations always succeeds |
 | `msvcp140.dll!_Cnd_do_broadcast_at_thread_exit` | `() -> u64` | implemented | never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires |
-| `msvcp140.dll!_Thrd_start` | `(out: ptr, function: ptr, argument: ptr) -> u64` | implemented | with the documented error answer when the launch cannot complete |
-| `msvcp140.dll!_Thrd_join` | `(descriptor: ptr, out: ptr) -> u64` | implemented | with the documented error answer for a descriptor the table does not carry |
-| `msvcp140.dll!_Thrd_detach` | `(descriptor: ptr) -> u64` | implemented | never of its own: THRD_ERROR for an invalid handle is the documented answer, not a failure |
-| `msvcp140.dll!_Thrd_exit` | `(code: u32) -> u64` | implemented | never of its own: the service never returns, unwinding the guest thread exactly as the contract requires |
-| `msvcp140.dll!_Thrd_equal` | `(left: ptr, right: ptr) -> u64` | implemented | with the memory fault unmapped descriptor storage answers |
-| `msvcp140.dll!_Thrd_current` | `(out: ptr) -> u64` | implemented | with the memory fault unwritable descriptor storage answers |
-| `msvcp140.dll!_Thrd_id` | `() -> u64` | implemented | never: the calling thread always has an identifier |
-| `msvcp140.dll!_Thrd_yield` | `() -> u64` | implemented | never: the cooperation hint always succeeds |
-| `msvcp140.dll!_Thrd_sleep` | `(duration: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |
-| `msvcp140.dll!_Thrd_abort` | `() -> u64` | partial | never of its own: the service never returns, ending the process exactly as the contract requires |
-| `msvcp140.dll!_Thrd_hardware_concurrency` | `() -> u64` | partial | never: the clamped processor count is always available |
+| `msvcp140_2.dll!__std_smf_hypot3` | `(x: f64, y: f64, z: f64) -> f64` | implemented | never: the scaled computation answers every finite or non-finite input, exactly as the contract requires |
+| `msvcp140_2.dll!__std_smf_hypot3f` | `(x: f32, y: f32, z: f32) -> f32` | implemented | never: the scaled computation answers every finite or non-finite input, exactly as the contract requires |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |

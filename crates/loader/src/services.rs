@@ -1832,6 +1832,25 @@ pub(crate) mod handlers {
         )
     }
 
+    /// __std_smf_hypot3: the three-argument double-precision norm.
+    pub fn std_smf_hypot3(
+        context: &mut ServiceContext<'_>,
+        x: Float64,
+        y: Float64,
+        z: Float64,
+    ) -> Outcome<Float64> {
+        super::crt_math::hypot3(context, x, y, z)
+    }
+
+    /// __std_smf_hypot3f: the three-argument single-precision norm.
+    pub fn std_smf_hypot3f(
+        context: &mut ServiceContext<'_>,
+        x: Float32,
+        y: Float32,
+        z: Float32,
+    ) -> Outcome<Float32> {
+        super::crt_math::hypot3f(context, x, y, z)
+    }
     /// operator<< for a boolean value.
     pub fn ostream_insert_bool(
         context: &mut ServiceContext<'_>,

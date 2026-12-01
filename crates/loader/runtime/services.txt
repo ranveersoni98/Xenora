@@ -2951,6 +2951,24 @@ service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
     ref xnotify.cpp _Cnd_do_broadcast_at_thread_exit
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
 
+# The MSVCP atomic-wait deadline arithmetic, following the public STL
+# contract: relative timeouts become uptime deadlines and remaining
+# timeouts clamp exactly as documented, both reading the one guest clock.
+
+service msvcp140_atomic_wait.dll __std_atomic_wait_get_deadline(timeout: u64) -> u64
+    handler atomic_wait_get_deadline
+    status partial
+    fails never: the arithmetic always answers, the infinite sentinel passing through unchanged
+    ref atomic_wait.cpp __std_atomic_wait_get_deadline
+    test guest_msvc_atomic_deadline::atomic_deadlines_follow_the_guest_clock
+
+service msvcp140_atomic_wait.dll __std_atomic_wait_get_remaining_timeout(deadline: u64) -> u64
+    handler atomic_wait_get_remaining_timeout
+    status partial
+    fails never: the saturating arithmetic always answers, the infinite sentinel answering the documented maximum
+    ref atomic_wait.cpp __std_atomic_wait_get_remaining_timeout
+    test guest_msvc_atomic_deadline::atomic_deadlines_follow_the_guest_clock
+
 
 # The MSVCP codecvt locale::id data exports, following the public STL contract:
 # one distinct zero-initialized pointer-sized guest object per specialization,

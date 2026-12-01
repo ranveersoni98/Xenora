@@ -21,6 +21,8 @@ exact revision and known limitations.
 
 - The ARM64 dynamic binary translator now lowers register-destination CMPXCHG directly for byte through qword widths. The lowering preserves exact comparison flags, high-byte access, partial-register rules, operand aliasing and the rule that equality does not write the accumulator; memory destinations and locked forms deliberately remain on the shared semantics pending a sound atomic guest-memory backing (#2324).
 
+- Microsoft x64 EH3 now supports rethrowing the active scalar exception object with `throw;`. The runtime keeps one canonical heap object, preserves reference identity and mutations across inner and outer catches, retires abandoned catch ownership during unwinding, and releases the object only after the final handler returns. An original compiled witness verifies destruction order and the no-active-catch boundary (#2064).
+
 ### Fixed
 
 - Repair the independent shader validation after the corruption merged in #2171: restore the crushed VOP3P match arms and decoder block, the SOPC bit-test/wide-compare decode arms, the VOP3A decode coverage (multiply, carry and conditional-select forms), the missing `vector_integer` multiply opcodes and the dropped enum derives, and read the compiler error by reference in the rejection harnesses. The validation suite compiles again and every CPU test passes.

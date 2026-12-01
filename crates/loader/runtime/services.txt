@@ -5414,3 +5414,58 @@ service ucrtbase.dll wcsncpy(dst: ptr, src: ptr, count: u64) -> u64
     fails never of its own: the copy zero-pads the remaining width exactly as the CRT documents; stops the guest for memory it cannot read or write
     ref wchar.h wcsncpy
     test crt_probe_strings::wcsncpy_pads_the_remaining_width_with_zeroes
+
+
+service kernel32.dll AreFileApisANSI() -> u64
+    handler are_file_apis_ansi
+    status partial
+    fails never of its own: the query answers the recorded mode
+    ref fileapi.h AreFileApisANSI
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_x15::guest_file_api_mode_disk_space_and_heap_queries
+
+
+service kernel32.dll SetFileApisToANSI() -> u64
+    handler set_file_apis_to_ansi
+    status partial
+    fails never of its own: the selection is always recorded
+    ref fileapi.h SetFileApisToANSI
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_x15::guest_file_api_mode_disk_space_and_heap_queries
+
+
+service kernel32.dll SetFileApisToOEM() -> u64
+    handler set_file_apis_to_oem
+    status partial
+    fails never of its own: the selection is always recorded
+    ref fileapi.h SetFileApisToOEM
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_x15::guest_file_api_mode_disk_space_and_heap_queries
+
+
+service kernel32.dll IsDBCSLeadByteEx(test_char: u64, codepage: u64) -> u64
+    handler is_dbcs_lead_byte_ex
+    status implemented
+    fails never of its own: every code page the machine serves is single-byte or UTF-8, so false is the correct answer for every byte rather than a stub
+    ref winnls.h IsDBCSLeadByteEx
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::narrow_file_operations_are_ansi
+
+
+service kernel32.dll LocalFileTimeToFileTime(input: ptr, output: ptr) -> u64
+    handler local_filetime_to_filetime
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for an unreadable input pointer and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref timezoneapi.h LocalFileTimeToFileTime
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::narrow_file_operations_are_ansi
+
+
+service kernel32.dll GetFileType(handle: ptr) -> u64
+    handler get_file_type
+    status partial
+    fails with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented
+    ref fileapi.h GetFileType
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::the_file_type_distinguishes_disks_consoles_and_other_objects
+

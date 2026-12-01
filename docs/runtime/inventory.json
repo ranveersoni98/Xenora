@@ -1117,7 +1117,7 @@
       "canonical_symbol": "LocalFileTimeToFileTime",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "LocalFileTimeToFileTime"
     },
     {
@@ -11324,13 +11324,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "LocalFileTimeToFileTime"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "MapViewOfFileEx"
       },
       {
@@ -11736,7 +11729,15 @@
     "source_mismatches": [],
     "typed_aliases_missing": [],
     "typed_entries_missing_live": [],
-    "typed_status_mismatches": []
+    "typed_status_mismatches": [
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "live_status": "partial",
+        "symbol": "IsDBCSLeadByteEx",
+        "typed_status": "implemented"
+      }
+    ]
   },
   "schema": 1,
   "services": [
@@ -12255,7 +12256,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "AreFileApisANSI"
@@ -12475,7 +12476,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexA"
@@ -12485,7 +12486,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexExA"
@@ -12495,7 +12496,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexExW"
@@ -12505,7 +12506,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateMutexW"
@@ -13525,7 +13526,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileType"
@@ -14335,7 +14336,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "IsDBCSLeadByteEx"
@@ -14465,9 +14466,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "LocalFileTimeToFileTime"
     },
     {
@@ -14905,7 +14906,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseMutex"
@@ -15205,7 +15206,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileApisToANSI"
@@ -15215,7 +15216,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileApisToOEM"
@@ -25667,16 +25668,16 @@
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 322,
-    "implicit_status_services": 78,
+    "implemented": 321,
+    "implicit_status_services": 77,
     "libraries": 33,
-    "manual_services": 934,
+    "manual_services": 933,
     "ordinal_aliases": 35,
-    "partial": 1070,
-    "structural_consistency_findings": 8,
+    "partial": 1071,
+    "structural_consistency_findings": 9,
     "stub": 0,
-    "typed_registry_entries": 458,
-    "typed_services": 458,
+    "typed_registry_entries": 459,
+    "typed_services": 459,
     "wanted_imports": null,
     "wanted_missing": null
   },

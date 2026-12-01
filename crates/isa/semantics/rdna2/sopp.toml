@@ -106,6 +106,23 @@ spec = [{ document = "guide", section = "12.5", page = 125 }, { document = "guid
 verify = ["reference", "independent", "metal", "llvm_encoding"]
 
 [[form]]
+name = "S_CBRANCH_EXECNZ"
+family = "SOPP"
+opcode = 9
+variant = "BranchExecNonzero"
+operation = "branch_exec_nonzero"
+signedness = "signed"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "sopp_branch"
+spec = [{ document = "guide", section = "12.5", page = 125 }, { document = "guide", section = "13.1.5", page = 245 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
 name = "S_WAITCNT"
 family = "SOPP"
 opcode = 12

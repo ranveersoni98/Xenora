@@ -732,7 +732,7 @@ fn scalar_source(
 ) -> Result<(ScalarSource, u8), DecodeErrorKind> {
     let value = u32::from(bits);
     match bits {
-        0..=105 => Ok((ScalarSource::Register(bits), 4)),
+        0..=107 => Ok((ScalarSource::Register(bits), 4)),
         128..=192 => Ok((ScalarSource::Immediate(value - 128), 4)),
         193..=208 => Ok((ScalarSource::Immediate(192u32.wrapping_sub(value)), 4)),
         255 => Ok((ScalarSource::Immediate(word(bytes, 8)?), 8)),

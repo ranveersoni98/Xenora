@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The ARM64 dynamic binary translator now lowers legacy SSE4.1 PTEST directly for XMM register and checked memory operands. The scalar two-qword lowering preserves the unchanged destination, computes ZF from `destination AND source` and CF from `(NOT destination) AND source`, clears OF/SF/AF/PF exactly, and commits no flags when the memory source faults. VEX and 256-bit forms remain outside this lowering; CPUID reporting is unchanged (#2353).
+
 - `RtlVirtualUnwind` now fills the optional x64 `KNONVOLATILE_CONTEXT_POINTERS` slots for nonvolatile integer and XMM registers actually restored during virtual unwinding, including prolog, chained metadata and recognized epilog pops. Slots for registers not restored remain caller-owned; machine-frame unwinding does not invent nonvolatile pointers (#2312).
 
 

@@ -12,11 +12,17 @@ workspace = true
 [features]
 metal-io = ["dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
 metal-staging = ["dep:xenora-metal"]
-gpu-tests = ["metal-io", "metal-staging"]
+metal-codecs = ["dep:xenora-metal"]
+gpu-tests = ["metal-io", "metal-staging", "metal-codecs"]
 
 [[test]]
 name = "native_metal_io"
 path = "tests/native_metal_io.rs"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "gpu_codecs"
+path = "tests/gpu_codecs.rs"
 required-features = ["gpu-tests"]
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]

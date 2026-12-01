@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Opt-in host timings for the persistent PE session.
+//! Opt-in host and native command timings for the persistent PE session.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,17 +11,24 @@ use xenora_loader::DbtMetrics;
 struct MetalSnapshot {
     elapsed_ns: u128,
     draws: u64,
+    gpu_ns: u128,
+    gpu_timed_draws: u64,
 }
 
 /// Cumulative host time spent in successful native Metal draw/readback callbacks.
-/// This includes synchronous backend work and is distinct from a GPU timestamp.
+/// Host callbacks include synchronous backend work. GPU command times are
+/// accumulated separately, with a count of draws supplying usable timestamps.
 #[derive(Default)]
 pub struct MetalRenderProfile {
     totals: Mutex<MetalSnapshot>,
 }
 
 impl MetalRenderProfile {
-    pub(crate) fn record(&self, elapsed: Duration) -> Result<(), String> {
+    pub(crate) fn record(
+        &self,
+        elapsed: Duration,
+        gpu_elapsed: Option<Duration>,
+    ) -> Result<(), String> {
         let mut totals = self
             .totals
             .lock()
@@ -34,7 +41,20 @@ impl MetalRenderProfile {
             .draws
             .checked_add(1)
             .ok_or("Metal profile draw count overflow")?;
-        *totals = MetalSnapshot { elapsed_ns, draws };
+        let gpu_ns = totals
+            .gpu_ns
+            .checked_add(gpu_elapsed.map_or(0, |elapsed| elapsed.as_nanos()))
+            .ok_or("Metal GPU profile duration overflow")?;
+        let gpu_timed_draws = totals
+            .gpu_timed_draws
+            .checked_add(u64::from(gpu_elapsed.is_some()))
+            .ok_or("Metal GPU profile draw count overflow")?;
+        *totals = MetalSnapshot {
+            elapsed_ns,
+            draws,
+            gpu_ns,
+            gpu_timed_draws,
+        };
         Ok(())
     }
 
@@ -96,21 +116,38 @@ impl FrameProfiler {
                 checked_duration(now, previous).map(|duration| duration.as_nanos())
             })
             .transpose()?;
-        let (metal_render_readback_ns, metal_draws) = match (&self.metal, first_metal) {
-            (Some(profile), Some(first)) => {
-                let last = profile.snapshot()?;
-                let draws = last
-                    .draws
-                    .checked_sub(first.draws)
-                    .ok_or("Metal profile draw count decreased")?;
-                let elapsed = last
-                    .elapsed_ns
-                    .checked_sub(first.elapsed_ns)
-                    .ok_or("Metal profile duration decreased")?;
-                ((draws != 0).then_some(elapsed), draws)
-            }
-            _ => (None, 0),
-        };
+        let (metal_render_readback_ns, metal_draws, metal_gpu_command_ns, metal_gpu_timed_draws) =
+            match (&self.metal, first_metal) {
+                (Some(profile), Some(first)) => {
+                    let last = profile.snapshot()?;
+                    let draws = last
+                        .draws
+                        .checked_sub(first.draws)
+                        .ok_or("Metal profile draw count decreased")?;
+                    let elapsed = last
+                        .elapsed_ns
+                        .checked_sub(first.elapsed_ns)
+                        .ok_or("Metal profile duration decreased")?;
+                    let gpu_elapsed = last
+                        .gpu_ns
+                        .checked_sub(first.gpu_ns)
+                        .ok_or("Metal GPU profile duration decreased")?;
+                    let gpu_draws = last
+                        .gpu_timed_draws
+                        .checked_sub(first.gpu_timed_draws)
+                        .ok_or("Metal GPU profile draw count decreased")?;
+                    if gpu_draws > draws {
+                        return Err("Metal GPU profile draw count exceeds total draws".to_owned());
+                    }
+                    (
+                        (draws != 0).then_some(elapsed),
+                        draws,
+                        (draws != 0 && gpu_draws == draws).then_some(gpu_elapsed),
+                        gpu_draws,
+                    )
+                }
+                _ => (None, 0, None, 0),
+            };
         self.pending_input = None;
         self.last_present = Some((sequence, now));
         Ok(FrameTiming {
@@ -119,6 +156,8 @@ impl FrameProfiler {
             present_to_present_ns,
             metal_render_readback_ns,
             metal_draws,
+            metal_gpu_command_ns,
+            metal_gpu_timed_draws,
         })
     }
 }
@@ -135,17 +174,21 @@ pub struct FrameTiming {
     present_to_present_ns: Option<u128>,
     metal_render_readback_ns: Option<u128>,
     metal_draws: u64,
+    metal_gpu_command_ns: Option<u128>,
+    metal_gpu_timed_draws: u64,
 }
 
 impl FrameTiming {
     pub fn report_line(&self) -> String {
         format!(
-            "frame-profile sequence={} input_to_present_ns={} present_to_present_ns={} metal_render_readback_ns={} metal_draws={}",
+            "frame-profile sequence={} input_to_present_ns={} present_to_present_ns={} metal_render_readback_ns={} metal_draws={} metal_gpu_command_ns={} metal_gpu_timed_draws={}",
             self.sequence,
             self.input_to_present_ns,
             optional_number(self.present_to_present_ns),
             optional_number(self.metal_render_readback_ns),
             self.metal_draws,
+            optional_number(self.metal_gpu_command_ns),
+            self.metal_gpu_timed_draws,
         )
     }
 }
@@ -193,7 +236,7 @@ mod tests {
                 .present(1, start + Duration::from_nanos(12))
                 .unwrap()
                 .report_line(),
-            "frame-profile sequence=1 input_to_present_ns=12 present_to_present_ns=none metal_render_readback_ns=none metal_draws=0"
+            "frame-profile sequence=1 input_to_present_ns=12 present_to_present_ns=none metal_render_readback_ns=none metal_draws=0 metal_gpu_command_ns=none metal_gpu_timed_draws=0"
         );
         profile
             .begin_input(start + Duration::from_nanos(100))
@@ -203,7 +246,7 @@ mod tests {
                 .present(2, start + Duration::from_nanos(130))
                 .unwrap()
                 .report_line(),
-            "frame-profile sequence=2 input_to_present_ns=30 present_to_present_ns=118 metal_render_readback_ns=none metal_draws=0"
+            "frame-profile sequence=2 input_to_present_ns=30 present_to_present_ns=118 metal_render_readback_ns=none metal_draws=0 metal_gpu_command_ns=none metal_gpu_timed_draws=0"
         );
     }
 
@@ -212,16 +255,26 @@ mod tests {
         let start = Instant::now();
         let metal = Arc::new(MetalRenderProfile::default());
         let mut profile = FrameProfiler::new(Some(Arc::clone(&metal)));
-        metal.record(Duration::from_nanos(99)).unwrap();
+        metal
+            .record(Duration::from_nanos(99), Some(Duration::from_nanos(50)))
+            .unwrap();
         profile.begin_input(start).unwrap();
-        metal.record(Duration::from_nanos(7)).unwrap();
-        metal.record(Duration::from_nanos(11)).unwrap();
+        metal
+            .record(Duration::from_nanos(7), Some(Duration::from_nanos(1)))
+            .unwrap();
+        metal
+            .record(Duration::from_nanos(11), Some(Duration::from_nanos(5)))
+            .unwrap();
         let frame = profile
             .present(1, start + Duration::from_nanos(50))
             .unwrap();
         assert_eq!(frame.metal_render_readback_ns, Some(18));
         assert_eq!(frame.metal_draws, 2);
-        metal.record(Duration::from_nanos(200)).unwrap();
+        assert_eq!(frame.metal_gpu_command_ns, Some(6));
+        assert_eq!(frame.metal_gpu_timed_draws, 2);
+        metal
+            .record(Duration::from_nanos(200), Some(Duration::from_nanos(150)))
+            .unwrap();
         profile
             .begin_input(start + Duration::from_nanos(300))
             .unwrap();
@@ -230,15 +283,44 @@ mod tests {
             .unwrap();
         assert_eq!(frame.metal_render_readback_ns, None);
         assert_eq!(frame.metal_draws, 0);
+        assert_eq!(frame.metal_gpu_command_ns, None);
+        assert_eq!(frame.metal_gpu_timed_draws, 0);
         profile
             .begin_input(start + Duration::from_nanos(510))
             .unwrap();
-        metal.record(Duration::ZERO).unwrap();
+        metal.record(Duration::ZERO, None).unwrap();
         let frame = profile
             .present(3, start + Duration::from_nanos(520))
             .unwrap();
         assert_eq!(frame.metal_render_readback_ns, Some(0));
         assert_eq!(frame.metal_draws, 1);
+        assert_eq!(frame.metal_gpu_command_ns, None);
+        assert_eq!(frame.metal_gpu_timed_draws, 0);
+        profile
+            .begin_input(start + Duration::from_nanos(530))
+            .unwrap();
+        metal.record(Duration::from_nanos(9), None).unwrap();
+        metal
+            .record(Duration::from_nanos(12), Some(Duration::from_nanos(4)))
+            .unwrap();
+        let frame = profile
+            .present(4, start + Duration::from_nanos(550))
+            .unwrap();
+        assert_eq!(frame.metal_render_readback_ns, Some(21));
+        assert_eq!(frame.metal_draws, 2);
+        assert_eq!(frame.metal_gpu_command_ns, None);
+        assert_eq!(frame.metal_gpu_timed_draws, 1);
+        profile
+            .begin_input(start + Duration::from_nanos(560))
+            .unwrap();
+        metal
+            .record(Duration::from_nanos(8), Some(Duration::from_nanos(3)))
+            .unwrap();
+        let frame = profile
+            .present(5, start + Duration::from_nanos(570))
+            .unwrap();
+        assert_eq!(frame.metal_gpu_command_ns, Some(3));
+        assert_eq!(frame.metal_gpu_timed_draws, 1);
     }
 
     #[test]

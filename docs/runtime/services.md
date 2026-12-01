@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 453 |
+| Services with a declared ABI | 457 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 438 |
-| Unique handler implementations | 394 |
+| Generated adapters | 442 |
+| Unique handler implementations | 398 |
 | Implemented | 142 |
-| Partial | 311 |
+| Partial | 315 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 453 |
-| API-set aliases (not services) | 399 |
+| Conformance-tested through guest dispatch | 457 |
+| API-set aliases (not services) | 403 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -472,3 +472,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!SetSystemTime` | `(time: ptr) -> u64` | implemented | 0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have |
 | `kernel32.dll!FindClose` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented |
 | `kernel32.dll!FindVolumeClose` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

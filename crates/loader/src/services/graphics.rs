@@ -738,6 +738,10 @@ fn xenora_create_sampler(
         mip_lod_bias: 0.0,
         min_lod: 0.0,
         max_lod: f32::MAX,
+        // The guest ABI passes the sampler fields as separate arguments and
+        // carries no border colour, and the address modes it accepts are
+        // clamp only, so D3D12 ignores the border colour here.
+        border_color: [0.0; 4],
     };
     let mut graphics = lock_graphics(state)?;
     let dest = match graphics

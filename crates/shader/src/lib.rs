@@ -812,6 +812,14 @@ fn unary_expression(operation: VectorUnary, src: &str) -> String {
         VectorUnary::ConvertF16ToI16 => format!("xenora_f16_to_i16({src})"),
         VectorUnary::ConvertF32ToU32 => format!("xenora_f32_to_u32({src})"),
         VectorUnary::ConvertF32ToI32 => format!("xenora_f32_to_i32({src})"),
+        VectorUnary::ConvertRpiF32ToI32 => format!(
+            "xenora_f32_to_i32({})",
+            float_rounding_expression(VectorUnary::ConvertRpiF32ToI32, src)
+        ),
+        VectorUnary::ConvertFlrF32ToI32 => format!(
+            "xenora_f32_to_i32({})",
+            float_rounding_expression(VectorUnary::FloorF32, src)
+        ),
         VectorUnary::ConvertI4ToF32 => format!("xenora_i4_to_f32({src})"),
         VectorUnary::TruncateF16 => format!("xenora_f16_integral({src}, 0u)"),
         VectorUnary::FloorF16 => format!("xenora_f16_integral({src}, 1u)"),
@@ -1407,6 +1415,8 @@ pub fn compile_with(
             Op::Unary(
                 VectorUnary::ConvertF32ToU32
                     | VectorUnary::ConvertF32ToI32
+                    | VectorUnary::ConvertRpiF32ToI32
+                    | VectorUnary::ConvertFlrF32ToI32
                     | VectorUnary::ConvertI4ToF32,
                 _
             )
@@ -1541,6 +1551,8 @@ pub fn compile_with(
                     VectorUnary::ConvertF16ToI16 => "cvt.i16.f16",
                     VectorUnary::ConvertF32ToU32 => "cvt.u32.f32",
                     VectorUnary::ConvertF32ToI32 => "cvt.i32.f32",
+                    VectorUnary::ConvertRpiF32ToI32 => "cvt.rpi.i32.f32",
+                    VectorUnary::ConvertFlrF32ToI32 => "cvt.flr.i32.f32",
                     VectorUnary::ConvertI4ToF32 => "cvt.f32.i4",
                     VectorUnary::TruncateF16 => "trunc.f16",
                     VectorUnary::FloorF16 => "floor.f16",
@@ -4651,6 +4663,9 @@ fn float_rounding_expression(op: VectorUnary, src: &str) -> String {
         VectorUnary::RoundNearestEvenF32 => {
             format!("({magnitude} > 0x3f000000u ? ({sign} | 0x3f800000u) : {sign})")
         }
+        VectorUnary::ConvertRpiF32ToI32 => format!(
+            "(({magnitude} > 0x3f000000u || ({magnitude} == 0x3f000000u && {sign} == 0u)) ? ({sign} | 0x3f800000u) : {sign})"
+        ),
         _ => unreachable!("not a binary32 rounding form"),
     };
     let whole = format!("({src} & ~{fraction})");
@@ -4667,6 +4682,9 @@ fn float_rounding_expression(op: VectorUnary, src: &str) -> String {
         VectorUnary::RoundNearestEvenF32 => format!(
             "({frac} > ({unit} >> 1u) || ({frac} == ({unit} >> 1u) && ({src} & {unit}) != 0u))"
         ),
+        VectorUnary::ConvertRpiF32ToI32 => {
+            format!("({frac} > ({unit} >> 1u) || ({frac} == ({unit} >> 1u) && {sign} == 0u))")
+        }
         _ => unreachable!("not a binary32 rounding form"),
     };
     format!(
@@ -4745,6 +4763,8 @@ fn eval_unary(operator: VectorUnary, source: u32) -> Option<u32> {
         | VectorUnary::ConvertF16ToI16
         | VectorUnary::ConvertF32ToU32
         | VectorUnary::ConvertF32ToI32
+        | VectorUnary::ConvertRpiF32ToI32
+        | VectorUnary::ConvertFlrF32ToI32
         | VectorUnary::ConvertI4ToF32
         | VectorUnary::TruncateF16
         | VectorUnary::FloorF16

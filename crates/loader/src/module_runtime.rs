@@ -459,6 +459,13 @@ pub(crate) fn prepare_runtime_module_load(
         let tls = prepare_module_tls(&images, &reservations, memory, thread_tls_base)
             .map_err(RuntimeLoadError::Tls)?;
         for &(index, slot_address) in &service_slots {
+            // Trampoline exposure is deliberately outside the memory
+            // transaction: it is deterministic and idempotent per service
+            // index, and the exposed trampolines are host service dispatch
+            // entries the guest could already reach through any static import
+            // of the same service. A rolled-back preparation therefore leaves
+            // no exploitable guest-visible state behind — nothing in guest
+            // memory references the trampoline.
             let trampoline = services.trampolines.expose(index);
             memory
                 .write_u64_bypass(slot_address, trampoline)
@@ -471,24 +478,26 @@ pub(crate) fn prepare_runtime_module_load(
                 total: binding_plan.slots().len(),
             });
         }
-        Ok((reservations, tls))
+        // Initialization planning stays inside the rollback closure: the
+        // contract is that any preparation error leaves the address space
+        // unchanged.
+        let init_plan = plan_module_initialization(
+            &selected_package,
+            &images,
+            &graph,
+            &reservations,
+            Some(&tls),
+        )
+        .map_err(RuntimeLoadError::InitializationPlan)?;
+        Ok(init_plan)
     })();
-    let (reservations, tls) = match prepared {
+    let init_plan = match prepared {
         Ok(done) => done,
         Err(error) => {
             *memory = before;
             return Err(error);
         }
     };
-
-    let init_plan = plan_module_initialization(
-        &selected_package,
-        &images,
-        &graph,
-        &reservations,
-        Some(&tls),
-    )
-    .map_err(RuntimeLoadError::InitializationPlan)?;
 
     let mut initializers = Vec::new();
     for component in &init_plan.components {

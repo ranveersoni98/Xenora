@@ -87,7 +87,7 @@ impl Scheduler {
         main: &CpuState,
         budget: usize,
     ) -> Result<ScheduleReport, ExitReason> {
-        let main_id = self.state.attach_scheduler(main)?;
+        let main_id = self.state.attach_scheduler(main, memory)?;
         let mut report = ScheduleReport {
             outcome: Outcome::BudgetExhausted,
             instructions: 0,

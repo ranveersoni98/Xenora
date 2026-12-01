@@ -39,7 +39,7 @@ use crate::module_memory::{
     relocate_module_batch,
 };
 use crate::module_store::ProvisionedModuleStore;
-use crate::module_tls::{ModuleTlsError, prepare_module_tls};
+use crate::module_tls::{ModuleTlsError, prepare_module_tls_across_threads};
 use crate::pe::{ParsedPe, PeError};
 
 /// Runtime placement arena for dynamically loaded modules. The startup arena
@@ -274,6 +274,7 @@ pub(crate) fn prepare_runtime_module_load(
     services: &RuntimeServiceKeys,
     catalog: &crate::services::modules::Modules,
     thread_tls_base: u64,
+    other_tls_bases: &[u64],
     memory: &mut GuestMemory,
 ) -> Result<RuntimeLoadPreparation, RuntimeLoadError> {
     let all_modules: Vec<_> = store.modules().collect();
@@ -461,8 +462,36 @@ pub(crate) fn prepare_runtime_module_load(
             .map_err(RuntimeLoadError::Exceptions)?;
         let iat_report = bind_module_iat(&images, &reservations, &graph, &binding_plan, memory)
             .map_err(RuntimeLoadError::Bind)?;
-        let tls = prepare_module_tls(&images, &reservations, memory, thread_tls_base)
-            .map_err(RuntimeLoadError::Tls)?;
+        let tls = prepare_module_tls_across_threads(
+            &images,
+            &reservations,
+            memory,
+            thread_tls_base,
+            other_tls_bases,
+        )
+        .map_err(RuntimeLoadError::Tls)?;
+        let templates = crate::module_tls::static_tls_templates_with_owners(&tls, &bases);
+        for report in &tls {
+            if let Some(prepared) = &report.prepared {
+                memory.record_runtime_tls_slot(
+                    bases[report.image_index],
+                    thread_tls_base,
+                    prepared.tls_index,
+                    prepared.storage.map(|storage| storage.base),
+                );
+            }
+        }
+        for &array in other_tls_bases {
+            // All entries are runtime-owned; their allocations are tracked
+            // by image and array, not by the thread's fixed-region list.
+            crate::module_tls::initialize_worker_static_tls(
+                memory,
+                array,
+                &templates,
+                &mut Vec::new(),
+            )
+            .map_err(RuntimeLoadError::Memory)?;
+        }
         for &(index, slot_address) in &service_slots {
             // Trampoline exposure is deliberately outside the memory
             // transaction: it is deterministic and idempotent per service
@@ -920,12 +949,26 @@ mod tests {
             .unwrap();
         let catalog = registry.module_catalog.clone();
         let modules = catalog.get().expect("built-in module catalog");
-        let first =
-            prepare_runtime_module_load(&store, "aaa.dll", &keys, modules, 0x30000, &mut memory)
-                .expect("first runtime load prepares");
-        let second =
-            prepare_runtime_module_load(&store, "bbb.dll", &keys, modules, 0x30000, &mut memory)
-                .expect("second concurrent runtime load prepares");
+        let first = prepare_runtime_module_load(
+            &store,
+            "aaa.dll",
+            &keys,
+            modules,
+            0x30000,
+            &[],
+            &mut memory,
+        )
+        .expect("first runtime load prepares");
+        let second = prepare_runtime_module_load(
+            &store,
+            "bbb.dll",
+            &keys,
+            modules,
+            0x30000,
+            &[],
+            &mut memory,
+        )
+        .expect("second concurrent runtime load prepares");
         assert_ne!(first.root_handle, second.root_handle);
         let intervals = memory.occupied_intervals();
         for pair in intervals.windows(2) {

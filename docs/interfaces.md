@@ -338,16 +338,18 @@ reverse initialization order — Windows delivers `DLL_PROCESS_DETACH` for a
 failure-to-load unload — then every module leaves the catalog, its reference
 traces drop and its image memory releases. The refusing module itself never
 initialized, so it is not detached. A later load of the same name maps and
-initializes a fresh copy. Static TLS indexes are never reused.
+initializes a fresh copy.
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
-Static TLS templates of a runtime-loaded batch join the process-wide
-replication list when the batch publishes, so workers created afterwards
-initialize correct static TLS storage for the runtime-loaded modules; the
-templates leave the list when the module unloads or its attach fails, so
-new threads never write into released image memory. Threads already running
-when the module loads keep their existing TLS arrays — only the loading
-thread is initialized, a documented deviation from Windows, which copies
-the templates into every live thread.
+Every scheduled worker reserves a static TLS pointer array, even before the
+process has loaded any TLS-bearing DLL. Runtime module preparation chooses
+indexes free in all live arrays and initializes independent template storage
+for the calling thread and every other live thread before process attach.
+Workers created after publication replicate the same module templates.
+An unload or failed attach withdraws the template and releases the module's
+owned slot and storage on every remaining thread; thread exit releases that
+thread's storage. A later load may reuse a released TLS index. Initial package
+TLS preparation and the guest dynamic `TlsAlloc` service have separate
+ownership contracts.
 `FreeLibrary` unloads a dynamically loaded module when its count reaches
 zero and it is neither pinned nor resident. The module's detach sequence
 runs first on the calling thread: its TLS callbacks and then its `DllMain`,

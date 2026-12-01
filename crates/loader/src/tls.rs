@@ -460,6 +460,9 @@ pub(crate) fn setup_tls_avoiding(
         // Slot 0 belongs to the index assigned above.
         memory.write_u64(thread_tls_base, block_base)?;
     }
+    // The executable owns its initial static index for the process lifetime,
+    // even for an empty template or if the guest later writes its array.
+    memory.reserve_initial_tls_index(0);
 
     Ok(())
 }

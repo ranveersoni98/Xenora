@@ -1056,6 +1056,93 @@ fn failures(
         .collect()
 }
 
+/// Expected terms of the assembled vop3-f16 fixture, derived from the exact
+/// binary16 oracles above and the guide's bitwise pack rule.
+fn fixture_terms(a: u16) -> [u32; 13] {
+    let one = 0x3c00;
+    let half = 0x3800;
+    let fused = u32::from(oracle_fma(a, one, half).unwrap());
+    let min = oracle_min(a, one).unwrap();
+    let max = oracle_max(a, one).unwrap();
+    let min3 = oracle_min(min, half).unwrap();
+    let max3 = oracle_max(max, half).unwrap();
+    let med3 = oracle_max(min, oracle_min(max, half).unwrap()).unwrap();
+    [
+        u32::from(oracle_add(a, one).unwrap()),
+        u32::from(oracle_add(a, one ^ 0x8000).unwrap()),
+        u32::from(oracle_add(one, a ^ 0x8000).unwrap()),
+        u32::from(oracle_mul(a, one).unwrap()),
+        fused, // FMAC reads the old destination, 0.5.
+        fused, // FMA reads the explicit third source, 0.5.
+        u32::from(max),
+        u32::from(min),
+        u32::from(a) | (u32::from(one) << 16),
+        u32::from(ldexp_expected(a, 4).unwrap()),
+        u32::from(min3),
+        u32::from(max3),
+        u32::from(med3),
+    ]
+}
+
+fn fixture_readback_cases() -> Vec<Case> {
+    // Both references accept at most 4096 input words per invocation. Cover
+    // every encoding of magnitude <= 8, including signed zeros and subnormals.
+    let input: Vec<u32> = [0, 0x8000]
+        .into_iter()
+        .flat_map(|sign| (0..=0x4800).map(move |bits| sign | bits))
+        .collect();
+    assert_eq!(input.len(), 36_866);
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-f16.bin");
+    input
+        .chunks(4096)
+        .enumerate()
+        .map(|(chunk, input)| Case {
+            form: "vop3-f16",
+            family: "vop3 f16",
+            label: format!("vop3-f16 fixture chunk {chunk}"),
+            code: code.to_vec(),
+            input: input.to_vec(),
+            expected: input
+                .iter()
+                .map(|&bits| {
+                    fixture_terms(bits as u16)
+                        .into_iter()
+                        .fold(0u32, u32::wrapping_add)
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+#[test]
+fn vop3_f16_fixture_matches_the_exact_oracle_on_both_cpu_interpreters() {
+    check_cpu_interpreters(&fixture_readback_cases());
+    // An omitted term must change an expected output somewhere in the
+    // directed inputs. This checks the aggregation, not source mutation.
+    let inputs = [
+        0x0000, 0x8000, 0x0001, 0x8001, 0x3400, 0xb400, 0x3800, 0xb800, 0x3c00, 0xbc00, 0x4800,
+        0xc800,
+    ];
+    for term in 0..13 {
+        assert!(
+            inputs
+                .into_iter()
+                .any(|bits| fixture_terms(bits)[term] != 0),
+            "fixture term {term} is insensitive to omission"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native Metal device with API and shader validation"]
+fn vop3_f16_fixture_matches_the_exact_oracle_on_native_metal() {
+    assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+    let cases = fixture_readback_cases();
+    let (failures, _) = harness::check_metal(&cases);
+    failures.assert_none("native Metal disagrees with the fixture oracle");
+}
+
 fn check_cpu_interpreters(cases: &[Case]) {
     let failed = failures(cases, |code, input| {
         xenora_ref::execute(code, input).map_err(|error| format!("{error:?}"))

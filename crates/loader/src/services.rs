@@ -491,6 +491,14 @@ pub struct ServicesState {
     /// shared with the public heap services so they never accept it.
     pub(crate) local_heap_backing: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) crypto_providers: Mutex<advapi::CryptoProviders>,
+    /// The legacy CRT's `rand` seeds per thread, independent of the UCRT's —
+    /// the two libraries are separate CRT instances on Windows.
+    pub(crate) crt_rand_legacy: crt_legacy::RandState,
+    /// The UCRT's `rand` seeds per thread.
+    pub(crate) crt_rand_ucrt: crt_legacy::RandState,
+    /// The legacy CRT's file creation mask: state without effect today,
+    /// which is what makes `_umask` partial.
+    pub(crate) crt_umask: Mutex<u64>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
@@ -696,6 +704,9 @@ impl ServicesState {
             },
             local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
+            crt_rand_legacy: crt_legacy::RandState::default(),
+            crt_rand_ucrt: crt_legacy::RandState::default(),
+            crt_umask: Mutex::new(0),
             crt_strtok_position: Mutex::new(0),
             safer_levels: Mutex::new(advapi::SaferLevels::default()),
             provisioned_modules: Mutex::new(None),
@@ -1373,15 +1384,11 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.set_status(KERNEL32, "DuplicateHandle", ServiceStatus::Partial);
 
     synch::register(registry, &state);
-    sysinfo::register(registry, &state);
     console::register(registry, &state);
     graphics::register(registry, &state);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
-    crt::register_errno(registry);
-    crt::register_conversions(registry);
     crt_float::register(registry);
-    crt::register_conio(registry);
 
     crt::register_utilities(registry);
     files::register(registry, &state);
@@ -2649,6 +2656,230 @@ pub(crate) mod handlers {
         buffer: u64,
     ) -> Outcome<u64> {
         super::msvc_ios_lifecycle::set_rdbuf_typed(context.state, context.memory, object, buffer)
+    }
+
+    /// strtol parses the integer and reports through errno.
+    pub fn crt_strtol(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtol(context.memory, teb, text, end, radix)
+    }
+
+    /// strtoul parses the integer and reports through errno.
+    pub fn crt_strtoul(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoul(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstol parses the integer and reports through errno.
+    pub fn crt_wcstol(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstol(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstoul parses the integer and reports through errno.
+    pub fn crt_wcstoul(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoul(context.memory, teb, text, end, radix)
+    }
+
+    /// strtoll parses the integer and reports through errno.
+    pub fn crt_strtoll(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoll(context.memory, teb, text, end, radix)
+    }
+
+    /// strtoull parses the integer and reports through errno.
+    pub fn crt_strtoull(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoull(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstoll parses the integer and reports through errno.
+    pub fn crt_wcstoll(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoll(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstoull parses the integer and reports through errno.
+    pub fn crt_wcstoull(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoull(context.memory, teb, text, end, radix)
+    }
+
+    /// _strtoi64 parses the integer and reports through errno.
+    pub fn crt_strtoi64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoi64(context.memory, teb, text, end, radix)
+    }
+
+    /// _strtoui64 parses the integer and reports through errno.
+    pub fn crt_strtoui64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoui64(context.memory, teb, text, end, radix)
+    }
+
+    /// _wcstoi64 parses the integer and reports through errno.
+    pub fn crt_wcstoi64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoi64(context.memory, teb, text, end, radix)
+    }
+
+    /// _wcstoui64 parses the integer and reports through errno.
+    pub fn crt_wcstoui64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoui64(context.memory, teb, text, end, radix)
+    }
+
+    /// _errno answers the thread errno address.
+    pub fn crt_errno(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_errno_address_typed(context.memory, teb)
+    }
+
+    /// _set_errno stores the errno value.
+    pub fn crt_set_errno(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_set_errno_typed(context.memory, teb, value)
+    }
+
+    /// _get_errno copies the errno value through the out pointer.
+    pub fn crt_get_errno(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_get_errno_typed(context.memory, teb, out)
+    }
+
+    /// _getcwd answers the working directory.
+    pub fn crt_getcwd(context: &mut ServiceContext<'_>, buffer: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_getcwd(context.state, context.memory, teb, buffer, size)
+    }
+
+    /// _chdir changes the working directory.
+    pub fn crt_chdir(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_chdir(context.state, context.memory, teb, path)
+    }
+
+    /// _getch stops the guest honestly: no keyboard exists.
+    pub fn crt_getch(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt::crt_console_key()
+    }
+
+    /// _getche stops the guest honestly: no keyboard exists.
+    pub fn crt_getche(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt::crt_console_key()
+    }
+
+    /// _umask: set the file creation mask, answering the previous one.
+    pub fn umask(context: &mut ServiceContext<'_>, mask: u64) -> Outcome<u64> {
+        super::crt_legacy::umask_typed(context.state, mask)
+    }
+
+    /// rand (msvcrt): advance the legacy CRT's per-thread seed.
+    pub fn rand_legacy(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::rand_typed(context.state, &context.state.crt_rand_legacy, context.teb)
+    }
+
+    /// srand (msvcrt): reset the legacy CRT's per-thread seed.
+    pub fn srand_legacy(context: &mut ServiceContext<'_>, seed: u64) -> Outcome<u64> {
+        super::crt_legacy::srand_typed(
+            context.state,
+            &context.state.crt_rand_legacy,
+            context.teb,
+            seed,
+        )
+    }
+
+    /// rand (UCRT): advance the UCRT's per-thread seed.
+    pub fn rand_ucrt(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::rand_typed(context.state, &context.state.crt_rand_ucrt, context.teb)
+    }
+
+    /// srand (UCRT): reset the UCRT's per-thread seed.
+    pub fn srand_ucrt(context: &mut ServiceContext<'_>, seed: u64) -> Outcome<u64> {
+        super::crt_legacy::srand_typed(
+            context.state,
+            &context.state.crt_rand_ucrt,
+            context.teb,
+            seed,
+        )
+    }
+
+    /// Sleep suspends the calling thread for the requested milliseconds.
+    pub fn sleep(context: &mut ServiceContext<'_>, millis: u32) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::sleep_typed(context.state, teb, millis)
+    }
+
+    /// SleepEx is the alertable form; no APCs can be queued, so it always
+    /// runs to completion exactly as documented.
+    pub fn sleep_ex(
+        context: &mut ServiceContext<'_>,
+        millis: u32,
+        _alertable: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::sleep_typed(context.state, teb, millis)
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
@@ -6856,11 +7087,12 @@ pub(crate) mod handlers {
 
     // The rest of math.h (#468); `crt_math.rs` says which are exact.
     pub use super::crt_math::{
-        acos, asin, atan, atan2, atan2f, cbrt, ceil, ceilf, copysign, cos, cosf, cosh, erf, exp,
-        exp2, expf, expm1, fdim, floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp,
-        llround, log, log1p, log2, log10, logf, lround, lroundf, modf, modff, nearbyint,
-        nextafterf, nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf,
-        sinh, tan, tanf, tanh, tgamma, trunc,
+        acos, acosf, asin, asinf, atan, atan2, atan2f, atanf, cbrt, cbrtf, ceil, ceilf, copysign,
+        cos, cosf, cosh, dtest, erf, erff, exp, exp2, exp2f, expf, expm1, fdim, fdsign, fdtest,
+        floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp, llround, log, log1p, log2,
+        log2f, log10, log10f, logf, lround, lroundf, modf, modff, nearbyint, nextafterf,
+        nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf, sinh, sinhf,
+        tan, tanf, tanh, tgamma, trunc,
     };
 
     pub fn release_srw_lock_shared(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {

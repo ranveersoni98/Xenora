@@ -81,12 +81,11 @@ impl Opcode {
 
 /// A `DPP_CTRL [48:40]` value decoded into the operation it selects.
 ///
-/// The eight entries are the controls AMD RDNA 2 ISA guide Table 91 defines
-/// for gfx1030; every other 9-bit value is refused when the control dword is
-/// decoded. That includes the wave controls `WAVE_SHL1` at `130`, `WAVE_ROL1`
-/// at `134`, `WAVE_SHR1` at `138` and `WAVE_ROR1` at `13C`, and the row
-/// broadcasts `BCAST15` at `142` and `BCAST31` at `143`, which belong to
-/// earlier targets.
+/// Table 91 of the AMD RDNA 2 ISA guide describes the quad, shift, rotate and
+/// mirror controls. LLVM's public AMDGPU modifier syntax documentation and
+/// gfx1030 assembler establish the row-share and row-xmask controls. Other
+/// values are outside this decoder's supported subset, including the wave
+/// controls at `130-13F` and earlier-target row broadcasts at `142-143`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Dpp16Control {
     /// `DPP_QUAD_PERM`, `000-0FF`: lane `n` of a four-lane group reads the lane
@@ -98,23 +97,25 @@ pub enum Dpp16Control {
     /// `DPP_ROW_SR`, `111-11F`: the row shifts right by 1-15 lanes, so lane `n`
     /// reads lane `n - amount`.
     RowShiftRight(u8),
-    /// `DPP_ROW_RR`, `121-12F`: the row rotates right by 1-15 lanes, reading
-    /// across the row boundary rather than stopping at it.
+    /// `DPP_ROW_RR`, `121-12F`: the row rotates right by 1-15 lanes, wrapping
+    /// the source lane within the same 16-lane row.
     RowRotateRight(u8),
     /// `DPP_ROW_MIRROR`, `140`: lane `n` reads lane `15 - (n & 0xf)`.
     RowMirror,
     /// `DPP_ROW_HALF_MIRROR`, `141`: lane `n` reads lane `7 - (n & 7)`.
     RowHalfMirror,
-    /// `DPP_ROW_SHARE`, `150-15F`: every lane of the row reads the named lane.
+    /// `row_share`, `150-15F`: every lane of the row reads the named lane
+    /// (LLVM AMDGPU modifier syntax and gfx1030 assembler).
     RowShare(u8),
-    /// `DPP_ROW_XMASK`, `160-16F`: lane `n` reads lane `n ^ amount`.
+    /// `row_xmask`, `160-16F`: lane `n` reads lane `n ^ amount` within its row
+    /// (LLVM AMDGPU modifier syntax and gfx1030 assembler).
     RowXMask(u8),
 }
 
 impl Dpp16Control {
     /// Decodes a 9-bit `DPP_CTRL` field, returning `None` for the values
-    /// gfx1030 does not define: `100`, `110`, `120`, `130-13F`, `142-14F` and
-    /// `170-1FF`.
+    /// outside this supported gfx1030 subset: `100`, `110`, `120`, `130-13F`,
+    /// `142-14F` and `170-1FF`.
     pub fn decode(control: u16) -> Option<Self> {
         match control {
             0x000..=0x0ff => Some(Self::QuadPerm([
@@ -162,7 +163,7 @@ impl fmt::Display for Dpp16Control {
 pub enum DppKind {
     /// Data parallel primitives over 16 lanes, guide 13.3.9.
     Dpp16 {
-        /// `DPP_CTRL [48:40]`, already checked against Table 91.
+        /// `DPP_CTRL [48:40]`, checked against the supported controls.
         control: Dpp16Control,
         /// `FI [50]`: read VGPRs for inactive lanes instead of reading zero.
         fetch_inactive: bool,
@@ -183,7 +184,7 @@ pub enum DppKind {
     },
 }
 
-/// A VGPR source read from another lane instead of the instruction's own.
+/// A VGPR source read from a lane selected by its DPP control.
 ///
 /// The instruction still reads `register`; `kind` says which lane supplies it
 /// and which destination lanes are written back.
@@ -195,9 +196,8 @@ pub struct DppSource {
     pub kind: DppKind,
 }
 
-impl fmt::Display for DppSource {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "v{}", self.register)?;
+impl DppSource {
+    fn fmt_modifiers(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
             DppKind::Dpp16 {
                 control,
@@ -210,11 +210,11 @@ impl fmt::Display for DppSource {
                     formatter,
                     " {control} row_mask:{row_mask:#x} bank_mask:{bank_mask:#x}"
                 )?;
-                if fetch_inactive {
-                    formatter.write_str(" fi:1")?;
-                }
                 if bound_control {
                     formatter.write_str(" bound_ctrl:1")?;
+                }
+                if fetch_inactive {
+                    formatter.write_str(" fi:1")?;
                 }
                 Ok(())
             }
@@ -240,6 +240,13 @@ impl fmt::Display for DppSource {
                 Ok(())
             }
         }
+    }
+}
+
+impl fmt::Display for DppSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "v{}", self.register)?;
+        self.fmt_modifiers(formatter)
     }
 }
 
@@ -871,7 +878,18 @@ impl Instruction {
 
 impl fmt::Display for Instruction {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.mnemonic())?;
+        let mnemonic = self.mnemonic();
+        let dpp = matches!(
+            self,
+            Self::MoveB32 { src: VectorSource::Dpp(_), .. }
+                | Self::VectorUnary { src: VectorSource::Dpp(_), .. }
+                | Self::VectorAlu { src0: VectorSource::Dpp(_), .. }
+        );
+        if dpp {
+            write!(formatter, "{}_dpp", mnemonic.strip_suffix("_e32").unwrap_or(mnemonic))?;
+        } else {
+            formatter.write_str(mnemonic)?;
+        }
         match *self {
             Self::BufferLoad {
                 data,
@@ -996,8 +1014,7 @@ impl fmt::Display for Instruction {
                         write!(formatter, "s[{base}:{}]", u16::from(base) + 1)?;
                     }
                     VectorSource::Immediate(bits) => write!(formatter, "{}", bits as i32)?,
-                    // Unreachable: AMD RDNA 2 ISA guide 6.9 restricts DPP to
-                    // VOP1 and VOP2, so `vector_compare` refuses it first.
+                    // The supported gfx1030 decoder refuses VOPC DPP forms.
                     VectorSource::Dpp(source) => write!(formatter, "{source}")?,
                 }
                 write!(formatter, ", v[{src1}:{}]", u16::from(src1) + 1)
@@ -1189,9 +1206,15 @@ impl fmt::Display for Instruction {
                 if op.writes_vcc() {
                     write!(formatter, "vcc_lo, ")?;
                 }
-                write!(formatter, "{src0}, v{src1}")?;
+                match src0 {
+                    VectorSource::Dpp(source) => write!(formatter, "v{}, v{src1}", source.register)?,
+                    _ => write!(formatter, "{src0}, v{src1}")?,
+                }
                 if op.reads_vcc() {
                     write!(formatter, ", vcc_lo")?;
+                }
+                if let VectorSource::Dpp(source) = src0 {
+                    source.fmt_modifiers(formatter)?;
                 }
                 Ok(())
             }

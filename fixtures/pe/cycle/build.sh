@@ -36,6 +36,12 @@ cat > kernel32.def <<'DEF'
 LIBRARY kernel32.dll
 EXPORTS
     LoadLibraryA
+    LoadLibraryW
+    LoadLibraryExA
+    LoadLibraryExW
+    GetModuleHandleExA
+    GetModuleHandleExW
+    GetLastError
     GetProcAddress
     GetModuleHandleA
     FreeLibrary

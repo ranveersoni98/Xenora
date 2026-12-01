@@ -84,7 +84,9 @@ fn circular_import_graph_loads_initializes_and_unloads() {
     // 99: both modules initialized, cross-cycle IAT calls during DllMain
     // bound correct live values in both directions (A saw 13 from B, B saw
     // 7 from A), and freeing the root cascaded through the circular batch —
-    // both members fully released. Distinct failure codes 31-44 are
+    // both members fully released. Independent non-root reference changes
+    // are refused; root reacquisition retains the entire batch, and a former
+    // member can become the root of a new batch. Distinct failure codes are
     // documented in fixtures/pe/cycle/consumer.c.
     assert_eq!(result.status.code(), Some(99), "{}", stderr(&result));
 }

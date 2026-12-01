@@ -2905,7 +2905,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             [
                 lo,
                 hi,
-                opcode @ (0x82 | 0x84 | 0x86 | 0x87 | 0x88),
+                opcode @ (0x82 | 0x84 | 0x86 | 0x87 | 0x88 | 0x89),
                 0xbf,
                 ..,
             ] => {

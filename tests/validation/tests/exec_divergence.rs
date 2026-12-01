@@ -89,6 +89,68 @@ fn cases() -> Vec<Case> {
             expected,
         });
     }
+    // Run-time EXEC branches: the mask produced lane by lane is moved into
+    // EXEC, and the region writes are both wave-selected by the branch and
+    // lane-predicated by the mask. v5 = v2 + v3 + v4 is stored after the
+    // restore, so every lane reports the merge of the two effects.
+    const EXECZ: u32 = 8;
+    const EXECNZ: u32 = 9;
+    let add = |dst: u32, a: u32, b: u32| 0x4a00_0000u32 | dst << 17 | b << 9 | (256 + a);
+    for (opcode, branch_name) in [(EXECZ, "execz"), (EXECNZ, "execnz")] {
+        for limit in [0u32, 5, 0x10_0000, u32::MAX] {
+            let mut code = lanes();
+            code.extend(literal(6, limit));
+            code.push(0x7d88_0000 | 6 << 9 | 257); // v_cmp_gt_u32 vcc_lo, v1, v6
+            code.push(SAVEEXEC_AND);
+            // Region: if the branch is not taken, in-mask lanes set v2 = 0x1111
+            // and xor v3 with their input word.
+            let mut then: Vec<u32> = literal(2, 0x1111).to_vec();
+            then.push(0x3a00_0000 | 3 << 17 | 1 << 9 | (256 + 3)); // v3 ^= v1
+            code.push(0xbf80_0000 | opcode << 16 | u32::try_from(then.len()).unwrap());
+            code.extend(&then);
+            code.push(RESTORE);
+            code.extend([add(5, 2, 3), add(5, 5, 4)]);
+            code.extend(store_v5());
+            let input: Vec<u32> = (0..100u32)
+                .map(|n| {
+                    if n < 32 {
+                        n
+                    } else {
+                        0x9e37_79b9u32.wrapping_mul(n)
+                    }
+                })
+                .collect();
+            let expected = input
+                .chunks(32)
+                .flat_map(|wave| {
+                    // execz jumps over the region when EXEC is zero, execnz when
+                    // it is nonzero. The lanes inside the mask still predicate
+                    // every write of the fall-through path. Note the execnz
+                    // shape is structurally vacuous for vector writes: its
+                    // fall-through requires EXEC zero, so no lane can be in the
+                    // mask. Those cases still pin the decode, the polarity of
+                    // the join and the per-wave uniform selection.
+                    let any = wave.iter().any(|x| *x > limit);
+                    let region_runs = if opcode == EXECZ { any } else { !any };
+                    wave.iter().map(move |x| {
+                        if region_runs && *x > limit {
+                            0x1111u32.wrapping_add(3 ^ x).wrapping_add(4)
+                        } else {
+                            2 + 3 + 4
+                        }
+                    })
+                })
+                .collect();
+            cases.push(Case {
+                form: "s_cbranch_execz",
+                family: "exec-divergence",
+                label: format!("{branch_name} region limit {limit:#x}"),
+                code: words(&code),
+                input,
+                expected,
+            });
+        }
+    }
     cases
 }
 
@@ -121,5 +183,8 @@ fn divergent_exec_matches_the_guide_on_native_metal() {
     let cases = cases();
     let (failures, programs) = harness::check_metal(&cases);
     failures.assert_none("native Metal disagrees with the guide");
-    eprintln!("exec divergence: {} Metal cases in {programs} programs", cases.len());
+    eprintln!(
+        "exec divergence: {} Metal cases in {programs} programs",
+        cases.len()
+    );
 }

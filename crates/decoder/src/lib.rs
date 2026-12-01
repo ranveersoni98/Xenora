@@ -3,11 +3,14 @@
 use std::fmt;
 
 pub use xenora_isa::{
-    Architecture, CompareRelation, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase,
-    PackedSelect, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarSource, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorFloatAluVop3Op, VectorPackedOp, VectorSource, VectorSwapOp,
-    VectorTernaryVop3Op, VectorUnaryOp,
+    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, ExportTarget, ImageSampleOp,
+    Instruction, InterpolationPhase, PackedSelect, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp,
+    ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, SoppControlOp,
+    VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op,
+    VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op,
+    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op,
+    VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
+    VectorUnaryOp, VectorUnaryVop3Op,
 };
 use xenora_isa::{
     BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
@@ -25,22 +28,6 @@ pub use xenora_isa::semantics::{
 /// the semantic registry ([`xenora_isa::semantics::FORM_IDS`]). Operand
 /// restrictions are listed in docs/status.toml; every other form in
 /// [`xenora_isa::meta::FORMS`] is rejected as unsupported.
-    VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
-    VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp,
-
-    ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
-    VectorUnaryOp,
-    Signedness, VectorBinary, VectorLowering, VectorTernary, VectorUnary, VectorVcc,
-    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, ExportTarget, ImageSampleOp,
-    Instruction, InterpolationPhase, PackedSelect, ScalarAluOp, ScalarCompareOp,
-    ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, SoppControlOp,
-    VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op,
-    VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op,
-    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op,
-    VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
-    VectorUnaryOp, VectorUnaryVop3Op,
-use xenora_isa::{EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32, V_MOV_B32, VCC_LO};
 
 pub const SEMANTIC_FORMS: [(&str, EncodingFamily); HANDWRITTEN_FORMS.len() + FORM_IDS.len()] =
     concat_forms();
@@ -60,19 +47,6 @@ const fn concat_forms<const N: usize>() -> [(&'static str, EncodingFamily); N] {
 }
 
 /// Decoded forms not yet described by the semantic registry.
-
-const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 10] = [
-    ("BUFFER_LOAD_DWORD", EncodingFamily::Mubuf),
-    ("BUFFER_STORE_DWORD", EncodingFamily::Mubuf),
-    ("EXP", EncodingFamily::Exp),
-    ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),
-    ("S_BUFFER_LOAD_DWORDX2", EncodingFamily::Smem),
-    ("S_BUFFER_LOAD_DWORDX4", EncodingFamily::Smem),
-    ("S_WAITCNT_VSCNT", EncodingFamily::Sopk),
-    ("V_INTERP_P1_F32", EncodingFamily::Vintrp),
-    ("V_INTERP_P2_F32", EncodingFamily::Vintrp),
-    ("V_MOV_B32", EncodingFamily::Vop1),
-];
 
 /// A successfully decoded instruction and its location in the input stream.
 
@@ -109,6 +83,7 @@ impl fmt::Display for DecodedInstruction {
 
 /// Decoder failures classified for callers.
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DecodeErrorKind {
     /// An instruction, second word or literal extends past the available input.
     Truncated {
@@ -138,6 +113,7 @@ pub enum DecodeErrorKind {
 
 /// A decoder error and the offset of the offending instruction.
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodeError {
     /// Byte offset from the start of the stream.
     pub offset: usize,
@@ -491,13 +467,21 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return vop3p_packed(op, first, second);
     }
     if let Some(op) = VectorLdexpF16Vop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
         return vop3_ldexp_f16(op, first, second, bytes);
+    }
     if let Some(op) = VectorPackF16Vop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
         return vop3_pack_f16(op, first, second, bytes);
+    }
     if let Some(op) = VectorF16TernaryVop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
         return vop3_f16_ternary(op, first, second, bytes);
+    }
     if let Some(op) = VectorF16Vop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
         return vop3_f16(op, first, second, bytes);
+    }
     if let Some(op) = VectorFloatAluVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
         return vop3_f32_legacy(op, first, second, bytes);

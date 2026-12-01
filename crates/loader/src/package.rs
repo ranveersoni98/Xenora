@@ -1232,10 +1232,8 @@ fn initialization_order(
 ) -> Result<Vec<&ModuleInitializationMetadata>, PackageStartupError> {
     // Incomplete import or export inspection still blocks execution: hidden
     // dependencies could change the correct initialization order. Circular
-    // components do not — they initialize in package-index member order,
-    // deterministic per package, with import binding complete batch-wide
-    // before any initializer runs; correct software cannot depend on
-    // initialization order inside a cycle on Windows either.
+    // components initialize in deterministic package-index member order,
+    // with import binding complete batch-wide before any initializer runs.
     if !plan.inspection_incomplete.is_empty() {
         return Err(PackageStartupError::InvalidDependencyGraph(format!(
             "{} modules have incomplete import or export inspection",

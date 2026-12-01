@@ -317,6 +317,29 @@ pub(crate) struct Frame {
     pub establisher: u64,
 }
 
+/// Guest stack locations from which one virtual unwind restored nonvolatile
+/// registers. A zero bit means the unwind did not restore that register; the
+/// caller-owned output slot is then left alone.
+#[derive(Default)]
+struct NonvolatileRestores {
+    integer_mask: u16,
+    integer: [u64; 16],
+    floating_mask: u16,
+    floating: [u64; 16],
+}
+
+impl NonvolatileRestores {
+    fn integer_at(&mut self, register: usize, address: u64) {
+        self.integer_mask |= 1 << register;
+        self.integer[register] = address;
+    }
+
+    fn floating_at(&mut self, register: usize, address: u64) {
+        self.floating_mask |= 1 << register;
+        self.floating[register] = address;
+    }
+}
+
 pub(crate) fn read_u64(memory: &GuestMemory, address: u64) -> Result<u64, ExitReason> {
     memory.read_u64(address).map_err(fault)
 }
@@ -336,6 +359,19 @@ pub(crate) fn virtual_unwind(
     entry: u64,
     ctx: &mut CpuState,
     handler_type: u8,
+) -> Result<Frame, ExitReason> {
+    let mut ignored = NonvolatileRestores::default();
+    virtual_unwind_recording(memory, base, entry, ctx, handler_type, &mut ignored)
+}
+
+/// [`virtual_unwind`] plus the stack locations of restored nonvolatile state.
+fn virtual_unwind_recording(
+    memory: &GuestMemory,
+    base: u64,
+    entry: u64,
+    ctx: &mut CpuState,
+    handler_type: u8,
+    restores: &mut NonvolatileRestores,
 ) -> Result<Frame, ExitReason> {
     let pc = ctx.rip;
     span(entry, 12)?;
@@ -357,7 +393,7 @@ pub(crate) fn virtual_unwind(
         ctx.get(Register::Rsp)
     };
 
-    if !in_prolog && unwind_epilog(memory, begin, end, frame_register, ctx)? {
+    if !in_prolog && unwind_epilog(memory, begin, end, frame_register, ctx, restores)? {
         return Ok(Frame {
             handler: None,
             establisher,
@@ -377,7 +413,7 @@ pub(crate) fn virtual_unwind(
             return Err(ExitReason::InvalidUnwind);
         }
         let count = u64::from(header[2]);
-        machine_frame |= apply_codes(memory, info, count, skip_after, establisher, ctx)?;
+        machine_frame |= apply_codes(memory, info, count, skip_after, establisher, ctx, restores)?;
         if (header[0] >> 3) & UNW_FLAG_CHAININFO == 0 {
             break;
         }
@@ -464,6 +500,7 @@ fn apply_codes(
     skip_after: Option<u64>,
     establisher: u64,
     ctx: &mut CpuState,
+    restores: &mut NonvolatileRestores,
 ) -> Result<bool, ExitReason> {
     let mut index = 0;
     let mut machine_frame = false;
@@ -483,7 +520,11 @@ fn apply_codes(
             Ok(slot(memory, info, index + 1)? | slot(memory, info, index + 2)? << 16)
         };
         match op {
-            0 => ctx.gpr[register] = pop(memory, ctx)?,
+            0 => {
+                let address = rsp;
+                ctx.gpr[register] = pop(memory, ctx)?;
+                restores.integer_at(register, address);
+            }
             1 => {
                 let size = if op_info == 0 {
                     slot(memory, info, index + 1)? * 8
@@ -495,10 +536,15 @@ fn apply_codes(
             2 => ctx.set(Register::Rsp, at(rsp, u64::from(op_info) * 8 + 8)?),
             3 => ctx.set(Register::Rsp, establisher),
             4 => {
-                ctx.gpr[register] =
-                    read_u64(memory, at(establisher, slot(memory, info, index + 1)? * 8)?)?
+                let address = at(establisher, slot(memory, info, index + 1)? * 8)?;
+                ctx.gpr[register] = read_u64(memory, address)?;
+                restores.integer_at(register, address);
             }
-            5 => ctx.gpr[register] = read_u64(memory, at(establisher, far()?)?)?,
+            5 => {
+                let address = at(establisher, far()?)?;
+                ctx.gpr[register] = read_u64(memory, address)?;
+                restores.integer_at(register, address);
+            }
             8 | 9 => {
                 let offset = if op == 8 {
                     slot(memory, info, index + 1)? * 16
@@ -509,6 +555,7 @@ fn apply_codes(
                 let low = read_u64(memory, address)?;
                 let high = read_u64(memory, at(address, 8)?)?;
                 ctx.xmm[register] = u128::from(low) | u128::from(high) << 64;
+                restores.floating_at(register, address);
             }
             10 => {
                 let frame = at(rsp, if op_info == 1 { 8 } else { 0 })?;
@@ -534,6 +581,7 @@ fn unwind_epilog(
     end: u64,
     frame_register: u8,
     ctx: &mut CpuState,
+    restores: &mut NonvolatileRestores,
 ) -> Result<bool, ExitReason> {
     let byte = |address: u64| memory.fetch_instruction_byte(address).map_err(fault);
     // An epilog is at most 64 bytes: one adjustment, 16 pops and a jump.
@@ -614,7 +662,9 @@ fn unwind_epilog(
         return Ok(false);
     }
     for register in pops {
+        let address = trial.get(Register::Rsp);
         trial.gpr[register] = pop(memory, &mut trial)?;
+        restores.integer_at(register, address);
     }
     trial.rip = pop(memory, &mut trial)?;
     if byte(pc)? == 0xC2 {
@@ -816,6 +866,74 @@ fn end_of_stack(rip: u64) -> bool {
     )
 }
 
+/// The nonzero language-handler and FuncInfo RVAs of an EH3 function entry.
+/// Reject chained or absent handler metadata for this EH3 ABI.
+fn eh3_handler_identity(
+    memory: &GuestMemory,
+    base: u64,
+    entry: u64,
+) -> Result<(u32, u32), ExitReason> {
+    span(entry, 12)?;
+    let info = at(
+        base,
+        u64::from(memory.read_u32(at(entry, 8)?).map_err(fault)?),
+    )?;
+    span(info, UNWIND_INFO_SPAN)?;
+    let header = memory.read_u32(info).map_err(fault)?.to_le_bytes();
+    let flags = header[0] >> 3;
+    if header[0] & 7 != 1
+        || flags & UNW_FLAG_CHAININFO != 0
+        || flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) == 0
+    {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let count = u64::from(header[2]);
+    let slot = at(info, 4 + 2 * ((count + 1) & !1))?;
+    let handler = memory.read_u32(slot).map_err(fault)?;
+    let data = memory.read_u32(at(slot, 4)?).map_err(fault)?;
+    if handler == 0 || data == 0 {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    Ok((handler, data))
+}
+
+/// Restore linkage through the frame that selected this catch. Its saved
+/// context still names the real instruction and physical stack frame, and
+/// EH3 parent and catch funclet use the same FuncInfo. The catch funclet's
+/// state machine already searched or unwound the shared scopes; unwind the
+/// parent registers and stack without visiting its language handler again.
+/// This also works when the saved parent is itself an outer catch funclet.
+fn eh3_parent_caller(
+    memory: &GuestMemory,
+    teb: u64,
+    catch_frame: u64,
+    funclet: u64,
+) -> Result<(CpuState, CpuState), ExitReason> {
+    let parent = memory
+        .eh3_catches
+        .get(&(teb, catch_frame))
+        .ok_or(ExitReason::InvalidUnwind)?
+        .parent_context()?;
+    let Some((base, parent_entry)) = lookup(memory, parent.rip)? else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    let Some((funclet_base, funclet_entry)) = lookup(memory, funclet)? else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    if base != funclet_base
+        || eh3_handler_identity(memory, base, parent_entry)?
+            != eh3_handler_identity(memory, base, funclet_entry)?
+    {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let mut caller = parent.clone();
+    let found = virtual_unwind(memory, base, parent_entry, &mut caller, 0)?;
+    if found.establisher != catch_frame || caller.get(Register::Rsp) <= parent.get(Register::Rsp) {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    Ok((parent, caller))
+}
+
 /// Walk frames from `dispatch.next` until a handler must run or the dispatch ends.
 fn walk(
     mut dispatch: Dispatch,
@@ -847,13 +965,33 @@ fn walk(
             continue;
         }
         if frame.rip == EH3_RETURN {
-            // An EH3 cleanup or catch funclet: the stack continues at the
-            // language-handler call that entered it.
+            // An EH3 cleanup funclet continues at the language-handler call
+            // that entered it. A catch funclet is different: EH3_CATCH is a
+            // synthetic transfer, so unwinding out of the catch reconstructs
+            // its still-intact logical parent frame instead.
             let walk = memory
                 .eh3_frames
                 .get(&(teb, frame.get(Register::Rsp)))
                 .ok_or(ExitReason::InvalidUnwind)?;
-            dispatch.next = walk.caller(memory)?;
+            if let (Some(catch_frame), Some(funclet)) = (walk.catch_frame(), walk.catch_funclet()) {
+                let (parent, caller) = eh3_parent_caller(memory, teb, catch_frame, funclet)?;
+                dispatch.frames += 1;
+                if dispatch.frames > MAX_FRAMES {
+                    return Err(ExitReason::InvalidUnwind);
+                }
+                if let Some(target) = dispatch.unwind {
+                    if catch_frame > target.frame {
+                        return Err(ExitReason::InvalidUnwind);
+                    }
+                    if catch_frame == target.frame {
+                        return install(parent, target, cpu, memory);
+                    }
+                }
+                dispatch.next = caller;
+                dispatch.leaf = false;
+            } else {
+                dispatch.next = walk.caller(memory)?;
+            }
             continue;
         }
         if end_of_stack(frame.rip) {
@@ -990,12 +1128,18 @@ fn install(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    if target.ip != EH3_CATCH {
+    let teb = cpu.gs_base;
+    if target.ip == EH3_CATCH {
+        memory
+            .eh3_catches
+            .get_mut(&(teb, target.frame))
+            .ok_or(ExitReason::InvalidUnwind)?
+            .remember_parent(&frame)?;
+    } else {
         memory.fetch_instruction_byte(target.ip).map_err(fault)?;
     }
     frame.rip = target.ip;
     frame.set(Register::Rax, target.value);
-    let teb = cpu.gs_base;
     let rsp = frame.get(Register::Rsp);
     memory
         .exception_frames
@@ -1006,9 +1150,22 @@ fn install(
     memory
         .scope_frames
         .retain(|&(t, key), _| t != teb || key >= rsp);
-    memory
-        .eh3_frames
-        .retain(|&(t, key), _| t != teb || key >= rsp);
+    let mut retired_catches = Vec::new();
+    memory.eh3_frames.retain(|&(t, key), pending| {
+        let keep = t != teb || key >= rsp;
+        if !keep
+            && t == teb
+            && let Some(catch_frame) = pending.catch_frame()
+        {
+            retired_catches.push(catch_frame);
+        }
+        keep
+    });
+    for catch_frame in retired_catches {
+        if let Some(catch) = memory.eh3_catches.remove(&(teb, catch_frame)) {
+            catch.release_abandoned(teb, memory)?;
+        }
+    }
     *cpu = frame;
     Ok(())
 }
@@ -1344,10 +1501,10 @@ fn capture_stack_backtrace(
     }
 
     let call_rsp = cpu.get(Register::Rsp);
-    let mut rip = memory.read_u64(call_rsp).map_err(fault)?;
-    let mut rsp = call_rsp
-        .checked_add(8)
-        .ok_or_else(|| fault(MemoryError::Overflow))?;
+    let mut frame = cpu.clone();
+    frame.rip = read_u64(memory, call_rsp)?;
+    frame.set(Register::Rsp, at(call_rsp, 8)?);
+    let mut rip = frame.rip;
     let mut addresses = Vec::with_capacity(wanted as usize);
     let mut seen = 0u32;
     while seen < MAX_BACKTRACE_FRAMES && (addresses.len() as u32) < wanted {
@@ -1358,18 +1515,26 @@ fn capture_stack_backtrace(
             addresses.push(rip);
         }
         seen += 1;
-        let next = match memory.read_u64(rsp) {
-            Ok(next) => next,
-            Err(_) => break,
-        };
-        if backtrace_end(next) || !memory.can_read(next, 1) {
+        if (addresses.len() as u32) >= wanted || seen >= MAX_BACKTRACE_FRAMES {
             break;
         }
-        rip = next;
-        rsp = match rsp.checked_add(8) {
-            Some(next) => next,
-            None => break,
-        };
+        // A frame covered by .pdata has a layout described by its unwind
+        // codes; the next raw qword is often part of its locals rather than a
+        // return address. Frames without an entry keep the leaf fallback.
+        if let Some((base, entry)) = lookup(memory, frame.rip)? {
+            virtual_unwind(memory, base, entry, &mut frame, 0)?;
+        } else {
+            let rsp = frame.get(Register::Rsp);
+            let Ok(next) = memory.read_u64(rsp) else {
+                break;
+            };
+            frame.rip = next;
+            let Some(next_rsp) = rsp.checked_add(8) else {
+                break;
+            };
+            frame.set(Register::Rsp, next_rsp);
+        }
+        rip = frame.rip;
     }
 
     let hash = if addresses.is_empty() {
@@ -1448,15 +1613,34 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
             let arg = |index| args.get(index, memory).map_err(fault);
             let (context, handler_data, establisher, pointers) =
                 (arg(4)?, arg(5)?, arg(6)?, arg(7)?);
-            if pointers != 0 {
-                // KNONVOLATILE_CONTEXT_POINTERS is not filled in.
-                return Err(ExitReason::InvalidUnwind);
-            }
             let mut frame = cpu.clone();
             load_registers(memory, context, &mut frame)?;
             frame.rip = args.r8;
-            let found = virtual_unwind(memory, args.rdx, args.r9, &mut frame, args.rcx as u8)?;
+            let mut restores = NonvolatileRestores::default();
+            let found = virtual_unwind_recording(
+                memory,
+                args.rdx,
+                args.r9,
+                &mut frame,
+                args.rcx as u8,
+                &mut restores,
+            )?;
             store_registers(memory, context, &frame)?;
+            if pointers != 0 {
+                span(pointers, 256)?;
+                for index in 0..16 {
+                    if restores.floating_mask & (1 << index) != 0 {
+                        memory
+                            .write_u64(pointers + 8 * index as u64, restores.floating[index])
+                            .map_err(fault)?;
+                    }
+                    if restores.integer_mask & (1 << index) != 0 {
+                        memory
+                            .write_u64(pointers + 128 + 8 * index as u64, restores.integer[index])
+                            .map_err(fault)?;
+                    }
+                }
+            }
             memory
                 .write_u64(establisher, found.establisher)
                 .map_err(fault)?;
@@ -1547,6 +1731,25 @@ mod tests {
         Ok((ctx, frame))
     }
 
+    fn unwind_recording_at(
+        memory: &GuestMemory,
+        pc: u64,
+        rsp: u64,
+    ) -> Result<(CpuState, NonvolatileRestores), ExitReason> {
+        let mut ctx = CpuState::new(pc, rsp);
+        let mut restores = NonvolatileRestores::default();
+        let (base, entry) = lookup(memory, pc)?.expect("the function is in the table");
+        virtual_unwind_recording(
+            memory,
+            base,
+            entry,
+            &mut ctx,
+            UNW_FLAG_EHANDLER,
+            &mut restores,
+        )?;
+        Ok((ctx, restores))
+    }
+
     #[test]
     fn a_body_address_undoes_the_whole_prolog() {
         let mut memory = image(1, None);
@@ -1579,6 +1782,35 @@ mod tests {
         assert_eq!(ctx.get(Register::Rbp), 0xBEBE);
         assert_eq!(ctx.rip, 0xCA11E7);
         assert_eq!(ctx.get(Register::Rsp), rsp + 24);
+    }
+
+    #[test]
+    fn nonvolatile_restore_locations_cover_prolog_body_and_epilog() {
+        let mut memory = image(1, None);
+        let rsp = STACK + 0x100;
+        stack(&mut memory, rsp);
+
+        // In the body both pushed nonvolatile registers are restored from the
+        // stack slots proven by the unwind metadata. No XMM slot is invented.
+        let (_, restores) = unwind_recording_at(&memory, BASE + BEGIN + 0x40, rsp).unwrap();
+        assert_eq!(restores.integer_mask, (1 << 3) | (1 << 5));
+        assert_eq!(restores.integer[3], rsp + 0x28);
+        assert_eq!(restores.integer[5], rsp + 0x30);
+        assert_eq!(restores.floating_mask, 0);
+
+        // At offset zero neither push has executed, so no restore location is
+        // reported even though the final return-address pop still occurs.
+        memory.write_u64(rsp, 0xBEBE).unwrap();
+        memory.write_u64(rsp + 8, 0xCA11E7).unwrap();
+        let (_, restores) = unwind_recording_at(&memory, BASE + BEGIN, rsp).unwrap();
+        assert_eq!(restores.integer_mask, 0);
+
+        // From the epilog's first pop, emulation records the same locations;
+        // the already released allocation does not confuse them.
+        let (_, restores) = unwind_recording_at(&memory, BASE + BEGIN + 0x84, rsp + 0x28).unwrap();
+        assert_eq!(restores.integer[3], rsp + 0x28);
+        assert_eq!(restores.integer[5], rsp + 0x30);
+        assert_eq!(restores.integer_mask, (1 << 3) | (1 << 5));
     }
 
     #[test]
@@ -1757,6 +1989,159 @@ mod tests {
             assert_caller(&ctx, &format!("{lea:02X?}"));
             assert!(frame.handler.is_some(), "{lea:02X?}");
         }
+    }
+
+    /// An image whose function saves XMM6 and XMM7 in its fixed allocation.
+    /// The prolog shape is `sub rsp, 0x28` (ends at offset 4), a save of XMM6
+    /// ending at offset 8 and a save of XMM7 ending at offset 12. The unwind
+    /// codes are in reverse order: the far XMM7 form, the near XMM6 form and
+    /// then the allocation.
+    fn xmm_image() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, IMAGE as usize, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory
+            .map_region(STACK, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let entry = [BEGIN as u32, BEGIN as u32 + 0x100, INFO as u32];
+        for (index, value) in entry.iter().enumerate() {
+            memory
+                .write_u32(BASE + 0x3000 + 4 * index as u64, *value)
+                .unwrap();
+        }
+        // Version 1, no flags, a 12-byte prolog and six unwind-code slots.
+        memory.write_bytes(BASE + INFO, &[1, 12, 6, 0]).unwrap();
+        // UWOP_SAVE_XMM128_FAR of XMM7 at offset 12 with byte displacement
+        // 0x10; UWOP_SAVE_XMM128 of XMM6 at offset 8 with scaled displacement
+        // zero; UWOP_ALLOC_SMALL of 0x28 at offset 4.
+        for (index, code) in [0x790c_u16, 0x0010, 0x0000, 0x6808, 0x0000, 0x4204]
+            .iter()
+            .enumerate()
+        {
+            memory
+                .write_u16(BASE + INFO + 4 + 2 * index as u64, *code)
+                .unwrap();
+        }
+        register_exception_directory(&headers(0x3000, 12), BASE, IMAGE, &mut memory).unwrap();
+        memory
+    }
+
+    #[test]
+    fn near_and_far_xmm_saves_restore_before_the_allocation_is_undone() {
+        let mut memory = xmm_image();
+        let rsp = STACK + 0x100;
+        let xmm6 = 0x6677_8899_AABB_CCDD_EEFF_0011_2233_4455u128;
+        let xmm7 = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128;
+        memory.write_bytes(rsp, &xmm6.to_le_bytes()).unwrap();
+        memory.write_bytes(rsp + 0x10, &xmm7.to_le_bytes()).unwrap();
+        memory.write_u64(rsp + 0x28, RETURN).unwrap();
+
+        let (ctx, frame) = unwind_at(&memory, BASE + BEGIN + 0x40, rsp).unwrap();
+        assert_eq!(ctx.xmm[6], xmm6);
+        assert_eq!(ctx.xmm[7], xmm7);
+        assert_eq!(ctx.rip, RETURN);
+        assert_eq!(ctx.get(Register::Rsp), rsp + 0x30);
+        assert_eq!(
+            frame,
+            Frame {
+                handler: None,
+                establisher: rsp
+            }
+        );
+    }
+
+    /// An image whose primary unwind info undoes the later `sub rsp, 0x28`
+    /// and whose chained entry undoes the earlier `push rbp`. The chained
+    /// RUNTIME_FUNCTION begins after the primary's one code slot and its
+    /// padding slot, exactly where UNW_FLAG_CHAININFO places it.
+    fn chained_image() -> GuestMemory {
+        const CHAINED_INFO: u32 = 0x2100;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, IMAGE as usize, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory
+            .map_region(STACK, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let entry = [BEGIN as u32, BEGIN as u32 + 0x100, INFO as u32];
+        for (index, value) in entry.iter().enumerate() {
+            memory
+                .write_u32(BASE + 0x3000 + 4 * index as u64, *value)
+                .unwrap();
+        }
+        // Primary: version 1 with UNW_FLAG_CHAININFO, a five-byte prolog and
+        // UWOP_ALLOC_SMALL of 0x28 at offset 5.
+        memory
+            .write_bytes(BASE + INFO, &[1 | UNW_FLAG_CHAININFO << 3, 5, 1, 0])
+            .unwrap();
+        memory.write_u16(BASE + INFO + 4, 0x4205).unwrap();
+        for (index, value) in [BEGIN as u32, BEGIN as u32 + 0x100, CHAINED_INFO]
+            .iter()
+            .enumerate()
+        {
+            memory
+                .write_u32(BASE + INFO + 8 + 4 * index as u64, *value)
+                .unwrap();
+        }
+        // Chained: UWOP_PUSH_NONVOL of RBP at offset 1. It must run after the
+        // primary allocation has been undone, or it pops the wrong word.
+        memory
+            .write_bytes(BASE + u64::from(CHAINED_INFO), &[1, 1, 1, 0])
+            .unwrap();
+        memory
+            .write_u16(BASE + u64::from(CHAINED_INFO) + 4, 0x5001)
+            .unwrap();
+        register_exception_directory(&headers(0x3000, 12), BASE, IMAGE, &mut memory).unwrap();
+        memory
+    }
+
+    #[test]
+    fn chained_unwind_applies_the_primary_codes_before_the_chained_codes() {
+        let mut memory = chained_image();
+        let rsp = STACK + 0x100;
+        let saved_rbp = 0x5EBE_5EBE_5EBE_5EBEu64;
+        memory.write_u64(rsp + 0x28, saved_rbp).unwrap();
+        memory.write_u64(rsp + 0x30, RETURN).unwrap();
+
+        let (ctx, frame) = unwind_at(&memory, BASE + BEGIN + 0x40, rsp).unwrap();
+        assert_eq!(ctx.get(Register::Rbp), saved_rbp);
+        assert_eq!(ctx.rip, RETURN);
+        assert_eq!(ctx.get(Register::Rsp), rsp + 0x38);
+        assert_eq!(
+            frame,
+            Frame {
+                handler: None,
+                establisher: rsp
+            }
+        );
+    }
+
+    #[test]
+    fn backtrace_uses_unwind_metadata_for_a_prolog_body_frame() {
+        let mut memory = image(1, None);
+        let service_rsp = STACK + 0xC00;
+        let frame_rsp = service_rsp + 8;
+        let first = BASE + BEGIN + 0x40;
+        let second = BASE + BEGIN + 0x84;
+        let output = STACK + 0xE00;
+        memory.write_u64(service_rsp, first).unwrap();
+        memory.write_u64(frame_rsp + 0x28, 0xB0B0).unwrap();
+        memory.write_u64(frame_rsp + 0x30, 0xBEBE).unwrap();
+        memory.write_u64(frame_rsp + 0x38, second).unwrap();
+        // The raw qword at the leaf fallback position is zero. The capture
+        // reaches the caller only because the frame IP has unwind metadata.
+        assert_eq!(memory.read_u64(frame_rsp).unwrap(), 0);
+        let mut cpu = CpuState::new(0, service_rsp);
+        cpu.set(Register::Rcx, 0);
+        cpu.set(Register::Rdx, 2);
+        cpu.set(Register::R8, output);
+        cpu.set(Register::R9, 0);
+        let args = Win64Args::new(&cpu);
+        let count = capture_stack_backtrace(&args, &mut cpu, &mut memory).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(memory.read_u64(output).unwrap(), first);
+        assert_eq!(memory.read_u64(output + 8).unwrap(), second);
     }
 
     #[test]

@@ -17,8 +17,9 @@
 //! assembled with `clang -target x86_64-apple-macos` and read with `objdump`.
 
 use xenora_loader::cpu::{
-    CPUID_BMI1, CPUID_CMOV, CPUID_CMPXCHG16B, CPUID_CX8, CPUID_LAHF_SAHF, CPUID_LONG_MODE,
-    CPUID_LZCNT, CPUID_POPCNT, CPUID_TSC, CpuState, ExitReason, Interpreter, RFlags, cpuid,
+    CPUID_BMI1, CPUID_BMI2, CPUID_CMOV, CPUID_CMPXCHG16B, CPUID_CX8, CPUID_LAHF_SAHF,
+    CPUID_LONG_MODE, CPUID_LZCNT, CPUID_MOVBE, CPUID_POPCNT, CPUID_RDTSCP, CPUID_TSC, CpuState,
+    ExitReason, Interpreter, RFlags, cpuid,
 };
 use xenora_loader::dbt::DbtEngine;
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
@@ -78,15 +79,16 @@ fn every_leaf_returns_its_documented_values() {
     let leaves: &[(u32, u32, [u32; 4])] = &[
         // Highest basic leaf 7, and "Xeno", "uest", "ra g" as little-endian text.
         (0, 0, [7, 0x6F6E_6558, 0x7473_6575, 0x6720_6172]),
-        // CMPXCHG16B is ECX bit 13, POPCNT ECX bit 23, TSC EDX bit 4,
-        // CMPXCHG8B (CX8) EDX bit 8 and CMOV EDX bit 15. No signature.
-        (1, 0, [0, 0, 0x0080_2000, 0x0000_8110]),
-        (1, 0xFFFF_FFFF, [0, 0, 0x0080_2000, 0x0000_8110]),
+        // CMPXCHG16B is ECX bit 13, MOVBE ECX bit 22, POPCNT ECX bit 23,
+        // TSC EDX bit 4, CMPXCHG8B (CX8) EDX bit 8 and CMOV EDX bit 15. No signature.
+        (1, 0, [0, 0, 0x00C0_2000, 0x0000_8110]),
+        (1, 0xFFFF_FFFF, [0, 0, 0x00C0_2000, 0x0000_8110]),
         // Highest extended leaf.
         (0x8000_0000, 0, [0x8000_0001, 0, 0, 0]),
-        // LAHF/SAHF is ECX bit 0, LZCNT ECX bit 5 and long mode EDX bit 29.
-        (0x8000_0001, 0, [0, 0, 0x0000_0021, 0x2000_0000]),
-        (0x8000_0001, 7, [0, 0, 0x0000_0021, 0x2000_0000]),
+        // LAHF/SAHF is ECX bit 0, LZCNT ECX bit 5, RDTSCP EDX bit 27 and
+        // long mode EDX bit 29.
+        (0x8000_0001, 0, [0, 0, 0x0000_0021, 0x2800_0000]),
+        (0x8000_0001, 7, [0, 0, 0x0000_0021, 0x2800_0000]),
         // Intervening leaves describe nothing Xenora models, so they and
         // subleaves above leaf 7's only subleaf read as zeros.
         (2, 0, [0; 4]),
@@ -94,7 +96,7 @@ fn every_leaf_returns_its_documented_values() {
         (4, 0, [0; 4]),
         (5, 0, [0; 4]),
         (6, 0, [0; 4]),
-        (7, 0, [0, CPUID_BMI1, 0, 0]),
+        (7, 0, [0, 0x0000_0108, 0, 0]),
         (7, 1, [0; 4]),
         (7, 0xFFFF_FFFF, [0; 4]),
         (0xB, 0, [0; 4]),
@@ -139,6 +141,7 @@ fn every_leaf_returns_its_documented_values() {
     assert_eq!(vendor, b"Xenora guest");
     assert_eq!(
         (
+            CPUID_MOVBE,
             CPUID_POPCNT,
             CPUID_CMOV,
             CPUID_TSC,
@@ -146,10 +149,12 @@ fn every_leaf_returns_its_documented_values() {
             CPUID_CMPXCHG16B,
             CPUID_LAHF_SAHF,
             CPUID_LZCNT,
+            CPUID_RDTSCP,
             CPUID_LONG_MODE,
             CPUID_BMI1
         ),
         (
+            1 << 22,
             1 << 23,
             1 << 15,
             1 << 4,
@@ -157,6 +162,7 @@ fn every_leaf_returns_its_documented_values() {
             1 << 13,
             1,
             1 << 5,
+            1 << 27,
             1 << 29,
             1 << 3
         )
@@ -208,6 +214,19 @@ fn reported_features_have_all_their_instructions_in_the_fixtures() {
             decodable(&format!("cmov{condition} {high}, {}", memory(bits)));
         }
     }
+    // MOVBE is complete: one load and one store form, each memory-only, with
+    // 16-, 32- and 64-bit operand widths.
+    assert_ne!(cpuid(1, 0)[ECX] & CPUID_MOVBE, 0);
+    for (bits, low, _source, high) in sizes {
+        let store = match bits {
+            16 => "dx",
+            32 => "edx",
+            _ => "rdx",
+        };
+        decodable(&format!("movbe {low}, {}", memory(bits)));
+        decodable(&format!("movbe {high}, {}", memory(bits)));
+        decodable(&format!("movbe {}, {store}", memory(bits)));
+    }
     for (feature, bit, name) in [
         (cpuid(1, 0)[ECX], CPUID_POPCNT, "popcnt"),
         (cpuid(0x8000_0001, 0)[ECX], CPUID_LZCNT, "lzcnt"),
@@ -232,10 +251,12 @@ fn reported_features_have_all_their_instructions_in_the_fixtures() {
     // The SDM's TSC bit says that RDTSC is supported, including CR4.TSD for
     // controlling privilege. RDTSC is one form without operands. CR4.TSD
     // belongs to an operating system and is not modelled; the instruction runs
-    // as it does while that flag is clear. RDTSCP has a bit of its own
-    // (0x8000_0001 EDX bit 27), which stays clear.
+    // as it does while that flag is clear. RDTSCP is one exact register form
+    // with its own bit (0x8000_0001 EDX bit 27).
     assert_ne!(cpuid(1, 0)[EDX] & CPUID_TSC, 0);
     decodable("rdtsc");
+    assert_ne!(cpuid(0x8000_0001, 0)[EDX] & CPUID_RDTSCP, 0);
+    decodable("rdtscp");
     // LAHF and SAHF have one form each and no operands.
     assert_ne!(cpuid(0x8000_0001, 0)[ECX] & CPUID_LAHF_SAHF, 0);
     decodable("lahf");
@@ -244,7 +265,7 @@ fn reported_features_have_all_their_instructions_in_the_fixtures() {
     assert_ne!(cpuid(0x8000_0001, 0)[EDX] & CPUID_LONG_MODE, 0);
     decodable("add r9, r12");
     decodable("movabs r15, 0x8877665544332211");
-    // BMI1 is complete and is the only leaf-7 feature reported. ANDN, BEXTR,
+    // BMI1 and BMI2 are complete and are the only leaf-7 features reported. ANDN, BEXTR,
     // BLSI, BLSMSK and BLSR have 32- and 64-bit forms; TZCNT also has a 16-bit
     // form. The SDM places all six in this feature bit.
     assert_ne!(cpuid(7, 0)[EBX] & CPUID_BMI1, 0);
@@ -271,6 +292,25 @@ fn reported_features_have_all_their_instructions_in_the_fixtures() {
     for (bits, low, source, high) in sizes {
         decodable(&format!("tzcnt {low}, {source}"));
         decodable(&format!("tzcnt {high}, {}", memory(bits)));
+    }
+
+    // BMI2 is BZHI, the three variable shifts without flag writes, MULX,
+    // RORX, PDEP and PEXT in 32- and 64-bit forms. The fixture carries
+    // register and memory forms of every one.
+    assert_ne!(cpuid(7, 0)[EBX] & CPUID_BMI2, 0);
+    for (bits, low, source, high) in sizes.into_iter().filter(|(bits, ..)| *bits != 16) {
+        let count = if bits == 32 { "ecx" } else { "rcx" };
+        let vvvv = if bits == 32 { "r12d" } else { "r12" };
+        for name in ["bzhi", "shlx", "shrx", "sarx"] {
+            decodable(&format!("{name} {low}, {source}, {count}"));
+            decodable(&format!("{name} {high}, {}, {vvvv}", memory(bits)));
+        }
+        for name in ["pdep", "pext", "mulx"] {
+            decodable(&format!("{name} {low}, {source}, {count}"));
+            decodable(&format!("{name} {high}, {vvvv}, {}", memory(bits)));
+        }
+        decodable(&format!("rorx {low}, {source}, 7"));
+        decodable(&format!("rorx {high}, {}, 7", memory(bits)));
     }
 }
 
@@ -304,7 +344,6 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
             &[0xC4, 0xE3, 0x75, 0x44, 0xC2, 0x00],
         ), // reserved VEX.L=1 vpclmulqdq
         ("SSSE3", 1, ECX, 9, &[0x0F, 0x38, 0x00, 0xC1]), // pshufb mm0, mm1
-        ("MOVBE", 1, ECX, 22, &[0x0F, 0x38, 0xF0, 0x06]), // movbe eax, [rsi]
         // All six legacy forms and their VEX encodings now run; VEX.L=1 is
         // reserved for the AES round forms, so the 256-bit encoding is an
         // honest refused witness while the bit awaits acceptance.
@@ -316,16 +355,11 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         // architecturally invalid (VSIB is memory-only), an honest permanent
         // refusal while the bit awaits independent acceptance.
         ("AVX2", 7, EBX, 5, &[0xC4, 0xE2, 0x69, 0x90, 0xC0]), // vpgatherdd xmm0, xmm0, xmm2 (invalid)
-        // All defined BMI2 forms now execute; CPUID still withholds the bit
-        // pending independent acceptance. VEX.L=1 is reserved for PDEP, so the
-        // 256-bit encoding is an honest refused witness.
-        ("BMI2", 7, EBX, 8, &[0xC4, 0xE2, 0x37, 0xF5, 0xD9]), // reserved VEX.L=1 pdep
         ("RDSEED", 7, EBX, 18, &[0x0F, 0xC7, 0xF8]),          // rdseed eax
         ("ADX", 7, EBX, 19, &[0x66, 0x0F, 0x38, 0xF6, 0xC1]), // adcx eax, ecx
         ("SHA", 7, EBX, 29, &[0x0F, 0x38, 0xC9, 0xC1]),       // sha1msg1 xmm0, xmm1
         ("PREFETCHW", 0x8000_0001, ECX, 8, &[0x0F, 0x0D, 0x0E]), // prefetchw [rsi]
         ("SYSCALL/SYSRET", 0x8000_0001, EDX, 11, &[0x48, 0x0F, 0x07]), // sysretq
-        ("RDTSCP", 0x8000_0001, EDX, 27, &[0x0F, 0x01, 0xF9]), // rdtscp
     ];
     for &(feature, leaf, register, bit, code) in witnesses {
         assert_eq!(
@@ -489,6 +523,22 @@ fn fma_is_complete_but_unreported() {
     }
     let [_, _, ecx, _] = cpuid(1, 0);
     assert_eq!(ecx >> 12 & 1, 0, "FMA is reported before acceptance");
+}
+
+#[test]
+fn endbr32_and_endbr64_are_exact_no_ops_without_cet() {
+    for byte in [0xFA, 0xFB] {
+        let code = [0xF3, 0x0F, 0x1E, byte, 0xF4];
+        let mut cpu = CpuState::new(ENTRY, 0);
+        cpu.gpr[RSI] = 0x1122_3344_5566_7788;
+        cpu.flags = SET;
+        let mut expected = cpu.clone();
+        expected.rip = ENTRY + 4;
+        for (engine, state, exit) in both(&cpu, &code[..4], 1) {
+            assert_eq!(exit, ExitReason::StepLimitExceeded, "{engine}");
+            assert_eq!(state, expected, "{engine}");
+        }
+    }
 }
 
 #[test]

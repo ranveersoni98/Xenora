@@ -7,15 +7,12 @@
 use super::threads::{Pending, PendingWait};
 use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
-    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, KERNEL32, ObjectState,
-    ServicesState,
+    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, ObjectState, ServicesState,
 };
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError};
 use std::sync::{Arc, Mutex, Weak};
 
-const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
 const CREATE_EVENT_MANUAL_RESET: u32 = 0x0001;
 const CREATE_EVENT_INITIAL_SET: u32 = 0x0002;
 pub(super) const EVENT_MODIFY_STATE: u32 = 0x0002;
@@ -222,377 +219,83 @@ fn insert_mutex(
     insert_waitable(state, teb, object, access)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for symbol in ["CreateEventA", "CreateEventW"] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            let attributes = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-            let manual_reset = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32 != 0;
-            let signaled = args.get(2, mem).map_err(ExitReason::MemoryFault)? as u32 != 0;
-            let name = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
-            if attributes != 0 || name != 0 {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            insert_waitable(
-                &state,
-                cpu.gs_base,
-                Waitable::Event {
-                    manual_reset,
-                    signaled,
-                },
-                EVENT_ALL_ACCESS,
-            )
-        });
+/// `WaitForSingleObject`/`WaitForSingleObjectEx`: park the caller until the
+/// object signals or the timeout elapses, the alertable form bounded out as
+/// the surface documents. A blocked import restarts here through the resume
+/// machinery.
+pub(super) fn wait_for_single(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    timeout: u32,
+    alertable: u32,
+    extended: bool,
+) -> Result<u32, ExitReason> {
+    if let Some(result) = resume_wait(state, teb) {
+        return result.map(|value| value as u32);
     }
+    if extended && alertable != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
+    }
+    run_pending_children_for_wait(state, &[handle], memory);
+    wait_for_objects(state, teb, &[handle], false, timeout).map(|value| value as u32)
+}
 
-    for symbol in ["CreateEventExA", "CreateEventExW"] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            let attributes = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-            let name = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
-            let flags = args.get(2, mem).map_err(ExitReason::MemoryFault)? as u32;
-            let access = args.get(3, mem).map_err(ExitReason::MemoryFault)? as u32;
-            if attributes != 0 || name != 0 || access & !EVENT_ALL_ACCESS != 0 {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            if flags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET) != 0 {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            insert_waitable(
-                &state,
-                cpu.gs_base,
-                Waitable::Event {
-                    manual_reset: flags & CREATE_EVENT_MANUAL_RESET != 0,
-                    signaled: flags & CREATE_EVENT_INITIAL_SET != 0,
-                },
-                access,
-            )
-        });
+/// `SignalObjectAndWait`: signal one object and park on another atomically.
+/// A blocked import restarts here with only the wait pending, exactly as the
+/// handwritten service resumed it.
+pub(super) fn signal_object_and_wait(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    signal: u64,
+    wait: u64,
+    timeout: u32,
+    alertable: u32,
+) -> Result<u32, ExitReason> {
+    if let Some(result) = resume_wait(state, teb) {
+        return result.map(|value| value as u32);
     }
+    if alertable != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
+    }
+    signal_and_wait(state, teb, signal, wait, timeout).map(|value| value as u32)
+}
 
-    for (symbol, signaled) in [("SetEvent", true), ("ResetEvent", false)] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            let handle = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-            let objects = state.objects.lock().expect("guest object state");
-            let Some(GuestObject::Waitable {
-                state: event,
-                access,
-            }) = objects.handles.get(&handle)
-            else {
-                return state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            let mut event = event.lock().expect("guest waitable state");
-            let Waitable::Event {
-                signaled: current, ..
-            } = &mut *event
-            else {
-                return state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            if access & EVENT_MODIFY_STATE == 0 {
-                return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-            }
-            *current = signaled;
-            if signaled {
-                state.hooks.signal();
-            }
-            Ok(1)
-        });
+/// `WaitForMultipleObjects`/`WaitForMultipleObjectsEx`: park on up to 64
+/// objects, any or all, the alertable form bounded out.
+// Keep the ABI arguments and entry-point selector explicit in the service bridge.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn wait_for_multiple(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    count: u32,
+    address: u64,
+    all: u32,
+    timeout: u32,
+    alertable: u32,
+    extended: bool,
+) -> Result<u32, ExitReason> {
+    if let Some(result) = resume_wait(state, teb) {
+        return result.map(|value| value as u32);
     }
-
-    for (symbol, wide, extended) in [
-        ("CreateSemaphoreA", false, false),
-        ("CreateSemaphoreW", true, false),
-        ("CreateSemaphoreExA", false, true),
-        ("CreateSemaphoreExW", true, true),
-    ] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            let attributes = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-            let count = args.get(1, mem).map_err(ExitReason::MemoryFault)? as i32;
-            let maximum = args.get(2, mem).map_err(ExitReason::MemoryFault)? as i32;
-            let name = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
-            let access = if extended {
-                let flags = args.get(4, mem).map_err(ExitReason::MemoryFault)? as u32;
-                let access = args.get(5, mem).map_err(ExitReason::MemoryFault)? as u32;
-                if flags != 0 {
-                    return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-                }
-                access
-            } else {
-                SEMAPHORE_ALL_ACCESS
-            };
-            let teb = cpu.gs_base;
-            if attributes != 0 || access & !SEMAPHORE_ALL_ACCESS != 0 {
-                return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
-            }
-            let name = match name {
-                0 => None,
-                address => match read_semaphore_name(mem, address, wide) {
-                    Ok(text) => Some(text),
-                    Err(error) => return state.fail(teb, error, 0),
-                },
-            };
-            let mut objects = state.objects.lock().expect("guest object state");
-            if let Some(text) = &name
-                && let Some(object) = find_semaphore(&objects, &state, text)
-            {
-                let handle = insert_waitable_handle(&mut objects, &state, teb, object, access)?;
-                if handle != 0 {
-                    state.set_last_error(teb, ERROR_ALREADY_EXISTS);
-                }
-                return Ok(handle);
-            }
-            if maximum <= 0 || count < 0 || count > maximum {
-                return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
-            }
-            let named = name.is_some();
-            let object = Arc::new(Mutex::new(Waitable::Semaphore {
-                count,
-                maximum,
-                name: name.map(|text| SemaphoreName {
-                    owner: Arc::downgrade(&state),
-                    text,
-                }),
-            }));
-            let handle = insert_waitable_handle(&mut objects, &state, teb, object, access)?;
-            if named && handle != 0 {
-                state.set_last_error(teb, 0);
-            }
-            Ok(handle)
-        });
+    if extended && alertable != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
     }
-
-    for (symbol, wide) in [("OpenSemaphoreA", false), ("OpenSemaphoreW", true)] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            let access = args.get(0, mem).map_err(ExitReason::MemoryFault)? as u32;
-            let inherit = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32 != 0;
-            let name = args.get(2, mem).map_err(ExitReason::MemoryFault)?;
-            let teb = cpu.gs_base;
-            if inherit || access & !SEMAPHORE_ALL_ACCESS != 0 {
-                return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
-            }
-            if name == 0 {
-                return state.fail(teb, ERROR_INVALID_NAME, 0);
-            }
-            let text = match read_semaphore_name(mem, name, wide) {
-                Ok(name) => name,
-                Err(error) => return state.fail(teb, error, 0),
-            };
-            let mut objects = state.objects.lock().expect("guest object state");
-            let Some(object) = find_semaphore(&objects, &state, &text) else {
-                return state.fail(teb, ERROR_FILE_NOT_FOUND, 0);
-            };
-            insert_waitable_handle(&mut objects, &state, teb, object, access)
-        });
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
+    if !(1..=64).contains(&count) || address == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED as u32);
     }
-
-    let release = Arc::clone(state);
-    registry.register(KERNEL32, "ReleaseSemaphore", move |args, cpu, mem| {
-        let handle = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-        let amount = args.get(1, mem).map_err(ExitReason::MemoryFault)? as i32;
-        let output = args.get(2, mem).map_err(ExitReason::MemoryFault)?;
-        if amount <= 0 {
-            return release.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        let objects = release.objects.lock().expect("guest object state");
-        let Some(GuestObject::Waitable { state, access }) = objects.handles.get(&handle) else {
-            return release.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        let mut state = state.lock().expect("guest waitable state");
-        let Waitable::Semaphore { count, maximum, .. } = &mut *state else {
-            return release.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if access & SEMAPHORE_MODIFY_STATE == 0 {
-            return release.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-        }
-        if amount > *maximum - *count {
-            return release.fail(cpu.gs_base, ERROR_TOO_MANY_POSTS, 0);
-        }
-        if output != 0 && mem.write_u32(output, *count as u32).is_err() {
-            return release.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        *count += amount;
-        release.hooks.signal();
-        Ok(1)
-    });
-
-    for symbol in ["CreateMutexA", "CreateMutexW"] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            let attributes = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-            let initial_owner = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32 != 0;
-            let name = args.get(2, mem).map_err(ExitReason::MemoryFault)?;
-            if attributes != 0 || name != 0 {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            insert_mutex(&state, cpu.gs_base, initial_owner, MUTEX_ALL_ACCESS)
-        });
+    let mut handles = [0; 64];
+    let handles = &mut handles[..count as usize];
+    for (index, handle) in handles.iter_mut().enumerate() {
+        let slot = address
+            .checked_add(index as u64 * 8)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        *handle = memory.read_u64(slot).map_err(ExitReason::MemoryFault)?;
     }
-
-    for symbol in ["CreateMutexExA", "CreateMutexExW"] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            let attributes = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-            let name = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
-            let flags = args.get(2, mem).map_err(ExitReason::MemoryFault)? as u32;
-            let access = args.get(3, mem).map_err(ExitReason::MemoryFault)? as u32;
-            if attributes != 0 || name != 0 || access & !MUTEX_ALL_ACCESS != 0 {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            if flags & !CREATE_MUTEX_INITIAL_OWNER != 0 {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let initial_owner = flags & CREATE_MUTEX_INITIAL_OWNER != 0;
-            insert_mutex(&state, cpu.gs_base, initial_owner, access)
-        });
-    }
-
-    let release = Arc::clone(state);
-    registry.register(KERNEL32, "ReleaseMutex", move |args, cpu, mem| {
-        let handle = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-        let objects = release.objects.lock().expect("guest object state");
-        let Some(GuestObject::Waitable { state, .. }) = objects.handles.get(&handle) else {
-            return release.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        let mut state = state.lock().expect("guest waitable state");
-        let Waitable::Mutex {
-            owner, recursion, ..
-        } = &mut *state
-        else {
-            return release.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        };
-        if *owner != Some(cpu.gs_base) {
-            return release.fail(cpu.gs_base, ERROR_NOT_OWNER, 0);
-        }
-        *recursion -= 1;
-        if *recursion == 0 {
-            *owner = None;
-            release.hooks.signal();
-        }
-        Ok(1)
-    });
-
-    for (symbol, extended) in [
-        ("WaitForSingleObject", false),
-        ("WaitForSingleObjectEx", true),
-    ] {
-        let single = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            if let Some(result) = resume_wait(&single, cpu.gs_base) {
-                return result;
-            }
-            let handle = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-            let timeout = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32;
-            if extended && args.get(2, mem).map_err(ExitReason::MemoryFault)? as u32 != 0 {
-                return single.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, WAIT_FAILED);
-            }
-            run_pending_children_for_wait(&single, &[handle], mem);
-            wait_for_objects(&single, cpu.gs_base, &[handle], false, timeout)
-        });
-    }
-    let combined = Arc::clone(state);
-    registry.register_with_status(
-        KERNEL32,
-        "SignalObjectAndWait",
-        ServiceStatus::Partial,
-        move |args, cpu, _| {
-            let teb = cpu.gs_base;
-            // A blocked import restarts here. Only the wait is pending.
-            if let Some(result) = resume_wait(&combined, teb) {
-                return result;
-            }
-            if args.r9 as u32 != 0 {
-                return combined.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED);
-            }
-            signal_and_wait(&combined, teb, args.rcx, args.rdx, args.r8 as u32)
-        },
-    );
-
-    for (symbol, extended) in [
-        ("WaitForMultipleObjects", false),
-        ("WaitForMultipleObjectsEx", true),
-    ] {
-        let multiple = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, mem| {
-            if let Some(result) = resume_wait(&multiple, cpu.gs_base) {
-                return result;
-            }
-            let count = args.get(0, mem).map_err(ExitReason::MemoryFault)? as u32;
-            let address = args.get(1, mem).map_err(ExitReason::MemoryFault)?;
-            let all = args.get(2, mem).map_err(ExitReason::MemoryFault)? as u32 != 0;
-            let timeout = args.get(3, mem).map_err(ExitReason::MemoryFault)? as u32;
-            if extended && args.get(4, mem).map_err(ExitReason::MemoryFault)? as u32 != 0 {
-                return multiple.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, WAIT_FAILED);
-            }
-            if !(1..=64).contains(&count) || address == 0 {
-                return multiple.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, WAIT_FAILED);
-            }
-            let mut handles = [0; 64];
-            let handles = &mut handles[..count as usize];
-            for (index, handle) in handles.iter_mut().enumerate() {
-                let slot = address
-                    .checked_add(index as u64 * 8)
-                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-                *handle = mem.read_u64(slot).map_err(ExitReason::MemoryFault)?;
-            }
-            run_pending_children_for_wait(&multiple, handles, mem);
-            wait_for_objects(&multiple, cpu.gs_base, handles, all, timeout)
-        });
-    }
-
-    for symbol in [
-        "CreateEventA",
-        "CreateEventW",
-        "CreateEventExA",
-        "CreateEventExW",
-        "SetEvent",
-        "ResetEvent",
-        "CreateSemaphoreA",
-        "CreateSemaphoreW",
-        "ReleaseSemaphore",
-        "CreateMutexA",
-        "CreateMutexW",
-        "CreateMutexExA",
-        "CreateMutexExW",
-        "ReleaseMutex",
-        "WaitForSingleObject",
-        "WaitForSingleObjectEx",
-        "WaitForMultipleObjects",
-        "WaitForMultipleObjectsEx",
-    ] {
-        registry.alias(SYNCH_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
-    for module in [
-        "api-ms-win-core-synch-l1-2-0.dll",
-        "api-ms-win-core-synch-l1-2-1.dll",
-    ] {
-        for symbol in ["CreateEventExA", "CreateEventExW"] {
-            registry.alias(module, KERNEL32, symbol);
-        }
-    }
-    // Microsoft’s API-set catalog lists the ANSI entry separately and the
-    // wide entry in three revisions of the core synchronization API set.
-    for (module, symbol) in [
-        (
-            "api-ms-win-core-synch-ansi-l1-1-0.dll",
-            "CreateSemaphoreExA",
-        ),
-        (SYNCH_API, "CreateSemaphoreExW"),
-        ("api-ms-win-core-synch-l1-2-0.dll", "CreateSemaphoreExW"),
-        ("api-ms-win-core-synch-l1-2-1.dll", "CreateSemaphoreExW"),
-        ("api-ms-win-core-synch-l1-2-1.dll", "CreateSemaphoreW"),
-    ] {
-        registry.alias(module, KERNEL32, symbol);
-    }
-    registry.set_status(KERNEL32, "CreateSemaphoreExA", ServiceStatus::Partial);
-    registry.set_status(KERNEL32, "CreateSemaphoreExW", ServiceStatus::Partial);
-    for symbol in ["WaitForMultipleObjects", "WaitForMultipleObjectsEx"] {
-        registry.alias("api-ms-win-core-synch-l1-2-1.dll", KERNEL32, symbol);
-    }
+    run_pending_children_for_wait(state, handles, memory);
+    wait_for_objects(state, teb, handles, all != 0, timeout).map(|value| value as u32)
 }
 
 fn waitable_for_handle(
@@ -864,6 +567,333 @@ impl ServicesState {
             }
         }
     }
+}
+
+// Keep the ABI arguments and entry-point selector explicit in the service bridge.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_semaphore_typed(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    teb: u64,
+    attributes: u64,
+    count: i32,
+    maximum: i32,
+    name: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    create_semaphore_inner(
+        state,
+        memory,
+        teb,
+        SemaphoreRequest {
+            attributes,
+            count,
+            maximum,
+            name,
+            wide,
+            access: SEMAPHORE_ALL_ACCESS,
+        },
+    )
+}
+
+// Keep the ABI arguments and entry-point selector explicit in the service bridge.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_semaphore_ex_typed(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    teb: u64,
+    attributes: u64,
+    count: i32,
+    maximum: i32,
+    name: u64,
+    wide: bool,
+    flags: u64,
+    access: u64,
+) -> Result<u64, ExitReason> {
+    if flags != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    create_semaphore_inner(
+        state,
+        memory,
+        teb,
+        SemaphoreRequest {
+            attributes,
+            count,
+            maximum,
+            name,
+            wide,
+            access: access as u32,
+        },
+    )
+}
+
+struct SemaphoreRequest {
+    attributes: u64,
+    count: i32,
+    maximum: i32,
+    name: u64,
+    wide: bool,
+    access: u32,
+}
+
+fn create_semaphore_inner(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    teb: u64,
+    request: SemaphoreRequest,
+) -> Result<u64, ExitReason> {
+    let SemaphoreRequest {
+        attributes,
+        count,
+        maximum,
+        name,
+        wide,
+        access,
+    } = request;
+    if attributes != 0 || access & !SEMAPHORE_ALL_ACCESS != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let name = match name {
+        0 => None,
+        address => match read_semaphore_name(memory, address, wide) {
+            Ok(text) => Some(text),
+            Err(error) => return state.fail(teb, error, 0),
+        },
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if let Some(text) = &name
+        && let Some(object) = find_semaphore(&objects, state, text)
+    {
+        let handle = insert_waitable_handle(&mut objects, state, teb, object, access)?;
+        if handle != 0 {
+            state.set_last_error(teb, ERROR_ALREADY_EXISTS);
+        }
+        return Ok(handle);
+    }
+    if maximum <= 0 || count < 0 || count > maximum {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let named = name.is_some();
+    let object = Arc::new(Mutex::new(Waitable::Semaphore {
+        count,
+        maximum,
+        name: name.map(|text| SemaphoreName {
+            owner: Arc::downgrade(state),
+            text,
+        }),
+    }));
+    let handle = insert_waitable_handle(&mut objects, state, teb, object, access)?;
+    if named && handle != 0 {
+        state.set_last_error(teb, 0);
+    }
+    Ok(handle)
+}
+
+pub(super) fn open_semaphore_typed(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    teb: u64,
+    access: u64,
+    inherit: u64,
+    name: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let access = access as u32;
+    if inherit != 0 || access & !SEMAPHORE_ALL_ACCESS != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    if name == 0 {
+        return state.fail(teb, ERROR_INVALID_NAME, 0);
+    }
+    let text = match read_semaphore_name(memory, name, wide) {
+        Ok(name) => name,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(object) = find_semaphore(&objects, state, &text) else {
+        return state.fail(teb, ERROR_FILE_NOT_FOUND, 0);
+    };
+    insert_waitable_handle(&mut objects, state, teb, object, access)
+}
+
+pub(super) fn release_semaphore_typed(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    amount: i32,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    if amount <= 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: waitable,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let mut waitable = waitable.lock().expect("guest waitable state");
+    let Waitable::Semaphore { count, maximum, .. } = &mut *waitable else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if access & SEMAPHORE_MODIFY_STATE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if amount > *maximum - *count {
+        return state.fail(teb, ERROR_TOO_MANY_POSTS, 0);
+    }
+    if output != 0 && memory.write_u32(output, *count as u32).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    *count += amount;
+    state.hooks.signal();
+    Ok(1)
+}
+
+pub(super) fn create_event_typed(
+    state: &ServicesState,
+    teb: u64,
+    attributes: u64,
+    manual_reset: u64,
+    signaled: u64,
+    name: u64,
+) -> Result<u64, ExitReason> {
+    if attributes != 0 || name != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    insert_waitable(
+        state,
+        teb,
+        Waitable::Event {
+            manual_reset: manual_reset as u32 != 0,
+            signaled: signaled as u32 != 0,
+        },
+        EVENT_ALL_ACCESS,
+    )
+}
+
+pub(super) fn create_event_ex_typed(
+    state: &ServicesState,
+    teb: u64,
+    attributes: u64,
+    name: u64,
+    flags: u64,
+    access: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    let access = access as u32;
+    if attributes != 0 || name != 0 || access & !EVENT_ALL_ACCESS != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    if flags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET) != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    insert_waitable(
+        state,
+        teb,
+        Waitable::Event {
+            manual_reset: flags & CREATE_EVENT_MANUAL_RESET != 0,
+            signaled: flags & CREATE_EVENT_INITIAL_SET != 0,
+        },
+        access,
+    )
+}
+
+pub(super) fn set_or_reset_event_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    signaled: bool,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: event,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let mut event = event.lock().expect("guest waitable state");
+    let Waitable::Event {
+        signaled: current, ..
+    } = &mut *event
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if access & EVENT_MODIFY_STATE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    *current = signaled;
+    if signaled {
+        state.hooks.signal();
+    }
+    Ok(1)
+}
+
+pub(super) fn create_mutex_ex_typed(
+    state: &ServicesState,
+    teb: u64,
+    attributes: u64,
+    name: u64,
+    flags: u64,
+    access: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    let access = access as u32;
+    if attributes != 0 || name != 0 || access & !MUTEX_ALL_ACCESS != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    if flags & !CREATE_MUTEX_INITIAL_OWNER != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    insert_mutex(state, teb, flags & CREATE_MUTEX_INITIAL_OWNER != 0, access)
+}
+
+pub(super) fn release_mutex_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: waitable, ..
+    }) = objects.handles.get(&handle)
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let mut waitable = waitable.lock().expect("guest waitable state");
+    let Waitable::Mutex {
+        owner, recursion, ..
+    } = &mut *waitable
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if *owner != Some(teb) {
+        return state.fail(teb, ERROR_NOT_OWNER, 0);
+    }
+    *recursion -= 1;
+    if *recursion == 0 {
+        *owner = None;
+        state.hooks.signal();
+    }
+    Ok(1)
+}
+
+pub(super) fn create_mutex_typed(
+    state: &ServicesState,
+    teb: u64,
+    attributes: u64,
+    initial_owner: u64,
+    name: u64,
+) -> Result<u64, ExitReason> {
+    if attributes != 0 || name != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    insert_mutex(state, teb, initial_owner as u32 != 0, MUTEX_ALL_ACCESS)
 }
 
 #[cfg(test)]

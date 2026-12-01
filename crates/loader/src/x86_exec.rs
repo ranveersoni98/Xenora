@@ -491,6 +491,20 @@ pub fn execute(
             Encoding::OpRegImm => write_reg(cpu, insn.reg, size, insn.imm),
             _ => write_rm(cpu, memory, insn, insn.imm & mask(size))?,
         },
+        Op::Movbe => {
+            let shift = 64 - 8 * u32::from(size);
+            match insn.encoding {
+                Encoding::RmReg => {
+                    let value = read_reg(cpu, insn.reg, size).swap_bytes() >> shift;
+                    write_rm(cpu, memory, insn, value)?;
+                }
+                Encoding::RegRm => {
+                    let value = read_rm(cpu, memory, insn)?.swap_bytes() >> shift;
+                    write_reg(cpu, insn.reg, size, value);
+                }
+                _ => unreachable!("MOVBE has only memory register forms"),
+            }
+        }
         // A non-temporal store is an ordinary store: there is no cache to bypass.
         Op::Movnti => write_rm(cpu, memory, insn, read_reg(cpu, insn.reg, size))?,
         Op::Movzx => {
@@ -1033,16 +1047,23 @@ pub fn execute(
                 cpu.gpr[register] = u64::from(value);
             }
         }
-        Op::Rdtsc => {
+        Op::Rdtsc | Op::Rdtscp => {
             // EDX takes the high 32 bits of the counter and EAX the low 32,
             // and bits 63:32 of RAX and RDX are cleared. No flag changes
-            // (Intel SDM Vol. 2B, "RDTSC"). The counter is the guest's own
-            // (`GuestMemory::time_stamp_counter`), never a host timer, so both
-            // engines read the same sequence. CR4.TSD is not modelled; RDTSC
-            // behaves as with that flag clear, at any privilege level.
+            // (Intel SDM Vol. 2B, "RDTSC" and "RDTSCP"). The counter is the
+            // guest's own (`GuestMemory::time_stamp_counter`), never a host
+            // timer, so both engines read the same sequence. CR4.TSD is not
+            // modelled; both instructions behave as with that flag clear.
             let value = memory.read_time_stamp_counter();
             cpu.gpr[RAX] = value & 0xFFFF_FFFF;
             cpu.gpr[RDX] = value >> 32;
+            if insn.op == Op::Rdtscp {
+                // RDTSCP also returns IA32_TSC_AUX in ECX. Xenora is the
+                // privileged environment and fixes that synthetic value to zero;
+                // with no MSR write interface, every read is zero and bits
+                // 63:32 of RCX are cleared.
+                cpu.gpr[RCX] = 0;
+            }
         }
         Op::Movs | Op::Stos | Op::Lods | Op::Scas | Op::Cmps => {
             // One element per execution. A repeated form with elements left

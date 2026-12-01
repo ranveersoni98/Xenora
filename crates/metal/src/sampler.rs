@@ -8,10 +8,10 @@
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLDevice, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerMipFilter, MTLSamplerState,
+    MTLDevice, MTLSamplerAddressMode, MTLSamplerBorderColor, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
 };
-use xenora_texture::{AddressMode, FilterMode, SamplerDesc, SamplerError};
+use xenora_texture::{AddressMode, BorderColor, FilterMode, SamplerDesc, SamplerError};
 
 use crate::MetalError;
 
@@ -53,11 +53,20 @@ impl MetalSampler {
                 AddressMode::ClampToEdge => MTLSamplerAddressMode::ClampToEdge,
                 AddressMode::Wrap => MTLSamplerAddressMode::Repeat,
                 AddressMode::Mirror => MTLSamplerAddressMode::MirrorRepeat,
+                AddressMode::MirrorOnce => MTLSamplerAddressMode::MirrorClampToEdge,
+                AddressMode::ClampToBorder => MTLSamplerAddressMode::ClampToBorderColor,
             };
             let t_address = match desc.address_v {
                 AddressMode::ClampToEdge => MTLSamplerAddressMode::ClampToEdge,
                 AddressMode::Wrap => MTLSamplerAddressMode::Repeat,
                 AddressMode::Mirror => MTLSamplerAddressMode::MirrorRepeat,
+                AddressMode::MirrorOnce => MTLSamplerAddressMode::MirrorClampToEdge,
+                AddressMode::ClampToBorder => MTLSamplerAddressMode::ClampToBorderColor,
+            };
+            let border_color = match desc.border_color {
+                BorderColor::TransparentBlack => MTLSamplerBorderColor::TransparentBlack,
+                BorderColor::OpaqueBlack => MTLSamplerBorderColor::OpaqueBlack,
+                BorderColor::OpaqueWhite => MTLSamplerBorderColor::OpaqueWhite,
             };
 
             descriptor.setMinFilter(min_filter);
@@ -66,6 +75,7 @@ impl MetalSampler {
             descriptor.setSAddressMode(s_address);
             descriptor.setTAddressMode(t_address);
             descriptor.setRAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            descriptor.setBorderColor(border_color);
 
             // Normalized coordinates: normalized UV sampling in [0.0, 1.0].
             descriptor.setNormalizedCoordinates(true);

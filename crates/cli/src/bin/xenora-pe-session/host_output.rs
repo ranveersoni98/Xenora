@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use super::present::{self, Message};
 use super::supervisor::Failure;
 
 pub(super) enum Report {
@@ -18,6 +19,8 @@ pub(super) enum Report {
         sequence: usize,
         width: u32,
         height: u32,
+        /// Monotonic supervisor time when the worker delivered this frame.
+        presented_ns: u64,
         rgba: Vec<u8>,
         pixels: bool,
     },
@@ -30,15 +33,25 @@ pub(super) struct HostOutput {
 }
 
 impl HostOutput {
-    pub(super) fn start() -> io::Result<Self> {
+    /// `binary` selects the bounded live-presentation framing from
+    /// [`super::present`] instead of the line protocol.
+    pub(super) fn start(binary: bool) -> io::Result<Self> {
         // Use an owned duplicate so a stalled write holds no global stdout lock.
         let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
         let (reports, pending) = sync_channel(1);
         let (completed, written) = sync_channel(1);
         std::thread::Builder::new().spawn(move || {
             let mut output = BufWriter::new(output);
+            let mut wrote_magic = !binary;
             for report in pending {
-                let result = write_report(&mut output, report).and_then(|()| output.flush());
+                let result = if wrote_magic {
+                    write_report(&mut output, report, binary).and_then(|()| output.flush())
+                } else {
+                    present::write_magic(&mut output).and_then(|()| {
+                        wrote_magic = true;
+                        write_report(&mut output, report, binary).and_then(|()| output.flush())
+                    })
+                };
                 let failed = result.is_err();
                 if completed.send(result).is_err() || failed {
                     break;
@@ -70,7 +83,10 @@ impl HostOutput {
     }
 }
 
-fn write_report(output: &mut impl Write, report: Report) -> io::Result<()> {
+fn write_report(output: &mut impl Write, report: Report, binary: bool) -> io::Result<()> {
+    if binary {
+        return write_binary_report(output, report);
+    }
     match report {
         Report::Ready => writeln!(output, "ready"),
         Report::Done(frames) => writeln!(output, "done frames={frames}"),
@@ -80,6 +96,7 @@ fn write_report(output: &mut impl Write, report: Report) -> io::Result<()> {
             height,
             rgba,
             pixels,
+            ..
         } => {
             let digest = Sha256::digest(&rgba);
             write!(
@@ -97,6 +114,31 @@ fn write_report(output: &mut impl Write, report: Report) -> io::Result<()> {
             writeln!(output)
         }
     }
+}
+
+fn write_binary_report(output: &mut impl Write, report: Report) -> io::Result<()> {
+    let message = match report {
+        Report::Ready => Message::Ready,
+        Report::Done(frames) => Message::Done {
+            frames: frames as u64,
+        },
+        Report::Frame {
+            sequence,
+            width,
+            height,
+            presented_ns,
+            rgba,
+            ..
+        } => Message::Frame {
+            sequence: sequence as u64,
+            width,
+            height,
+            presented_ns,
+            sha256: Sha256::digest(&rgba).into(),
+            rgba,
+        },
+    };
+    present::write_message(output, &message)
 }
 
 pub(super) use xenora::host_output::check_connection;

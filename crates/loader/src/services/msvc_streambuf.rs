@@ -25,6 +25,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::ServicesState;
 use super::msvc_ios_lifecycle::field;
 use super::msvc_locale::{Shared as LocaleShared, delete_locale, new_default_locale};
 use crate::cpu::ExitReason;
@@ -36,26 +37,6 @@ const VTABLE_MODULE: &str = "xenora_msvcp140_vtables.dll";
 const CTOR: &str = "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ";
 const DTOR: &str = "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ";
 const DELETING_DTOR: &str = "??_G?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z";
-const INIT: &str = "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ";
-const INIT_FIELDS: &str =
-    "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z";
-const EBACK: &str = "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ";
-const GPTR: &str = "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ";
-const PBASE: &str = "?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ";
-const PPTR: &str = "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ";
-const EGPTR: &str = "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ";
-const EPPTR: &str = "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ";
-const GBUMP: &str = "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z";
-const PBUMP: &str = "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z";
-const SETG: &str = "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z";
-const SETP2: &str = "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z";
-const SETP3: &str = "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z";
-const GNDEC: &str = "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ";
-const GNINC: &str = "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ";
-const GNPREINC: &str = "?_Gnpreinc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ";
-const GNAVAIL: &str = "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ";
-const PNINC: &str = "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ";
-const PNAVAIL: &str = "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ";
 const LOCK: &str = "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ";
 const UNLOCK: &str = "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ";
 const OVERFLOW: &str = "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z";
@@ -73,28 +54,9 @@ const SETBUF: &str = "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEA
 const SYNC: &str = "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ";
 const IMBUE: &str = "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z";
 
-const NARROW_GETLOC: &str =
-    "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ";
 const NARROW_SPUTC: &str = "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z";
 const NARROW_SBUMPC: &str = "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ";
 const NARROW_SGETC: &str = "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ";
-const WIDE_CTOR: &str = "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ";
-const WIDE_DTOR: &str = "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ";
-const WIDE_LOCK: &str = "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ";
-const WIDE_UNLOCK: &str = "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ";
-const WIDE_IMBUE: &str =
-    "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z";
-const WIDE_SETBUF: &str =
-    "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z";
-const WIDE_SHOWMANYC: &str = "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ";
-const WIDE_SYNC: &str = "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ";
-const WIDE_UFLOW: &str = "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ";
-const WIDE_XSGETN: &str =
-    "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z";
-const WIDE_XSPUTN: &str =
-    "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z";
-const WIDE_SPUTC: &str = "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z";
-const WIDE_PNINC: &str = "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ";
 
 const GFIRST: u64 = 8;
 const PFIRST: u64 = 16;
@@ -839,50 +801,6 @@ fn compat_wide_pninc(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitR
 }
 
 fn register_wide_and_public_compatibility(registry: &mut ImportRegistry) {
-    registry.register_with_status(
-        MODULE,
-        WIDE_CTOR,
-        ServiceStatus::Partial,
-        |args, _, memory| compat_construct_wide(memory, args.rcx),
-    );
-    registry.register_with_status(
-        MODULE,
-        WIDE_DTOR,
-        ServiceStatus::Partial,
-        |args, _, memory| compat_destroy_wide(memory, args.rcx),
-    );
-    for (symbol, value) in [
-        (WIDE_LOCK, 0),
-        (WIDE_UNLOCK, 0),
-        (WIDE_IMBUE, 0),
-        (WIDE_SHOWMANYC, 0),
-        (WIDE_SYNC, 0),
-        (WIDE_UFLOW, 0xFFFF),
-        (WIDE_XSGETN, 0),
-        (WIDE_SPUTC, 0xFFFF),
-    ] {
-        registry.register_with_status(MODULE, symbol, ServiceStatus::Partial, move |_, _, _| {
-            Ok(value)
-        });
-    }
-    registry.register_with_status(MODULE, WIDE_SETBUF, ServiceStatus::Partial, |args, _, _| {
-        Ok(args.rcx)
-    });
-    registry.register_with_status(MODULE, WIDE_XSPUTN, ServiceStatus::Partial, |args, _, _| {
-        Ok(args.r8)
-    });
-    registry.register_with_status(
-        MODULE,
-        WIDE_PNINC,
-        ServiceStatus::Partial,
-        |args, _, memory| compat_wide_pninc(memory, args.rcx),
-    );
-    registry.register_with_status(
-        MODULE,
-        NARROW_GETLOC,
-        ServiceStatus::Partial,
-        |args, _, memory| compat_getloc(memory, args.rcx, args.rdx),
-    );
     registry.register_callback_task(
         MODULE,
         NARROW_SPUTC,
@@ -920,36 +838,6 @@ pub(super) fn register(registry: &mut ImportRegistry, locale: LocaleShared) {
                 .expect("Microsoft basic_streambuf vtable entries installed");
             delete_object(memory, &delete_tables, entries, args.rcx, args.rdx as u32)
         },
-    );
-
-    for (symbol, value) in [
-        (LOCK, 0),
-        (UNLOCK, 0),
-        (OVERFLOW, u64::from(EOF)),
-        (PBACKFAIL, u64::from(EOF)),
-        (SHOWMANYC, 0),
-        (UNDERFLOW, u64::from(EOF)),
-        (SYNC, 0),
-        (IMBUE, 0),
-    ] {
-        registry.register_with_status(MODULE, symbol, ServiceStatus::Partial, move |_, _, _| {
-            Ok(value)
-        });
-    }
-    registry.register_with_status(MODULE, SETBUF, ServiceStatus::Partial, |args, _, _| {
-        Ok(args.rcx)
-    });
-    registry.register_with_status(
-        MODULE,
-        SEEKOFF,
-        ServiceStatus::Partial,
-        |args, _, memory| seek_failure(memory, args.rdx),
-    );
-    registry.register_with_status(
-        MODULE,
-        SEEKPOS,
-        ServiceStatus::Partial,
-        |args, _, memory| seek_failure(memory, args.rdx),
     );
 
     registry.register_callback_task(
@@ -1036,96 +924,6 @@ pub(super) fn register(registry: &mut ImportRegistry, locale: LocaleShared) {
         .lock()
         .expect("Microsoft basic_streambuf vtable entries") = Some(entries);
 
-    registry.register_with_status(MODULE, INIT, ServiceStatus::Partial, |args, _, memory| {
-        initialize_ranges(memory, args.rcx).map(|_| 0)
-    });
-    registry.register_with_status(
-        MODULE,
-        INIT_FIELDS,
-        ServiceStatus::Partial,
-        |args, _, memory| {
-            let get_first = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
-            let get_next = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
-            let get_count = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
-            let put_first = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let put_next = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-            let put_count = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-            for (offset, value) in [
-                (IGFIRST, get_first),
-                (IPFIRST, put_first),
-                (IGNEXT, get_next),
-                (IPNEXT, put_next),
-                (IGCOUNT, get_count),
-                (IPCOUNT, put_count),
-            ] {
-                memory
-                    .write_u64(field(args.rcx, offset)?, value)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(0)
-        },
-    );
-    registry.register_with_status(MODULE, EBACK, ServiceStatus::Partial, |args, _, memory| {
-        read_indirect_u64(memory, args.rcx, IGFIRST)
-    });
-    registry.register_with_status(MODULE, GPTR, ServiceStatus::Partial, |args, _, memory| {
-        read_indirect_u64(memory, args.rcx, IGNEXT)
-    });
-    registry.register_with_status(MODULE, PBASE, ServiceStatus::Partial, |args, _, memory| {
-        read_indirect_u64(memory, args.rcx, IPFIRST)
-    });
-    registry.register_with_status(MODULE, PPTR, ServiceStatus::Partial, |args, _, memory| {
-        read_indirect_u64(memory, args.rcx, IPNEXT)
-    });
-    registry.register_with_status(MODULE, EGPTR, ServiceStatus::Partial, |args, _, memory| {
-        egptr(memory, args.rcx)
-    });
-    registry.register_with_status(MODULE, EPPTR, ServiceStatus::Partial, |args, _, memory| {
-        epptr(memory, args.rcx)
-    });
-    registry.register_with_status(MODULE, GBUMP, ServiceStatus::Partial, |args, _, memory| {
-        gbump(memory, args.rcx, args.rdx as i32).map(|_| 0)
-    });
-    registry.register_with_status(MODULE, PBUMP, ServiceStatus::Partial, |args, _, memory| {
-        pbump(memory, args.rcx, args.rdx as i32).map(|_| 0)
-    });
-    registry.register_with_status(MODULE, SETG, ServiceStatus::Partial, |args, _, memory| {
-        setg(memory, args.rcx, args.rdx, args.r8, args.r9).map(|_| 0)
-    });
-    registry.register_with_status(MODULE, SETP2, ServiceStatus::Partial, |args, _, memory| {
-        setp2(memory, args.rcx, args.rdx, args.r8).map(|_| 0)
-    });
-    registry.register_with_status(MODULE, SETP3, ServiceStatus::Partial, |args, _, memory| {
-        setp3(memory, args.rcx, args.rdx, args.r8, args.r9).map(|_| 0)
-    });
-    registry.register_with_status(MODULE, GNDEC, ServiceStatus::Partial, |args, _, memory| {
-        gndec(memory, args.rcx)
-    });
-    registry.register_with_status(MODULE, GNINC, ServiceStatus::Partial, |args, _, memory| {
-        gninc(memory, args.rcx)
-    });
-    registry.register_with_status(
-        MODULE,
-        GNPREINC,
-        ServiceStatus::Partial,
-        |args, _, memory| gnpreinc(memory, args.rcx),
-    );
-    registry.register_with_status(
-        MODULE,
-        GNAVAIL,
-        ServiceStatus::Partial,
-        |args, _, memory| gnavail(memory, args.rcx).map(|value| value as u64),
-    );
-    registry.register_with_status(MODULE, PNINC, ServiceStatus::Partial, |args, _, memory| {
-        pninc(memory, args.rcx)
-    });
-    registry.register_with_status(
-        MODULE,
-        PNAVAIL,
-        ServiceStatus::Partial,
-        |args, _, memory| pnavail(memory, args.rcx).map(|value| value as u64),
-    );
-
     let constructor_locale = locale.clone();
     let constructor_tables = Arc::clone(&table_slot);
     registry.register_with_status(
@@ -1154,4 +952,495 @@ pub(super) fn register(registry: &mut ImportRegistry, locale: LocaleShared) {
         },
     );
     register_wide_and_public_compatibility(registry);
+}
+
+// ---- typed implementations, one per catalog handler ----
+
+/// the base lock answer exactly as documented.
+pub(super) fn sb_lock_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the base unlock answer exactly as documented.
+pub(super) fn sb_unlock_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the base overflow answer exactly as documented.
+pub(super) fn sb_overflow_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(u64::from(EOF))
+}
+
+/// the base pbackfail answer exactly as documented.
+pub(super) fn sb_pbackfail_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(u64::from(EOF))
+}
+
+/// the base showmanyc answer exactly as documented.
+pub(super) fn sb_showmanyc_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the base underflow answer exactly as documented.
+pub(super) fn sb_underflow_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(u64::from(EOF))
+}
+
+/// the base sync answer exactly as documented.
+pub(super) fn sb_sync_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the base imbue answer exactly as documented.
+pub(super) fn sb_imbue_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the base answers the object itself exactly as documented.
+pub(super) fn sb_setbuf_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    let _ = (buffer, count);
+    Ok(object)
+}
+
+/// the base seeks fail with the zeroed position answer exactly as documented.
+pub(super) fn sb_seekoff_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    result: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    let _ = (object, a, b, c);
+    seek_failure(memory, result)
+}
+
+/// the base seeks fail with the zeroed position answer exactly as documented.
+pub(super) fn sb_seekpos_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    result: u64,
+    a: u64,
+    b: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    let _ = (object, a, b);
+    seek_failure(memory, result)
+}
+
+/// the eback accessor reads the indirect pointer field.
+pub(super) fn sb_eback_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    read_indirect_u64(memory, object, IGFIRST)
+}
+
+/// the gptr accessor reads the indirect pointer field.
+pub(super) fn sb_gptr_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    read_indirect_u64(memory, object, IGNEXT)
+}
+
+/// the pbase accessor reads the indirect pointer field.
+pub(super) fn sb_pbase_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    read_indirect_u64(memory, object, IPFIRST)
+}
+
+/// the pptr accessor reads the indirect pointer field.
+pub(super) fn sb_pptr_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    read_indirect_u64(memory, object, IPNEXT)
+}
+
+/// the egptr accessor.
+pub(super) fn sb_egptr_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    egptr(memory, object)
+}
+
+/// the epptr accessor.
+pub(super) fn sb_epptr_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    epptr(memory, object)
+}
+
+/// the gbump adjustment.
+pub(super) fn sb_gbump_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    offset: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    gbump(memory, object, offset as i32).map(|_| 0)
+}
+
+/// the pbump adjustment.
+pub(super) fn sb_pbump_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    offset: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    pbump(memory, object, offset as i32).map(|_| 0)
+}
+
+/// the setg range setter.
+pub(super) fn sb_setg_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    first: u64,
+    next: u64,
+    last: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    setg(memory, object, first, next, last).map(|_| 0)
+}
+
+/// the two-pointer setp setter.
+pub(super) fn sb_setp2_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    first: u64,
+    last: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    setp2(memory, object, first, last).map(|_| 0)
+}
+
+/// the three-pointer setp setter.
+pub(super) fn sb_setp3_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    first: u64,
+    next: u64,
+    last: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    setp3(memory, object, first, next, last).map(|_| 0)
+}
+
+/// the GNDEC internal pointer operation.
+pub(super) fn sb_gndec_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    gndec(memory, object)
+}
+
+/// the GNINC internal pointer operation.
+pub(super) fn sb_gninc_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    gninc(memory, object)
+}
+
+/// the GNPREINC internal pointer operation.
+pub(super) fn sb_gnpreinc_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    gnpreinc(memory, object)
+}
+
+/// the PNINC internal pointer operation.
+pub(super) fn sb_pninc_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    pninc(memory, object)
+}
+
+/// the GNAVAIL availability query.
+pub(super) fn sb_gnavail_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    gnavail(memory, object).map(|value| value as u64)
+}
+
+/// the PNAVAIL availability query.
+pub(super) fn sb_pnavail_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    pnavail(memory, object).map(|value| value as u64)
+}
+
+/// the no-argument _Init range initialization.
+pub(super) fn sb_init_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    initialize_ranges(memory, object).map(|_| 0)
+}
+
+/// the six-field _Init form writes the documented ranges.
+// Keep the documented object pointer and six range fields explicit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sb_init_fields_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+    gf: u64,
+    gn: u64,
+    gc: u64,
+    pf: u64,
+    pn: u64,
+    pc: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    for (offset, value) in [
+        (IGFIRST, gf),
+        (IGNEXT, gn),
+        (IGCOUNT, gc),
+        (IPFIRST, pf),
+        (IPNEXT, pn),
+        (IPCOUNT, pc),
+    ] {
+        memory
+            .write_u64(field(object, offset)?, value)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(0)
+}
+
+/// the wide compatibility constructor.
+pub(super) fn sb_wide_ctor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    compat_construct_wide(memory, object)
+}
+
+/// the wide compatibility destructor.
+pub(super) fn sb_wide_dtor_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    compat_destroy_wide(memory, object)
+}
+
+/// the wide base answer exactly as documented.
+pub(super) fn sb_wide_lock_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the wide base answer exactly as documented.
+pub(super) fn sb_wide_unlock_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the wide base answer exactly as documented.
+pub(super) fn sb_wide_imbue_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the wide base answer exactly as documented.
+pub(super) fn sb_wide_showmanyc_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the wide base answer exactly as documented.
+pub(super) fn sb_wide_sync_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the wide base answer exactly as documented.
+pub(super) fn sb_wide_uflow_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0xFFFF)
+}
+
+/// the wide base answer exactly as documented.
+pub(super) fn sb_wide_xsgetn_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0)
+}
+
+/// the wide base answer exactly as documented.
+pub(super) fn sb_wide_sputc_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    Ok(0xFFFF)
+}
+
+/// the wide base answers the object itself.
+pub(super) fn sb_wide_setbuf_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    object: u64,
+    buffer: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    let _ = (buffer, count);
+    Ok(object)
+}
+
+/// the wide xsputn compatibility answer.
+pub(super) fn sb_wide_xsputn_typed(
+    state: &ServicesState,
+    _memory: &mut GuestMemory,
+    _object: u64,
+    buffer: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    let _ = buffer;
+    Ok(count)
+}
+
+/// the wide _Pninc internal operation.
+pub(super) fn sb_wide_pninc_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    compat_wide_pninc(memory, object)
+}
+
+/// the getloc locale query.
+pub(super) fn sb_narrow_getloc_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    result: u64,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let _ = state;
+    compat_getloc(memory, result, object)
 }

@@ -12,6 +12,8 @@ use crate::buffer::{BufferDesc, Event};
 use crate::consts::{XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE};
 use crate::engine::EngineId;
 use crate::format::WaveFormat;
+use crate::hresult::Error;
+use crate::mixer::MixHistory;
 
 /// One live voice.
 pub(crate) struct Voice {
@@ -19,6 +21,35 @@ pub(crate) struct Voice {
     pub kind: VoiceKind,
     /// The engine the voice belongs to.
     pub engine: EngineId,
+    pub volume: f32,
+    pub requested_volume: f32,
+    pub channel_volumes: Vec<f32>,
+    pub requested_channel_volumes: Vec<f32>,
+    pub sends: Vec<Send>,
+    pub mix_history: MixHistory,
+}
+
+impl Voice {
+    pub(crate) fn new(kind: VoiceKind, engine: EngineId, channels: u32) -> Self {
+        let channel_volumes = vec![1.0; channels as usize];
+        Self {
+            kind,
+            engine,
+            volume: 1.0,
+            requested_volume: 1.0,
+            requested_channel_volumes: channel_volumes.clone(),
+            channel_volumes,
+            sends: Vec::new(),
+            mix_history: MixHistory::default(),
+        }
+    }
+}
+
+/// One output route, including its committed and requested matrix.
+pub(crate) struct Send {
+    pub destination: VoiceId,
+    pub matrix: Vec<f32>,
+    pub requested_matrix: Vec<f32>,
 }
 
 /// A handle to a voice.
@@ -49,10 +80,12 @@ impl VoiceId {
     }
 }
 
-/// The two kinds of voice the model knows.
+/// The three kinds of voice in the graph.
 pub(crate) enum VoiceKind {
     /// The mastering voice of an engine.
     Mastering(MasteringState),
+    /// A voice that receives and combines other voices.
+    Submix(SubmixState),
     /// A source voice that plays buffers.
     Source(SourceState),
 }
@@ -66,31 +99,43 @@ pub(crate) struct MasteringState {
     /// The stream category the guest asked for.
     #[allow(dead_code)]
     pub stream_category: u32,
-    /// The current volume level.
-    pub volume: f32,
+}
+
+/// State of a submix voice, including its graph ordering.
+pub(crate) struct SubmixState {
+    pub channels: u32,
+    pub sample_rate: u32,
+    pub stage: u32,
 }
 
 /// The state of a source voice.
+#[derive(Clone)]
 pub(crate) struct SourceState {
     /// The wave format the voice plays.
     pub format: WaveFormat,
     /// The largest frequency ratio the voice accepts.
     pub max_frequency_ratio: f32,
-    /// The current volume level.
-    pub volume: f32,
     /// The current frequency ratio.
     pub frequency_ratio: f32,
+    pub requested_frequency_ratio: f32,
     /// Whether the voice is playing.
     pub started: bool,
     /// The number of samples the voice has played since the last stream end.
     pub samples_played: u64,
     /// Fractional progress retained by the synthetic engine clock.
     pub frame_remainder: u64,
+    pub mix_phase: u64,
+    pub mix_rate: u32,
+    pub callbacks_enabled: bool,
+    pub pending_advance: u32,
+    /// Last input frame retained at a continuous buffer boundary for cubic SRC.
+    pub previous_frame: Option<[f32; 6]>,
     /// The buffers the voice holds, the playing one first.
     pub queue: VecDeque<QueuedBuffer>,
 }
 
 /// One buffer waiting in the queue of a source voice.
+#[derive(Clone)]
 pub(crate) struct QueuedBuffer {
     /// The description the guest submitted.
     pub desc: BufferDesc,
@@ -111,6 +156,15 @@ pub(crate) struct QueuedBuffer {
 }
 
 impl QueuedBuffer {
+    /// Distance to the next callback-visible loop or buffer boundary.
+    pub(crate) fn frames_to_boundary(&self) -> u32 {
+        let boundary = self
+            .loop_end
+            .filter(|&end| self.loops_remaining() && self.cursor < end)
+            .unwrap_or(self.play_end);
+        boundary - self.cursor
+    }
+
     /// Whether the voice may make another pass of the loop region.
     pub fn loops_remaining(&self) -> bool {
         if self.loop_end.is_none() || self.exit_loop {
@@ -131,10 +185,32 @@ impl QueuedBuffer {
 /// reaching the play end reports a buffer end and drops the buffer, and a
 /// buffer submitted with the end-of-stream flag then reports a stream end and
 /// resets the sample count.
-pub(crate) fn advance(state: &mut SourceState, frames: u32) -> Vec<Event> {
+pub(crate) const MAX_PLAYBACK_EVENTS: usize = 65_536;
+
+pub(crate) fn advance(state: &mut SourceState, frames: u32) -> Result<Vec<Event>, Error> {
+    let mut staged = state.clone();
+    let events = advance_bounded(&mut staged, frames, MAX_PLAYBACK_EVENTS)?;
+    *state = staged;
+    Ok(events)
+}
+
+/// Advance a staged source while respecting the caller's remaining event budget.
+pub(crate) fn advance_bounded(
+    state: &mut SourceState,
+    frames: u32,
+    budget: usize,
+) -> Result<Vec<Event>, Error> {
     let mut events = Vec::new();
+    let mut record = |event| {
+        if events.len() == budget {
+            Err(Error::OutOfMemory("the playback event budget is exhausted"))
+        } else {
+            events.push(event);
+            Ok(())
+        }
+    };
     if !state.started {
-        return events;
+        return Ok(events);
     }
     let mut remaining = frames;
     while remaining > 0 {
@@ -144,7 +220,7 @@ pub(crate) fn advance(state: &mut SourceState, frames: u32) -> Vec<Event> {
         let context = buffer.desc.context;
         if !buffer.notified_start {
             buffer.notified_start = true;
-            events.push(Event::BufferStart { context });
+            record(Event::BufferStart { context })?;
         }
         // The cursor never passes the loop end while loops remain, and a buffer
         // at its play end has already left the queue, so the step is positive.
@@ -154,27 +230,29 @@ pub(crate) fn advance(state: &mut SourceState, frames: u32) -> Vec<Event> {
         let boundary = loop_target.unwrap_or(buffer.play_end);
         let step = remaining.min(boundary - buffer.cursor);
         buffer.cursor += step;
-        state.samples_played += u64::from(step);
+        state.samples_played = state.samples_played.saturating_add(u64::from(step));
         remaining -= step;
         if buffer.cursor != boundary {
             break;
         }
         if loop_target.is_some() {
-            buffer.loops_done += 1;
+            buffer.loops_done = buffer.loops_done.saturating_add(1);
             buffer.cursor = buffer.loop_begin;
-            events.push(Event::LoopEnd { context });
+            record(Event::LoopEnd { context })?;
             continue;
         }
         let end_of_stream = buffer.desc.flags & XAUDIO2_END_OF_STREAM != 0;
         state.queue.pop_front();
-        events.push(Event::BufferEnd { context });
+        state.previous_frame = None;
+        record(Event::BufferEnd { context })?;
         if end_of_stream {
-            events.push(Event::StreamEnd);
+            record(Event::StreamEnd)?;
             state.samples_played = 0;
         }
     }
     if state.queue.is_empty() {
         state.frame_remainder = 0;
+        state.previous_frame = None;
     }
-    events
+    Ok(events)
 }

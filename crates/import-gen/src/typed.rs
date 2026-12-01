@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 const MAX_PARAMETERS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+
 pub struct Parameter {
     pub name: String,
     pub kind: String,
@@ -29,6 +30,12 @@ pub struct Service {
     /// services state and guest memory and returns the variable cell's guest
     /// address, as `ImportRegistry::register_data` expects.
     pub provider: Option<String>,
+    /// Callback-task service: the handler may enter a guest callback through
+    /// the task machinery instead of returning directly. The generated
+    /// registration uses `ImportRegistry::register_callback_task` and the
+    /// handler receives the services state, guest memory, TEB, scratch
+    /// address and typed parameters, answering a `CallbackStart`.
+    pub callback: bool,
     pub before: Option<String>,
     pub status: String,
     pub aliases: Vec<String>,
@@ -137,6 +144,13 @@ pub fn parse_with_test_suites(
             seen_fields.clear();
             continue;
         }
+        if keyword == "callback" {
+            let mut service = parse_signature(rest).map_err(|message| at(&message))?;
+            service.callback = true;
+            services.push(service);
+            seen_fields.clear();
+            continue;
+        }
         if keyword == "data" {
             services.push(parse_data_signature(rest).map_err(|message| at(&message))?);
             seen_fields.clear();
@@ -199,6 +213,7 @@ fn parse_signature(text: &str) -> Result<Service, String> {
         result: result.trim().to_owned(),
         handler: String::new(),
         provider: None,
+        callback: false,
         notes: Vec::new(),
         before: None,
         status: String::new(),
@@ -224,6 +239,7 @@ fn parse_data_signature(text: &str) -> Result<Service, String> {
         result: "data".to_owned(),
         handler: String::new(),
         provider: None,
+        callback: false,
         notes: Vec::new(),
         before: None,
         status: String::new(),
@@ -280,6 +296,24 @@ fn validate(
             && let Err(message) = validate_before(before, &service.parameters)
         {
             return fail(format!("invalid before field: {message}"));
+        }
+        if service.callback {
+            if service.before.is_some() {
+                return fail(
+                    "a callback task has no before hook: the hook machinery is dispatch-side"
+                        .into(),
+                );
+            }
+            for parameter in &service.parameters {
+                if matches!(parameter.kind.as_str(), "f32" | "f64")
+                    || parameter.kind.starts_with("out<")
+                {
+                    return fail(format!(
+                        "a callback task does not carry {:?}: the task path has no XMM state",
+                        parameter.kind
+                    ));
+                }
+            }
         }
         if service.parameters.len() > MAX_PARAMETERS {
             return fail("too many parameters".into());
@@ -427,6 +461,46 @@ pub fn generate_rust(services: &[Service]) -> String {
         }
         let count = service.parameters.len();
         let names: String = (0..count).map(|index| format!(", a{index}")).collect();
+        if service.callback {
+            // A callback task may enter a guest callback instead of returning
+            // directly: the registration is the task kind, and the handler
+            // receives the pieces the task machinery works with. Parameters
+            // extract straight from the argument positions, since the task
+            // path carries no CPU for the XMM-reading Call adapter.
+            let args_name = if count == 0 { "_args" } else { "args" };
+            let _ = writeln!(
+                out,
+                "    let s = state.clone();\n    registry.register_callback_task({:?}, {:?}, ServiceStatus::{}, move |{args_name}, teb, memory, scratch| {{",
+                service.library,
+                service.symbol,
+                status_variant(&service.status),
+            );
+            for (index, parameter) in service.parameters.iter().enumerate() {
+                let read = format!(
+                    "args.get({index}, memory).map_err(crate::cpu::ExitReason::MemoryFault)?"
+                );
+                let read = match parameter.kind.as_str() {
+                    "u32" => format!("{read} as u32"),
+                    "i32" => format!("{read} as i32"),
+                    "bool32" => format!("({read}) != 0"),
+                    _ => read,
+                };
+                let _ = writeln!(out, "        let a{index} = {read};");
+            }
+            let _ = writeln!(
+                out,
+                "        handlers::{}(&s, memory, teb, scratch{names})\n    }});",
+                service.handler
+            );
+            if let Some((ordinal, _)) = &service.ordinal {
+                let _ = writeln!(
+                    out,
+                    "    registry.try_ordinal_alias({:?}, {:?}, {ordinal}).expect(\"validated export ordinal\");",
+                    service.library, service.symbol
+                );
+            }
+            continue;
+        }
         let _ = writeln!(
             out,
             "    let s = state.clone();\n    registry.register_with_status({:?}, {:?}, ServiceStatus::{}, move |args, cpu, memory| {{",
@@ -754,6 +828,23 @@ mod tests {
     }
 
     #[test]
+    fn mangled_export_names_are_valid_symbols() {
+        let good = entry(
+            "msvcp140.dll ??0_Lockit@std@@QEAA@XZ(object: ptr) -> u64",
+            "",
+        );
+        assert!(
+            parse(&good, TESTS).is_ok(),
+            "mangled C++ names are valid export names"
+        );
+        rejects(
+            &entry("msvcp140.dll ??0_Lockit(object: ptr) -> u64", "")
+                .replace("??0_Lockit", "not a name"),
+            "export name",
+        );
+    }
+
+    #[test]
     fn data_exports_reject_function_shapes() {
         // A data export without a provider cannot bind a cell.
         let missing = data_entry("").replace("provider value_data\n", "");
@@ -769,6 +860,43 @@ mod tests {
         rejects(
             "data msvcrt.dll _value(a: u32)\nprovider p\nstatus partial\nref x.h\ntest works\n",
             "bare symbol",
+        );
+    }
+
+    #[test]
+    fn callback_tasks_parse_and_generate_task_registrations() {
+        let text = "callback kernel32.dll FlsFree(index: u32) -> u32\nhandler fls_free\nstatus partial\nfails never\nref x.h\ntest works\n";
+        let services = parse(text, "fn works()").expect("callback task parses");
+        assert!(services[0].callback);
+        let generated = generate_rust(&services);
+        assert!(
+            generated.contains(
+                "registry.register_callback_task(\"kernel32.dll\", \"FlsFree\", ServiceStatus::Partial"
+            ),
+            "the registration is the task kind:\n{generated}"
+        );
+        assert!(
+            generated.contains("handlers::fls_free(&s, memory, teb, scratch, a0)"),
+            "the handler receives the task pieces:\n{generated}"
+        );
+        assert!(
+            generated.contains("args.get(0, memory)"),
+            "parameters extract from the argument positions:\n{generated}"
+        );
+    }
+
+    #[test]
+    fn callback_tasks_reject_what_the_task_path_cannot_carry() {
+        let entry = |extra: &str, kind: &str, result: &str| {
+            format!(
+                "callback kernel32.dll F(x: {kind}) -> {result}\nhandler h\nstatus partial\nfails never\nref x.h\ntest works\n{extra}"
+            )
+        };
+        rejects(&entry("", "f64", "u32"), "no XMM state");
+        rejects(&entry("", "out<8>", "u32"), "no XMM state");
+        rejects(
+            &entry("before run_pending_writer_for_fd(x)\n", "i32", "u32"),
+            "no before hook",
         );
     }
 

@@ -314,3 +314,538 @@ wave = "wave32"
 operands = "vop1_vgpr"
 spec = [{ document = "guide", section = "12.8", page = 139 }]
 verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# ---- Half-precision conversions (guide 12.8, printed pages 138-139) ----
+#
+# The 16-bit destination forms write the binary16 result into the low 16 bits
+# and zero-extend it into the 32-bit VGPR, an explicit translator contract
+# because the guide does not state the upper-half behavior. The source domains
+# are narrowed as for the binary32 forms: VGPR, normal SGPR, vcc_lo or one
+# literal, with the inline and special constants refused.
+
+[operand_rules.vop1_half_to_f32]
+family = "VOP1"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "SRC0", class = "vector_source" }]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_nan",
+]
+
+[operand_rules.vop1_half_from_f32]
+family = "VOP1"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "SRC0", class = "vector_source" }]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_nan",
+]
+
+[operand_rules.vop1_half_from_int]
+family = "VOP1"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "SRC0", class = "vector_source" }]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_float_inline",
+  "src_special",
+]
+
+[[form]]
+name = "V_CVT_F32_F16"
+family = "VOP1"
+opcode = 11
+variant = "ConvertF16ToF32"
+operation = "cvt_f32_f16"
+signedness = "float"
+carry_in = "none"
+width = 32
+source_bits = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_to_f32"
+spec = [
+  { document = "guide", section = "12.8", page = 138 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CVT_F16_F32"
+family = "VOP1"
+opcode = 10
+variant = "ConvertF32ToF16"
+operation = "cvt_f16_f32"
+signedness = "float"
+carry_in = "none"
+width = 16
+source_bits = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_from_f32"
+spec = [
+  { document = "guide", section = "12.8", page = 138 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CVT_F16_U16"
+family = "VOP1"
+opcode = 80
+variant = "ConvertU16ToF16"
+operation = "cvt_f16_u16"
+signedness = "unsigned"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_from_int"
+spec = [
+  { document = "guide", section = "12.8", page = 138 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CVT_F16_I16"
+family = "VOP1"
+opcode = 81
+variant = "ConvertI16ToF16"
+operation = "cvt_f16_i16"
+signedness = "signed"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_from_int"
+spec = [
+  { document = "guide", section = "12.8", page = 138 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# ---- FP16 to 16-bit integer conversions (guide 12.8, printed page 146) ----
+#
+# Truncation toward zero after accepting FP16 denormals, then saturation to
+# the destination range. NaN sources are outside the verified domain and are
+# refused by both CPU references; infinities saturate.
+
+[operand_rules.vop1_half_to_int]
+family = "VOP1"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "SRC0", class = "vector_source" }]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_nan",
+]
+
+[[form]]
+name = "V_CVT_U16_F16"
+family = "VOP1"
+opcode = 82
+variant = "ConvertF16ToU16"
+operation = "cvt_u16_f16"
+signedness = "unsigned"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_to_int"
+spec = [
+  { document = "guide", section = "12.8", page = 146 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CVT_I16_F16"
+family = "VOP1"
+opcode = 83
+variant = "ConvertF16ToI16"
+operation = "cvt_i16_f16"
+signedness = "signed"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_to_int"
+spec = [
+  { document = "guide", section = "12.8", page = 146 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# ---- Binary32-to-integer and 4-bit offset conversions (guide 12.8) ----
+#
+# V_CVT_U32_F32 and V_CVT_I32_F32 truncate toward zero, saturate out-of-range
+# values including infinity and convert NaN to zero (printed page 138).
+# V_CVT_OFF_F32_I4 maps the signed low nibble of S0 to the printed exact table
+# from -0.5 to +0.4375 in steps of 0.0625 (printed page 139).
+
+[[form]]
+name = "V_CVT_RPI_I32_F32"
+family = "VOP1"
+opcode = 12
+variant = "ConvertRpiF32ToI32"
+operation = "cvt_rpi_i32_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_f32"
+spec = [{ document = "guide", section = "12.8", page = 138 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CVT_FLR_I32_F32"
+family = "VOP1"
+opcode = 13
+variant = "ConvertFlrF32ToI32"
+operation = "cvt_flr_i32_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_f32"
+spec = [{ document = "guide", section = "12.8", page = 138 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CVT_U32_F32"
+family = "VOP1"
+opcode = 7
+variant = "ConvertF32ToU32"
+operation = "cvt_u32_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_f32"
+spec = [{ document = "guide", section = "12.8", page = 138 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CVT_I32_F32"
+family = "VOP1"
+opcode = 8
+variant = "ConvertF32ToI32"
+operation = "cvt_i32_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_f32"
+spec = [{ document = "guide", section = "12.8", page = 138 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CVT_OFF_F32_I4"
+family = "VOP1"
+opcode = 14
+variant = "ConvertI4ToF32"
+operation = "cvt_off_f32_i4"
+signedness = "signed"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_vgpr"
+spec = [
+  { document = "guide", section = "12.8", page = 139 },
+  { document = "guide", section = "12.8", page = 148 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# ---- Binary16 rounding-to-integral and packed saturation (guide 12.8) ----
+#
+# V_TRUNC/FLOOR/CEIL/RNDNE_F16 (printed pages 147-148) round a binary16 value
+# to an integral value on the pinned round and denormal modes. V_SAT_PK_U8_I16
+# (printed page 149) saturates two packed signed 16-bit lanes to 8-bit and
+# packs them into the low 16 bits of the destination.
+
+[operand_rules.vop1_half_round]
+family = "VOP1"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "SRC0", class = "vector_source" }]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_nan",
+]
+
+[operand_rules.vop1_packed_sat]
+family = "VOP1"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "SRC0", class = "vector_source" }]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_float_inline",
+  "src_special",
+]
+
+[[form]]
+name = "V_TRUNC_F16"
+family = "VOP1"
+opcode = 93
+variant = "TruncateF16"
+operation = "trunc_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_round"
+spec = [
+  { document = "guide", section = "12.8", page = 148 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_FLOOR_F16"
+family = "VOP1"
+opcode = 91
+variant = "FloorF16"
+operation = "floor_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_round"
+spec = [
+  { document = "guide", section = "12.8", page = 148 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CEIL_F16"
+family = "VOP1"
+opcode = 92
+variant = "CeilingF16"
+operation = "ceil_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_round"
+spec = [
+  { document = "guide", section = "12.8", page = 148 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_RNDNE_F16"
+family = "VOP1"
+opcode = 94
+variant = "RoundNearestEvenF16"
+operation = "rndne_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_round"
+spec = [
+  { document = "guide", section = "12.8", page = 148 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_SAT_PK_U8_I16"
+family = "VOP1"
+opcode = 98
+variant = "SatPackU8I16"
+operation = "sat_pk_u8_i16"
+signedness = "signed"
+carry_in = "none"
+width = 16
+source_bits = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_packed_sat"
+spec = [
+  { document = "guide", section = "12.8", page = 149 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# ---- Binary16 fractional part and free exponent (guide 12.8) ----
+#
+# V_FRACT_F16 (printed page 149) returns the DX fractional part
+# S0 + -floor(S0) with denormals accepted; V_FREXP_MANT_F16 (page 148) returns
+# the binary significant and passes infinities/NaNs through;
+# V_FREXP_EXP_I16_F16 (page 148) returns the free exponent and zero for
+# infinities/NaNs.
+
+[[form]]
+name = "V_FRACT_F16"
+family = "VOP1"
+opcode = 95
+variant = "FractF16"
+operation = "fract_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_round"
+spec = [
+  { document = "guide", section = "12.8", page = 149 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_FREXP_MANT_F16"
+family = "VOP1"
+opcode = 89
+variant = "FrexpMantF16"
+operation = "frexp_mant_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_round"
+spec = [
+  { document = "guide", section = "12.8", page = 148 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_FREXP_EXP_I16_F16"
+family = "VOP1"
+opcode = 90
+variant = "FrexpExpI16F16"
+operation = "frexp_exp_i16_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_half_round"
+spec = [
+  { document = "guide", section = "12.8", page = 148 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# ---- Binary32 fractional part and free exponent (guide 12.8) ----
+#
+# V_FRACT_F32 (printed page 148) returns the DX fractional part
+# S0 + -floor(S0) with denormals accepted; V_FREXP_MANT_F32 (page 148) returns
+# the binary significant and passes infinities/NaNs through;
+# V_FREXP_EXP_I32_F32 (page 148) returns the free exponent and zero for
+# infinities/NaNs.
+
+[[form]]
+name = "V_FRACT_F32"
+family = "VOP1"
+opcode = 32
+variant = "FractF32"
+operation = "fract_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_f32"
+spec = [
+  { document = "guide", section = "12.8", page = 148 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_FREXP_MANT_F32"
+family = "VOP1"
+opcode = 64
+variant = "FrexpMantF32"
+operation = "frexp_mant_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_f32"
+spec = [
+  { document = "guide", section = "12.8", page = 148 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_FREXP_EXP_I32_F32"
+family = "VOP1"
+opcode = 63
+variant = "FrexpExpI32F32"
+operation = "frexp_exp_i32_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_f32"
+spec = [
+  { document = "guide", section = "12.8", page = 148 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]

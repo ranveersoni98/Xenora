@@ -536,16 +536,18 @@ fn unsupported_objects_fail_at_creation() {
         (
             SamplerDesc {
                 address_v: 4,
+                border_color: [1.0, 0.0, 0.0, 1.0],
                 ..point
             },
-            "border addressing",
+            "border addressing with a colour Metal cannot represent",
         ),
         (
             SamplerDesc {
-                address_u: 5,
+                address_w: 4,
+                border_color: [0.5, 0.5, 0.5, 1.0],
                 ..point
             },
-            "mirror-once addressing",
+            "border addressing on W with a colour Metal cannot represent",
         ),
         (
             SamplerDesc {
@@ -797,6 +799,73 @@ fn point_clamp_sampling_off_centre_and_outside_unit_range() {
     assert_ne!(outcome.pixels, texture_a());
 }
 
+/// A textured draw is a triangle list (#2172). Records 0..3 are the
+/// fullscreen triangle that shows texture A and records 3..6 the fullscreen
+/// clamped triangle, so six vertices from record 0 draw texture A and then
+/// the clamped image over it. A trailing partial triangle is discarded, and
+/// fewer than three vertices draw nothing.
+fn check_textured_list(rig: &mut Rig) {
+    for (name, draw, first_vertex, expected, draws) in [
+        ("both triangles", (6, 1, 0), 0, Some(clamped_pixels()), 1),
+        (
+            "partial triangle discarded",
+            (5, 1, 0),
+            0,
+            Some(texture_a()),
+            1,
+        ),
+        (
+            "second triangle only",
+            (3, 1, 0),
+            3,
+            Some(clamped_pixels()),
+            1,
+        ),
+        ("fewer than three vertices", (2, 1, 0), 0, None, 0),
+        (
+            "unbacked trailing vertices",
+            (5, 1, 0),
+            3,
+            Some(clamped_pixels()),
+            1,
+        ),
+        ("zero instances", (u32::MAX, 0, u32::MAX), u32::MAX, None, 0),
+    ] {
+        let outcome = run(
+            rig,
+            Binding {
+                draw,
+                first_vertex,
+                ..SLOT_0
+            },
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(outcome.draw_count, draws, "{name}");
+        if let Some(expected) = expected {
+            assert_eq!(outcome.pixels, expected, "{name}");
+        }
+    }
+    // Complete vertex ranges must be checked before any drawing.
+    for (count, first_vertex) in [(6, 3), (u32::MAX, u32::MAX)] {
+        assert_eq!(
+            run(
+                rig,
+                Binding {
+                    draw: (count, 1, 0),
+                    first_vertex,
+                    ..SLOT_0
+                }
+            ),
+            Err(GraphicsError::IndexOutOfRange)
+        );
+    }
+}
+
+#[test]
+fn a_textured_draw_is_a_triangle_list_drawn_in_order() {
+    check_textured_list(&mut rig());
+}
+
 fn clamped_pixels() -> Vec<u8> {
     let texture = texture_a();
     (0..16)
@@ -862,6 +931,138 @@ fn run_indexed(
     ctx.cmd_draw_indexed_instanced(rig.list, count, instances, start, base, 0)?;
     ctx.close_command_list(rig.list)?;
     ctx.execute_command_list(rig.queue, rig.list, &rig.memory)
+}
+
+/// Two full-viewport triangles sample different hand-derived images, so the
+/// second triangle must replace the first. Invalid late UV data must prevent
+/// any target write.
+fn check_textured_lists_preflight(rig: &mut Rig) {
+    let bytes: Vec<u8> = [0u16, 1, 2, 3, 4, 5]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let index_addr = INDEX_ADDR + 0x2000;
+    rig.memory
+        .map_region_with_data(index_addr, 0x1000, MemoryPermissions::READ_ONLY, &bytes)
+        .unwrap();
+    let ctx = &mut rig.ctx;
+    let buffer_desc = |width| ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let index = ctx
+        .create_committed_resource(
+            rig.device,
+            buffer_desc(bytes.len() as u64),
+            ResourceStates::INDEX_BUFFER,
+            Some(index_addr),
+        )
+        .unwrap();
+    let outcome = run_indexed(rig, Some((index, 0, R16_UINT)), (6, 1, 0, 0)).unwrap();
+    assert_eq!(outcome.draw_count, 1);
+    assert_eq!(outcome.pixels, clamped_pixels());
+    let original_vb = rig.vb;
+    let mut bad = CLAMP_VERTICES;
+    bad[2][4] = f32::NAN;
+    let vertices: Vec<u8> = VERTICES
+        .into_iter()
+        .chain(bad)
+        .flatten()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let addr = VB_ADDR + 0x2000;
+    rig.memory
+        .map_region_with_data(addr, 0x1000, MemoryPermissions::READ_ONLY, &vertices)
+        .unwrap();
+    let target = rig
+        .ctx
+        .create_committed_texture2d(
+            rig.device,
+            4,
+            4,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            ResourceStates::RENDER_TARGET,
+            None,
+        )
+        .unwrap();
+    let original = rig.ctx.resource_bytes(target).unwrap().to_vec();
+    for (size, expected) in [
+        (vertices.len(), GraphicsError::InvalidDescriptor),
+        (vertices.len() - 16, GraphicsError::IndexOutOfRange),
+    ] {
+        rig.vb = rig
+            .ctx
+            .create_committed_resource(
+                rig.device,
+                buffer_desc(size as u64),
+                ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                Some(addr),
+            )
+            .unwrap();
+        for indexed in [false, true] {
+            record_binding(rig, SLOT_0).unwrap();
+            let ctx = &mut rig.ctx;
+            ctx.cmd_set_render_targets(rig.list, Some(target), [0, 0, 0, 255])
+                .unwrap();
+            if indexed {
+                ctx.cmd_set_index_buffer(rig.list, index, 0, R16_UINT)
+                    .unwrap();
+                ctx.cmd_draw_indexed_instanced(rig.list, 6, 1, 0, 0, 0)
+                    .unwrap();
+            } else {
+                ctx.cmd_draw_instanced(rig.list, 6, 1, 0, 0).unwrap();
+            }
+            ctx.close_command_list(rig.list).unwrap();
+            assert_eq!(
+                ctx.execute_command_list(rig.queue, rig.list, &rig.memory),
+                Err(expected.clone())
+            );
+            assert_eq!(ctx.resource_bytes(target).unwrap(), original);
+        }
+    }
+    rig.vb = original_vb;
+    // A texture cannot be read for sampling and written as the target of
+    // the same list. Binding it in COMMON makes this a genuine alias
+    // validation test rather than a resource-state refusal.
+    let aliased = rig
+        .ctx
+        .create_committed_texture2d(
+            rig.device,
+            4,
+            4,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            ResourceStates::COMMON,
+            Some(TEX_ADDR),
+        )
+        .unwrap();
+    let srv = rig
+        .ctx
+        .cpu_descriptor_handle_for_heap_start(rig.srv_heap)
+        .unwrap();
+    rig.ctx
+        .create_shader_resource_view(aliased, &srv_desc(DXGI_FORMAT_R8G8B8A8_UNORM), srv)
+        .unwrap();
+    record_binding(rig, SLOT_0).unwrap();
+    let ctx = &mut rig.ctx;
+    ctx.cmd_set_render_targets(rig.list, Some(aliased), [0, 0, 0, 255])
+        .unwrap();
+    let before = ctx.resource_bytes(aliased).unwrap().to_vec();
+    ctx.cmd_draw_instanced(rig.list, 6, 1, 0, 0).unwrap();
+    ctx.close_command_list(rig.list).unwrap();
+    assert_eq!(
+        ctx.execute_command_list(rig.queue, rig.list, &rig.memory),
+        Err(GraphicsError::InvalidDescriptor)
+    );
+    assert_eq!(ctx.resource_bytes(aliased).unwrap(), before);
+}
+
+#[test]
+fn textured_lists_compose_and_preflight_uv() {
+    check_textured_lists_preflight(&mut rig());
 }
 
 #[test]
@@ -1068,8 +1269,9 @@ fn heap_and_root_signature_changes_invalidate_tables() {
     }
 }
 
-/// Zero vertices or instances draw nothing; any other shape than one
-/// instance of three vertices is unsupported. Neither reaches the backend.
+/// Zero instances or fewer than three vertices draw nothing; more than one
+/// instance or a nonzero start instance is unsupported (a longer vertex count
+/// is a triangle list since #2172). Neither reaches the backend.
 #[test]
 fn textured_draw_shapes() {
     let mut rig = rig();
@@ -1079,11 +1281,11 @@ fn textured_draw_shapes() {
         counter.fetch_add(1, Ordering::SeqCst);
         Ok(vec![0; 64])
     });
-    for draw in [(3, 0, 0), (0, 1, 0)] {
+    for draw in [(3, 0, 0), (0, 1, 0), (2, 1, 0)] {
         let outcome = run(&mut rig, Binding { draw, ..SLOT_0 }).unwrap();
         assert_eq!(outcome.draw_count, 0, "{draw:?}");
     }
-    for draw in [(6, 1, 0), (3, 2, 0), (3, 1, 1)] {
+    for draw in [(3, 2, 0), (3, 1, 1)] {
         let result = run(&mut rig, Binding { draw, ..SLOT_0 });
         assert!(
             matches!(result, Err(GraphicsError::Unsupported(_))),
@@ -1380,6 +1582,7 @@ fn native_metal_textured_draw_matches_references() {
         "clamped: native vs software"
     );
     assert_ne!(native.pixels, texture_a());
+    check_textured_list(&mut rig);
 
     let index = index_buffer(&mut rig, R32_UINT);
     let indexed =
@@ -1395,6 +1598,7 @@ fn native_metal_textured_draw_matches_references() {
         indexed.pixels, reference.pixels,
         "indexed: native vs software"
     );
+    check_textured_lists_preflight(&mut rig);
     println!(
         "device={} guest-bound textures: RGBA8 slots 0 and 1 (16 of 16 pixels) and BC1 slot 2 (64 of 64) match",
         gpu.device_name()

@@ -1,0 +1,11 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = const.u32 0x00000000
+0010: t2 = const.u32 0x00000007
+0014: t3 = const.u32 0x00000000
+0018: t4 = wave.mask v_cmp_f_f32_e64 t0, t1 -> vcc_lo exec=0xffffffff
+0020: t5 = wave.mask v_cmp_tru_f32_e64 t0, t1 -> s8 exec=0xffffffff
+0028: t6 = wave.mask v_cmp_f_i64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0030: t7 = wave.mask v_cmp_t_i64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0038: t8 = wave.mask v_cmp_f_u64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0040: t9 = wave.mask v_cmp_t_u64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+004c: store.u32 output[index], t9

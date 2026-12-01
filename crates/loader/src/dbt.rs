@@ -7,7 +7,7 @@
 
 use crate::arm64::{
     Arm64Assembler, Condition, SP, X0, X1, X2, X3, X4, X5, X6, X9, X10, X11, X12, X13, X14, X15,
-    X19, X20, X21, X29, X30, XZR,
+    X16, X17, X19, X20, X21, X29, X30, XZR,
 };
 use crate::cpu::{CpuState, ExecutionResult, ExitReason, RFlags, Register};
 use crate::dbt_cache::{
@@ -1593,11 +1593,44 @@ pub fn is_translatable(insn: &Insn) -> bool {
 /// Whether an instruction is lowered to ARM64. Every other decoded instruction
 /// calls the shared semantics and is counted in
 /// [`DbtMetrics::interpreter_fallbacks`].
+/// Whether the host can execute the AArch64 CRC32C instructions used by the
+/// SSE4.2 lowering. Detection is runtime state rather than a target feature so
+/// translated code remains portable to ARM64 hosts without the extension.
+fn crc32_native_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("crc")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 pub fn is_native(insn: &Insn) -> bool {
     // Locked read-modify-writes stay on the shared semantics, the one place
-    // atomicity has to be provided once guest threads run concurrently.
-    // So do VEX-encoded forms, whose operation may be one that is lowered.
-    if insn.lock || insn.vex.is_some() {
+    // atomicity has to be provided once guest threads run concurrently. So do
+    // VEX-encoded forms other than the scalar BMI2 operations lowered below;
+    // their operation may be one that is otherwise lowered.
+    if insn.lock
+        || (insn.vex.is_some()
+            && !matches!(
+                insn.op,
+                Op::Bextr
+                    | Op::Bzhi
+                    | Op::Blsi
+                    | Op::Blsmsk
+                    | Op::Blsr
+                    | Op::Andn
+                    | Op::Shlx
+                    | Op::Shrx
+                    | Op::Sarx
+                    | Op::Rorx
+                    | Op::Mulx
+                    | Op::Pdep
+                    | Op::Pext
+            ))
+    {
         return false;
     }
     let wide = matches!(insn.size, 4 | 8);
@@ -1611,13 +1644,41 @@ pub fn is_native(insn: &Insn) -> bool {
         Op::Adc | Op::Sbb => wide && insn.memory().is_none(),
         Op::Inc | Op::Dec | Op::Neg | Op::Not => wide,
         Op::Cmov => wide,
-        Op::Bsf | Op::Bsr => scanned,
+        // Only register destinations are native. Memory destinations, even
+        // without LOCK, participate in the shared-memory design rather than a
+        // local register lowering.
+        Op::Cmpxchg => {
+            matches!(insn.size, 1 | 2 | 4 | 8) && matches!(insn.rm, Some(RmOperand::Reg(_)))
+        }
+        Op::Crc32 => {
+            crc32_native_available()
+                && insn.encoding == Encoding::RegRm
+                && matches!(insn.size, 2 | 4 | 8)
+                && matches!(insn.rm_size, 1 | 2 | 4 | 8)
+        }
+        Op::Bsf | Op::Bsr | Op::Tzcnt | Op::Lzcnt | Op::Popcnt => scanned,
         // Only the `0F A3` form has the bit index in a register. The `0F BA`
         // group form takes an immediate index and may write memory, so it
         // stays on the shared semantics.
         Op::Bt => scanned && insn.encoding == Encoding::RmReg,
+        Op::Blsi | Op::Blsmsk | Op::Blsr => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::VvvvRm
+        }
+        Op::Bextr | Op::Bzhi => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
+        }
+        Op::Andn => wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm,
+        Op::Shlx | Op::Shrx | Op::Sarx => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
+        }
+        Op::Rorx => wide && insn.vex.is_some() && insn.encoding == Encoding::RegRmImm,
+        Op::Mulx => wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm,
+        Op::Pdep | Op::Pext => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
+        }
         Op::Pop => insn.encoding == Encoding::OpReg,
         Op::Mov
+        | Op::Movbe
         | Op::Movzx
         | Op::Movsx
         | Op::Movsxd
@@ -1636,6 +1697,9 @@ pub fn is_native(insn: &Insn) -> bool {
         | Op::Prefetcht0
         | Op::Prefetcht1
         | Op::Prefetcht2
+        | Op::Lfence
+        | Op::Mfence
+        | Op::Sfence
         | Op::Hlt => true,
         Op::Movaps
         | Op::Movups
@@ -1644,6 +1708,7 @@ pub fn is_native(insn: &Insn) -> bool {
         | Op::Movntdq
         | Op::Movntdqa
         | Op::Movntps
+        | Op::Ptest
         | Op::Pblendvb
         | Op::Blendvps
         | Op::Blendvpd
@@ -1742,7 +1807,10 @@ fn flags_read(insn: &Insn) -> u8 {
 fn may_leave_block(insn: &Insn) -> bool {
     insn.op.is_terminator()
         || insn.memory().is_some()
-        || matches!(insn.op, Op::Push | Op::Pop | Op::Leave)
+        || matches!(
+            insn.op,
+            Op::Push | Op::Pop | Op::Leave | Op::Pushfq | Op::Popfq
+        )
         || insn.op.can_fault()
         || insn.vex.is_some()
 }
@@ -1835,7 +1903,8 @@ impl Emitter<'_> {
         match size {
             8 => {}
             4 => self.asm.mov_reg_32(xd, xd),
-            _ => self.asm.uxth_32(xd, xd),
+            2 => self.asm.uxth_32(xd, xd),
+            _ => self.asm.uxtb_32(xd, xd),
         }
     }
 
@@ -2153,6 +2222,102 @@ impl Emitter<'_> {
         }
     }
 
+    /// Store CMPXCHG comparison flags. Four- and eight-byte comparisons use
+    /// the host SUBS result directly. Byte and word comparisons need their
+    /// sign and overflow bits taken at the x86 operand width rather than at
+    /// bit 31 of the widened host subtraction.
+    fn store_cmpxchg_flags(&mut self, size: u8, live: u8) {
+        if matches!(size, 4 | 8) {
+            self.store_flags(Op::Sub, size == 8, live);
+            return;
+        }
+        let asm = &mut *self.asm;
+        if live & CF_BIT != 0 {
+            asm.cset_32(X12, Condition::Cc);
+            asm.strb_uoff(X12, X19, CF);
+        }
+        if live & ZF_BIT != 0 {
+            asm.cset_32(X12, Condition::Eq);
+            asm.strb_uoff(X12, X19, ZF);
+        }
+        let sign = 8 * size - 1;
+        if live & SF_BIT != 0 {
+            asm.ubfx_bit_32(X12, X11, sign);
+            asm.strb_uoff(X12, X19, SF);
+        }
+        if live & OF_BIT != 0 {
+            // Overflow of acc - destination: the input signs differ and the
+            // result sign differs from the accumulator sign.
+            asm.eor_reg_64(X12, X9, X10);
+            asm.eor_reg_64(X13, X9, X11);
+            asm.and_reg_64(X12, X12, X13);
+            asm.ubfx_bit_32(X12, X12, sign);
+            asm.strb_uoff(X12, X19, OF);
+        }
+        if live & AF_BIT != 0 {
+            asm.eor_lsr_32(X12, X9, X10, 0);
+            asm.eor_lsr_32(X12, X12, X11, 0);
+            asm.ubfx_bit_32(X12, X12, 4);
+            asm.strb_uoff(X12, X19, AF);
+        }
+        if live & PF_BIT != 0 {
+            asm.eor_lsr_32(X12, X11, X11, 4);
+            asm.eor_lsr_32(X12, X12, X12, 2);
+            asm.eor_lsr_32(X12, X12, X12, 1);
+            asm.load_imm_64(X13, 1);
+            asm.bic_reg_32(X12, X13, X12);
+            asm.strb_uoff(X12, X19, PF);
+        }
+    }
+
+    /// Lower register-destination CMPXCHG. The comparison is accumulator -
+    /// destination. Equality stores the source into the destination and does
+    /// not write the accumulator at all; inequality stores the old destination
+    /// into the accumulator. Both results are selected before either write, so
+    /// aliasing cannot expose an intermediate value.
+    fn cmpxchg(&mut self, insn: &Insn, completed: usize, live: u8) {
+        let accumulator = RegOperand {
+            index: 0,
+            high: false,
+        };
+        self.load_rm(X10, insn, completed);
+        self.zero_extend(X10, insn.size);
+        self.load_reg(X9, accumulator);
+        self.zero_extend(X9, insn.size);
+        self.load_reg(X21, insn.reg);
+        self.zero_extend(X21, insn.size);
+        self.compute(Op::Sub, insn.size == 8);
+        self.asm.cset_32(X16, Condition::Eq);
+        self.store_cmpxchg_flags(insn.size, live);
+
+        // Re-read the full accumulator after flag generation. On equality the
+        // exact untouched value is needed, including bits above a 32-bit
+        // accumulator; on inequality the width-truncated old destination is
+        // merged according to the accumulator width.
+        self.load_reg(X14, accumulator);
+        match insn.size {
+            1 | 2 => {
+                let mask = if insn.size == 1 { !0xFF } else { !0xFFFF };
+                self.asm.load_imm_64(X15, mask);
+                self.asm.and_reg_64(X17, X14, X15);
+                self.asm.orr_reg_64(X17, X17, X10);
+            }
+            _ => self.asm.mov_reg_64(X17, X10),
+        }
+        self.asm.tst_reg_32(X16, X16);
+        self.asm.csel_64(X11, X21, X10, Condition::Ne);
+        self.asm.csel_64(X12, X14, X17, Condition::Ne);
+        // X12 is already the complete accumulator image for both outcomes, so
+        // this must be a full-width state write rather than the partial-write
+        // helper: even a 32-bit CMPXCHG leaves RAX entirely unchanged when the
+        // comparison succeeds.
+        self.asm.str_uoff_64(X12, X19, reg_offset(0));
+        // If the destination is the accumulator itself equality is certain;
+        // writing the accumulator image first and the destination second
+        // therefore leaves the required source value in the shared register.
+        self.store_rm(insn, X11, completed);
+    }
+
     /// Load a 16-byte memory operand into X0 (low) and X1 (high).
     fn load_wide(&mut self, insn: &Insn, operand: &MemOperand, completed: usize) {
         self.effective_address(operand, true);
@@ -2171,9 +2336,10 @@ impl Emitter<'_> {
         self.asm.str_uoff_64(high, X19, xmm_offset(index) + 8);
     }
 
-    fn vector(&mut self, insn: &Insn, completed: usize) {
+    fn vector(&mut self, insn: &Insn, completed: usize, live: u8) {
         let reg = insn.reg.index;
         match (insn.op, insn.encoding) {
+            (Op::Ptest, _) => self.ptest(insn, completed, live),
             (Op::Movd, Encoding::XmmGpr) => {
                 self.load_rm(X9, insn, completed);
                 if insn.size == 4 {
@@ -2264,6 +2430,55 @@ impl Emitter<'_> {
                     asm.neon3(base, 0, 0, 1);
                 }
                 asm.str_q_uoff(0, X19, xmm_offset(reg));
+            }
+        }
+    }
+
+    /// Lower legacy PTEST. The XMM state is already two scalar qwords, so the
+    /// conjunctions are cheaper and easier to audit in GPRs than through NEON.
+    /// A memory source is loaded completely before any flag is committed.
+    fn ptest(&mut self, insn: &Insn, completed: usize, live: u8) {
+        match insn.rm {
+            Some(RmOperand::Mem(operand)) => {
+                self.load_wide(insn, &operand, completed);
+                self.asm.mov_reg_64(X11, X0);
+                self.asm.mov_reg_64(X12, X1);
+            }
+            Some(RmOperand::Reg(source)) => {
+                self.asm.ldr_uoff_64(X11, X19, xmm_offset(source.index));
+                self.asm.ldr_uoff_64(X12, X19, xmm_offset(source.index) + 8);
+            }
+            None => unreachable!("PTEST always has a ModRM source"),
+        }
+        self.asm.ldr_uoff_64(X9, X19, xmm_offset(insn.reg.index));
+        self.asm
+            .ldr_uoff_64(X10, X19, xmm_offset(insn.reg.index) + 8);
+
+        // ZF = ((dst & src) == 0), OR-reduced across both qwords.
+        self.asm.and_reg_64(X13, X9, X11);
+        self.asm.and_reg_64(X14, X10, X12);
+        self.asm.orr_reg_64(X13, X13, X14);
+        // CF = ((~dst & src) == 0), likewise across both qwords.
+        self.asm.mvn_64(X15, X9);
+        self.asm.and_reg_64(X15, X15, X11);
+        self.asm.mvn_64(X16, X10);
+        self.asm.and_reg_64(X16, X16, X12);
+        self.asm.orr_reg_64(X15, X15, X16);
+
+        if live & ZF_BIT != 0 {
+            self.asm.tst_reg_64(X13, X13);
+            self.asm.cset_32(X17, Condition::Eq);
+            self.asm.strb_uoff(X17, X19, ZF);
+        }
+        if live & CF_BIT != 0 {
+            self.asm.tst_reg_64(X15, X15);
+            self.asm.cset_32(X17, Condition::Eq);
+            self.asm.strb_uoff(X17, X19, CF);
+        }
+        // PTEST clears OF, SF, AF and PF (Intel SDM Vol. 2B, "PTEST").
+        for (bit, offset) in [(OF_BIT, OF), (SF_BIT, SF), (AF_BIT, AF), (PF_BIT, PF)] {
+            if live & bit != 0 {
+                self.asm.strb_uoff(XZR, X19, offset);
             }
         }
     }
@@ -2383,12 +2598,423 @@ impl Emitter<'_> {
         }
     }
 
+    /// Lower one BMI2 variable shift. Both inputs are read before the
+    /// destination is written, so aliasing the destination with the value or
+    /// the count cannot change the result.
+    fn bmi_variable_shift(&mut self, insn: &Insn, completed: usize) {
+        let count = insn
+            .vex
+            .and_then(|vex| vex.source)
+            .expect("native BMI variable shift has a VEX count register");
+        self.load_rm(X9, insn, completed);
+        self.load_reg(
+            X10,
+            RegOperand {
+                index: count,
+                high: false,
+            },
+        );
+        let wide = insn.size == 8;
+        match insn.op {
+            Op::Shlx => self.asm.lslv(X11, X9, X10, wide),
+            Op::Shrx => self.asm.lsrv(X11, X9, X10, wide),
+            _ => self.asm.asrv(X11, X9, X10, wide),
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
+    /// Lower PDEP or PEXT with a bounded data-dependent ARM64 bit loop. The
+    /// loop consumes one lowest set mask bit per iteration and stops when the
+    /// width-masked control reaches zero, so a 64-bit form executes at most 64
+    /// iterations. Both inputs are read and width-masked before the one
+    /// destination write, preserving checked-memory faults and aliasing.
+    fn parallel_bit_transfer(&mut self, insn: &Insn, completed: usize) {
+        let source = insn
+            .vex
+            .and_then(|vex| vex.source)
+            .expect("native PDEP/PEXT has a VEX source register");
+        self.load_rm(X9, insn, completed);
+        self.load_reg(
+            X10,
+            RegOperand {
+                index: source,
+                high: false,
+            },
+        );
+        if insn.size == 4 {
+            self.zero_extend(X9, 4);
+            self.zero_extend(X10, 4);
+        }
+        self.asm.mov_reg_64(X13, X9); // remaining mask
+        self.asm.mov_reg_64(X11, XZR); // result
+        // PEXT uses this as the next compressed bit; PDEP uses it as the
+        // constant one in the low-source-bit test. Both start at one.
+        self.asm.movz_64(X12, 1, 0);
+
+        let loop_start = self.asm.current_offset();
+        let exit = self.asm.current_offset();
+        self.asm.cbz_64(X13, 0);
+        // lowest = mask & -mask.
+        self.asm.sub_reg_64(X14, XZR, X13);
+        self.asm.and_reg_64(X14, X13, X14);
+        if insn.op == Op::Pdep {
+            // contribution = lowest & -(source & 1).
+            self.asm.and_reg_64(X15, X10, X12);
+            self.asm.sub_reg_64(X15, XZR, X15);
+            self.asm.and_reg_64(X15, X15, X14);
+            self.asm.orr_reg_64(X11, X11, X15);
+            self.asm.lsr_imm_64(X10, X10, 1);
+        } else {
+            // contribution = outbit & -(source_bit != 0).
+            self.asm.and_reg_64(X15, X10, X14);
+            self.asm.cmp_reg_64(X15, XZR);
+            self.asm.cset_32(X15, Condition::Ne);
+            self.asm.sub_reg_64(X15, XZR, X15);
+            self.asm.and_reg_64(X15, X15, X12);
+            self.asm.orr_reg_64(X11, X11, X15);
+            self.asm.add_reg_64(X12, X12, X12);
+        }
+        // mask &= mask - 1, then repeat while it is nonzero.
+        self.asm.sub_imm_64(X16, X13, 1);
+        self.asm.and_reg_64(X13, X13, X16);
+        let back = loop_start as i32 - self.asm.current_offset() as i32;
+        self.asm.b(back);
+        let end = self.asm.current_offset();
+        self.asm.patch_cbz_64(exit, X13, end as i32 - exit as i32);
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
+    /// Lower TZCNT or LZCNT. The source is zero-extended to its operand
+    /// width first, so ARM64's 64-bit counts need only the width adjustment
+    /// or zero-source clamp documented for the x86 forms.
+    fn bit_count(&mut self, insn: &Insn, completed: usize, live: u8) {
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        let bits = u64::from(8 * insn.size);
+        if insn.op == Op::Tzcnt {
+            self.asm.rbit_64(X10, X9);
+            self.asm.clz_64(X10, X10);
+            self.asm.load_imm_64(X11, bits);
+            self.asm.cmp_reg_64(X10, X11);
+            self.asm.csel_64(X11, X10, X11, Condition::Cc);
+        } else {
+            self.asm.clz_64(X10, X9);
+            if insn.size != 8 {
+                self.asm.load_imm_64(X11, 64 - bits);
+                self.asm.sub_reg_64(X11, X10, X11);
+            } else {
+                self.asm.mov_reg_64(X11, X10);
+            }
+        }
+        if live & CF_BIT != 0 {
+            self.asm.cmp_reg_64(X9, XZR);
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, CF);
+        }
+        if live & ZF_BIT != 0 {
+            self.asm.cmp_reg_64(X11, XZR);
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, ZF);
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
+    /// Lower POPCNT with a fixed straight-line SWAR reduction. The source is
+    /// zero-extended before the reduction, so one 64-bit reduction covers all
+    /// three x86 operand widths without a data-dependent loop or helper call.
+    fn popcnt(&mut self, insn: &Insn, completed: usize) {
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        self.asm.mov_reg_64(X10, X9);
+
+        // x -= (x >> 1) & 0x5555...
+        self.asm.load_imm_64(X11, 0x5555_5555_5555_5555);
+        self.asm.lsr_imm_64(X12, X10, 1);
+        self.asm.and_reg_64(X12, X12, X11);
+        self.asm.sub_reg_64(X10, X10, X12);
+        // x = (x & 0x3333...) + ((x >> 2) & 0x3333...).
+        self.asm.load_imm_64(X11, 0x3333_3333_3333_3333);
+        self.asm.and_reg_64(X13, X10, X11);
+        self.asm.lsr_imm_64(X12, X10, 2);
+        self.asm.and_reg_64(X12, X12, X11);
+        self.asm.add_reg_64(X10, X13, X12);
+        // x = (x + (x >> 4)) & 0x0f0f..., then horizontally add its bytes.
+        self.asm.load_imm_64(X11, 0x0F0F_0F0F_0F0F_0F0F);
+        self.asm.lsr_imm_64(X12, X10, 4);
+        self.asm.add_reg_64(X10, X10, X12);
+        self.asm.and_reg_64(X10, X10, X11);
+        for shift in [8, 16, 32] {
+            self.asm.lsr_imm_64(X12, X10, shift);
+            self.asm.add_reg_64(X10, X10, X12);
+        }
+        self.asm.load_imm_64(X11, 0x7F);
+        self.asm.and_reg_64(X11, X10, X11);
+
+        // POPCNT writes ZF from a zero source and clears the other five flags
+        // its table entry owns (Intel SDM Vol. 2A, POPCNT).
+        self.asm.cmp_reg_64(X9, XZR);
+        self.asm.cset_32(X12, Condition::Eq);
+        self.asm.strb_uoff(X12, X19, ZF);
+        for flag in [CF, OF, SF, PF, AF] {
+            self.asm.strb_uoff(XZR, X19, flag);
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
+    /// Lower ANDN (`~src1 & src2`). Both inputs are read and width-masked
+    /// before the single destination write, so aliasing and memory faults keep
+    /// architectural behavior exact.
+    fn andn(&mut self, insn: &Insn, completed: usize) {
+        self.load_rm(X10, insn, completed);
+        self.zero_extend(X10, insn.size);
+        self.load_reg(
+            X9,
+            RegOperand {
+                index: insn.vex.unwrap().source.unwrap(),
+                high: false,
+            },
+        );
+        self.zero_extend(X9, insn.size);
+        self.asm.mvn_64(X11, X9);
+        self.asm.and_reg_64(X11, X11, X10);
+        if insn.size == 4 {
+            self.asm.mov_reg_32(X11, X11);
+            self.asm.tst_reg_32(X11, X11);
+        } else {
+            self.asm.tst_reg_64(X11, X11);
+        }
+        self.asm.strb_uoff(XZR, X19, CF);
+        self.asm.strb_uoff(XZR, X19, OF);
+        self.asm.cset_32(X12, Condition::Eq);
+        self.asm.strb_uoff(X12, X19, ZF);
+        self.asm.cset_32(X12, Condition::Mi);
+        self.asm.strb_uoff(X12, X19, SF);
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
+    /// Lower BLSI, BLSMSK or BLSR. Unlike the other BMI forms here, the
+    /// destination is VEX.vvvv; the ModRM operand is the only source.
+    fn bls(&mut self, insn: &Insn, completed: usize) {
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        match insn.op {
+            Op::Blsi => {
+                self.asm.sub_reg_64(X10, XZR, X9);
+                self.asm.and_reg_64(X11, X9, X10);
+            }
+            Op::Blsmsk => {
+                self.asm.load_imm_64(X10, 1);
+                self.asm.sub_reg_64(X10, X9, X10);
+                self.asm.eor_reg_64(X11, X10, X9);
+            }
+            _ => {
+                self.asm.load_imm_64(X10, 1);
+                self.asm.sub_reg_64(X10, X9, X10);
+                self.asm.and_reg_64(X11, X10, X9);
+            }
+        }
+        if insn.size == 4 {
+            self.asm.mov_reg_32(X11, X11);
+            self.asm.tst_reg_32(X11, X11);
+        } else {
+            self.asm.tst_reg_64(X11, X11);
+        }
+
+        self.asm.strb_uoff(XZR, X19, OF);
+        if insn.op == Op::Blsmsk {
+            self.asm.strb_uoff(XZR, X19, ZF);
+        } else {
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, ZF);
+        }
+        self.asm.cset_32(X12, Condition::Mi);
+        self.asm.strb_uoff(X12, X19, SF);
+
+        // CF comes from the source, not from the result: nonzero for BLSI,
+        // zero for BLSMSK and BLSR (Intel SDM Vol. 2A).
+        self.asm.cmp_reg_64(X9, XZR);
+        self.asm.cset_32(
+            X12,
+            if insn.op == Op::Blsi {
+                Condition::Ne
+            } else {
+                Condition::Eq
+            },
+        );
+        self.asm.strb_uoff(X12, X19, CF);
+        self.store_reg(
+            RegOperand {
+                index: insn.vex.unwrap().source.unwrap(),
+                high: false,
+            },
+            insn.size,
+            X11,
+        );
+    }
+
+    /// Lower BEXTR or BZHI with fixed branchless extraction and masking.
+    fn bit_extract(&mut self, insn: &Insn, completed: usize) {
+        let control = insn
+            .vex
+            .and_then(|vex| vex.source)
+            .expect("native bit extraction has a VEX control register");
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        self.load_reg(
+            X10,
+            RegOperand {
+                index: control,
+                high: false,
+            },
+        );
+        let bits = u64::from(8 * insn.size);
+        self.asm.load_imm_64(X15, 0xFF);
+        self.asm.and_reg_64(X13, X10, X15);
+        if insn.op == Op::Bextr {
+            self.asm.lsr_imm_64(X14, X10, 8);
+            self.asm.and_reg_64(X14, X14, X15);
+            self.asm.load_imm_64(X15, 63);
+            self.asm.cmp_reg_64(X13, X15);
+            self.asm.csel_64(X12, X13, X15, Condition::Cc);
+            self.asm.lsrv(X11, X9, X12, true);
+            self.asm.load_imm_64(X15, bits);
+            self.asm.sub_reg_64(X15, X15, X13);
+            self.asm.cmp_reg_64(X14, X15);
+            self.asm.csel_64(X15, X14, X15, Condition::Cc);
+            self.asm.load_imm_64(X12, 64);
+            self.asm.sub_reg_64(X12, X12, X15);
+            self.asm.load_imm_64(X15, u64::MAX);
+            self.asm.lsrv(X15, X15, X12, true);
+            self.asm.and_reg_64(X11, X11, X15);
+            self.asm.load_imm_64(X15, bits);
+            self.asm.cmp_reg_64(X13, X15);
+            self.asm.cset_32(X12, Condition::Cc);
+            self.asm.cmp_reg_64(X14, XZR);
+            self.asm.cset_32(X15, Condition::Ne);
+            self.asm.and_reg_64(X12, X12, X15);
+            self.asm.cmp_reg_64(X12, XZR);
+            self.asm.csel_64(X11, X11, XZR, Condition::Ne);
+            if insn.size == 4 {
+                self.asm.tst_reg_32(X11, X11);
+            } else {
+                self.asm.tst_reg_64(X11, X11);
+            }
+            self.asm.strb_uoff(XZR, X19, CF);
+            self.asm.strb_uoff(XZR, X19, OF);
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, ZF);
+        } else {
+            self.asm.load_imm_64(X14, 64);
+            self.asm.sub_reg_64(X14, X14, X13);
+            self.asm.load_imm_64(X15, u64::MAX);
+            self.asm.lsrv(X15, X15, X14, true);
+            self.asm.cmp_reg_64(X13, XZR);
+            self.asm.csel_64(X15, XZR, X15, Condition::Eq);
+            self.asm.and_reg_64(X14, X9, X15);
+            self.asm.load_imm_64(X15, bits);
+            self.asm.cmp_reg_64(X13, X15);
+            self.asm.csel_64(X11, X9, X14, Condition::Cs);
+            self.asm.cset_32(X12, Condition::Cs);
+            self.asm.strb_uoff(X12, X19, CF);
+            self.asm.strb_uoff(XZR, X19, OF);
+            if insn.size == 4 {
+                self.asm.tst_reg_32(X11, X11);
+            } else {
+                self.asm.tst_reg_64(X11, X11);
+            }
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, ZF);
+            self.asm.cset_32(X12, Condition::Mi);
+            self.asm.strb_uoff(X12, X19, SF);
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
+    /// Lower SSE4.2 CRC32 through the corresponding-width AArch64 CRC32C
+    /// instruction. The x86 instruction consumes source bytes low-first, which
+    /// is the same byte order implemented by CRC32CB/CH/CW/CX.
+    fn crc32(&mut self, insn: &Insn, completed: usize) {
+        self.load_rm(X10, insn, completed);
+        match insn.rm_size {
+            1 => self.asm.uxtb_32(X10, X10),
+            2 => self.asm.uxth_32(X10, X10),
+            4 => self.asm.mov_reg_32(X10, X10),
+            _ => {}
+        }
+        self.load_reg(X9, insn.reg);
+        self.asm.mov_reg_32(X9, X9);
+        self.asm.crc32c(X11, X9, X10, insn.rm_size);
+        self.store_reg(insn.reg, insn.size.max(4), X11);
+    }
+
+    /// Lower RORX. AArch64 uses the same operand-width count mask as x86.
+    fn rorx(&mut self, insn: &Insn, completed: usize) {
+        self.load_rm(X9, insn, completed);
+        let bits = 8 * insn.size;
+        let count = (insn.imm as u8) & (bits - 1);
+        if count == 0 {
+            if insn.size == 4 {
+                self.asm.mov_reg_32(X11, X9);
+            } else {
+                self.asm.mov_reg_64(X11, X9);
+            }
+        } else {
+            self.asm.ror_imm(X11, X9, count, insn.size == 8);
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
+    /// Lower MULX. The r/m operand is the multiplicand and RDX is the
+    /// implicit multiplier. Both are read before either destination is
+    /// written. The low destination is written first so the high half wins
+    /// when the two destination operands alias, matching the shared semantics.
+    fn mulx(&mut self, insn: &Insn, completed: usize) {
+        let low_destination = insn
+            .vex
+            .and_then(|vex| vex.source)
+            .expect("native MULX has a VEX low destination");
+        self.load_rm(X9, insn, completed);
+        self.load_reg(
+            X10,
+            RegOperand {
+                index: Register::Rdx as u8,
+                high: false,
+            },
+        );
+        if insn.size == 4 {
+            self.zero_extend(X9, 4);
+            self.zero_extend(X10, 4);
+        }
+        self.asm.mul_64(X11, X9, X10);
+        if insn.size == 4 {
+            self.asm.mov_reg_64(X12, X11);
+            self.asm.lsr_imm_64(X12, X12, 32);
+        } else {
+            self.asm.umulh_64(X12, X9, X10);
+        }
+        self.store_reg(
+            RegOperand {
+                index: low_destination,
+                high: false,
+            },
+            insn.size,
+            X11,
+        );
+        self.store_reg(insn.reg, insn.size, X12);
+    }
+
     /// Lower an instruction accepted by [`is_native`].
     fn lower(&mut self, insn: &Insn, completed: usize, live: u8) {
         let flags = live & insn.op.flags_written() != 0;
         match insn.op {
             Op::Nop | Op::Prefetchnta | Op::Prefetcht0 | Op::Prefetcht1 | Op::Prefetcht2 => {}
-            _ if insn.op.is_vector() => self.vector(insn, completed),
+            // x86 LFENCE/SFENCE differ in which access classes they order.
+            // A full inner-shareable ARM64 barrier is deliberately stronger
+            // than either and is the same barrier MFENCE needs. Keeping one
+            // conservative lowering avoids inventing per-instruction reordering
+            // rules before concurrent guest scheduling exists.
+            Op::Lfence | Op::Mfence | Op::Sfence => self.asm.dmb_ish(),
+            _ if insn.op.is_vector() => self.vector(insn, completed, live),
             Op::Neg => {
                 self.load_rm(X10, insn, completed);
                 self.asm.mov_reg_64(X21, X10);
@@ -2407,6 +3033,7 @@ impl Emitter<'_> {
                 self.asm.mvn_64(X11, X9);
                 self.store_rm(insn, X11, completed);
             }
+            Op::Cmpxchg => self.cmpxchg(insn, completed, live),
             Op::Mov => match insn.encoding {
                 Encoding::RmReg => {
                     self.load_reg(X10, insn.reg);
@@ -2425,6 +3052,23 @@ impl Emitter<'_> {
                     self.store_rm(insn, X10, completed);
                 }
             },
+            Op::Movbe => {
+                match insn.encoding {
+                    Encoding::RmReg => self.load_reg(X9, insn.reg),
+                    Encoding::RegRm => self.load_rm(X9, insn, completed),
+                    _ => unreachable!("MOVBE has only memory register forms"),
+                }
+                match insn.size {
+                    2 => self.asm.rev16_32(X10, X9),
+                    4 => self.asm.rev(X10, X9, false),
+                    _ => self.asm.rev(X10, X9, true),
+                }
+                match insn.encoding {
+                    Encoding::RmReg => self.store_rm(insn, X10, completed),
+                    Encoding::RegRm => self.store_reg(insn.reg, insn.size, X10),
+                    _ => unreachable!("MOVBE has only memory register forms"),
+                }
+            }
             Op::Movzx | Op::Movsx | Op::Movsxd => {
                 self.load_rm(X9, insn, completed);
                 match (insn.op, insn.rm_size) {
@@ -2451,6 +3095,16 @@ impl Emitter<'_> {
                 self.load_condition(insn.condition);
                 self.store_rm(insn, X12, completed);
             }
+            Op::Shlx | Op::Shrx | Op::Sarx => self.bmi_variable_shift(insn, completed),
+            Op::Bextr | Op::Bzhi => self.bit_extract(insn, completed),
+            Op::Blsi | Op::Blsmsk | Op::Blsr => self.bls(insn, completed),
+            Op::Andn => self.andn(insn, completed),
+            Op::Crc32 => self.crc32(insn, completed),
+            Op::Rorx => self.rorx(insn, completed),
+            Op::Mulx => self.mulx(insn, completed),
+            Op::Pdep | Op::Pext => self.parallel_bit_transfer(insn, completed),
+            Op::Tzcnt | Op::Lzcnt => self.bit_count(insn, completed, live),
+            Op::Popcnt => self.popcnt(insn, completed),
             Op::Bsf | Op::Bsr => {
                 // BSF and BSR write the index of the lowest or the highest set
                 // bit of the source into the destination and set the zero flag
@@ -3836,6 +4490,35 @@ mod tests {
     }
 
     #[test]
+    fn fences_lower_to_inner_shareable_barriers_without_fallbacks() {
+        let code = [
+            0x0F, 0xAE, 0xF0, // mfence
+            0x0F, 0xAE, 0xE8, // lfence
+            0x0F, 0xAE, 0xF8, // sfence
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let before = cpu.clone();
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 4);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        let mut expected = before;
+        expected.rip = ENTRY + code.len() as u64;
+        assert_eq!(cpu, expected);
+        assert_eq!(
+            engine
+                .assembler
+                .instructions()
+                .iter()
+                .filter(|word| **word == 0xd5033bbf)
+                .count(),
+            3,
+            "each fence lowers to one DMB ISH"
+        );
+    }
+
+    #[test]
     fn faulting_push_leaves_rsp_and_guest_memory_unchanged() {
         // push rax with RSP aimed at an unmapped page. x86 raises the fault
         // without decrementing RSP or writing the stack.
@@ -3910,6 +4593,734 @@ mod tests {
         assert_eq!(result.exit_reason, ExitReason::Halt);
         assert_eq!(result.final_state, translated.final_state);
         translated.final_state
+    }
+
+    /// Run one BMI2 lowering natively and through the interpreter. Unlike the
+    /// generic agreement helper, this requires that the instruction did not
+    /// fall back to the shared semantics.
+    fn assert_native_bmi(code: &[u8], setup: impl Fn(&mut CpuState, &mut GuestMemory)) -> CpuState {
+        let (mut engine, mut native, mut native_memory) = fixture(code);
+        setup(&mut native, &mut native_memory);
+        let translated = engine.run(&mut native, &mut native_memory, 16);
+        assert_eq!(translated.exit_reason, ExitReason::Halt);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+
+        let (_, mut interpreted, mut memory) = fixture(code);
+        setup(&mut interpreted, &mut memory);
+        let result = crate::cpu::Interpreter::new(interpreted, &mut memory, 16).run();
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state, translated.final_state);
+        translated.final_state
+    }
+
+    #[test]
+    fn bmi2_variable_shifts_and_rotates_are_native_and_match_the_interpreter() {
+        // shlx ebx, r9d, ecx: the 32-bit count masks to 33 & 31 = 1.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x71, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678);
+            cpu.set(Register::Rcx, 33);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x2468_ACF0);
+
+        // shrx ebx, r9d, ecx.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x73, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678);
+            cpu.set(Register::Rcx, 33);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x091A_2B3C);
+
+        // sarx ebx, r9d, ecx: arithmetic sign extension occurs inside the
+        // 32-bit result, which then zero-extends into RBX.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x72, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x0000_0000_EDCB_A988);
+            cpu.set(Register::Rcx, 33);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF6E5_D4C4);
+
+        // rorx ebx, r9d, 37: the immediate count is reduced modulo 32.
+        let state = assert_native_bmi(&[0xC4, 0xC3, 0x7B, 0xF0, 0xD9, 0x25, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678)
+        });
+        assert_eq!(state.get(Register::Rbx), 0xC091_A2B3);
+
+        // shlx rbx, r9, rcx: the 64-bit count masks to 65 & 63 = 1.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xF1, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0);
+            cpu.set(Register::Rcx, 65);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x2468_ACF1_3579_BDE0);
+
+        // shrx rbx, r9, rcx.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xF3, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0);
+            cpu.set(Register::Rcx, 65);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x091A_2B3C_4D5E_6F78);
+
+        // sarx rbx, r9, rcx: a negative 64-bit source keeps its sign through
+        // the arithmetic shift.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xF2, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xEDCB_A987_6543_2110);
+            cpu.set(Register::Rcx, 65);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF6E5_D4C3_B2A1_9088);
+
+        // rorx rbx, r9, 69 rotates by 69 & 63 = 5.
+        let state = assert_native_bmi(&[0xC4, 0xC3, 0xFB, 0xF0, 0xD9, 0x45, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0)
+        });
+        assert_eq!(state.get(Register::Rbx), 0x8091_A2B3_C4D5_E6F7);
+    }
+
+    #[test]
+    fn bmi2_variable_shift_aliases_destination_source_and_count() {
+        // shlx edx, edx, edx. Starting at one, the count and source are both
+        // one, so the result is two even though all three operands alias.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x69, 0xF7, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 1);
+        });
+        assert_eq!(state.get(Register::Rdx), 2);
+    }
+
+    #[test]
+    fn bmi2_memory_sources_use_checked_accesses_and_match_the_interpreter() {
+        // shlx r10d, dword [rsi + rdi*4 + 16], r12d.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x19, 0xF7, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 5);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u32(0x2000, 0x1234_5678).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x468A_CF00);
+
+        // sarx r10, qword [rsi + rdi*4 + 16], r12.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x9A, 0xF7, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 13);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0xEDCB_A987_6543_2110).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0xFFFF_6E5D_4C3B_2A19);
+
+        // rorx r10d, dword [rsi + rdi*4 + 16], 37.
+        let state = assert_native_bmi(
+            &[0xC4, 0x63, 0x7B, 0xF0, 0x54, 0xBE, 0x10, 0x25, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u32(0x2000, 0x1234_5678).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0xC091_A2B3);
+    }
+
+    #[test]
+    fn mulx_is_native_and_matches_the_interpreter() {
+        // mulx ebx, r9d, ecx. High bits of the implicit EDX multiplier and
+        // ECX multiplicand do not participate in the 32-bit product.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x33, 0xF6, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0xAAAA_AAAA_FFFF_FFFF);
+            cpu.set(Register::Rcx, 0x5555_5555_FFFF_FFFF);
+        });
+        assert_eq!(state.get(Register::R9), 1);
+        assert_eq!(state.get(Register::Rbx), 0xFFFF_FFFE);
+
+        // mulx rbx, r9, rcx: RBX receives the high half and R9 the low half.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0xB3, 0xF6, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, u64::MAX);
+            cpu.set(Register::Rcx, u64::MAX);
+        });
+        assert_eq!(state.get(Register::R9), 1);
+        assert_eq!(state.get(Register::Rbx), u64::MAX - 1);
+    }
+
+    #[test]
+    fn mulx_aliased_destinations_write_low_before_high() {
+        // mulx ebx, ebx, ecx. When both destinations are EBX, the low write
+        // happens first and the high half remains visible.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x63, 0xF6, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, u64::MAX);
+            cpu.set(Register::Rcx, u64::MAX);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xFFFF_FFFE);
+    }
+
+    #[test]
+    fn mulx_memory_sources_are_checked_before_any_destination_write() {
+        // mulx r10d, r12d, dword [rsi + rdi*4 + 16].
+        let code = [0xC4, 0x62, 0x1B, 0xF6, 0x54, 0xBE, 0x10, 0xF4];
+        let state = assert_native_bmi(&code, |cpu, memory| {
+            cpu.set(Register::Rsi, 0x1FF0);
+            cpu.set(Register::Rdi, 0);
+            cpu.set(Register::Rdx, 0xAAAA_AAAA_FFFF_FFFF);
+            memory
+                .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory.write_u32(0x2000, 0xFFFF_FFFF).unwrap();
+        });
+        assert_eq!(state.get(Register::R12), 1);
+        assert_eq!(state.get(Register::R10), 0xFFFF_FFFE);
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rsi, 0x1FF0);
+        cpu.set(Register::Rdi, 0);
+        cpu.set(Register::Rdx, u64::MAX);
+        cpu.set(Register::R10, 0x1111_2222_3333_4444);
+        cpu.set(Register::R12, 0x5555_6666_7777_8888);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x2000))
+        );
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        assert_eq!(result.final_state.get(Register::R10), 0x1111_2222_3333_4444);
+        assert_eq!(result.final_state.get(Register::R12), 0x5555_6666_7777_8888);
+    }
+
+    #[test]
+    fn pdep_pext_edge_masks_are_native_and_match_the_interpreter() {
+        // pdep ebx, r9d, ecx: low source bits deposit into the sparse mask.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x33, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF);
+            cpu.set(Register::Rcx, 0xAAAA_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xAAAA_AAAA);
+
+        // pext ebx, r9d, ecx compresses the alternating masked bits.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x32, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF);
+            cpu.set(Register::Rcx, 0xAAAA_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xFFFF);
+
+        // pdep rbx, r9, rcx: the low source bit reaches the top mask bit.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0xB3, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1);
+            cpu.set(Register::Rcx, 0x8000_0000_0000_0000);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x8000_0000_0000_0000);
+
+        // pext rbx, r9, rcx: the top masked source bit compresses to bit zero.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0xB2, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x8000_0000_0000_0000);
+            cpu.set(Register::Rcx, 0x8000_0000_0000_0000);
+        });
+        assert_eq!(state.get(Register::Rbx), 1);
+
+        // A zero mask terminates either loop without touching flags or writing
+        // a nonzero destination.
+        for op in [0x33, 0x32] {
+            let state = assert_native_bmi(&[0xC4, 0xE2, op, 0xF5, 0xD9, 0xF4], |cpu, _| {
+                cpu.set(Register::R9, u64::MAX);
+                cpu.set(Register::Rcx, 0);
+                cpu.set(Register::Rbx, 0xFFFF_FFFF);
+            });
+            assert_eq!(state.get(Register::Rbx), 0);
+        }
+    }
+
+    #[test]
+    fn pdep_pext_alias_and_memory_mask_are_native() {
+        // pdep edx, edx, edx. The all-equal source/mask reads happen before the
+        // one destination write.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x6B, 0xF5, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0xF0);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+
+        // pext edx, edx, edx compresses the four set bits to 0xF.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x6A, 0xF5, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0xF0);
+        });
+        assert_eq!(state.get(Register::Rdx), 0xF);
+
+        // pext r10d, r12d, dword [rsi + rdi*4 + 16]. The checked memory mask is
+        // read before the destination write.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x1A, 0xF5, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 0xB);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u32(0x2000, 5).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 1);
+    }
+
+    #[test]
+    fn tzcnt_lzcnt_widths_zero_sources_and_flags_are_native() {
+        // tzcnt ebx, r9d: only the low 32 bits participate; their bit 4 gives
+        // count 4, so CF and ZF both clear.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xBC, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF_0000_0010);
+        });
+        assert_eq!(state.get(Register::Rbx), 4);
+        assert!(!state.flags.cf && !state.flags.zf);
+
+        // A zero low 32-bit source clamps the count to the operand width and
+        // sets CF. Bits above the operand must not make the source nonzero.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xBC, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 32);
+        });
+        assert_eq!(state.get(Register::Rbx), 32);
+        assert!(state.flags.cf && !state.flags.zf);
+
+        // lzcnt bx, r9w counts in exactly 16 bits and preserves the upper 48
+        // destination bits, as a 16-bit register write requires.
+        let state = assert_native_bmi(&[0x66, 0xF3, 0x41, 0x0F, 0xBD, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1_0000_0008);
+            cpu.set(Register::Rbx, 0x1122_3344_5566_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x1122_3344_5566_000C);
+        assert!(!state.flags.cf && !state.flags.zf);
+
+        // lzcnt rbx, r9 with the top bit set has count zero, so ZF is set and
+        // CF remains clear.
+        let state = assert_native_bmi(&[0xF3, 0x49, 0x0F, 0xBD, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 63);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(!state.flags.cf && state.flags.zf);
+
+        // A zero 64-bit source counts the whole width and sets CF.
+        let state = assert_native_bmi(&[0xF3, 0x49, 0x0F, 0xBC, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0);
+        });
+        assert_eq!(state.get(Register::Rbx), 64);
+        assert!(state.flags.cf && !state.flags.zf);
+    }
+
+    #[test]
+    fn tzcnt_memory_source_is_checked_before_any_commit() {
+        // tzcnt r10, qword [rsi + rdi*4 + 16].
+        let state = assert_native_bmi(
+            &[0xF3, 0x4C, 0x0F, 0xBC, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x8000).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 15);
+        assert!(!state.flags.cf && !state.flags.zf);
+
+        // The same form at an unmapped address faults before the destination
+        // or flags change.
+        let code = [0xF3, 0x4C, 0x0F, 0xBC, 0x54, 0xBE, 0x10, 0xF4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rsi, 0x8FF0);
+        cpu.set(Register::Rdi, 0);
+        cpu.set(Register::R10, 0x1122);
+        cpu.flags.cf = false;
+        cpu.flags.zf = false;
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(cpu.get(Register::R10), 0x1122);
+        assert!(!cpu.flags.cf && !cpu.flags.zf);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+    }
+
+    #[test]
+    fn popcnt_widths_dense_zero_sources_and_flags_are_native() {
+        // popcnt ebx, r9d: only the low 32 dense bits count, even when the
+        // architectural register has one bits above them.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX);
+            cpu.flags.cf = true;
+            cpu.flags.of = true;
+            cpu.flags.sf = true;
+            cpu.flags.pf = true;
+            cpu.flags.af = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 32);
+        assert!(!state.flags.zf);
+        assert!(!state.flags.cf && !state.flags.of && !state.flags.sf);
+        assert!(!state.flags.pf && !state.flags.af);
+
+        // A zero low 32-bit source counts zero, sets ZF, and clears the other
+        // five flags even though the high register bits are nonzero.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX << 32);
+            cpu.flags.cf = true;
+            cpu.flags.zf = false;
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(state.flags.zf && !state.flags.cf);
+
+        // popcnt bx, r9w counts exactly 16 bits and preserves the upper 48
+        // destination bits.
+        let state = assert_native_bmi(&[0x66, 0xF3, 0x41, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1_0000_F00F);
+            cpu.set(Register::Rbx, 0x1122_3344_5566_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x1122_3344_5566_0008);
+
+        // popcnt rbx, r9 counts both the low and high set bits of a 64-bit
+        // sparse source.
+        let state = assert_native_bmi(&[0xF3, 0x49, 0x0F, 0xB8, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, (1u64 << 63) | 1);
+        });
+        assert_eq!(state.get(Register::Rbx), 2);
+        assert!(!state.flags.zf);
+    }
+
+    #[test]
+    fn popcnt_memory_source_is_checked_before_any_commit() {
+        // popcnt r10, qword [rsi + rdi*4 + 16].
+        let state = assert_native_bmi(
+            &[0xF3, 0x4C, 0x0F, 0xB8, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0xF0F0_F0F0_F0F0_F0F0).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 32);
+
+        // An unmapped source leaves the destination and every flag unchanged.
+        let code = [0xF3, 0x4C, 0x0F, 0xB8, 0x54, 0xBE, 0x10, 0xF4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rsi, 0x8FF0);
+        cpu.set(Register::Rdi, 0);
+        cpu.set(Register::R10, 0x1122);
+        cpu.flags.cf = true;
+        cpu.flags.zf = false;
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(cpu.get(Register::R10), 0x1122);
+        assert!(cpu.flags.cf && !cpu.flags.zf);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+    }
+
+    #[test]
+    fn andn_register_memory_alias_widths_and_flags_are_native() {
+        // andn ebx, r9d, ecx = ~r9d & ecx.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x30, 0xF2, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF_0000_00F0);
+            cpu.set(Register::Rcx, 0x0000_0000_0000_0FFF);
+            cpu.flags.cf = true;
+            cpu.flags.of = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF0F);
+        assert!(!state.flags.cf && !state.flags.of);
+        assert!(!state.flags.zf && !state.flags.sf);
+
+        // The same-register alias still uses the original value for both
+        // inputs, so the result is zero and ZF is set.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x68, 0xF2, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0x1234_5678);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+        assert!(state.flags.zf && !state.flags.sf);
+
+        // andn r10, r12, qword [rsi + rdi*4 + 16].
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x98, 0xF2, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::R12, 0x00FF_00FF_00FF_00FF);
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x8000_0000_F0F0_F0F0).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x8000_0000_F000_F000);
+        assert!(state.flags.sf && !state.flags.zf);
+    }
+
+    #[test]
+    fn bls_operations_flags_widths_alias_and_memory_are_native() {
+        // blsi ebx, r9d isolates bit 3 of 0x18 and sets CF for nonzero input.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x60, 0xF3, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x18);
+        });
+        assert_eq!(state.get(Register::Rbx), 8);
+        assert!(state.flags.cf && !state.flags.zf && !state.flags.sf && !state.flags.of);
+
+        // blsmsk ebx, r9d forms (source-1)^source. Its ZF is architecturally
+        // clear even though the operation is in the same group.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x60, 0xF3, 0xD1, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 8);
+            cpu.flags.cf = false;
+            cpu.flags.zf = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 15);
+        assert!(!state.flags.cf && !state.flags.zf && !state.flags.sf);
+
+        // blsr ebx, r9d with a zero input produces zero, sets both CF and ZF,
+        // and respects the low 32 input bits rather than high register bits.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x60, 0xF3, 0xC9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 32);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(state.flags.cf && state.flags.zf && !state.flags.sf);
+
+        // blsi rbx, r9 keeps the full 64-bit high bit and reports it in SF.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xE0, 0xF3, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 63);
+        });
+        assert_eq!(state.get(Register::Rbx), 1u64 << 63);
+        assert!(state.flags.cf && !state.flags.zf && state.flags.sf);
+
+        // blsr edx, edx reads its source before overwriting the same register.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x68, 0xF3, 0xCA, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 8);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+        assert!(!state.flags.cf && state.flags.zf);
+
+        // blsi r10, qword [rsi + rdi*4 + 16] uses the checked memory source.
+        let state = assert_native_bmi(
+            &[0xC4, 0xE2, 0xA8, 0xF3, 0x5C, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x30).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x10);
+        assert!(state.flags.cf && !state.flags.zf);
+    }
+
+    #[test]
+    fn bextr_bzhi_boundaries_flags_memory_and_alias_are_native() {
+        // bextr ebx, r9d, ecx with START=4 and LENGTH=8 extracts the low
+        // byte beginning at bit 4.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xABCD_EF12);
+            cpu.set(Register::Rcx, 0x0804);
+            cpu.flags.cf = true;
+            cpu.flags.of = true;
+            cpu.flags.sf = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF1);
+        assert!(!state.flags.cf && !state.flags.of && !state.flags.zf);
+        assert!(state.flags.sf, "BEXTR does not write SF");
+
+        // LENGTH zero is an empty extraction: zero result and ZF, with CF/OF
+        // clear regardless of the source.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX);
+            cpu.set(Register::Rcx, 0x0004);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(state.flags.zf && !state.flags.cf && !state.flags.of);
+
+        // bzhi ebx, r9d, ecx with index 8 keeps exactly the low byte.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xABCD_EF12);
+            cpu.set(Register::Rcx, 8);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x12);
+        assert!(!state.flags.cf && !state.flags.zf && !state.flags.sf);
+
+        // Index zero clears every bit in range without setting CF.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, u64::MAX);
+            cpu.set(Register::Rcx, 0);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(!state.flags.cf && state.flags.zf);
+
+        // Index 40 is outside a 32-bit operand, so the source is unchanged
+        // and CF is set.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x70, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x8000_0001);
+            cpu.set(Register::Rcx, 40);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x8000_0001);
+        assert!(state.flags.cf && !state.flags.zf && state.flags.sf);
+
+        // bextr edx, edx, edx reads source and control before overwriting the
+        // shared destination.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x68, 0xF7, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0x0804);
+        });
+        assert_eq!(state.get(Register::Rdx), 0x80);
+
+        // bzhi r10, qword [rsi + rdi*4 + 16], r12 uses a checked memory source.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x98, 0xF5, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 16);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x0000_0000_0001_2345).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x2345);
+        assert!(!state.flags.cf && !state.flags.zf);
+    }
+
+    #[test]
+    fn crc32_widths_initial_values_aliases_and_memory_are_native() {
+        if !crc32_native_available() {
+            return;
+        }
+
+        // crc32 ebx, r9b uses only the low source byte and the low 32 bits of
+        // the initial destination CRC.
+        let state = assert_native_bmi(&[0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, 0xFFFF_FFFF_1234_5678);
+            cpu.set(Register::R9, 0xFFFF_FFFF_FFFF_FF9A);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x0219_ECBB);
+
+        // crc32 ebx, r9w consumes the word low byte first.
+        let state = assert_native_bmi(
+            &[0x66, 0xF2, 0x41, 0x0F, 0x38, 0xF1, 0xD9, 0xF4],
+            |cpu, _| {
+                cpu.set(Register::Rbx, 0x89AB_CDEF);
+                cpu.set(Register::R9, 0xFFFF_0000_BEAF);
+            },
+        );
+        assert_eq!(state.get(Register::Rbx), 0x9DDF_E856);
+
+        // crc32 ebx, r9d consumes all four bytes little-endian.
+        let state = assert_native_bmi(&[0xF2, 0x41, 0x0F, 0x38, 0xF1, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, u64::from(u32::MAX));
+            cpu.set(Register::R9, 0x1234_5678);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x4DEC_E20C);
+
+        // crc32 rbx, r9 consumes eight bytes and zero-extends the 32-bit CRC
+        // into the 64-bit destination.
+        let state = assert_native_bmi(&[0xF2, 0x49, 0x0F, 0x38, 0xF1, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, 0xFFFF_FFFF_1234_5678);
+            cpu.set(Register::R9, 0x0123_4567_89AB_CDEF);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xA3D2_07BE);
+
+        // crc32 edx, edx reads the initial CRC and source before overwriting
+        // the shared register.
+        let state = assert_native_bmi(&[0xF2, 0x0F, 0x38, 0xF1, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0x1234_5678);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+
+        // crc32 ebx, ah exercises the high-byte register path before masking.
+        let state = assert_native_bmi(&[0xF2, 0x0F, 0x38, 0xF0, 0xDC, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, 0);
+            cpu.set(Register::Rax, 0x7700);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xA552_30E6);
+
+        // crc32 r10, qword [rsi + rdi*4 + 16] uses the checked memory source.
+        let state = assert_native_bmi(
+            &[0xF2, 0x4C, 0x0F, 0x38, 0xF1, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::R10, 0);
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x0123_4567_89AB_CDEF).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0xE998_6AA9);
+    }
+
+    #[test]
+    fn register_cmpxchg_widths_aliases_and_high_bytes_are_native() {
+        // cmpxchg ebx, ecx: mismatch loads the old destination into EAX.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x1000);
+            cpu.set(Register::Rbx, 0x2000);
+            cpu.set(Register::Rcx, 0xDEAD_BEEF);
+        });
+        assert_eq!(state.get(Register::Rax), 0x2000);
+        assert_eq!(state.get(Register::Rbx), 0x2000);
+        assert!(!state.flags.zf);
+
+        // cmpxchg ebx, ecx: equality stores the source and sets ZF.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x2000);
+            cpu.set(Register::Rbx, 0x2000);
+            cpu.set(Register::Rcx, 0xDEAD_BEEF);
+        });
+        assert_eq!(state.get(Register::Rax), 0x2000);
+        assert_eq!(state.get(Register::Rbx), 0xDEAD_BEEF);
+        assert!(state.flags.zf);
+
+        // cmpxchg rbx, rcx: a 64-bit boundary comparison exercises SF/OF.
+        let state = assert_native_bmi(&[0x48, 0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x8000_0000_0000_0000);
+            cpu.set(Register::Rbx, 1);
+            cpu.set(Register::Rcx, 0x1234_5678_9ABC_DEF0);
+        });
+        assert_eq!(state.get(Register::Rax), 1);
+        assert_eq!(state.get(Register::Rbx), 1);
+        assert!(!state.flags.sf);
+        assert!(state.flags.of);
+
+        // cmpxchg bx, cx: word sign/overflow come from bit 15, not bit 31.
+        assert_native_bmi(&[0x66, 0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x8000);
+            cpu.set(Register::Rbx, 1);
+            cpu.set(Register::Rcx, 0xBEEF);
+        });
+
+        // cmpxchg ah, bl: the accumulator is AL while the destination is the
+        // high byte of RAX. The comparison and partial writes must stay apart.
+        let state = assert_native_bmi(&[0x0F, 0xB0, 0xDC, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x1122_3344_5566_7777);
+            cpu.set(Register::Rbx, 0x99);
+        });
+        assert_eq!(state.get(Register::Rax), 0x1122_3344_5566_9977);
+        assert!(state.flags.zf);
+
+        // cmpxchg eax, edx aliases the accumulator and destination. Equality is
+        // certain and the shared register must end as the source, not the old
+        // accumulator value.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xD0, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x1234_5678);
+            cpu.set(Register::Rdx, 0xCAFE_BABE);
+        });
+        assert_eq!(state.get(Register::Rax), 0xCAFE_BABE);
+        assert!(state.flags.zf);
+
+        // Memory destinations and locked forms deliberately remain on the
+        // shared semantics until guest memory has an atomic backing design.
+        let bytes = [0x0F, 0xB1, 0x08];
+        let memory_insn = decode(ENTRY, |address| {
+            bytes.get((address - ENTRY) as usize).copied().ok_or(())
+        })
+        .unwrap();
+        assert!(!is_native(&memory_insn));
     }
 
     #[test]
@@ -4790,6 +6201,49 @@ mod tests {
             );
             assert_eq!(got, expected, "POPFQ with linking {linking}");
             assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+        }
+    }
+
+    #[test]
+    fn a_faulting_popfq_keeps_the_flags_of_the_previous_instruction() {
+        // ADD EAX, EAX; POPFQ; HLT with RSP unmapped. POPFQ writes every
+        // status flag, but it faults before writing any, so the flags ADD
+        // produced must still be stored when the block stops.
+        let mut cpu = link_cpu();
+        cpu.set(Register::Rax, 0x8000_0000);
+        cpu.set(Register::Rsp, 0x4000_0000);
+        let code = [0x01, 0xc0, 0x9d, 0xf4];
+        let expected = interpreted_with_cpu(cpu.clone(), &code, MemoryPermissions::READ_EXECUTE, 8);
+        assert_eq!(
+            expected.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x4000_0000))
+        );
+        assert_eq!(expected.final_state.rip, ENTRY + 2);
+        assert_eq!(
+            expected.final_state.get(Register::Rsp),
+            cpu.get(Register::Rsp)
+        );
+        assert_eq!(expected.final_state.get(Register::Rax), 0);
+        assert_eq!(
+            expected.final_state.flags,
+            RFlags {
+                cf: true,
+                pf: true,
+                af: false,
+                zf: true,
+                sf: false,
+                of: true,
+            }
+        );
+        for linking in [false, true] {
+            let (got, _) = translated_with_cpu(
+                cpu.clone(),
+                &code,
+                MemoryPermissions::READ_EXECUTE,
+                8,
+                linking,
+            );
+            assert_eq!(got, expected, "POPFQ fault with linking {linking}");
         }
     }
 

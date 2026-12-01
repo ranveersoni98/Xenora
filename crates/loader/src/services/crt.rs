@@ -969,36 +969,47 @@ pub(super) fn register_conio(registry: &mut ImportRegistry) {
     }
 }
 
-pub(super) fn register_errno(registry: &mut ImportRegistry) {
-    registry.register(UCRT, "_errno", |_, cpu, memory| {
-        memory
-            .crt_errno_address(cpu.gs_base)
-            .map_err(ExitReason::MemoryFault)
-    });
-    registry.register(UCRT, "_set_errno", |args, cpu, memory| {
-        set_errno(memory, cpu.gs_base, args.rcx as u32)?;
-        Ok(0)
-    });
-    registry.register(UCRT, "_get_errno", |args, cpu, memory| {
-        if args.rcx == 0 {
-            set_errno(memory, cpu.gs_base, EINVAL)?;
-            return Ok(u64::from(EINVAL));
-        }
-        let address = memory
-            .crt_errno_address(cpu.gs_base)
-            .map_err(ExitReason::MemoryFault)?;
-        let value = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u32(args.rcx, value)
-            .map_err(ExitReason::MemoryFault)?;
-        Ok(0)
-    });
-    for symbol in ["_errno", "_set_errno", "_get_errno"] {
-        registry.alias("api-ms-win-crt-runtime-l1-1-0.dll", UCRT, symbol);
-        // The legacy CRT carries the same errno accessors.
-        registry.alias(MSVCRT, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
+// ---- typed errno accessors, one per catalog handler ----
+
+/// _errno answers the address of the calling thread's errno.
+pub(super) fn crt_errno_address_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+) -> Result<u64, ExitReason> {
+    memory
+        .crt_errno_address(teb)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// _set_errno stores the value in the calling thread's errno.
+pub(super) fn crt_set_errno_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+    value: u64,
+) -> Result<u64, ExitReason> {
+    set_errno(memory, teb, value as u32)?;
+    Ok(0)
+}
+
+/// _get_errno copies the calling thread's errno through the out pointer; a
+/// null pointer is itself the EINVAL error exactly as documented.
+pub(super) fn crt_get_errno_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    if out == 0 {
+        set_errno(memory, teb, EINVAL)?;
+        return Ok(u64::from(EINVAL));
     }
+    let address = memory
+        .crt_errno_address(teb)
+        .map_err(ExitReason::MemoryFault)?;
+    let value = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(out, value)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(0)
 }
 
 // ---- typed heap allocation, one per catalog handler ----

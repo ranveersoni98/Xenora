@@ -109,3 +109,48 @@ Original synthetic workloads supply these local observations. The mixed
 CPU/Metal benchmark records CPU, submission, GPU and readback phases
 separately. A combined per-frame timing breakdown and performance of actual
 applications remain unverified.
+
+### Live frame timing
+
+The experimental PE session CLI supports `--frame-profile`. Build the original
+session fixture and send two inputs through the normal session entry point.
+
+```sh
+fixtures/pe/authored-session/build-authored-session.sh artifacts/authored-session
+printf '10\n21\n' | cargo run --locked -j 4 -p xenora --bin xenora-pe-session -- \
+  --pe artifacts/authored-session/authored-session.exe --experimental \
+  --graphics-backend metal --frame-profile
+```
+
+The normal stdout frame transcript is preserved. The worker writes one
+`frame-profile` line to stderr for each validated frame whose worker reply
+was written. Timing
+uses the host's monotonic clock. Each line reports `input_to_present_ns`
+from receipt of the input to its validated presentation, and
+`present_to_present_ns` since the previous presentation. The latter includes
+any host input idle time and is unavailable for the first frame.
+
+`metal_render_readback_ns` reports host elapsed time within successful native
+Metal draw callbacks, including submission, texture setup when applicable,
+completion and readback. `metal_draws` counts those callbacks. Reference
+rendering and frames without a completed native draw have unavailable Metal
+timing. The Metal duration includes host work and does not identify GPU
+command execution time.
+
+After clean guest execution, a `session-profile` line reports entry scheduler
+steps and accumulated DBT instructions, with their respective rates per
+elapsed worker-wall second. DBT instructions include shared Rust semantics
+and may include initialization and shutdown phases. Other counters report
+dispatcher cache hits and misses, native dispatches, and service-call attempts.
+The elapsed time includes startup and any input idle time. The underlying loader does
+not yet publish DBT and host-service timing snapshots at frame boundaries,
+so these counters cannot be used to divide a frame interval between the two.
+
+A local Apple M1 Max debug run with both Metal validation layers enabled
+completed two original 4×3 frames with unchanged frame digests. It reported
+input-to-presentation intervals of 7.384 ms and 2.121 ms, a second presentation
+interval of 2.307 ms, and Metal callback durations of 6.509 ms and 1.942 ms
+with one draw per frame. It recorded 714 entry steps, 674 accumulated DBT
+instructions, 50 dispatcher hits, 89 misses and 41 service-call attempts.
+This is a functional observation on a loaded host, and the values do not
+establish a performance baseline for a real application.

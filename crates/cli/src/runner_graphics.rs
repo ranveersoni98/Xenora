@@ -4,6 +4,9 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Instant;
+
+use crate::frame_profile::MetalRenderProfile;
 
 use xenora_loader::ServicesState;
 use xenora_loader::graphics::{
@@ -76,6 +79,20 @@ pub fn compile_sampled_shader() -> Result<String, Box<dyn Error>> {
 }
 
 pub fn install_metal(state: &ServicesState) -> Result<(), Box<dyn Error>> {
+    install_metal_backend(state, None)
+}
+
+pub fn install_metal_profiled(
+    state: &ServicesState,
+    profile: Arc<MetalRenderProfile>,
+) -> Result<(), Box<dyn Error>> {
+    install_metal_backend(state, Some(profile))
+}
+
+fn install_metal_backend(
+    state: &ServicesState,
+    profile: Option<Arc<MetalRenderProfile>>,
+) -> Result<(), Box<dyn Error>> {
     let flat_msl = compile_rgba_shader()?;
     let sampled_msl = compile_sampled_shader()?;
     let gpu = Arc::new(NativeCompute::new()?);
@@ -98,22 +115,44 @@ pub fn install_metal(state: &ServicesState) -> Result<(), Box<dyn Error>> {
         Ok(adapter)
     })?;
     let flat_gpu = Arc::clone(&gpu);
+    let flat_profile = profile.clone();
     graphics.set_metal_backend(move |vertices, (width, height), clear| {
-        flat_gpu
-            .render_rgba8(
-                &flat_msl,
-                [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
-                vertices,
-                &[[0.0; 4]; 3],
-                [width, height],
-                clear,
-            )
-            .map_err(backend_error)
+        profile_draw(flat_profile.as_deref(), || {
+            flat_gpu
+                .render_rgba8(
+                    &flat_msl,
+                    [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
+                    vertices,
+                    &[[0.0; 4]; 3],
+                    [width, height],
+                    clear,
+                )
+                .map_err(backend_error)
+        })
     });
     let sampled_gpu = Arc::clone(&gpu);
-    graphics
-        .set_metal_textured_backend(move |draw| render_sampled(&sampled_gpu, &sampled_msl, draw));
+    graphics.set_metal_textured_backend(move |draw| {
+        profile_draw(profile.as_deref(), || {
+            render_sampled(&sampled_gpu, &sampled_msl, draw)
+        })
+    });
     Ok(())
+}
+
+fn profile_draw(
+    profile: Option<&MetalRenderProfile>,
+    draw: impl FnOnce() -> Result<Vec<u8>, GraphicsError>,
+) -> Result<Vec<u8>, GraphicsError> {
+    let Some(profile) = profile else {
+        return draw();
+    };
+    let started = Instant::now();
+    let pixels = draw()?;
+    let elapsed = Instant::now()
+        .checked_duration_since(started)
+        .ok_or_else(|| backend_error("Metal profile clock moved backwards"))?;
+    profile.record(elapsed).map_err(backend_error)?;
+    Ok(pixels)
 }
 
 /// Submit one guest textured draw through the production Metal device.
@@ -238,6 +277,22 @@ pub fn trace(state: &ServicesState) {
 mod sampler_tests {
     use super::*;
     use xenora_loader::graphics::{SamplerDesc as GuestSampler, TextureView};
+
+    #[test]
+    fn failed_draw_callback_does_not_add_to_profile() {
+        use crate::frame_profile::FrameProfiler;
+
+        let profile = Arc::new(MetalRenderProfile::default());
+        let mut frame = FrameProfiler::new(Some(Arc::clone(&profile)));
+        let now = Instant::now();
+        frame.begin_input(now).unwrap();
+        let result = profile_draw(Some(&profile), || Err(GraphicsError::Unsupported("test")));
+        assert!(matches!(result, Err(GraphicsError::Unsupported("test"))));
+        assert_eq!(
+            frame.present(1, now).unwrap().report_line(),
+            "frame-profile sequence=1 input_to_present_ns=0 present_to_present_ns=none metal_render_readback_ns=none metal_draws=0"
+        );
+    }
 
     #[test]
     #[ignore = "requires native Metal on Apple Silicon"]

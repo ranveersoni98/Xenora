@@ -38,6 +38,7 @@ class ServiceRecord:
     ref: str = ""
     tests: list[str] = field(default_factory=list)
     before: str = ""
+    provider: str = ""
 
     @property
     def key(self) -> str:
@@ -65,6 +66,7 @@ class RuntimeInventory:
 _SERVICE_HEAD = re.compile(
     r"^service\s+(\S+)\s+(\S+)\((.*)\)\s*->\s*(\S+)\s*$"
 )
+_DATA_HEAD = re.compile(r"^data\s+(\S+)\s+(\S+)\s*$")
 
 
 def _parameter_kinds(signature: str) -> dict[str, str]:
@@ -112,6 +114,21 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
             services.append(current)
             seen_fields.clear()
             continue
+        if line.startswith("data "):
+            match = _DATA_HEAD.match(line)
+            if not match:
+                raise ValueError(f"bad data header: {line}")
+            library, symbol = match.groups()
+            current = ServiceRecord(
+                library=library,
+                symbol=symbol,
+                signature="variable",
+                handler="",
+                status="",
+            )
+            services.append(current)
+            seen_fields.clear()
+            continue
         if current is None:
             raise ValueError(f"field outside service: {line}")
         if " " not in line:
@@ -122,7 +139,13 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
                 raise ValueError(f"duplicate field {key!r}")
             seen_fields.add(key)
         if key == "handler":
+            if current.signature == "variable":
+                raise ValueError("a data export has no handler")
             current.handler = value
+        elif key == "provider":
+            if current.signature != "variable":
+                raise ValueError("only a data export may declare a provider")
+            current.provider = value
         elif key == "before":
             _validate_before(value, current.signature)
             current.before = value
@@ -143,7 +166,10 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
         else:
             raise ValueError(f"unknown field {key!r}")
     for svc in services:
-        if not svc.handler or not svc.status:
+        if svc.signature == "variable":
+            if not svc.provider or not svc.status:
+                raise ValueError(f"incomplete service {svc.key}")
+        elif not svc.handler or not svc.status:
             raise ValueError(f"incomplete service {svc.key}")
     return services
 

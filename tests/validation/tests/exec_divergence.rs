@@ -151,6 +151,52 @@ fn cases() -> Vec<Case> {
             });
         }
     }
+    // Lane-mask production under a run-time EXEC: inactive lanes contribute
+    // zero to the second compare (guide 3.9), so vcc2 bit n is
+    // (input_n > limit1) & (input_n < limit2). The chained saveexec then
+    // predicates the second add on the intersection of the two masks.
+    const SAVEEXEC_AND_S13: u32 = 0xbe80_0000 | 13 << 16 | 60 << 8 | 106;
+    let add = |dst: u32, a: u32, b: u32| 0x4a00_0000u32 | dst << 17 | b << 9 | (256 + a);
+    for (limit1, limit2) in [(0u32, 8u32), (5, 20), (0x10_0000, u32::MAX)] {
+        let mut code = lanes();
+        code.extend(literal(5, 0x100));
+        code.extend(literal(6, limit1));
+        code.extend(literal(7, limit2));
+        code.push(0x7d88_0000 | 6 << 9 | 257); // v_cmp_gt_u32 vcc_lo, v1, v6
+        code.push(SAVEEXEC_AND); // exec = (input > limit1), s12 = full
+        // Under the run-time mask: vcc = limit2 > input, inactive lanes zero.
+        code.push(0x7d88_0000 | 1 << 9 | (256 + 7)); // v_cmp_gt_u32 vcc_lo, v7, v1
+        code.push(add(5, 5, 2)); // predicated by mask1: in-mask lanes +2
+        code.push(SAVEEXEC_AND_S13); // exec = mask1 & mask2, s13 = mask1
+        code.push(add(5, 5, 3)); // predicated by the intersection: +3
+        code.push(RESTORE); // exec = full again
+        code.extend(store_v5());
+        let input: Vec<u32> = (0..100u32)
+            .map(|n| {
+                if n < 32 {
+                    n
+                } else {
+                    0x9e37_79b9u32.wrapping_mul(n)
+                }
+            })
+            .collect();
+        let expected = input
+            .iter()
+            .map(|x| {
+                let in1 = *x > limit1;
+                let in2 = in1 && limit2 > *x;
+                0x100 + if in1 { 2 } else { 0 } + if in2 { 3 } else { 0 }
+            })
+            .collect();
+        cases.push(Case {
+            form: "v_cmp_gt_u32",
+            family: "exec-divergence",
+            label: format!("compare under runtime exec {limit1:#x}/{limit2:#x}"),
+            code: words(&code),
+            input,
+            expected,
+        });
+    }
     cases
 }
 

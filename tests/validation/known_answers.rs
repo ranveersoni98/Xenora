@@ -2406,6 +2406,38 @@ mod review {
                 vec![0, 0, 0],
                 vec![0, 1, 1],
             ),
+            (
+                // Indexed input selects the shared ABI even though the
+                // output is a lane-local byte store. Untouched upper bits
+                // retain zero rather than the diagnostic poison pattern.
+                words(&[
+                    0x7e02_0280, // v_mov_b32 v1, 0
+                    0xe034_2000,
+                    0x8000_0201, // buffer_load_dwordx2 v[2:3], v1
+                    0xbf8c_3f70,
+                    0xe060_2000,
+                    0x8001_0200, // buffer_store_byte v2, v0
+                    0xbbfd_0000,
+                    0xbf81_0000,
+                ]),
+                vec![0x1234_5678, 0x89ab_cdef],
+                vec![0x78, 0x78],
+            ),
+            (
+                // The original lane-local ABI keeps the poison fill as a
+                // write-coverage diagnostic for a narrowed output store.
+                words(&[
+                    0xe030_2000,
+                    0x8000_0200, // buffer_load_dword v2, v0
+                    0xbf8c_3f70,
+                    0xe060_2000,
+                    0x8001_0200, // buffer_store_byte v2, v0
+                    0xbbfd_0000,
+                    0xbf81_0000,
+                ]),
+                vec![0x1234_5678, 0x89ab_cdef],
+                vec![0xa5a5_a578, 0xa5a5_a5ef],
+            ),
         ]
     }
 
@@ -2474,19 +2506,27 @@ mod review {
                 store_x4,
             ),
         ];
-        for (code, input, expected) in cases {
+        let run = |code: &[u8], input: &[u32]| {
+            use xenora_shader::ComputeOutputMemory;
             let compiled = compile(Architecture::Gfx1030, code).unwrap();
-            let actual = metal
-                .run_words_zeroed(&compiled.msl, xenora_shader::ENTRY_POINT, input)
-                .unwrap();
+            match compiled.compute_output {
+                Some(ComputeOutputMemory::LaneLocal) => {
+                    metal.run_words(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                }
+                Some(ComputeOutputMemory::SharedIndexed) => {
+                    metal.run_words_zeroed(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                }
+                None => panic!("graphics pipeline returned for a compute fixture"),
+            }
+            .unwrap()
+        };
+        for (code, input, expected) in cases {
+            let actual = run(code, input);
             assert_eq!(actual, expected);
         }
         let boundaries = mubuf_boundary_cases();
         for (code, input, expected) in &boundaries {
-            let compiled = compile(Architecture::Gfx1030, code).unwrap();
-            let actual = metal
-                .run_words_zeroed(&compiled.msl, xenora_shader::ENTRY_POINT, input)
-                .unwrap();
+            let actual = run(code, input);
             assert_eq!(&actual, expected);
         }
         eprintln!(

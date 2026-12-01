@@ -29,11 +29,22 @@ const EXEC_LO: usize = 126;
 pub const ENTRY_POINT: &str = "xenora_compute";
 const MAX_CODE_BYTES: usize = 1024;
 
+/// Output buffer initialization required by a translated compute kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeOutputMemory {
+    /// Each invocation writes its own word. Use the diagnostic poison fill.
+    LaneLocal,
+    /// Indexed memory shares the dispatch-wide output image. Initialize it to zero.
+    SharedIndexed,
+}
+
 #[derive(Debug)]
 pub struct CompiledShader {
     pub disassembly: String,
     pub ir: String,
     pub msl: String,
+    /// Compute output memory contract. Graphics pipelines have no compute output.
+    pub compute_output: Option<ComputeOutputMemory>,
 }
 
 /// Optional translation passes applied after verification.
@@ -1447,6 +1458,11 @@ pub fn compile_with(
         eliminate_common_subexpressions(&mut operations);
     }
 
+    let output_memory = if operations.iter().any(|(_, op)| matches!(op, Op::LaneIndex)) {
+        ComputeOutputMemory::SharedIndexed
+    } else {
+        ComputeOutputMemory::LaneLocal
+    };
     let disassembly = decoded.iter().map(|line| format!("{line}\n")).collect();
     let mut ir = String::new();
     let reads_grid = operations.iter().any(|(_, operation)| {
@@ -2274,6 +2290,7 @@ pub fn compile_with(
         disassembly,
         ir,
         msl,
+        compute_output: Some(output_memory),
     })
 }
 

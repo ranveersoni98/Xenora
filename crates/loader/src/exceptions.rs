@@ -1759,6 +1759,132 @@ mod tests {
         }
     }
 
+    /// An image whose function saves XMM6 and XMM7 in its fixed allocation.
+    /// The prolog shape is `sub rsp, 0x28` (ends at offset 4), a save of XMM6
+    /// ending at offset 8 and a save of XMM7 ending at offset 12. The unwind
+    /// codes are in reverse order: the far XMM7 form, the near XMM6 form and
+    /// then the allocation.
+    fn xmm_image() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, IMAGE as usize, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory
+            .map_region(STACK, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let entry = [BEGIN as u32, BEGIN as u32 + 0x100, INFO as u32];
+        for (index, value) in entry.iter().enumerate() {
+            memory
+                .write_u32(BASE + 0x3000 + 4 * index as u64, *value)
+                .unwrap();
+        }
+        // Version 1, no flags, a 12-byte prolog and six unwind-code slots.
+        memory.write_bytes(BASE + INFO, &[1, 12, 6, 0]).unwrap();
+        // UWOP_SAVE_XMM128_FAR of XMM7 at offset 12 with byte displacement
+        // 0x10; UWOP_SAVE_XMM128 of XMM6 at offset 8 with scaled displacement
+        // zero; UWOP_ALLOC_SMALL of 0x28 at offset 4.
+        for (index, code) in [0x790c_u16, 0x0010, 0x0000, 0x6808, 0x0000, 0x4204]
+            .iter()
+            .enumerate()
+        {
+            memory
+                .write_u16(BASE + INFO + 4 + 2 * index as u64, *code)
+                .unwrap();
+        }
+        register_exception_directory(&headers(0x3000, 12), BASE, IMAGE, &mut memory).unwrap();
+        memory
+    }
+
+    #[test]
+    fn near_and_far_xmm_saves_restore_before_the_allocation_is_undone() {
+        let mut memory = xmm_image();
+        let rsp = STACK + 0x100;
+        let xmm6 = 0x6677_8899_AABB_CCDD_EEFF_0011_2233_4455u128;
+        let xmm7 = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128;
+        memory.write_bytes(rsp, &xmm6.to_le_bytes()).unwrap();
+        memory.write_bytes(rsp + 0x10, &xmm7.to_le_bytes()).unwrap();
+        memory.write_u64(rsp + 0x28, RETURN).unwrap();
+
+        let (ctx, frame) = unwind_at(&memory, BASE + BEGIN + 0x40, rsp).unwrap();
+        assert_eq!(ctx.xmm[6], xmm6);
+        assert_eq!(ctx.xmm[7], xmm7);
+        assert_eq!(ctx.rip, RETURN);
+        assert_eq!(ctx.get(Register::Rsp), rsp + 0x30);
+        assert_eq!(
+            frame,
+            Frame {
+                handler: None,
+                establisher: rsp
+            }
+        );
+    }
+
+    /// An image whose primary unwind info undoes the later `sub rsp, 0x28`
+    /// and whose chained entry undoes the earlier `push rbp`. The chained
+    /// RUNTIME_FUNCTION begins after the primary's one code slot and its
+    /// padding slot, exactly where UNW_FLAG_CHAININFO places it.
+    fn chained_image() -> GuestMemory {
+        const CHAINED_INFO: u32 = 0x2100;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(BASE, IMAGE as usize, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory
+            .map_region(STACK, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let entry = [BEGIN as u32, BEGIN as u32 + 0x100, INFO as u32];
+        for (index, value) in entry.iter().enumerate() {
+            memory
+                .write_u32(BASE + 0x3000 + 4 * index as u64, *value)
+                .unwrap();
+        }
+        // Primary: version 1 with UNW_FLAG_CHAININFO, a five-byte prolog and
+        // UWOP_ALLOC_SMALL of 0x28 at offset 5.
+        memory
+            .write_bytes(BASE + INFO, &[1 | UNW_FLAG_CHAININFO << 3, 5, 1, 0])
+            .unwrap();
+        memory.write_u16(BASE + INFO + 4, 0x4205).unwrap();
+        for (index, value) in [BEGIN as u32, BEGIN as u32 + 0x100, CHAINED_INFO]
+            .iter()
+            .enumerate()
+        {
+            memory
+                .write_u32(BASE + INFO + 8 + 4 * index as u64, *value)
+                .unwrap();
+        }
+        // Chained: UWOP_PUSH_NONVOL of RBP at offset 1. It must run after the
+        // primary allocation has been undone, or it pops the wrong word.
+        memory
+            .write_bytes(BASE + u64::from(CHAINED_INFO), &[1, 1, 1, 0])
+            .unwrap();
+        memory
+            .write_u16(BASE + u64::from(CHAINED_INFO) + 4, 0x5001)
+            .unwrap();
+        register_exception_directory(&headers(0x3000, 12), BASE, IMAGE, &mut memory).unwrap();
+        memory
+    }
+
+    #[test]
+    fn chained_unwind_applies_the_primary_codes_before_the_chained_codes() {
+        let mut memory = chained_image();
+        let rsp = STACK + 0x100;
+        let saved_rbp = 0x5EBE_5EBE_5EBE_5EBEu64;
+        memory.write_u64(rsp + 0x28, saved_rbp).unwrap();
+        memory.write_u64(rsp + 0x30, RETURN).unwrap();
+
+        let (ctx, frame) = unwind_at(&memory, BASE + BEGIN + 0x40, rsp).unwrap();
+        assert_eq!(ctx.get(Register::Rbp), saved_rbp);
+        assert_eq!(ctx.rip, RETURN);
+        assert_eq!(ctx.get(Register::Rsp), rsp + 0x38);
+        assert_eq!(
+            frame,
+            Frame {
+                handler: None,
+                establisher: rsp
+            }
+        );
+    }
+
     #[test]
     fn unknown_versions_and_operations_are_refused() {
         let rsp = STACK + 0x100;

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 975 |
+| Services with a declared ABI | 992 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 960 |
-| Unique handler implementations | 885 |
-| Implemented | 208 |
-| Partial | 760 |
+| Generated adapters | 977 |
+| Unique handler implementations | 902 |
+| Implemented | 212 |
+| Partial | 773 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 975 |
-| API-set aliases (not services) | 827 |
+| Conformance-tested through guest dispatch | 992 |
+| API-set aliases (not services) | 833 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -994,3 +994,20 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!WriteConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
 | `kernel32.dll!ReadConsoleOutputW` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
 | `kernel32.dll!ReadConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
+| `kernel32.dll!CreateFileW` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model |
+| `kernel32.dll!CreateFileA` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model |
+| `advapi32.dll!RegOpenKeyW` | `(key: u64, subkey: ptr, output: ptr) -> u64` | partial | ERROR_INVALID_PARAMETER for a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault |
+| `advapi32.dll!RegOpenKeyExW` | `(key: u64, subkey: ptr, reserved: u64, sam: u64, output: u64) -> u64` | partial | ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault |
+| `advapi32.dll!RegOpenKeyExA` | `(key: u64, subkey: ptr, reserved: u64, sam: u64, output: u64) -> u64` | partial | ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault |
+| `advapi32.dll!RegCreateKeyExW` | `(key: u64, subkey: ptr, reserved: u64, class: u64, options: u64, access: u64, security: u64, output: u64, disposition: u64) -> u64` | partial | ERROR_INVALID_PARAMETER for a null subkey, a nonzero reserved argument or a null output, ERROR_ACCESS_DENIED outside the current-user hive, ERROR_NOT_SUPPORTED for security attributes or options beyond the volatile flag, and ERROR_NOT_ENOUGH_MEMORY at the machine's key or handle budget in the synthetic registry; invalid guest memory may fault |
+| `advapi32.dll!RegSetValueExW` | `(key: u64, name: ptr, reserved: u64, value_type: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED outside the current-user hive or without set access, ERROR_NOT_SUPPORTED for a type other than the dword, ERROR_INVALID_PARAMETER for a nonzero reserved argument, a null data pointer or a size other than four, and ERROR_NOT_ENOUGH_MEMORY at the machine's value budget in the synthetic registry; invalid guest memory may fault |
+| `advapi32.dll!RegQueryValueExW` | `(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault |
+| `advapi32.dll!RegQueryValueExA` | `(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault |
+| `advapi32.dll!RegCloseKey` | `(key: u64) -> u64` | partial | ERROR_INVALID_HANDLE for a handle that is neither a predefined root nor an open key, answered directly without modifying last error |
+| `libwinpthread-1.dll!pthread_key_create` | `(output: ptr, destructor: ptr) -> u32` | partial | 0 when the key is minted, 11 (EAGAIN) when the bounded table of 1024 keys is full; destructors are accepted and never called; unwritable output can fault |
+| `libwinpthread-1.dll!pthread_getspecific` | `(key: u32) -> u64` | implemented | never; a key never set answers zero |
+| `libwinpthread-1.dll!pthread_setspecific` | `(key: u32, value: u64) -> u32` | implemented | 22 (EINVAL) for a key the table does not know |
+| `libwinpthread-1.dll!pthread_mutex_init` | `(mutex: ptr, attributes: ptr) -> u32` | partial | stops the guest for a non-null attribute pointer: recursive and error-checking types are not modelled |
+| `libwinpthread-1.dll!pthread_mutex_lock` | `(mutex: ptr) -> u32` | partial | 36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest |
+| `libwinpthread-1.dll!pthread_mutex_unlock` | `(mutex: ptr) -> u32` | implemented | 1 (EPERM) when the calling thread does not own the mutex |
+| `libwinpthread-1.dll!pthread_mutex_destroy` | `(mutex: ptr) -> u32` | implemented | 16 (EBUSY) while the mutex is locked |

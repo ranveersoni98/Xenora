@@ -23,7 +23,7 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 
 /// The live provider tokens of the process.
 #[derive(Default)]
-pub(super) struct CryptoProviders {
+pub(crate) struct CryptoProviders {
     next: u64,
     live: BTreeSet<u64>,
 }
@@ -34,136 +34,141 @@ pub(super) fn fill_random(buffer: &mut [u8]) -> Result<(), u32> {
     source.read_exact(buffer).map_err(|_| ERROR_NOT_SUPPORTED)
 }
 
+// ---- typed cryptographic and identity services, one per catalog handler ----
+
+/// CryptAcquireContextA creates a provider token in the process table exactly
+/// as documented: the provider type must be RSA full and the flags one of the
+/// documented machine-default forms, because the machine has no key
+/// containers and anything but a fresh default context is honest refusal.
+pub(super) fn crypt_acquire_context_a_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    output: u64,
+    provider_type: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    if provider_type as u32 != 1 || flags as u32 & !0xF0000000 != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if output == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut live = state
+        .crypto_providers
+        .lock()
+        .expect("crypto provider state");
+    if live.live.len() >= 64 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    live.next += 4;
+    let token = 0xC0DE_0000 + live.next;
+    live.live.insert(token);
+    memory
+        .write_u64(output, token)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// CryptReleaseContext destroys a live provider token exactly as documented.
+pub(super) fn crypt_release_context_typed(
+    state: &ServicesState,
+    teb: u64,
+    provider: u64,
+) -> Result<u64, ExitReason> {
+    let mut live = state
+        .crypto_providers
+        .lock()
+        .expect("crypto provider state");
+    if !live.live.remove(&provider) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    Ok(1)
+}
+
+/// CryptGenRandom fills the buffer with real host entropy for a live provider
+/// exactly as documented: a simulated machine must not offer predictable
+/// bytes behind an interface whose entire contract is unpredictability.
+pub(super) fn crypt_gen_random_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    provider: u64,
+    length: u64,
+    buffer: u64,
+) -> Result<u64, ExitReason> {
+    if !state
+        .crypto_providers
+        .lock()
+        .expect("crypto provider state")
+        .live
+        .contains(&provider)
+    {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    random_bytes_typed(state, memory, teb, length, buffer)
+}
+
+/// SystemFunction036 is RtlGenRandom, the unexported-by-name form the CRT and
+/// mingw binaries call directly: no provider, just the bytes.
+pub(super) fn system_function_036_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    buffer: u64,
+    length: u64,
+) -> Result<u64, ExitReason> {
+    random_bytes_typed(state, memory, teb, length, buffer)
+}
+
+fn random_bytes_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    length: u64,
+    buffer: u64,
+) -> Result<u64, ExitReason> {
+    let length = length as usize;
+    if length > MAX_RANDOM_BYTES {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut bytes = vec![0u8; length];
+    if fill_random(&mut bytes).is_err() {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    memory
+        .write_bytes(buffer, &bytes)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// GetUserNameA answers the machine's one fixed user exactly as documented,
+/// with its terminator included in the size contract.
+pub(super) fn get_user_name_a_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    buffer: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    let name = b"xenora\0";
+    if size == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let capacity = memory.read_u32(size).map_err(ExitReason::MemoryFault)? as usize;
+    memory
+        .write_u32(size, name.len() as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    if capacity < name.len() {
+        return state.fail(teb, ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    memory
+        .write_bytes(buffer, name)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let providers = Arc::new(Mutex::new(CryptoProviders::default()));
-
-    let acquire = Arc::clone(&providers);
-    let acquire_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "CryptAcquireContextA",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            // The provider type must be RSA full and the flags one of the
-            // documented machine-default forms; the machine has no key
-            // containers, so anything but a fresh default context is honest
-            // refusal.
-            if args.r9 as u32 != 1
-                || args.get(4, memory).map_err(ExitReason::MemoryFault)? & !0xF0000000 != 0
-            {
-                return acquire_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            if args.rcx == 0 {
-                return acquire_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let mut live = acquire.lock().expect("crypto provider state");
-            if live.live.len() >= 64 {
-                return acquire_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            live.next += 4;
-            let token = 0xC0DE_0000 + live.next;
-            live.live.insert(token);
-            memory
-                .write_u64(args.rcx, token)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
-
-    let release = Arc::clone(&providers);
-    let release_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "CryptReleaseContext",
-        ServiceStatus::Partial,
-        move |args, cpu, _| {
-            let mut live = release.lock().expect("crypto provider state");
-            if !live.live.remove(&args.rcx) {
-                return release_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            Ok(1)
-        },
-    );
-
-    let generate = Arc::clone(&providers);
-    let generate_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "CryptGenRandom",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            if !generate
-                .lock()
-                .expect("crypto provider state")
-                .live
-                .contains(&args.rcx)
-            {
-                return generate_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            let length = args.rdx as usize;
-            if length > MAX_RANDOM_BYTES {
-                return generate_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let mut bytes = vec![0u8; length];
-            if fill_random(&mut bytes).is_err() {
-                return generate_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            memory
-                .write_bytes(args.r8, &bytes)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
-
-    // SystemFunction036 is RtlGenRandom, the unexported-by-name form the
-    // CRT and mingw binaries call directly: no provider, just the bytes.
-    let sysfunc_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "SystemFunction036",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let length = args.rdx as usize;
-            if length > MAX_RANDOM_BYTES {
-                return sysfunc_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let mut bytes = vec![0u8; length];
-            if fill_random(&mut bytes).is_err() {
-                return sysfunc_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            memory
-                .write_bytes(args.rcx, &bytes)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
-
-    let username_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "GetUserNameA",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            // The machine has one fixed user on its simulated LAN, written
-            // with its terminator included in the size contract.
-            let name = b"xenora\0";
-            if args.rdx == 0 {
-                return username_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let capacity = memory.read_u32(args.rdx).map_err(ExitReason::MemoryFault)? as usize;
-            memory
-                .write_u32(args.rdx, name.len() as u32)
-                .map_err(ExitReason::MemoryFault)?;
-            if capacity < name.len() {
-                return username_state.fail(cpu.gs_base, 122, 0); // ERROR_INSUFFICIENT_BUFFER
-            }
-            memory
-                .write_bytes(args.rcx, name)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
-
     bcrypt::register(registry, state);
 }
 
@@ -621,7 +626,7 @@ fn crypto_randomness_is_real_and_the_provider_lifecycle_validates() {
 
     let mut registry = ImportRegistry::new();
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-    register(&mut registry, &state);
+    super::super::register_standard_services(&mut registry, state.clone());
     let mut memory = GuestMemory::new();
     memory
         .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)

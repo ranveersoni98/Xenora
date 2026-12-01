@@ -14012,7 +14012,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitOnceBeginInitialize"
@@ -14022,7 +14022,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitOnceComplete"
@@ -14032,7 +14032,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitOnceExecuteOnce"
@@ -14042,7 +14042,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitOnceInitialize"
@@ -25337,13 +25337,13 @@
     "implemented": 309,
     "implicit_status_services": 43,
     "libraries": 31,
-    "manual_services": 539,
+    "manual_services": 535,
     "ordinal_aliases": 35,
     "partial": 1064,
     "structural_consistency_findings": 4,
     "stub": 4,
-    "typed_registry_entries": 838,
-    "typed_services": 838,
+    "typed_registry_entries": 842,
+    "typed_services": 842,
     "wanted_imports": null,
     "wanted_missing": null
   },

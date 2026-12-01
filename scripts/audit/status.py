@@ -38,7 +38,10 @@ def render_progress(status):
     forms = status["instruction"]
     milestones = status["guest_milestones"]
     verified_gpu = {"fixture verified", "fixture verified on Apple M5"}
-    local_gpu = "local Apple M5 readback passed; acceptance pending"
+    local_gpu = {
+        "local Apple M5 readback passed; acceptance pending",
+        "local Apple M1 Max readback passed; acceptance pending",
+    }
     if not forms or len({item["form"] for item in forms}) != len(forms):
         raise ValueError("expected a nonempty inventory of unique instruction forms")
     for item in forms:
@@ -50,11 +53,11 @@ def render_progress(status):
             not item["decoded"] or not item["lowering"] or item["cpu"] != "fixture verified"
         ):
             raise ValueError(f"{item['form']}: GPU verification requires a verified CPU path")
-        if item["gpu"] == local_gpu and (
+        if item["gpu"] in local_gpu and (
             not item["decoded"] or not item["lowering"] or item["cpu"] != "local known-answer test passed"
         ):
             raise ValueError(f"{item['form']}: local GPU evidence requires the local CPU result")
-        if item["gpu"] not in verified_gpu | {"acceptance pending", local_gpu}:
+        if item["gpu"] not in verified_gpu | {"acceptance pending"} | local_gpu:
             raise ValueError(f"{item['form']}: unknown GPU evidence status")
     if set(milestones) != {"X1", "X2", "X3", "X4"} or any(
         value not in {"accepted", "pending"} for value in milestones.values()

@@ -840,8 +840,8 @@ fn other_vop1_opcodes_stay_unsupported() {
     // prerequisites (M0 for the relative moves) are not set up, and the offset
     // alone does not say why a form was refused.
     let supported = [
-        1, 5, 6, 7, 8, 10, 11, 14, 17, 18, 19, 20, 32, 33, 34, 35, 36, 55, 56, 57, 58, 59, 63, 64,
-        80, 81, 82, 83, 89, 90, 91, 92, 93, 94, 95, 98, SWAP,
+        1, 5, 6, 7, 8, 10, 11, 12, 13, 14, 17, 18, 19, 20, 32, 33, 34, 35, 36, 55, 56, 57, 58, 59,
+        63, 64, 80, 81, 82, 83, 89, 90, 91, 92, 93, 94, 95, 98, SWAP,
     ];
     let mut setup = vmov(3, 7).to_vec();
     setup.extend(vmov(2, 5));

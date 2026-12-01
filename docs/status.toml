@@ -38,7 +38,7 @@ claims = ["CLAIM-GUEST-GRAPHICS-METAL", "CLAIM-GUEST-TEXTURED-METAL"]
 architecture = "arm64 macOS"
 semantics = "Guest programs author graphics commands that render through the translated gfx1030 vertex and pixel stages, and bind their own texture for a sampled draw"
 metal_mapping = "Native Metal offscreen rendering behind the guest graphics service boundary"
-limitations = "One triangle per draw, one instance, a float4 position plus an optional float4 texture coordinate per vertex, R8G8B8A8 render targets and textures of at most 64 by 64 pixels, a point sampler with clamp addressing, and synchronous draw execution and readback. Constant buffers, upload and readback heaps, render target views and depth views are not yet exposed to the guest."
+limitations = "One instance per textured or indexed draw (a flat non-indexed draw of any positive instance count draws the image of one instance; zero instances draw nothing), a float4 position per vertex at the bound stride plus an optional float4 texture coordinate for a textured draw, R8G8B8A8 render targets and textures of at most 64 by 64 pixels, a point sampler with clamp addressing, and synchronous draw execution and readback. Flat non-indexed and indexed draws are triangle lists; a textured non-indexed draw is one triangle. Constant buffers, upload and readback heaps, render target views and depth views are not yet exposed to the guest."
 test = "cargo test --locked -p xenora-loader --features gpu-tests --test guest_graphics_path --test guest_textured_path"
 
 [[feature]]
@@ -72,6 +72,91 @@ lowering = "MSL load"
 reference = "implemented"
 cpu = "fixture verified"
 gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+
+[[instruction]]
+form = "ds_write_b32"
+encoding = "DS, LDS mode, VGPR byte address and one VGPR data word; unsigned 16-bit byte immediate offset; compiler accepts only translation-time-proven dword-aligned addresses below 1024 and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word store in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write2_b32"
+encoding = "DS, LDS mode, VGPR byte address and two VGPR data words; OFFSET0/OFFSET1 scaled to dwords; equal offsets perform only the first write; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic stores in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_b32"
+encoding = "DS, LDS mode, VGPR byte address, one VGPR destination and unsigned 16-bit byte immediate offset; one outstanding return completed only by `s_waitcnt lgkmcnt(0)`; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word load in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read2_b32"
+encoding = "DS, LDS mode, VGPR byte address, a consecutive VGPR destination pair and OFFSET0/OFFSET1 scaled to dwords; equal offsets return the same word twice; one outstanding return completed only by `s_waitcnt lgkmcnt(0)`; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic loads in the wave partition; one load for equal offsets"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_add_u32"
+encoding = "DS, LDS mode, VGPR byte address and one VGPR addend, no return; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL threadgroup atomic fetch-add in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_add_rtn_u32"
+encoding = "DS, LDS mode, VGPR byte address, one VGPR addend and one VGPR old-value destination; one outstanding return completed only by `s_waitcnt lgkmcnt(0)`; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL threadgroup atomic fetch-add with returned old value"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "s_barrier"
+encoding = "SOPP, exact immediate zero; full Wave32 EXEC"
+representation = "4 B"
+lowering = "MSL threadgroup barrier for threadgroup memory"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -2434,6 +2519,210 @@ lowering = "per-thread unary integer operation with a lane merge under partial E
 reference = "implemented"
 cpu = "local known-answer test passed"
 gpu = "local Apple M5 readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_f16_u16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR u16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = (half)S0.u16 with round-to-nearest-even (guide 12.8 page 146, 12.12 page 167)"
+representation = "`d5d00002 02010101`"
+lowering = "per-thread exact conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_f16_i16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR i16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = (half)S0.i16 with round-to-nearest-even (guide 12.8 page 146, 12.12 page 167)"
+representation = "`d5d10002 02010101`"
+lowering = "per-thread exact conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_u16_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.u16 = (unsigned short)S0.f16 with truncation and saturation (guide 12.8 page 146, 12.12 page 167)"
+representation = "`d5d20002 02010101`"
+lowering = "per-thread exact conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_i16_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.i16 = (short)S0.f16 with truncation and saturation (guide 12.8 page 146, 12.12 page 167)"
+representation = "`d5d30002 02010101`"
+lowering = "per-thread exact conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_frexp_mant_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = normalized mantissa of S0.f16 in [0.5, 1) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d5d90002 02010101`"
+lowering = "per-thread exact binary16 frexp mantissa through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_frexp_exp_i16_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.i16 = unbiased exponent of S0.f16 (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d5da0002 02010101`"
+lowering = "per-thread exact binary16 frexp exponent through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_floor_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = floor(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d5db0002 02010101`"
+lowering = "per-thread exact binary16 floor through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_ceil_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = ceil(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d5dc0002 02010101`"
+lowering = "per-thread exact binary16 ceiling through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_trunc_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = trunc(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d5dd0002 02010101`"
+lowering = "per-thread exact binary16 truncation through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_rndne_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = round-to-nearest-even integral(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d5de0002 02010101`"
+lowering = "per-thread exact binary16 round-to-nearest-even through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_fract_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = S0.f16 - floor(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d5df0002 02010101`"
+lowering = "per-thread exact binary16 fractional part through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_flr_i32_f32"
+encoding = "VOP1, Wave32; VGPR VDST and one binary32 SRC0 (VGPR, normal SGPR, vcc_lo or literal); D.i32 = floor(S0.f32); bounded saturation and NaN-to-zero convention (guide 12.8, printed page 138)"
+representation = "`7e041b01`"
+lowering = "per-thread floor rounding followed by the exact saturating integer conversion"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_rpi_i32_f32"
+encoding = "VOP1, Wave32; VGPR VDST and one binary32 SRC0 (VGPR, normal SGPR, vcc_lo or literal); D.i32 = floor(S0.f32 + 0.5), ties toward positive infinity; bounded saturation and NaN-to-zero convention (guide 12.8, printed page 138)"
+representation = "`7e041901`"
+lowering = "per-thread nearest-integer rounding with ties toward positive infinity, then bounded saturating integer conversion"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_flr_i32_f32_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary32 SRC0 with default modifier fields; D.i32 = floor(S0.f32); bounded saturation and NaN-to-zero convention (guide 12.8 page 138, 12.12 page 167)"
+representation = "`d58d0002 02010101`"
+lowering = "per-thread floor rounding followed by the exact saturating integer conversion"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_rpi_i32_f32_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary32 SRC0 with default modifier fields; D.i32 = floor(S0.f32 + 0.5), ties toward positive infinity; bounded saturation and NaN-to-zero convention (guide 12.8 page 138, 12.12 page 167)"
+representation = "`d58c0002 02010101`"
+lowering = "per-thread nearest-integer rounding with ties toward positive infinity, then bounded saturating integer conversion"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_f32_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 SRC0 with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f32 = flt16_to_flt32(S0.f16) with denormals created (guide 12.8 page 138, 12.12 page 167)"
+representation = "`d58b0002 02010101`"
+lowering = "per-thread exact binary16-to-binary32 conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_cvt_f16_f32_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary32 SRC0 with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = flt32_to_flt16(S0.f32) with round-to-nearest-even and denormals created (guide 12.8 page 138, 12.12 page 167)"
+representation = "`d58a0002 02010101`"
+lowering = "per-thread exact binary32-to-binary16 conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -4965,3 +5254,75 @@ X1 = "accepted"
 X2 = "accepted"
 X3 = "accepted"
 X4 = "accepted"
+
+[[instruction]]
+form = "buffer_load_dwordx2"
+encoding = "MUBUF, aligned pair data, VGPR index, four normal SGPRs, `idxen`, zero offsets and other flags"
+representation = "8 B"
+lowering = "MSL bounded two-word load"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "buffer_load_dwordx4"
+encoding = "MUBUF, aligned quartet data, VGPR index, four normal SGPRs, `idxen`, zero offsets and other flags"
+representation = "8 B"
+lowering = "MSL bounded four-word load"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "buffer_store_dwordx2"
+encoding = "MUBUF, aligned pair data, VGPR index, four normal SGPRs, `idxen`, zero offsets and other flags"
+representation = "8 B"
+lowering = "MSL bounded two-word store"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "buffer_store_dwordx4"
+encoding = "MUBUF, aligned quartet data, VGPR index, four normal SGPRs, `idxen`, zero offsets and other flags"
+representation = "8 B"
+lowering = "MSL bounded four-word store"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "buffer_atomic_add"
+encoding = "MUBUF, single VGPR data, VGPR index, four normal SGPRs, `idxen`, zero offsets and other flags except GLC for returning form"
+representation = "8 B"
+lowering = "MSL relaxed atomic add"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "buffer_atomic_cmpswap"
+encoding = "MUBUF, aligned pair data, VGPR index, four normal SGPRs, `idxen`, zero offsets and other flags except GLC for returning form"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-swap"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"

@@ -2910,10 +2910,10 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 ..,
             ] => {
                 let words = i16::from_le_bytes([*lo, *hi]);
-                let words = usize::try_from(words).map_err(|_| error(offset, "backward branch"))?;
+                let target = (offset as i64 + 4 + i64::from(words) * 4) as usize;
                 (
                     Op::Branch {
-                        target: offset + 4 + words * 4,
+                        target,
                         condition: match opcode {
                             0x84 => BranchCondition::SccZero,
                             0x86 => BranchCondition::VccZero,
@@ -3906,7 +3906,19 @@ fn execute_wave(
     let mut pending_scalars: Vec<(usize, u32)> = Vec::new();
     let mut pending_write = vec![None; lanes];
     let mut output = vec![None; lanes];
-    for (position, &DecodedInstruction { offset, op, .. }) in program.iter().enumerate() {
+    // Index-based control flow so backward branches can rewind the cursor;
+    // the fuel bound turns non-terminating loops into execution errors.
+    let mut fuel = 1_000_000usize;
+    let mut position = 0;
+    while position < program.len() {
+        fuel = fuel.checked_sub(1).ok_or_else(|| {
+            error(
+                program[position].offset,
+                "loop does not terminate within the execution budget",
+            )
+        })?;
+        let DecodedInstruction { offset, op, .. } = program[position];
+        position += 1;
         if offset < target {
             continue;
         }
@@ -4917,7 +4929,7 @@ fn execute_wave(
                 let tests_runtime_scc = condition == BranchCondition::SccZero && runtime_scc;
                 if (tests_vcc && lane_derived_vcc) || tests_runtime_scc {
                     check_runtime_region(
-                        &program[position + 1..],
+                        &program[position..],
                         destination,
                         &registers,
                         &scalars,
@@ -4936,8 +4948,17 @@ fn execute_wave(
                     BranchCondition::VccNonzero => scalars[VCC_LO] != Some(0),
                     BranchCondition::ExecZero => exec == 0,
                 };
-                if take_branch {
+                if take_branch && destination > offset {
                     target = destination;
+                } else if take_branch {
+                    if (tests_vcc && lane_derived_vcc) || tests_runtime_scc {
+                        return Err(error(offset, "a run-time branch requires a forward target"));
+                    }
+                    position = program
+                        .binary_search_by_key(&destination, |instruction| instruction.offset)
+                        .map_err(|_| {
+                            error(offset, "branch target is not an instruction boundary")
+                        })?;
                 }
             }
             Op::End => {
@@ -5204,9 +5225,20 @@ mod tests {
             "branch target is not an instruction boundary"
         );
         invalid[20..22].copy_from_slice(&(-1i16).to_le_bytes());
+        // A backward branch that is not taken is fine: loops are supported.
+        assert_eq!(execute(&invalid, &[0]), Ok(vec![0]));
+    }
+
+    #[test]
+    fn rejects_a_non_terminating_backward_loop() {
+        let fixture = include_bytes!("../../../fixtures/rdna2/bitwise-branch.bin");
+        let mut invalid = *fixture;
+        invalid[20..22].copy_from_slice(&(-1i16).to_le_bytes());
+        // The unconditional backward branch jumps to itself: execution must
+        // stop at the fuel bound rather than hang.
         assert_eq!(
             execute(&invalid, &[0]).unwrap_err().detail,
-            "backward branch"
+            "loop does not terminate within the execution budget"
         );
     }
 

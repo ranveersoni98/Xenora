@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 451 |
+| Services with a declared ABI | 455 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 436 |
-| Unique handler implementations | 392 |
+| Generated adapters | 440 |
+| Unique handler implementations | 396 |
 | Implemented | 141 |
-| Partial | 310 |
+| Partial | 314 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 451 |
-| API-set aliases (not services) | 397 |
+| Conformance-tested through guest dispatch | 455 |
+| API-set aliases (not services) | 401 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -470,3 +470,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `kernel32.dll!CreateFileW` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for a path the guest cannot read or resolve, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, exactly as documented |
 | `kernel32.dll!CreateFileA` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for a path the guest cannot read or resolve, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

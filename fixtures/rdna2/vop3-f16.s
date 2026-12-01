@@ -14,29 +14,28 @@ v_subrev_f16_e64 v5, v1, v2
 v_mul_f16_e64 v6, v1, v2
 v_mov_b32_e32 v10, 0x38003800             // Accumulator 0.5 in both halves.
 v_fmac_f16_e64 v10, v1, v2
-v_mov_b32_e32 v3, 0x3c003c00
-v_mov_b32_e32 v4, 0x38003800
-v_fma_f16_e64 v11, v1, v3, v4
+v_mov_b32_e32 v20, 0x38003800
+v_fma_f16_e64 v11, v1, v2, v20
 v_max_f16_e64 v12, v1, v2
 v_min_f16_e64 v13, v1, v2
 v_pack_b32_f16 v14, v1, v2
 v_mov_b32_e32 v15, 0x00040004             // Signed exponent 4 in the low half.
 v_ldexp_f16_e64 v16, v1, v15
-v_min3_f16_e64 v17, v1, v2, v3
-v_max3_f16_e64 v18, v1, v2, v3
-v_med3_f16_e64 v19, v1, v2, v3
-v_xor_b32_e32 v7, v3, v4                  // Fold the five results.
-v_xor_b32_e32 v7, v5, v7
-v_xor_b32_e32 v7, v6, v7
-v_xor_b32_e32 v7, v10, v7
-v_xor_b32_e32 v7, v11, v7
-v_xor_b32_e32 v7, v12, v7
-v_xor_b32_e32 v7, v13, v7
-v_xor_b32_e32 v7, v14, v7
-v_xor_b32_e32 v7, v16, v7
-v_xor_b32_e32 v7, v17, v7
-v_xor_b32_e32 v7, v18, v7
-v_xor_b32_e32 v7, v19, v7
+v_min3_f16_e64 v17, v1, v2, v20
+v_max3_f16_e64 v18, v1, v2, v20
+v_med3_f16_e64 v19, v1, v2, v20
+v_add_nc_u32_e32 v7, v3, v4               // Fold the scalar results modulo 2^32.
+v_add_nc_u32_e32 v7, v5, v7
+v_add_nc_u32_e32 v7, v6, v7
+v_add_nc_u32_e32 v7, v10, v7
+v_add_nc_u32_e32 v7, v11, v7
+v_add_nc_u32_e32 v7, v12, v7
+v_add_nc_u32_e32 v7, v13, v7
+v_add_nc_u32_e32 v7, v14, v7
+v_add_nc_u32_e32 v7, v16, v7
+v_add_nc_u32_e32 v7, v17, v7
+v_add_nc_u32_e32 v7, v18, v7
+v_add_nc_u32_e32 v7, v19, v7
 buffer_store_dword v7, v0, s[4:7], 0 idxen // Store the folded word.
 s_waitcnt_vscnt null, 0                     // Wait for the store.
 s_endpgm                                    // End the program.

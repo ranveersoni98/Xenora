@@ -481,14 +481,30 @@ pub struct StaticTlsTemplate {
     pub template_start: u64,
     pub template_len: usize,
     pub total_size: usize,
+    /// Image base of the module owning this template, or zero for initial
+    /// package modules. Runtime-loaded owners matter because the template
+    /// must leave the replication list when its module unloads: workers
+    /// created afterwards must never write into released image memory.
+    pub owner_base: u64,
 }
 
 /// Extract the per-thread replication contract from a completed initial
 /// package preparation. Modules without a TLS directory contribute nothing.
 pub fn static_tls_templates(reports: &[ModuleTlsReport]) -> Vec<StaticTlsTemplate> {
+    static_tls_templates_with_owners(reports, &[])
+}
+
+/// Extract the replication contract with explicit per-report owner image
+/// bases. `owners` parallels `reports`; a shorter slice treats the remaining
+/// reports as initial-package templates with owner zero.
+pub fn static_tls_templates_with_owners(
+    reports: &[ModuleTlsReport],
+    owners: &[u64],
+) -> Vec<StaticTlsTemplate> {
     reports
         .iter()
-        .filter_map(|report| {
+        .enumerate()
+        .filter_map(|(position, report)| {
             let prepared = report.prepared.as_ref()?;
             let (template_len, total_size) = match &prepared.storage {
                 Some(storage) => (
@@ -502,6 +518,7 @@ pub fn static_tls_templates(reports: &[ModuleTlsReport]) -> Vec<StaticTlsTemplat
                 template_start: prepared.template_start,
                 template_len,
                 total_size,
+                owner_base: owners.get(position).copied().unwrap_or(0),
             })
         })
         .collect()

@@ -173,7 +173,7 @@ fn record(rig: &mut Rig, clear: [u8; 4], transitions: Transitions) -> Result<(),
     )?;
     ctx.cmd_set_viewport(rig.list, WIDTH, HEIGHT)?;
     ctx.cmd_set_render_targets(rig.list, Some(rig.target), clear)?;
-    ctx.cmd_set_vertex_buffer(rig.list, rig.vertices, 0, 48)?;
+    ctx.cmd_set_vertex_buffer(rig.list, rig.vertices, 0, 16)?;
     ctx.cmd_draw_instanced(rig.list, 3, 1, 0, 0)?;
     if transitions.release {
         ctx.cmd_resource_barrier(
@@ -341,11 +341,11 @@ fn forged_handles_during_recording_append_nothing_and_the_frame_still_renders() 
         .unwrap();
     for stale in forged(vertices) {
         assert_eq!(
-            ctx.cmd_set_vertex_buffer(list, stale, 0, 48),
+            ctx.cmd_set_vertex_buffer(list, stale, 0, 16),
             Err(GraphicsError::InvalidResourceHandle)
         );
     }
-    ctx.cmd_set_vertex_buffer(list, vertices, 0, 48).unwrap();
+    ctx.cmd_set_vertex_buffer(list, vertices, 0, 16).unwrap();
     ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
     ctx.cmd_resource_barrier(
         list,

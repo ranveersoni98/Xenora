@@ -321,8 +321,9 @@ does not load or execute the image.
 already loaded — built-in service module or earlier dynamic load — only adds a
 reference and answers the same handle. Otherwise the closed-world provisioned
 store is the only source: the transitive in-store dependency closure is
-collected, circular components are refused, and the batch is mapped,
-relocated, exception-registered, IAT-bound and TLS-prepared as one memory
+collected, circular components are refused, and previously resident providers
+retain their existing bases and initialization state. The fresh members are
+mapped, relocated, exception-registered, IAT-bound and TLS-prepared as one memory
 transaction that restores the whole `GuestMemory` snapshot on failure.
 Service imports resolve through a snapshot of the registry's resolution keys
 captured before the registry moved into the engine, and bind through the
@@ -334,10 +335,11 @@ callback-task sequence on the calling thread: TLS callbacks first, then
 `DllMain(DLL_PROCESS_ATTACH)`, in dependency order. A zero `DllMain` result
 fails the load with `ERROR_DLL_INIT_FAILED` and unwinds the batch completely:
 modules whose own attach already completed receive their detach sequences in
-reverse initialization order — Windows delivers `DLL_PROCESS_DETACH` for a
-failure-to-load unload — then every module leaves the catalog, its reference
-traces drop and its image memory releases. The refusing module itself never
-initialized, so it is not detached. A later load of the same name maps and
+reverse initialization order. The refusing module receives
+`DLL_PROCESS_DETACH` first, as documented for failure-to-load. Every fresh
+module then leaves the catalog, its reference traces drop and its image memory
+releases. Acquired references to pre-existing providers are released without
+resetting providers still owned by another root. A later load of the same name maps and
 initializes a fresh copy. Static TLS indexes are never reused.
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
 Static TLS templates of a runtime-loaded batch join the process-wide
@@ -355,25 +357,24 @@ each with the detach reason, their return values ignored as on Windows. Only
 when the sequence completes does the teardown run — the catalog entry is
 removed and the image memory releases together with the retained reservation
 span and the image's function table. Batch modules carry no
-process-resident pin: one count is the batch's own reference, matching
-Windows per-load counting. A root unload cascades in reverse topological
-order — each member's batch reference drops once, members reaching zero run
-their own detach sequence and unload in turn, and a member the guest
-separately loaded keeps its extra count and stays resident. The closure is
-batch-private because resident-dependency sharing is refused before
-mutation, so the cascade is exactly the batch list. Nested service calls
-from inside TLS callbacks and `DllMain` execute with correct Windows
-nesting order: a nested `LoadLibrary` completes the inner module's full
-initialization before the calling attach resumes, and a nested
-`FreeLibrary` completes the inner detach before the calling detach resumes
-— both locked by guest-observable fixture evidence. True loader-lock
-serialization is not meaningful in the cooperative single-threaded
+process-resident pin. An explicit load owns one reference and each fresh
+consumer owns one reference to every direct provisioned dependency. Freeing
+a consumer releases its outgoing references after its detach callbacks finish.
+A provider shared by independent consumers stays resident until its last
+reference is released, including any explicit load or pin. Its direct
+providers retain their references until it unloads. An import through a
+forwarded export retains both the forwarding module and the terminal
+provider for the lifetime of the importing consumer. Nested service calls
+from inside TLS callbacks and `DllMain` can execute an independent nested
+load or unload to completion before the calling callback resumes. This is a
+Xenora synthetic nesting contract. Microsoft advises against those calls
+inside `DllMain`. A nested operation that tries to acquire or release an
+owning reference to a module still initializing or unloading is refused.
+True loader-lock serialization remains outside this bounded cooperative
 executor, and circular import graphs are refused before mutation as
 documented above. Detach during process teardown, delay-load imports,
 `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES` remain
-unsupported. Sharing one already-resident dependency
-across two independent roots is refused before mutation rather than
-double-mapped. `prepare_runtime_load` remains the crate-internal
+unsupported. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects
 their in-package transitive dependencies and refuses circular components before
 any memory mutation. It uses the existing layout planner with caller-supplied

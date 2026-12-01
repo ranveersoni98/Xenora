@@ -13,17 +13,17 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1392 |
-| Typed registry services | 463 |
-| Manual code registrations | 929 |
+| Typed registry services | 486 |
+| Manual code registrations | 906 |
 | Canonical libraries | 33 |
-| Implemented | 322 |
-| Partial | 1070 |
+| Implemented | 320 |
+| Partial | 1072 |
 | Stub | 0 |
 | Data-import services | 20 |
 | Aliases of every kind | 1112 |
 | API-set aliases | 897 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 78 |
+| Statuses never explicitly set | 76 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 8 |
 
@@ -48,7 +48,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 20 | 21 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 220 | 131 | 0 | 120 | 231 | 0 | 6 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 247 | 104 | 0 | 118 | 233 | 0 | 4 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -58,7 +58,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 34 | 0 | 34 | 0 | 34 | 0 | 0 | 0 |
 | <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
 | <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 43 | 0 | 43 | 0 | 0 | 43 | 0 | 0 |
-| <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 22 | 4 | 18 | 0 | 6 | 16 | 0 | 0 |
+| <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 22 | 0 | 22 | 0 | 6 | 16 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput1_4.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput9_1_0.dll</code> | <code>other</code> | 4 | 4 | 0 | 0 | 0 | 4 | 0 | 0 |
@@ -138,8 +138,6 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>ucrtbase.dll!_chdir (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_getcwd (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_onexit (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!strspn (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!strstr (name)</code> | implemented | manual |
 | <code>ws2_32.dll!WSAGetLastError (name)</code> | implemented | manual |
 | <code>ws2_32.dll!WSASetLastError (name)</code> | implemented | manual |
 | <code>ws2_32.dll!htonl (name)</code> | implemented | manual |

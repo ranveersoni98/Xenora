@@ -462,6 +462,12 @@ pub struct ServicesState {
     /// Lazy guest lock slots shared by the MSVC lock services.
     /// The live SAFER level handles of the process, as the handle lifecycle
     /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// The shared scan position of `strtok`, one per CRT instance exactly as
+    /// the CRT documents — the reason the CRT later grew `strtok_s`.
+    pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
     /// Per-process locale and sparse iostream state.
@@ -634,6 +640,7 @@ impl ServicesState {
                 };
                 Arc::new(Mutex::new(objects))
             },
+            crt_strtok_position: Mutex::new(0),
             safer_levels: Mutex::new(advapi::SaferLevels::default()),
             provisioned_modules: Mutex::new(None),
             last_errors: Mutex::default(),
@@ -1638,6 +1645,237 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    /// strrchr finds the last occurrence.
+    pub fn crt_strrchr(context: &mut ServiceContext<'_>, text: u64, wanted: u64) -> Outcome<u64> {
+        super::crt::crt_strrchr(context.memory, text, wanted)
+    }
+
+    /// _strlwr folds to lowercase in place.
+    pub fn crt_strlwr(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_strcase(context.memory, text, false)
+    }
+
+    /// _strupr folds to uppercase in place.
+    pub fn crt_strupr(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_strcase(context.memory, text, true)
+    }
+
+    /// _strrev reverses in place.
+    pub fn crt_strrev(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_strrev(context.memory, text)
+    }
+
+    /// strcoll collates byte-wise in the C locale.
+    pub fn crt_strcoll(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_strcoll(context.memory, left, right)
+    }
+
+    /// wcscoll collates unit-wise in the C locale.
+    pub fn crt_wcscoll(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_wcscoll(context.memory, left, right)
+    }
+
+    /// strxfrm is the identity transformation in the C locale.
+    pub fn crt_strxfrm(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strxfrm(context.memory, dest, source, count)
+    }
+
+    /// wcsxfrm is the wide identity transformation in the C locale.
+    pub fn crt_wcsxfrm(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_wcsxfrm(context.memory, dest, source, count)
+    }
+
+    /// memcpy_s copies with the Annex K constraints.
+    pub fn crt_memcpy_s(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        dest_size: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_memcpy_s(context.memory, teb, dest, dest_size, source, count, false)
+    }
+
+    /// memmove_s copies with overlap tolerance and the Annex K constraints.
+    pub fn crt_memmove_s(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        dest_size: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_memcpy_s(context.memory, teb, dest, dest_size, source, count, true)
+    }
+
+    /// _itoa formats the 32-bit signed integer.
+    pub fn crt_itoa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 32, true)
+    }
+
+    /// _ltoa formats the 32-bit signed long.
+    pub fn crt_ltoa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 32, true)
+    }
+
+    /// _i64toa formats the 64-bit signed integer.
+    pub fn crt_i64toa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 64, true)
+    }
+
+    /// _ultoa formats the 32-bit unsigned integer.
+    pub fn crt_ultoa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 32, false)
+    }
+
+    /// _ui64toa formats the 64-bit unsigned integer.
+    pub fn crt_ui64toa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 64, false)
+    }
+
+    /// _itoa_s formats with the Annex K buffer constraint.
+    pub fn crt_itoa_s(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        size: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_itoa_s(context.memory, teb, value, buffer, size, radix)
+    }
+
+    /// strcpy copies with the terminator.
+    pub fn crt_strcpy(context: &mut ServiceContext<'_>, dest: u64, source: u64) -> Outcome<u64> {
+        super::crt::crt_strcpy(context.memory, dest, source)
+    }
+
+    /// strncpy copies zero-padded to the count.
+    pub fn crt_strncpy(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strncpy(context.memory, dest, source, count)
+    }
+
+    /// strcat appends at the end.
+    pub fn crt_strcat(context: &mut ServiceContext<'_>, dest: u64, source: u64) -> Outcome<u64> {
+        super::crt::crt_strcat(context.memory, dest, source)
+    }
+
+    /// strncat appends at most the count and always terminates.
+    pub fn crt_strncat(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strncat(context.memory, dest, source, count)
+    }
+
+    /// strstr finds the needle.
+    pub fn crt_strstr(
+        context: &mut ServiceContext<'_>,
+        haystack: u64,
+        needle: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strstr(context.memory, haystack, needle)
+    }
+
+    /// strcspn measures the leading run outside the reject set.
+    pub fn crt_strcspn(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        reject_set: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strcspn(context.memory, text, reject_set)
+    }
+
+    /// strspn measures the leading run inside the accept set.
+    pub fn crt_strspn(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        accept_set: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strspn(context.memory, text, accept_set)
+    }
+
+    /// strpbrk finds the first byte inside the accept set.
+    pub fn crt_strpbrk(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        accept_set: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strpbrk(context.memory, text, accept_set)
+    }
+
+    /// strtok tokenizes with the shared scan position.
+    pub fn crt_strtok(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        delimiters: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strtok(context.state, context.memory, text, delimiters)
+    }
+
+    /// _stricmp compares case-folded.
+    pub fn crt_stricmp(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_stricmp(context.memory, left, right, u64::MAX)
+    }
+
+    /// _strnicmp compares case-folded up to the count.
+    pub fn crt_strnicmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_stricmp(context.memory, left, right, count)
+    }
 
     /// XNetworkingGetConnectivityHint answers the bounded loopback truth.
     pub fn xnetworking_get_connectivity_hint(

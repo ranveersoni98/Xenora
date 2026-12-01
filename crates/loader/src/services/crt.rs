@@ -931,23 +931,18 @@ pub(crate) fn run_pending_writer_for_stream(
     }
 }
 
-/// `waitpid`/`_cwait`: collect a `_P_NOWAIT` child. The child finished
-/// inside its spawn, so the wait never blocks: the status is either already
-/// there or the handle is not a child, the documented EINVAL.
-fn cwait(
-    state: &Arc<ServicesState>,
-    args: &Win64Args,
-    cpu: &mut crate::cpu::CpuState,
+/// `_cwait`: collect a `_P_NOWAIT` child. The child finished inside its
+/// spawn, so the wait never blocks: the status is either already there or
+/// the handle is not a child, the documented EINVAL. The return is the
+/// handle itself, as the CRT contract states.
+pub(super) fn cwait_collect(
+    state: &ServicesState,
     memory: &mut GuestMemory,
-    style: WaitStyle,
+    teb: u64,
+    status_ptr: u64,
+    handle: u64,
 ) -> Result<u64, ExitReason> {
     const EINVAL: u32 = 22;
-    // _cwait(status_ptr, handle, action) or waitpid(handle, status_ptr, options):
-    // the handle is the middle argument of one and the first of the other.
-    let (status_ptr, handle) = match style {
-        WaitStyle::Cwait => (args.rcx, args.rdx),
-        WaitStyle::Waitpid => (args.rdx, args.rcx),
-    };
     match state.collect_spawn_child(handle) {
         Some(status) => {
             if status_ptr != 0 {
@@ -958,34 +953,9 @@ fn cwait(
             Ok(handle)
         }
         None => {
-            set_errno(memory, cpu.gs_base, EINVAL)?;
+            set_errno(memory, teb, EINVAL)?;
             Ok(u64::MAX)
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum WaitStyle {
-    Cwait,
-    Waitpid,
-}
-
-pub(super) fn register_spawn_wait(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for (module, symbol, style) in [
-        (UCRT, "_cwait", WaitStyle::Cwait),
-        (
-            "api-ms-win-crt-process-l1-1-0.dll",
-            "_cwait",
-            WaitStyle::Cwait,
-        ),
-        (MSVCRT, "_cwait", WaitStyle::Cwait),
-        (MSVCRT, "waitpid", WaitStyle::Waitpid),
-    ] {
-        let s = Arc::clone(state);
-        registry.register(module, symbol, move |args, cpu, memory| {
-            cwait(&s, args, cpu, memory, style)
-        });
-        registry.set_status(module, symbol, ServiceStatus::Partial);
     }
 }
 

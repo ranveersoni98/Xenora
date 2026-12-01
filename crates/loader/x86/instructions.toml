@@ -19,8 +19,9 @@
 # every ALU operation but CMP. Every other use of LOCK is rejected, as the
 # architecture's #UD.
 #
-# rm = N requires the ModRM r/m field to be N. It needs register_only, so the
-# form matches exactly one ModRM byte. At most one form per opcode and digit.
+# rm = N or [N, ...] restricts the ModRM r/m field to those values. It needs
+# register_only, so the form matches exactly those ModRM bytes. At most one
+# form per opcode and digit.
 #
 # prefix is a mandatory prefix: "66", "f3" or "f2", "66" or "f2" in map 0f38 and "66" in map 0f3a. SSE forms use size x (XMM)
 # and give the ModRM operand width in src: x = 16 bytes, q = 8, d = 4, w = 2.
@@ -768,6 +769,20 @@ opcode = 0x90
 enc = "none"
 size = "n"
 no_rex_b = true
+
+# ENDBR64 (F3 0F 1E FA) and ENDBR32 (F3 0F 1E FB) occupy the
+# NOP hint space. Xenora models no CET tracker, so they are exact no-ops;
+# the ModRM byte is digit 7 with r/m 2 or 3 and other ModRM bytes are refused.
+[[form]]
+op = "nop"
+map = "0f"
+prefix = "f3"
+opcode = 0x1E
+digit = 7
+enc = "rm_unread"
+size = "n"
+register_only = true
+rm = [2, 3]
 
 [[form]]
 op = "nop"

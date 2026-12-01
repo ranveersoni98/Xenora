@@ -749,7 +749,11 @@ pub fn decode<E>(
         reg = register((modrm >> 3) & 7, rex_r, size);
         let mode = modrm >> 6;
         if mode == 3 {
-            if form.memory_only || form.fixed_rm.is_some_and(|field| field != modrm & 7) {
+            if form.memory_only
+                || form
+                    .fixed_rm
+                    .is_some_and(|mask| mask & (1 << (modrm & 7)) == 0)
+            {
                 return Err(DecodeError::Unsupported(opcode));
             }
             // A lane moves through a 32-bit or wider register, never AH to BH.
@@ -896,6 +900,29 @@ mod tests {
             assert_eq!(insn.size, size);
             assert!(insn.memory().is_some());
         }
+    }
+
+    #[test]
+    fn endbr32_and_endbr64_restrict_the_modrm_byte() {
+        for byte in [0xFA, 0xFB] {
+            let insn = one(&[0xF3, 0x0F, 0x1E, byte]).unwrap();
+            assert_eq!(insn.op, Op::Nop);
+            assert_eq!(insn.encoding, Encoding::RmUnread);
+            assert_eq!(insn.size, 0);
+        }
+        for byte in [0xF8, 0xF9, 0xFC, 0xFF, 0x3A] {
+            assert!(
+                matches!(
+                    one(&[0xF3, 0x0F, 0x1E, byte]),
+                    Err(DecodeError::Unsupported(0x1E))
+                ),
+                "byte {byte:#x} decoded"
+            );
+        }
+        assert!(matches!(
+            one(&[0xF3, 0x0F, 0x1E]),
+            Err(DecodeError::Fetch(()))
+        ));
     }
 
     #[test]

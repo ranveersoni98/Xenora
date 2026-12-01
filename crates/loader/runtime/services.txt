@@ -6875,3 +6875,24 @@ callback ucrtbase.dll _initterm_e(first: ptr, last: ptr) -> u32
     fails with the failing initializer's answer, stopping the walk at the first failure
     ref corecrt.h _initterm_e
     test msvc_package_crt_lifecycle::cpp_global_initializers_and_module_exit_tables_run_in_order
+
+
+# Spawned-child collection documented in process.h: the child finished inside
+# its spawn, so the wait never blocks and collection happens exactly once.
+
+service ucrtbase.dll _cwait(status: ptr, handle: u64, action: u32) -> u64
+    handler cwait
+    status partial
+    alias api-ms-win-crt-process-l1-1-0.dll
+    alias msvcrt.dll
+    fails -1 with EINVAL when the handle is not a spawned child awaiting collection
+    ref process.h _cwait
+    test guest_spawn::nowait_children_are_collected_through_cwait_exactly_once
+
+service msvcrt.dll waitpid(handle: u64, status: ptr, options: u32) -> u64
+    handler waitpid
+    status partial
+    fails -1 with EINVAL when the handle is not a spawned child awaiting collection
+    note the POSIX-compatibility spelling of the same collection, handle first; absent from the UCRT import surface, legacy msvcrt only
+    ref process.h waitpid
+    test waitpid_collects_with_the_handle_in_the_posix_position

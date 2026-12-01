@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The spawned-child collection services `_cwait` and `waitpid` moved into the typed runtime-service catalog, with new end-to-end coverage: the guest spawn fixture now exercises `_P_NOWAIT` plus `_cwait` collection exactly once, and a direct dispatch test proves the POSIX argument order of `waitpid` binds the same machine state (#1972).
+
 - The process-exit and initializer-table services (`_cexit`, `exit`, `_initterm`, `_initterm_e`) along with `FlsFree` and the search/sort callbacks (`qsort`, `qsort_s`, `bsearch`, `bsearch_s`) are generated in the typed runtime-service catalog (#1991).
 
 - `RtlVirtualUnwind` now fills the optional x64 `KNONVOLATILE_CONTEXT_POINTERS` slots for nonvolatile integer and XMM registers actually restored during virtual unwinding, including prolog, chained metadata and recognized epilog pops. Slots for registers not restored remain caller-owned; machine-frame unwinding does not invent nonvolatile pointers (#2312).
@@ -59,6 +61,7 @@ exact revision and known limitations.
 - The ARM64 dynamic binary translator now lowers TZCNT and LZCNT directly for 16-, 32- and 64-bit register and checked memory sources, preserving exact width clamping, partial destination writes, memory-fault atomicity and CF/ZF behavior. Native/interpreter differential tests require zero interpreter fallbacks; CPUID reporting is unchanged (#2307).
 - The ARM64 dynamic binary translator now lowers POPCNT directly for 16-, 32- and 64-bit register and checked memory sources with a fixed ARM64 SWAR reduction, preserving exact width masking, partial destination writes, memory-fault atomicity and the POPCNT flag result. Native/interpreter differential tests require zero interpreter fallbacks; CPUID reporting is unchanged (#2310).
 - Guest CPUID leaf 7 now reports BMI2 in addition to BMI1. Every defined BMI2 form already executes and is covered by the merged BMI guest and dual-engine fixtures; AVX2, FMA, F16C and SSE4.x remain unreported because their prerequisite or complete-family boundaries are still explicit. The independent CPUID fixture oracle also checks the documented leaf-7 bits (#2337).
+- The decoder now accepts ENDBR64 (`F3 0F 1E FA`) and ENDBR32 (`F3 0F 1E FB`) as no-operations in both CPU engines. The forms restrict the ModRM byte to `FA` or `FB`; existing prefix handling applies, and CET indirect-branch tracking and feature reporting remain unsupported (#2340).
 ### Fixed
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-isa` and `xenora-decoder` (#2265): interleaved conflict resolutions had duplicated or shadowed validator statements, eaten enum derives, shredded import blocks and unclosed decode blocks, so neither crate compiled. The semantic validator is regenerated consistent (284 forms), and both crates compile and pass their test suites again. The binary16 MSL helper corruption in `xenora-shader` is documented in the issue for the f16 PR owners.

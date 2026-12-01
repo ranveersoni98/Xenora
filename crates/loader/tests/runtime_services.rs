@@ -9714,3 +9714,36 @@ fn xaudio2_create_with_version_info_records_the_version_argument() {
         Some(0x0A00_0000)
     );
 }
+
+/// `waitpid` is the POSIX-order spelling of the `_cwait` child collection:
+/// the handle is the first argument there and the second one here, with the
+/// status pointer mirrored. The shared collector is covered end to end by
+/// the guest spawn fixture; this dispatch proves the adapter wiring binds
+/// the POSIX order to the same machine state.
+#[test]
+fn waitpid_collects_with_the_handle_in_the_posix_position() {
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    let handle = state.finish_spawn_child(42);
+    let mut registry = ImportRegistry::new();
+    register_standard_services(&mut registry, Arc::clone(&state));
+
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut cpu = CpuState::default();
+    cpu.set(Register::Rcx, handle);
+    cpu.set(Register::Rdx, 0x1800);
+    cpu.set(Register::R8, 0);
+    let descriptor = registry
+        .resolve("msvcrt.dll", &ImportName::Name("waitpid".to_owned()))
+        .expect("waitpid resolves through the legacy CRT");
+    let result = (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory)
+        .expect("a waiting child collects without a fault");
+    assert_eq!(result, handle, "the return is the collected handle itself");
+    assert_eq!(
+        memory.read_u32(0x1800).expect("the status lands"),
+        42,
+        "the status lands at the second-argument pointer"
+    );
+}

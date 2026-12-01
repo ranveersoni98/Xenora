@@ -268,16 +268,6 @@ impl References {
     fn unpin(&mut self, handle: u64) {
         self.pinned.remove(&handle);
     }
-
-    /// Retract the reference a failed dynamic attach never published. The
-    /// image stays mapped and catalogued — memory is never reclaimed — but
-    /// with neither a count nor a pin it is invisible to `GetModuleHandle`
-    /// and `GetProcAddress`, matching the loaded-ness a failed `DllMain`
-    /// attach would leave on Windows.
-    fn retract(&mut self, handle: u64) {
-        self.counts.remove(&handle);
-        self.pinned.remove(&handle);
-    }
 }
 
 fn read_name(
@@ -409,13 +399,21 @@ impl Modules {
     /// This is a deliberate process-resident deviation rather than emulation
     /// of Windows loader reference-count teardown.
     #[allow(dead_code)] // Reached through the crate-internal registration hook for #923.
-    fn register_dynamic(
+    /// Every registration check that does not require mutating the catalog.
+    /// The LoadLibrary integration runs this for a whole batch before the
+    /// memory transaction, so a registration failure can never leave prepared
+    /// memory behind; execution is single-threaded and cooperative, so the
+    /// validation stays exact through the registration itself.
+    fn validate_dynamic_registration(
         &self,
-        registration: DynamicModuleRegistration,
-    ) -> Result<u64, DynamicModuleRegistrationError> {
-        let name = registration.name;
-        if let Err(reason) = validate_file_name(&name) {
-            return Err(DynamicModuleRegistrationError::InvalidName { name, reason });
+        registration: &DynamicModuleRegistration,
+    ) -> Result<(), DynamicModuleRegistrationError> {
+        let name = &registration.name;
+        if let Err(reason) = validate_file_name(name) {
+            return Err(DynamicModuleRegistrationError::InvalidName {
+                name: name.clone(),
+                reason,
+            });
         }
         let canonical_name = name.to_ascii_lowercase();
         let base = registration.base;
@@ -430,22 +428,24 @@ impl Modules {
             return Err(DynamicModuleRegistrationError::BaseCollision { base });
         }
         if self.names.contains_key(&canonical_name) {
-            return Err(DynamicModuleRegistrationError::NameCollision { name });
+            return Err(DynamicModuleRegistrationError::NameCollision { name: name.clone() });
         }
         if let Some(table) = &registration.exports {
             for entry in &table.entries {
                 if let ExportTarget::ExportRva(rva) = entry.target
                     && rva >= size
                 {
-                    return Err(DynamicModuleRegistrationError::ExportOutsideImage { name, rva });
+                    return Err(DynamicModuleRegistrationError::ExportOutsideImage {
+                        name: name.clone(),
+                        rva,
+                    });
                 }
             }
         }
 
-        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
-        let mut references = self.references.lock().expect("module references");
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
         if dynamic.by_name.contains_key(&canonical_name) {
-            return Err(DynamicModuleRegistrationError::NameCollision { name });
+            return Err(DynamicModuleRegistrationError::NameCollision { name: name.clone() });
         }
         let overlaps = dynamic.modules.iter().any(|module| {
             let existing_end = module.base + u64::from(module.size);
@@ -454,12 +454,54 @@ impl Modules {
         if overlaps || dynamic.by_base.contains_key(&base) {
             return Err(DynamicModuleRegistrationError::BaseCollision { base });
         }
+        Ok(())
+    }
 
+    /// Validate a whole batch of registrations, including collisions between
+    /// the batch's own members, before any memory mutation.
+    pub(crate) fn validate_dynamic_batch(
+        &self,
+        registrations: &[DynamicModuleRegistration],
+    ) -> Result<(), DynamicModuleRegistrationError> {
+        for registration in registrations {
+            self.validate_dynamic_registration(registration)?;
+        }
+        for (index, registration) in registrations.iter().enumerate() {
+            let canonical = registration.name.to_ascii_lowercase();
+            for other in &registrations[index + 1..] {
+                if other.name.to_ascii_lowercase() == canonical {
+                    return Err(DynamicModuleRegistrationError::NameCollision {
+                        name: registration.name.clone(),
+                    });
+                }
+                let end = registration.base + u64::from(registration.size);
+                let other_end = other.base + u64::from(other.size);
+                if registration.base < other_end && other.base < end {
+                    return Err(DynamicModuleRegistrationError::BaseCollision {
+                        base: registration.base,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn register_dynamic(
+        &self,
+        registration: DynamicModuleRegistration,
+    ) -> Result<u64, DynamicModuleRegistrationError> {
+        self.validate_dynamic_registration(&registration)?;
+        let canonical_name = registration.name.to_ascii_lowercase();
+        let base = registration.base;
+        let size = registration.size;
+
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        let mut references = self.references.lock().expect("module references");
         let index = dynamic.modules.len();
         dynamic.by_name.insert(canonical_name.clone(), index);
         dynamic.by_base.insert(base, index);
         dynamic.modules.push(DynamicModule {
-            name,
+            name: registration.name,
             base,
             size,
             exports: registration.exports,
@@ -468,17 +510,6 @@ impl Modules {
         references.counts.insert(base, 1);
         references.pinned.insert(base);
         Ok(base)
-    }
-
-    /// Undo the reference publication of [`Modules::register_dynamic`] for a
-    /// module batch whose initialization failed. The catalog entries stay —
-    /// the memory is process-resident — so a later load of the same name
-    /// fails its registration collision check rather than double-mapping.
-    pub(crate) fn retract_dynamic_reference(&self, base: u64) {
-        self.references
-            .lock()
-            .expect("module references")
-            .retract(base);
     }
 
     /// Remove the process-resident pin of a freshly registered module. The
@@ -511,6 +542,16 @@ impl Modules {
         let dynamic = self.dynamic.lock().expect("dynamic module catalog");
         let index = *dynamic.by_base.get(&base)?;
         dynamic.modules.get(index)?.detach.clone()
+    }
+
+    /// Drop every reference-counting trace of one module: its load count and
+    /// any process-resident pin. Used by teardown paths that remove the
+    /// catalog entry — leaving either behind would leak invisible entries
+    /// keyed by a base a later unrelated load can reuse.
+    pub(crate) fn clean_references(&self, base: u64) {
+        let mut references = self.references.lock().expect("module references");
+        references.counts.remove(&base);
+        references.pinned.remove(&base);
     }
 
     pub(crate) fn remove_dynamic(&self, base: u64) -> Option<String> {
@@ -846,7 +887,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 let keys = modules.runtime_keys.as_ref().expect("runtime service keys");
                 let preparation =
                     match crate::module_runtime::prepare_runtime_module_load(
-                        &store, &canonical, keys, tls_base, memory,
+                        &store, &canonical, keys, modules, tls_base, memory,
                     ) {
                         Ok(preparation) => preparation,
                         Err(error) => {
@@ -929,6 +970,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             state: Arc::clone(&load_state),
                             catalog: catalog_handle,
                             bases,
+                            initialized: Vec::new(),
+                            in_flight: first.args[0],
+                            unwinding: false,
                         };
                         Ok(CallbackStart::Call {
                             task: Box::new(task),
@@ -1910,7 +1954,7 @@ mod tests {
     }
 
     #[test]
-    fn retracted_dynamic_reference_hides_a_failed_attach() {
+    fn unwound_dynamic_module_leaves_no_catalog_or_memory_state() {
         let mut registry = ImportRegistry::new();
         registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
         register_standard_services(
@@ -1931,16 +1975,74 @@ mod tests {
                 detach: None,
             })
             .expect("fresh registration");
-        let memory = GuestMemory::new();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .reserve_module_image_span(base, base + 0x1000)
+            .unwrap();
         {
             let catalog = modules.get().expect("built-in module catalog");
             let references = catalog.references.lock().expect("module references");
             assert!(references.is_loaded(&memory, base));
         }
+        // The failed-attach unwind path: catalog removal, then memory release.
         let catalog = modules.get().expect("built-in module catalog");
-        catalog.retract_dynamic_reference(base);
+        assert_eq!(
+            catalog.remove_dynamic(base).as_deref(),
+            Some("synthetic_failed.dll")
+        );
+        assert!(memory.release_module_image(base));
+        // The name no longer resolves anywhere, and the memory is gone.
+        assert!(
+            catalog
+                .handle_for_normalized("synthetic_failed.dll")
+                .is_none()
+        );
+        assert!(memory.read_u64(base).is_err());
+        // The name can register again: the batch is fully unwound.
+        assert!(
+            catalog
+                .register_dynamic(crate::services::modules::DynamicModuleRegistration {
+                    name: "synthetic_failed.dll".to_owned(),
+                    base,
+                    size: 0x1000,
+                    exports: None,
+                    detach: None,
+                })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn clean_references_drops_count_and_pin() {
+        let mut registry = ImportRegistry::new();
+        registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let modules = registry.module_catalog.clone();
+        let base = 0x180_0000_0000u64;
+        modules
+            .register_dynamic_module(crate::services::modules::DynamicModuleRegistration {
+                name: "synthetic_clean.dll".to_owned(),
+                base,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+            })
+            .expect("fresh registration");
+        let catalog = modules.get().expect("built-in module catalog");
+        {
+            let references = catalog.references.lock().expect("module references");
+            assert!(references.counts.contains_key(&base));
+        }
+        catalog.clean_references(base);
         let references = catalog.references.lock().expect("module references");
-        assert!(!references.is_loaded(&memory, base));
+        assert!(!references.counts.contains_key(&base));
+        assert!(!references.pinned.contains(&base));
     }
 
     #[test]

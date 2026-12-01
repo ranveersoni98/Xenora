@@ -899,6 +899,167 @@ mod tests {
     }
 }
 
+pub(super) fn create_semaphore_typed(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    teb: u64,
+    attributes: u64,
+    count: i32,
+    maximum: i32,
+    name: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    create_semaphore_inner(
+        state,
+        memory,
+        teb,
+        attributes,
+        count,
+        maximum,
+        name,
+        wide,
+        SEMAPHORE_ALL_ACCESS,
+    )
+}
+
+pub(super) fn create_semaphore_ex_typed(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    teb: u64,
+    attributes: u64,
+    count: i32,
+    maximum: i32,
+    name: u64,
+    wide: bool,
+    flags: u64,
+    access: u64,
+) -> Result<u64, ExitReason> {
+    if flags != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    create_semaphore_inner(
+        state,
+        memory,
+        teb,
+        attributes,
+        count,
+        maximum,
+        name,
+        wide,
+        access as u32,
+    )
+}
+
+fn create_semaphore_inner(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    teb: u64,
+    attributes: u64,
+    count: i32,
+    maximum: i32,
+    name: u64,
+    wide: bool,
+    access: u32,
+) -> Result<u64, ExitReason> {
+    if attributes != 0 || access & !SEMAPHORE_ALL_ACCESS != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let name = match name {
+        0 => None,
+        address => match read_semaphore_name(memory, address, wide) {
+            Ok(text) => Some(text),
+            Err(error) => return state.fail(teb, error, 0),
+        },
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if let Some(text) = &name
+        && let Some(object) = find_semaphore(&objects, state, text)
+    {
+        let handle = insert_waitable_handle(&mut objects, state, teb, object, access)?;
+        if handle != 0 {
+            state.set_last_error(teb, ERROR_ALREADY_EXISTS);
+        }
+        return Ok(handle);
+    }
+    if maximum <= 0 || count < 0 || count > maximum {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let named = name.is_some();
+    let object = Arc::new(Mutex::new(Waitable::Semaphore {
+        count,
+        maximum,
+        name: name.map(|text| SemaphoreName {
+            owner: Arc::downgrade(state),
+            text,
+        }),
+    }));
+    let handle = insert_waitable_handle(&mut objects, state, teb, object, access)?;
+    if named && handle != 0 {
+        state.set_last_error(teb, 0);
+    }
+    Ok(handle)
+}
+
+pub(super) fn open_semaphore_typed(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    teb: u64,
+    access: u64,
+    inherit: u64,
+    name: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let access = access as u32;
+    if inherit != 0 || access & !SEMAPHORE_ALL_ACCESS != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    if name == 0 {
+        return state.fail(teb, ERROR_INVALID_NAME, 0);
+    }
+    let text = match read_semaphore_name(memory, name, wide) {
+        Ok(name) => name,
+        Err(error) => return state.fail(teb, error, 0),
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(object) = find_semaphore(&objects, state, &text) else {
+        return state.fail(teb, ERROR_FILE_NOT_FOUND, 0);
+    };
+    insert_waitable_handle(&mut objects, state, teb, object, access)
+}
+
+pub(super) fn release_semaphore_typed(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    amount: i32,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    if amount <= 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable { state: waitable, access }) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let mut waitable = waitable.lock().expect("guest waitable state");
+    let Waitable::Semaphore { count, maximum, .. } = &mut *waitable else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if access & SEMAPHORE_MODIFY_STATE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if amount > *maximum - *count {
+        return state.fail(teb, ERROR_TOO_MANY_POSTS, 0);
+    }
+    if output != 0 && memory.write_u32(output, *count as u32).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    *count += amount;
+    state.hooks.signal();
+    Ok(1)
+}
+
 pub(super) fn create_event_typed(
     state: &ServicesState,
     teb: u64,

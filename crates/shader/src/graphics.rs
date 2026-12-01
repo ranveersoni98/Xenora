@@ -480,6 +480,15 @@ fn lift(
                 .ok_or_else(|| error("source VGPR is uninitialized or reserved"))
         };
         match instruction {
+            Instruction::VectorUnaryVop3 { op, dst, src }
+                if !exporting && graphics_unary(op.base()) =>
+            {
+                if stage == Stage::Pixel && dst < 2 {
+                    return Err(error("pixel VGPRs 0 and 1 are reserved for interpolation"));
+                }
+                registers[usize::from(dst)] =
+                    Some(ir.push(Some(offset), Op::Unary(op.base().lowering(), read(src)?)));
+            }
             Instruction::VectorUnary {
                 op,
                 dst,
@@ -715,6 +724,9 @@ fn lift(
                     }
                     VectorSource::Scalar(_) => {
                         return Err(error("graphics move from an SGPR is unsupported"));
+                    }
+                    VectorSource::Dpp(_) => {
+                        return Err(error("DPP-modified source is unsupported in MSL"));
                     }
                 };
                 registers[usize::from(dst)] = Some(value);

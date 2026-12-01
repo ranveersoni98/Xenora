@@ -6,7 +6,7 @@ The first input is little-endian gfx1030 machine code for a compute fixture with
 
 The production decoder takes borrowed code bytes. Its output records typed instructions, operand classes, original offsets and byte lengths. Unknown encodings and unsupported forms fail with a byte offset. The reference interpreter takes the original bytes and input words and performs its own decoding. It shares no production instruction definitions.
 
-The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The base subset permits lane-indexed 32-bit buffer accesses against two disjoint buffers with equal lengths. The input is read-only. Each invocation may write only its own output word. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time known forward scalar branches. Dynamic branches and cross-lane operations outside the bounded Local Data Share subset remain unsupported. That subset gives each Wave32 wave a zero-initialized 1024-byte synthetic LDS allocation, requires provably aligned in-range accesses and full EXEC, permits at most one outstanding returning DS operation, completes it with `s_waitcnt lgkmcnt(0)`, and maps `s_barrier` to a threadgroup memory barrier. A Metal dispatch of a DS kernel must use a threadgroup width that is a nonzero multiple of 32 and at most 512 threads; the validated fixtures use the default width of 64.
+The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The base subset permits lane-indexed 32-bit buffer accesses against two disjoint buffers with equal lengths. The input is read-only. Each invocation may write only its own output word. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time known forward scalar branches. Dynamic branches and cross-lane operations outside the bounded Local Data Share subset remain unsupported. That subset gives each Wave32 wave a zero-initialized 1024-byte synthetic LDS allocation, requires provably aligned in-range accesses and full EXEC, permits at most one outstanding returning DS operation, completes it with `s_waitcnt lgkmcnt(0)`, and maps `s_barrier` to a threadgroup memory barrier. All generated DS accesses use atomic threadgroup words. Deterministic DS fixture inputs must keep ordinary writes disjoint across lanes and synchronize cross-lane dependencies; contending returning atomics do not promise a fixed lane assignment. A Metal dispatch of a DS kernel must use a threadgroup width that is a nonzero multiple of 32 and at most 512 threads; the validated fixtures use the default width of 64.
 
 The Wave32 execution mask (EXEC) starts full. A supported scalar move can
 assign a known 32-bit value to its low half. Each bit selects the corresponding
@@ -336,25 +336,38 @@ traces drop and its image memory releases. The refusing module itself never
 initialized, so it is not detached. A later load of the same name maps and
 initializes a fresh copy. Static TLS indexes are never reused.
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
+Static TLS templates of a runtime-loaded batch join the process-wide
+replication list when the batch publishes, so workers created afterwards
+initialize correct static TLS storage for the runtime-loaded modules; the
+templates leave the list when the module unloads or its attach fails, so
+new threads never write into released image memory. Threads already running
+when the module loads keep their existing TLS arrays — only the loading
+thread is initialized, a documented deviation from Windows, which copies
+the templates into every live thread.
 `FreeLibrary` unloads a dynamically loaded module when its count reaches
 zero and it is neither pinned nor resident. The module's detach sequence
 runs first on the calling thread: its TLS callbacks and then its `DllMain`,
 each with the detach reason, their return values ignored as on Windows. Only
 when the sequence completes does the teardown run — the catalog entry is
 removed and the image memory releases together with the retained reservation
-span and the image's function table. Exactly the root handle the guest
-received is unpinned at load time; dependency modules of a batch keep their
-process-resident pin until inter-module reference tracking exists and never
-detach. Nested service calls from inside TLS callbacks and `DllMain` execute
-with correct Windows nesting order: a nested `LoadLibrary` completes the
-inner module's full initialization before the calling attach resumes,
-and a nested `FreeLibrary` completes the inner detach before the calling
-detach resumes — both locked by guest-observable fixture evidence.
-True loader-lock serialization is not meaningful in the cooperative
-single-threaded executor, and circular import graphs are refused before
-mutation as documented above. Detach during process teardown, delay-load
-imports, `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES`
-remain unsupported. Sharing one already-resident dependency
+span and the image's function table. Batch modules carry no
+process-resident pin: one count is the batch's own reference, matching
+Windows per-load counting. A root unload cascades in reverse topological
+order — each member's batch reference drops once, members reaching zero run
+their own detach sequence and unload in turn, and a member the guest
+separately loaded keeps its extra count and stays resident. The closure is
+batch-private because resident-dependency sharing is refused before
+mutation, so the cascade is exactly the batch list. Nested service calls
+from inside TLS callbacks and `DllMain` execute with correct Windows
+nesting order: a nested `LoadLibrary` completes the inner module's full
+initialization before the calling attach resumes, and a nested
+`FreeLibrary` completes the inner detach before the calling detach resumes
+— both locked by guest-observable fixture evidence. True loader-lock
+serialization is not meaningful in the cooperative single-threaded
+executor, and circular import graphs are refused before mutation as
+documented above. Detach during process teardown, delay-load imports,
+`LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES` remain
+unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects
@@ -2303,7 +2316,9 @@ The vertex stage supports a bounded set of 32-bit floating-point add and
 multiply forms. Both stages support the VOP1 unary operations whose semantics
 the compute path implements (the bitwise complement, bit reverse, bit scans,
 binary32 rounding to an integral value, the binary32/integer and half-precision
-conversions) and the VOP2 integer and bitwise operations, all lowered through
+conversions) and the VOP2 integer and bitwise operations. Both stages also
+accept the declared default-field VOP3 `_e64` encodings of the 32-bit rounding,
+bitwise and integer-to-binary32 conversion forms. These forms lower through
 the same expression builders as the compute path with values kept in dword SSA
 slots and reinterpreted with `as_type`. Both stages also support the
 default-field packed binary16 forms `V_PK_ADD_F16`, `V_PK_MUL_F16`,
@@ -2414,11 +2429,16 @@ no-CRT C++ fixture exercises the compiler-emitted guard calls and all three
 services directly, and the hosted C++ fixture now uses the default thread-safe
 initialization.
 
-Microsoft x64 C++ EH3 is implemented for synchronous scalar throws: typed
-by-value and reference catches plus `catch(...)` can cross images, with
-non-scalar, nested, rethrow and consolidation cases explicitly refused. GNU
-C++ exception propagation is not implemented, so GNU C++ guests are still
-built with `-fno-exceptions`.
+Microsoft x64 C++ EH3 is implemented for synchronous scalar throws and a
+bounded ordinary class-object subset. Scalar by-value and reference catches
+plus `catch(...)` can cross images. A simple non-inherited class object can
+be caught by const reference or, when its metadata records trivial copying,
+by value: the catch parameter copy is destroyed by the compiler catch funclet
+and the original exception object is destroyed after the handler returns.
+Copy-constructor metadata, inherited or virtual-base shapes, nested, rethrow
+and consolidation cases remain explicit refusals. GNU C++ exception
+propagation is not implemented, so GNU C++ guests are still built with
+`-fno-exceptions`.
 
 ## Guest graphics command path
 

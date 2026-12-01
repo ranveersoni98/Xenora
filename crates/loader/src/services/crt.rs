@@ -320,15 +320,17 @@ fn allocation_result(
 
 const ERANGE: u32 = 34;
 
+#[allow(clippy::too_many_arguments)]
 fn parse_integer(
     memory: &mut GuestMemory,
-    args: &Win64Args,
+    address: u64,
+    end: u64,
+    mut radix: u32,
     teb: u64,
     signed: bool,
     wide_result: bool,
     unit: StringUnit,
 ) -> Result<u64, ExitReason> {
-    let (address, end, mut radix) = (args.rcx, args.rdx, args.r8 as u32);
     if address == 0 || (radix != 0 && !(2..=36).contains(&radix)) {
         if end != 0 {
             memory
@@ -413,31 +415,45 @@ fn parse_integer(
     })
 }
 
-pub(super) fn register_conversions(registry: &mut ImportRegistry) {
-    for (symbol, signed, wide_result, unit) in [
-        ("strtol", true, false, StringUnit::Byte),
-        ("strtoul", false, false, StringUnit::Byte),
-        ("wcstol", true, false, StringUnit::Wide),
-        ("wcstoul", false, false, StringUnit::Wide),
-        ("strtoll", true, true, StringUnit::Byte),
-        ("strtoull", false, true, StringUnit::Byte),
-        ("wcstoll", true, true, StringUnit::Wide),
-        ("wcstoull", false, true, StringUnit::Wide),
-        ("_strtoi64", true, true, StringUnit::Byte),
-        ("_strtoui64", false, true, StringUnit::Byte),
-        ("_wcstoi64", true, true, StringUnit::Wide),
-        ("_wcstoui64", false, true, StringUnit::Wide),
-    ] {
-        registry.register(UCRT, symbol, move |args, cpu, memory| {
-            parse_integer(memory, args, cpu.gs_base, signed, wide_result, unit)
-        });
-        registry.alias("api-ms-win-crt-convert-l1-1-0.dll", UCRT, symbol);
-        // The legacy CRT exports the narrow integer parses under the same
-        // names; the wide forms are the legacy CRT's own spellings too.
-        registry.alias(MSVCRT, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
-    }
+// ---- typed integer conversions, one per catalog handler ----
+
+macro_rules! integer_conversion {
+    ($name:ident, $signed:expr, $wide_result:expr, $unit:expr) => {
+        /// The integer parse reads the text, reports the end pointer and the
+        /// conversion errors through errno exactly as documented.
+        pub(super) fn $name(
+            memory: &mut GuestMemory,
+            teb: u64,
+            text: u64,
+            end: u64,
+            radix: u64,
+        ) -> Result<u64, ExitReason> {
+            parse_integer(
+                memory,
+                text,
+                end,
+                radix as u32,
+                teb,
+                $signed,
+                $wide_result,
+                $unit,
+            )
+        }
+    };
 }
+
+integer_conversion!(crt_strtol, true, false, StringUnit::Byte);
+integer_conversion!(crt_strtoul, false, false, StringUnit::Byte);
+integer_conversion!(crt_wcstol, true, false, StringUnit::Wide);
+integer_conversion!(crt_wcstoul, false, false, StringUnit::Wide);
+integer_conversion!(crt_strtoll, true, true, StringUnit::Byte);
+integer_conversion!(crt_strtoull, false, true, StringUnit::Byte);
+integer_conversion!(crt_wcstoll, true, true, StringUnit::Wide);
+integer_conversion!(crt_wcstoull, false, true, StringUnit::Wide);
+integer_conversion!(crt_strtoi64, true, true, StringUnit::Byte);
+integer_conversion!(crt_strtoui64, false, true, StringUnit::Byte);
+integer_conversion!(crt_wcstoi64, true, true, StringUnit::Wide);
+integer_conversion!(crt_wcstoui64, false, true, StringUnit::Wide);
 
 /// The console key input of the legacy CRT. `_getch` reads one key
 /// without echo and `_getche` with it, directly from the console rather
@@ -931,23 +947,18 @@ pub(crate) fn run_pending_writer_for_stream(
     }
 }
 
-/// `waitpid`/`_cwait`: collect a `_P_NOWAIT` child. The child finished
-/// inside its spawn, so the wait never blocks: the status is either already
-/// there or the handle is not a child, the documented EINVAL.
-fn cwait(
-    state: &Arc<ServicesState>,
-    args: &Win64Args,
-    cpu: &mut crate::cpu::CpuState,
+/// `_cwait`: collect a `_P_NOWAIT` child. The child finished inside its
+/// spawn, so the wait never blocks: the status is either already there or
+/// the handle is not a child, the documented EINVAL. The return is the
+/// handle itself, as the CRT contract states.
+pub(super) fn cwait_collect(
+    state: &ServicesState,
     memory: &mut GuestMemory,
-    style: WaitStyle,
+    teb: u64,
+    status_ptr: u64,
+    handle: u64,
 ) -> Result<u64, ExitReason> {
     const EINVAL: u32 = 22;
-    // _cwait(status_ptr, handle, action) or waitpid(handle, status_ptr, options):
-    // the handle is the middle argument of one and the first of the other.
-    let (status_ptr, handle) = match style {
-        WaitStyle::Cwait => (args.rcx, args.rdx),
-        WaitStyle::Waitpid => (args.rdx, args.rcx),
-    };
     match state.collect_spawn_child(handle) {
         Some(status) => {
             if status_ptr != 0 {
@@ -958,76 +969,53 @@ fn cwait(
             Ok(handle)
         }
         None => {
-            set_errno(memory, cpu.gs_base, EINVAL)?;
+            set_errno(memory, teb, EINVAL)?;
             Ok(u64::MAX)
         }
     }
 }
 
-#[derive(Clone, Copy)]
-enum WaitStyle {
-    Cwait,
-    Waitpid,
+// ---- typed errno accessors, one per catalog handler ----
+
+/// _errno answers the address of the calling thread's errno.
+pub(super) fn crt_errno_address_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+) -> Result<u64, ExitReason> {
+    memory
+        .crt_errno_address(teb)
+        .map_err(ExitReason::MemoryFault)
 }
 
-pub(super) fn register_spawn_wait(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for (module, symbol, style) in [
-        (UCRT, "_cwait", WaitStyle::Cwait),
-        (
-            "api-ms-win-crt-process-l1-1-0.dll",
-            "_cwait",
-            WaitStyle::Cwait,
-        ),
-        (MSVCRT, "_cwait", WaitStyle::Cwait),
-        (MSVCRT, "waitpid", WaitStyle::Waitpid),
-    ] {
-        let s = Arc::clone(state);
-        registry.register(module, symbol, move |args, cpu, memory| {
-            cwait(&s, args, cpu, memory, style)
-        });
-        registry.set_status(module, symbol, ServiceStatus::Partial);
-    }
+/// _set_errno stores the value in the calling thread's errno.
+pub(super) fn crt_set_errno_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+    value: u64,
+) -> Result<u64, ExitReason> {
+    set_errno(memory, teb, value as u32)?;
+    Ok(0)
 }
 
-pub(super) fn register_conio(registry: &mut ImportRegistry) {
-    for symbol in ["_getch", "_getche"] {
-        registry.register(MSVCRT, symbol, |_, _, _| {
-            Err(ExitReason::IllegalInstruction(0xFE))
-        });
-        registry.set_status(MSVCRT, symbol, ServiceStatus::Partial);
+/// _get_errno copies the calling thread's errno through the out pointer; a
+/// null pointer is itself the EINVAL error exactly as documented.
+pub(super) fn crt_get_errno_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    if out == 0 {
+        set_errno(memory, teb, EINVAL)?;
+        return Ok(u64::from(EINVAL));
     }
-}
-
-pub(super) fn register_errno(registry: &mut ImportRegistry) {
-    registry.register(UCRT, "_errno", |_, cpu, memory| {
-        memory
-            .crt_errno_address(cpu.gs_base)
-            .map_err(ExitReason::MemoryFault)
-    });
-    registry.register(UCRT, "_set_errno", |args, cpu, memory| {
-        set_errno(memory, cpu.gs_base, args.rcx as u32)?;
-        Ok(0)
-    });
-    registry.register(UCRT, "_get_errno", |args, cpu, memory| {
-        if args.rcx == 0 {
-            set_errno(memory, cpu.gs_base, EINVAL)?;
-            return Ok(u64::from(EINVAL));
-        }
-        let address = memory
-            .crt_errno_address(cpu.gs_base)
-            .map_err(ExitReason::MemoryFault)?;
-        let value = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u32(args.rcx, value)
-            .map_err(ExitReason::MemoryFault)?;
-        Ok(0)
-    });
-    for symbol in ["_errno", "_set_errno", "_get_errno"] {
-        registry.alias("api-ms-win-crt-runtime-l1-1-0.dll", UCRT, symbol);
-        // The legacy CRT carries the same errno accessors.
-        registry.alias(MSVCRT, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
-    }
+    let address = memory
+        .crt_errno_address(teb)
+        .map_err(ExitReason::MemoryFault)?;
+    let value = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(out, value)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(0)
 }
 
 // ---- typed heap allocation, one per catalog handler ----
@@ -1975,8 +1963,10 @@ fn the_legacy_crt_aliases_the_integer_parses_and_the_console_keys_stop() {
     use crate::import_table::ImportName;
 
     let mut registry = ImportRegistry::new();
-    register_conversions(&mut registry);
-    register_conio(&mut registry);
+    let state = std::sync::Arc::new(super::ServicesState::new(std::sync::Arc::new(
+        super::MockClock::new(0),
+    )));
+    super::register_standard_services(&mut registry, state);
     // The legacy CRT resolves the integer parses through the alias: the
     // strtol family busybox imports from msvcrt.dll is the ucrtbase engine.
     for symbol in [
@@ -2144,61 +2134,82 @@ fn read_crt_string(memory: &GuestMemory, address: u64, limit: u64) -> Result<Str
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub(super) fn register_directories(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let getcwd = Arc::clone(state);
-    registry.register(UCRT, "_getcwd", move |args, cpu, memory| {
-        let form = windows_form(&getcwd.crt_streams().working_directory());
-        let needed = form.len() as u64 + 1;
-        // A null buffer allocates exactly what the answer needs, the
-        // allocation contract of mingw-w64 `_getcwd` - and what busybox-w32's
-        // ash leans on through `getcwd(NULL, 0)` when it tracks PWD.
-        let buffer = if args.rcx == 0 {
-            match memory.map_heap_allocation(crate::memory::PROCESS_HEAP, needed as usize) {
-                Ok(address) if address != 0 => address,
-                _ => {
-                    set_errno(memory, cpu.gs_base, ENOMEM)?;
-                    return Ok(0);
-                }
-            }
-        } else {
-            if args.rdx < needed {
-                set_errno(memory, cpu.gs_base, ERANGE)?;
+// ---- typed directory and console services, one per catalog handler ----
+
+/// _getcwd answers the working directory in the caller's buffer, or in a
+/// fresh heap allocation for a null buffer exactly as documented.
+pub(super) fn crt_getcwd(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    buffer: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    let form = windows_form(&state.crt_streams().working_directory());
+    let needed = form.len() as u64 + 1;
+    // A null buffer allocates exactly what the answer needs, the
+    // allocation contract of mingw-w64 `_getcwd` - and what busybox-w32's
+    // ash leans on through `getcwd(NULL, 0)` when it tracks PWD.
+    let buffer = if buffer == 0 {
+        match memory.map_heap_allocation(crate::memory::PROCESS_HEAP, needed as usize) {
+            Ok(address) if address != 0 => address,
+            _ => {
+                set_errno(memory, teb, ENOMEM)?;
                 return Ok(0);
             }
-            args.rcx
-        };
-        memory
-            .write_bytes(buffer, form.as_bytes())
-            .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u8(buffer + form.len() as u64, 0)
-            .map_err(ExitReason::MemoryFault)?;
-        Ok(buffer)
-    });
-
-    let chdir = Arc::clone(state);
-    registry.register(UCRT, "_chdir", move |args, cpu, memory| {
-        let input = read_crt_string(memory, args.rcx, 260).map_err(ExitReason::MemoryFault)?;
-        let resolved = {
-            let streams = chdir.crt_streams();
-            resolve_directory(&streams.working_directory(), &input)
-        };
-        let exists = resolved.is_empty() || {
-            let objects = chdir.objects.lock().expect("guest object state");
-            objects.directories.contains(&resolved)
-        };
-        if !exists {
-            set_errno(memory, cpu.gs_base, ENOENT)?;
-            return Ok(u64::from(u32::MAX));
         }
-        chdir.crt_streams().set_working_directory(resolved);
-        Ok(0)
-    });
+    } else {
+        if size < needed {
+            set_errno(memory, teb, ERANGE)?;
+            return Ok(0);
+        }
+        buffer
+    };
+    memory
+        .write_bytes(buffer, form.as_bytes())
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u8(buffer + form.len() as u64, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(buffer)
+}
 
-    // msvcrt.dll aliases for the legacy binaries that link them there.
-    for symbol in ["_getcwd", "_chdir", "_fullpath"] {
-        registry.alias(MSVCRT, UCRT, symbol);
+/// _chdir resolves and validates the directory against the synthetic drive,
+/// answering -1 with errno ENOENT for a missing one exactly as documented.
+pub(super) fn crt_chdir(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path: u64,
+) -> Result<u64, ExitReason> {
+    let input = read_crt_string(memory, path, 260).map_err(ExitReason::MemoryFault)?;
+    let resolved = {
+        let streams = state.crt_streams();
+        resolve_directory(&streams.working_directory(), &input)
+    };
+    let exists = resolved.is_empty() || {
+        let objects = state.objects.lock().expect("guest object state");
+        objects.directories.contains(&resolved)
+    };
+    if !exists {
+        set_errno(memory, teb, ENOENT)?;
+        return Ok(u64::from(u32::MAX));
     }
+    state.crt_streams().set_working_directory(resolved);
+    Ok(0)
+}
+
+/// The console key input stops the guest honestly: the machine's console
+/// input buffer is empty, so a read would block the one executor forever.
+pub(super) fn crt_console_key() -> Result<u64, ExitReason> {
+    Err(ExitReason::IllegalInstruction(0xFE))
+}
+
+pub(super) fn register_directories(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    let _ = state;
+    // `_fullpath` is served handwritten from `files.rs`; its legacy alias
+    // stays with it.
+    registry.alias(MSVCRT, UCRT, "_fullpath");
 }
 
 #[cfg(test)]

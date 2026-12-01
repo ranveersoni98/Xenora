@@ -1320,9 +1320,6 @@ pub fn compile_with(
                 | Op::DsBarrier
         )
     });
-    let uses_ds_atomic = operations
-        .iter()
-        .any(|(_, operation)| matches!(operation, Op::DsAtomicAdd { .. }));
     // A texture and sampler pair must precede the grid attribute, so the
     // parameter list is built in one piece instead of rewriting the signature.
     let sampled = if samples {
@@ -1500,28 +1497,11 @@ pub fn compile_with(
     );
     if uses_ds {
         // One synthetic workgroup is one RDNA wave. A Metal threadgroup may
-        // contain several such waves (the default width is two), so each wave
-        // owns a 256-dword partition. The implementation deliberately bounds
-        // every kernel to sixteen partitions (4096 dwords); larger static arrays
-        // exceed the threadgroup-memory limit validated by this Apple GPU. Atomic
-        // kernels use Metal atomic objects so ordinary and atomic accesses to the
-        // same word do not mix non-atomic and atomic operations.
-        let (kind, entries, initialize) = if uses_ds_atomic {
-            (
-                "atomic_uint",
-                4096,
-                "atomic_store_explicit(&xenora_lds[xenora_ds_wave_base + ds_slot], 0u, memory_order_relaxed);",
-            )
-        } else {
-            (
-                "uint",
-                4096,
-                "xenora_lds[xenora_ds_wave_base + ds_slot] = 0u;",
-            )
-        };
-        msl.push_str(&format!(
-            "    threadgroup {kind} xenora_lds[{entries}];\n    const uint xenora_ds_wave_base = (thread_index >> 5u) * 256u;\n    if ((thread_index & 31u) == 0u) {{\n        for (uint ds_slot = 0u; ds_slot < 256u; ds_slot += 1u) {{\n            {initialize}\n        }}\n    }}\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        ));
+        // contain several such waves, each with a disjoint 256-dword partition.
+        // Sixteen partitions bound the static allocation to 4096 dwords.
+        // Use atomic objects for every access: addresses come from inputs and
+        // colliding lanes must not cause a Metal non-atomic data race.
+        msl.push_str("    threadgroup atomic_uint xenora_lds[4096];\n    const uint xenora_ds_wave_base = (thread_index >> 5u) * 256u;\n    if ((thread_index & 31u) == 0u) {\n        for (uint ds_slot = 0u; ds_slot < 256u; ds_slot += 1u) {\n            atomic_store_explicit(&xenora_lds[xenora_ds_wave_base + ds_slot], 0u, memory_order_relaxed);\n        }\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     }
     if operations.iter().any(|(_, operation)| {
         matches!(
@@ -1541,20 +1521,10 @@ pub fn compile_with(
         msl.push_str("    #pragma clang fp contract(off)\n    #pragma clang fp reassociate(off)\n");
     }
     let ds_store = |index: String, value: String| {
-        if uses_ds_atomic {
-            format!("atomic_store_explicit(&xenora_lds[{index}], {value}, memory_order_relaxed);")
-        } else {
-            format!("xenora_lds[{index}] = {value};")
-        }
+        format!("atomic_store_explicit(&xenora_lds[{index}], {value}, memory_order_relaxed);")
     };
     let ds_load = |dest: String, index: String| {
-        if uses_ds_atomic {
-            format!(
-                "uint {dest} = atomic_load_explicit(&xenora_lds[{index}], memory_order_relaxed);"
-            )
-        } else {
-            format!("uint {dest} = xenora_lds[{index}];")
-        }
+        format!("uint {dest} = atomic_load_explicit(&xenora_lds[{index}], memory_order_relaxed);")
     };
     // Wave-uniform values: identical in every lane of an RDNA wave.
     let mut uniform = Vec::with_capacity(operations.len());
@@ -3020,6 +2990,11 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             });
         }
         let reason = match instruction.instruction {
+            Instruction::MoveB32 { src: VectorSource::Dpp(_), .. }
+            | Instruction::VectorUnary { src: VectorSource::Dpp(_), .. }
+            | Instruction::VectorAlu { src0: VectorSource::Dpp(_), .. } => {
+                "DPP-modified source is unsupported in MSL"
+            }
             Instruction::BufferLoad {
                 index, resource, ..
             } if (index, resource) != (0, 0) => "unsupported resource or buffer index",
@@ -3213,6 +3188,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 }
                 VectorSource::Scalar(register) => read_uniform(register, operations, facts)?,
                 VectorSource::Immediate(bits) => constant(operations, facts, offset, bits),
+                VectorSource::Dpp(_) => {
+                    return Err(error("DPP-modified source is unsupported in MSL"));
+                }
             })
         };
         // Scalar instructions and waits still execute when all lanes are inactive.
@@ -3293,9 +3271,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             Instruction::BufferLoad { data, width, .. } => {
                 let slot = usize::from(data);
                 if data == 0 || pending_load.is_some() {
-                    return Err(error(
-                        "load writes the index register or another load is outstanding",
-                    ));
+                    return Err(error("load writes the index register or another load is outstanding"));
+                }
+                if pending_ds_contains(pending_ds_return, slot) {
+                    return Err(error("load overlaps an outstanding data-share return"));
                 }
                 registers[slot] = None;
                 pending_load = Some((slot, next));
@@ -3383,7 +3362,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     }
                 }
                 // The same LGKM counter returns data-share read and atomic
-                // values (guide 7.3). The bounded model allows one outstanding
+                // values (guide 4.4). The bounded model allows one outstanding
                 // returning DS instruction and completes it here.
                 if let Some((first, value, second)) = pending_ds_return.take() {
                     registers[first] = Some(value);
@@ -3500,6 +3479,13 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 Some(dst),
                 Op::Constant(read_scalar(ScalarSource::Register(register))?),
             ),
+            // Guide 6.9 permits DPP on a VOP1 move, but MSL lowering has no
+            // lane-permute for it; refuse rather than read `src` as if it were
+            // the destination lane's own value.
+            Instruction::MoveB32 {
+                src: VectorSource::Dpp(_),
+                ..
+            } => return Err(error("DPP-modified source is unsupported in MSL")),
             Instruction::VectorAluVop3 {
                 op,
                 dst,
@@ -4122,6 +4108,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             let high = ((bits as i32) >> 31) as u32;
                             constant(&mut operations, &mut facts, high)
                         }
+                        // The gfx1030 decoder conservatively refuses VOPC DPP.
+                        VectorSource::Dpp(_) => {
+                            return Err(error("DPP-modified source is unsupported in MSL"));
+                        }
                     };
                     Some((left, read(src1 + 1)?))
                 } else {
@@ -4144,6 +4134,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         read_uniform(register, &mut operations, &mut facts)?
                     }
                     VectorSource::Immediate(bits) => constant(&mut operations, &mut facts, bits),
+                    // The gfx1030 decoder conservatively refuses VOPC DPP.
+                    VectorSource::Dpp(_) => {
+                        return Err(error("DPP-modified source is unsupported in MSL"));
+                    }
                 };
                 let src1 = read(src1)?;
                 let mask = Value(operations.len());
@@ -4298,6 +4292,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     }
                 };
                 if op.writes_vcc() {
+                    if ds_seen {
+                        return Err(error("vector carry after data-share memory is outside the bounded subset"));
+                    }
                     let flag = Value(operations.len());
                     operations.push((
                         offset,
@@ -4362,6 +4359,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             }
                         };
                         if op.writes_vcc() {
+                            if ds_seen {
+                                return Err(error("vector carry after data-share memory is outside the bounded subset"));
+                            }
                             let flag = Value(operations.len());
                             operations.push((
                                 offset,
@@ -4519,7 +4519,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             } => {
                 let address = read(addr)?;
                 let first = read(data0)?;
-                let second = read(data1)?;
+                let second = if offset0 == offset1 { first } else { read(data1)? };
                 verify_ds_address(
                     &facts,
                     address,
@@ -4568,9 +4568,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             } => {
                 let slot = usize::from(dst);
                 if dst == 0
-                    || (pending_load.is_some_and(|(register, _)| register == slot)
-                        || pending_ds_contains(pending_ds_return, slot))
-                    || pending_ds_contains(pending_ds_return, slot)
+                    || pending_load.is_some_and(|(register, _)| register == slot)
                     || pending_ds_return.is_some()
                 {
                     return Err(error(
@@ -4629,16 +4627,23 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     },
                 ));
                 facts.push(KnownBits::UNKNOWN);
-                let second = Value(operations.len());
-                operations.push((
-                    offset,
-                    Op::DsRead {
-                        address,
-                        offset: u16::from(offset1) * 4,
-                        second: true,
-                    },
-                ));
-                facts.push(KnownBits::UNKNOWN);
+                // Guide 10.4.3: equal offsets issue one access. Both
+                // destinations receive the same value even if other lanes write.
+                let second = if offset0 == offset1 {
+                    first
+                } else {
+                    let second = Value(operations.len());
+                    operations.push((
+                        offset,
+                        Op::DsRead {
+                            address,
+                            offset: u16::from(offset1) * 4,
+                            second: true,
+                        },
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                    second
+                };
                 registers[slot] = None;
                 registers[slot + 1] = None;
                 pending_ds_return = Some((slot, first, Some((slot + 1, second))));
@@ -4653,9 +4658,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             } => {
                 let slot = usize::from(dst);
                 if dst == 0
-                    || (pending_load.is_some_and(|(register, _)| register == slot)
-                        || pending_ds_contains(pending_ds_return, slot))
-                    || pending_ds_contains(pending_ds_return, slot)
+                    || pending_load.is_some_and(|(register, _)| register == slot)
                     || pending_ds_return.is_some()
                 {
                     return Err(error(
@@ -5411,6 +5414,21 @@ mod tests {
         KnownBits, Op, Value, VectorBinary, VectorUnary, eval_unary, eval_vector_binary,
         vector_expression,
     };
+
+    #[test]
+    fn refuses_dpp_even_when_exec_is_empty() {
+        // LLVM gfx1030: s_mov_b32 exec_lo, 0; v_mov_b32_dpp v0, v1
+        // quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf; s_endpgm.
+        let words = [0xbefe_0380_u32, 0x7e00_02fa, 0xff00_b101, 0xbf81_0000];
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        assert!(matches!(
+            super::compile(super::Architecture::Gfx1030, &bytes),
+            Err(super::CompileError::Verify {
+                offset: 4,
+                reason: "DPP-modified source is unsupported in MSL",
+            })
+        ));
+    }
 
     /// Every foldable vector op must keep a matching MSL template and eval arm
     /// so the fold table cannot drift from emission. Match arms in

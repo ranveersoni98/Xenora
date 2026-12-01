@@ -61,6 +61,26 @@ fn flag_and_byte_operations_match_llvm() {
         ),
         ("dmb ish", |a| a.dmb_ish(), 0xd5033bbf),
         ("mvn x11, x9", |a| a.mvn_64(11, 9), 0xaa2903eb),
+        (
+            "crc32cb w9, w10, w11",
+            |a| a.crc32c(9, 10, 11, 1),
+            0x1acb5149,
+        ),
+        (
+            "crc32ch w9, w10, w11",
+            |a| a.crc32c(9, 10, 11, 2),
+            0x1acb5549,
+        ),
+        (
+            "crc32cw w9, w10, w11",
+            |a| a.crc32c(9, 10, 11, 4),
+            0x1acb5949,
+        ),
+        (
+            "crc32cx w9, w10, x11",
+            |a| a.crc32c(9, 10, 11, 8),
+            0x9acb5d49,
+        ),
         ("mvn x0, x30", |a| a.mvn_64(0, 30), 0xaa3e03e0),
         (
             "ubfx w12, w13, #4, #1",
@@ -72,6 +92,8 @@ fn flag_and_byte_operations_match_llvm() {
         ("rev w0, w30", |a| a.rev(0, 30, false), 0x5ac00bc0),
         ("lsr x0, x0, #8", |a| a.lsr_imm_64(0, 0, 8), 0xd348fc00),
         ("lsr x9, x30, #63", |a| a.lsr_imm_64(9, 30, 63), 0xd37fffc9),
+        ("mul x1, x2, x3", |a| a.mul_64(1, 2, 3), 0x9b037c41),
+        ("umulh x4, x5, x6", |a| a.umulh_64(4, 5, 6), 0x9bc67ca4),
         ("sxtb w9, w10", |a| a.sxtb_32(9, 10), 0x13001d49),
         ("sxtb w30, w0", |a| a.sxtb_32(30, 0), 0x13001c1e),
         ("sxth w9, w10", |a| a.sxth_32(9, 10), 0x13003d49),

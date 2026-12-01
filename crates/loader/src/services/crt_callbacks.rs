@@ -714,34 +714,10 @@ fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState
     }
     registry.alias("api-ms-win-crt-runtime-l1-1-0.dll", UCRT, "_onexit");
 
-    let s = Arc::clone(state);
-    registry.register_callback_task(UCRT, "_cexit", ServiceStatus::Partial, move |_, _, _, _| {
-        let pending = std::mem::take(&mut *s.atexit.lock().expect("guest atexit functions"));
-        Ok(ExitFunctions { pending }.start())
-    });
-
     // The void quick-cleanup form returns with exit registrations and open
     // streams intact. The hosted CRT has no additional quick-cleanup state.
     registry.register(UCRT, "_c_exit", |_, _, _| Ok(0));
     registry.alias(CRT_RUNTIME_API, UCRT, "_c_exit");
-
-    // exit does not return. It is partial: no stream is flushed, because
-    // there are none, and thread-local destructors are not run.
-    let s = Arc::clone(state);
-    registry.register_callback_task(
-        UCRT,
-        "exit",
-        ServiceStatus::Partial,
-        move |args, _, _, _| {
-            // The status is an int, the low half of the first argument.
-            Exit {
-                state: Arc::clone(&s),
-                status: args.rcx as u32,
-            }
-            .start()
-        },
-    );
-    registry.alias(CRT_RUNTIME_API, UCRT, "exit");
 
     for symbol in [
         "_initialize_onexit_table",
@@ -756,14 +732,11 @@ fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState
         "_register_onexit_function",
         "_execute_onexit_table",
         "_crt_atexit",
-        "_cexit",
     ] {
         registry.alias(CRT_RUNTIME_API, UCRT, symbol);
     }
     registry.alias(CRT_RUNTIME_API, UCRT, "atexit");
-    for symbol in ["exit", "atexit", "_cexit"] {
-        registry.alias(MSVCRT, UCRT, symbol);
-    }
+    registry.alias(MSVCRT, UCRT, "atexit");
 }
 
 fn reject_search_sort_parameter(
@@ -774,6 +747,38 @@ fn reject_search_sort_parameter(
 ) -> Result<CallbackStart, ExitReason> {
     set_errno(memory, teb, EINVAL)?;
     start_invalid_parameter(state, memory, scratch, false)
+}
+
+/// `_cexit`: run the registered exit functions in reverse order through the
+/// task machinery, leaving the process alive.
+pub(super) fn cexit_typed(state: &Arc<ServicesState>) -> Result<CallbackStart, ExitReason> {
+    let pending = std::mem::take(&mut *state.atexit.lock().expect("guest atexit functions"));
+    Ok(ExitFunctions { pending }.start())
+}
+
+/// `exit`: run the exit functions and end the process. Partial: no stream is
+/// flushed, because there are none, and thread-local destructors do not run.
+pub(super) fn exit_typed(
+    state: &Arc<ServicesState>,
+    status: u32,
+) -> Result<CallbackStart, ExitReason> {
+    // The status is an int, the low half of the first argument.
+    Exit {
+        state: Arc::clone(state),
+        status,
+    }
+    .start()
+}
+
+/// `_initterm`/`_initterm_e`: walk the initializer table through the task
+/// machinery, the `_e` form stopping at the first failure.
+pub(super) fn initterm_typed(
+    memory: &mut GuestMemory,
+    first: u64,
+    last: u64,
+    stop_on_error: bool,
+) -> Result<CallbackStart, ExitReason> {
+    start_initializers(memory, first, last, stop_on_error)
 }
 
 /// `qsort`: sort in place through the caller's comparator, run inside the
@@ -859,16 +864,6 @@ pub(super) fn bsearch_s_typed(
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     register_exit_tables(registry, state);
     register_invalid_parameter(registry, state);
-    for (symbol, stop_on_error) in [("_initterm", false), ("_initterm_e", true)] {
-        registry.register_callback_task(
-            UCRT,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, mem, _| start_initializers(mem, args.rcx, args.rdx, stop_on_error),
-        );
-        registry.alias(CRT_RUNTIME_API, UCRT, symbol);
-    }
-    registry.alias(MSVCRT, UCRT, "_initterm");
 }
 
 #[cfg(test)]

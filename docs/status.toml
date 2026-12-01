@@ -54,6 +54,19 @@ limitations = "The hosted program uses the Itanium C++ ABI guard services for th
 test = "cargo test --locked -p xenora-loader --test guest_cpp_path"
 
 [[feature]]
+id = "guest-audio-path"
+implementation = "implemented"
+correctness = "native-guest-audio-suite-passed"
+hardware_verification = "verified"
+hardware_target = "Apple M1 Max"
+claims = ["CLAIM-AUDIO-M1-NATIVE-PULL", "CLAIM-GUEST-AUDIO-M1-SCHEDULED", "CLAIM-GUEST-AUDIO-M1-NATIVE-COMBINED", "CLAIM-AUDIO-M1-NATIVE-DRAIN"]
+architecture = "arm64 macOS"
+semantics = "Original PE32+ XAudio2 and WASAPI render clients with scheduled audio callbacks, PCM mixing and sample-rate conversion"
+metal_mapping = "Not applicable; native CoreAudio output and headless PCM capture"
+limitations = "Bounded Windows audio interfaces and codecs; no effects, capture, XMA decoding, physical waveform measurement or Xbox execution. Independent acceptance remains pending."
+test = "cargo test --locked -p xenora-loader --test guest_audio_stream; explicit CoreAudio tests in guest_xaudio2_callbacks and guest_audio_stream"
+
+[[feature]]
 id = "xbox-execution"
 implementation = "unsupported"
 correctness = "untested"
@@ -931,36 +944,36 @@ llvm = "three-way passed"
 
 [[instruction]]
 form = "s_and_saveexec_b32"
-encoding = "SOP1, normal SGPR destination; normal SGPR, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 & EXEC_LO; SCC = EXEC_LO != 0"
+encoding = "SOP1, normal SGPR destination; normal SGPR, vcc_lo, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 & EXEC_LO; SCC = EXEC_LO != 0"
 representation = "`BE8A3C00`"
-lowering = "resolved scalar state, execution mask and SCC"
+lowering = "resolved scalar state, execution mask and SCC; a lane-derived source produces a run-time wave-uniform EXEC predicating integer vector writes per lane"
 reference = "implemented"
 cpu = "local known-answer test passed"
-gpu = "acceptance pending"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
 form = "s_or_saveexec_b32"
-encoding = "SOP1, normal SGPR destination; normal SGPR, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 | EXEC_LO; SCC = EXEC_LO != 0"
+encoding = "SOP1, normal SGPR destination; normal SGPR, vcc_lo, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 | EXEC_LO; SCC = EXEC_LO != 0"
 representation = "`BE8B3D00`"
-lowering = "resolved scalar state, execution mask and SCC"
+lowering = "resolved scalar state, execution mask and SCC; a lane-derived source produces a run-time wave-uniform EXEC predicating integer vector writes per lane"
 reference = "implemented"
 cpu = "local known-answer test passed"
-gpu = "acceptance pending"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
 form = "s_xor_saveexec_b32"
-encoding = "SOP1, normal SGPR destination; normal SGPR, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 ^ EXEC_LO; SCC = EXEC_LO != 0"
+encoding = "SOP1, normal SGPR destination; normal SGPR, vcc_lo, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 ^ EXEC_LO; SCC = EXEC_LO != 0"
 representation = "`BE8C3E00`"
-lowering = "resolved scalar state, execution mask and SCC"
+lowering = "resolved scalar state, execution mask and SCC; a lane-derived source produces a run-time wave-uniform EXEC predicating integer vector writes per lane"
 reference = "implemented"
 cpu = "local known-answer test passed"
-gpu = "acceptance pending"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -2405,7 +2418,7 @@ llvm = "assembled fixture matched"
 
 [[instruction]]
 form = "s_cbranch_scc0"
-encoding = "Nonnegative signed dword displacement (semantic registry)"
+encoding = "Signed dword displacement (semantic registry)"
 representation = "`BF840002`"
 lowering = "resolved conditional branch"
 reference = "implemented"
@@ -2417,7 +2430,7 @@ llvm = "three-way passed"
 
 [[instruction]]
 form = "s_branch"
-encoding = "Nonnegative signed dword displacement (semantic registry)"
+encoding = "Signed dword displacement (semantic registry)"
 representation = "`BF820001`"
 lowering = "resolved branch"
 reference = "implemented"
@@ -2537,19 +2550,19 @@ llvm = "three-way passed"
 
 [[instruction]]
 form = "s_cbranch_execz"
-encoding = "Nonnegative signed dword displacement (semantic registry)"
+encoding = "Signed dword displacement (semantic registry)"
 representation = "`BF880001`"
-lowering = "resolved Wave32 EXEC_LO zero check"
+lowering = "resolved Wave32 EXEC_LO zero check, or a wave-uniform join select on a run-time EXEC mask"
 reference = "implemented"
 cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
 form = "s_cbranch_vccz"
-encoding = "Nonnegative signed dword displacement (semantic registry)"
+encoding = "Signed dword displacement (semantic registry)"
 representation = "`BF860001`"
 lowering = "resolved Wave32 VCC_LO zero check, or a wave-uniform join select after a vector compare"
 reference = "implemented"
@@ -5416,6 +5429,18 @@ form = "buffer_atomic_cmpswap"
 encoding = "MUBUF, aligned pair data, VGPR index, four normal SGPRs, `idxen`, zero offsets and other flags except GLC for returning form"
 representation = "8 B"
 lowering = "MSL relaxed atomic compare-and-swap"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "s_cbranch_execnz"
+encoding = "Signed dword displacement (semantic registry)"
+representation = "`BF890001`"
+lowering = "resolved Wave32 EXEC_LO nonzero check, or a wave-uniform join select on a run-time EXEC mask"
 reference = "implemented"
 cpu = "local known-answer test passed"
 gpu = "local Apple M1 Max readback passed; acceptance pending"

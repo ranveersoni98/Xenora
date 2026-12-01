@@ -69,19 +69,50 @@ class GenerateX86(unittest.TestCase):
         self.rejects(self.form('op = "nop"\nprefix = "66"\nopcode = 0xD7\nenc = "none"\nsize = "n"'), "no opcode table for prefix '66' in map 1")
 
     def test_three_byte_maps_need_a_prefix_with_a_table(self):
-        form = 'op = "pshufb"\nmap = "{}"\n{}opcode = 0xF0\nenc = "xmm_rm"\nsize = "x"\nsrc = "x"'
+        # Synthetic forms at an unclaimed legacy opcode test table placement.
+        # The unprefixed 0F 38 table was added for MOVBE; F2 selects CRC32.
+        accepted = {
+            ("0f38", ""): ("THREE_BYTE_38_NP", 'op = "movbe"\nenc = "reg_rm"\nsize = "v"\nmemory_only = true'),
+            ("0f38", "f2"): ("THREE_BYTE_38_F2", 'op = "crc32"\nenc = "reg_rm"\nsize = "v"'),
+            ("0f38", "66"): ("THREE_BYTE_38_66", 'op = "pshufb"\nenc = "xmm_rm"\nsize = "x"\nsrc = "x"'),
+            ("0f3a", "66"): ("THREE_BYTE_3A_66", 'op = "pshufb"\nenc = "xmm_rm"\nsize = "x"\nsrc = "x"'),
+        }
         for opcode_map in ("0f38", "0f3a"):
-            for prefix in ("", 'prefix = "f3"\n', *(['prefix = "f2"\n'] if opcode_map == "0f3a" else [])):
-                self.rejects(self.form(form.format(opcode_map, prefix)), f"in map {opcode_map}")
-            generate_x86.load(self.form(form.format(opcode_map, 'prefix = "66"\n')))
-        generate_x86.load(self.form('op = "crc32"\nmap = "0f38"\nprefix = "f2"\nopcode = 0xF5\nenc = "reg_rm"\nsize = "v"'))
-        self.rejects(self.form(form.format("0f39", "")), "unknown map")
-        # A form lands in its own map's table and no other.
-        operations, forms, _lane_rules = generate_x86.load(self.form(form.format("0f3a", 'prefix = "66"\n')))
-        index = next(i for i, f in enumerate(forms) if f["map"] == "0f3a" and f["opcode"] == 0xF0)
-        tables = generate_x86.generate(operations, forms, _lane_rules).split("pub static ")
-        holding = [t.split(":")[0] for t in tables if f"Entry::Form({index})" in t]
-        self.assertEqual(holding, ["THREE_BYTE_3A_66"])
+            for prefix in ("", "66", "f2", "f3"):
+                location = f'map = "{opcode_map}"\nprefix = "{prefix}"\nopcode = 0xF5\n'
+                if (opcode_map, prefix) not in accepted:
+                    self.rejects(self.form(location + 'op = "pshufb"\nenc = "xmm_rm"\nsize = "x"\nsrc = "x"'),
+                                 f"no opcode table for prefix {prefix!r} in map {opcode_map}")
+                    continue
+                table, shape = accepted[opcode_map, prefix]
+                operations, forms, lane_rules = generate_x86.load(self.form(location + shape))
+                indices = [i for i, f in enumerate(forms) if "vex" not in f
+                           and (f["map"], f["prefix"], f["opcode"]) == (opcode_map, prefix, 0xF5)]
+                self.assertEqual(len(indices), 1)
+                entry = f"Entry::Form({indices[0]})"
+                tables = generate_x86.generate(operations, forms, lane_rules).split("pub static ")
+                holding = [t for t in tables if entry in t]
+                self.assertEqual([t.split(":")[0] for t in holding], [table])
+                entries = re.findall(r"Entry::(?:Unsupported|Form\(\d+\)|Group\(\d+\))", holding[0])
+                self.assertEqual(len(entries), 256)
+                self.assertEqual(entries[0xF5], entry)
+
+        self.rejects(self.form('op = "pshufb"\nmap = "0f39"\nopcode = 0xF5\nenc = "xmm_rm"\nsize = "x"\nsrc = "x"'),
+                     "unknown map")
+        # MOVBE and CRC32 occupy the same opcodes in distinct tables.
+        # Intel SDM Vol. 2: MOVBE uses 0F 38 F0/F1 /r, CRC32 uses F2 0F 38 F0/F1 /r.
+        _operations, forms, _lane_rules = generate_x86.load(REGISTRY)
+        actual = [(f["op"], f["prefix"], f["opcode"], f["enc"], f["size"], f["src"], bool(f.get("memory_only")))
+                  for f in forms if "vex" not in f and f["map"] == "0f38" and f["opcode"] in (0xF0, 0xF1)]
+        self.assertCountEqual(actual, [
+            ("movbe", "", 0xF0, "reg_rm", "v", "", True),
+            ("movbe", "", 0xF1, "rm_reg", "v", "", True),
+            ("crc32", "f2", 0xF0, "reg_rm", "v", "b", False),
+            ("crc32", "f2", 0xF1, "reg_rm", "v", "", False),
+        ])
+        for prefix in ("", "f2"):
+            self.rejects(self.form(f'op = "pshufb"\nmap = "0f38"\nprefix = "{prefix}"\nopcode = 0xF0\n'
+                                   'enc = "xmm_rm"\nsize = "x"\nsrc = "x"'), "overlapping encoding")
 
     def test_a_lane_is_fixed_by_source_or_wide_by_size(self):
         form = 'op = "pinsrb"\nmap = "0f3a"\nprefix = "66"\nopcode = 0xF0\nenc = "{}"\nimm = "ub"\n{}'
@@ -189,23 +220,53 @@ class GenerateX86(unittest.TestCase):
     def test_a_fixed_rm_field_needs_a_register_only_digit_form(self):
         base = 'op = "nop"\nopcode = 0xD9\nenc = "rm_unread"\nsize = "n"\n'
         message = "needs register_only and a digit"
-        self.rejects(self.form(base + "digit = 0\nrm = 3"), message)
-        self.rejects(self.form(base + "digit = 0\nmemory_only = true\nrm = 3"), message)
-        self.rejects(self.form(base + "register_only = true\nrm = 3"), message)
-        for value in ("8", "-1", "true", '"3"'):
+        for value in ("3", "[2, 3]"):
+            self.rejects(self.form(base + f"digit = 0\nrm = {value}"), message)
+            self.rejects(self.form(base + f"digit = 0\nmemory_only = true\nrm = {value}"), message)
+            self.rejects(self.form(base + f"register_only = true\nrm = {value}"), message)
+        for value in ("8", "-1", "true", '"3"', "[]", "[8]", "[-1, 7]", "[true]", '["3"]', "[[3]]"):
             self.rejects(self.form(base + f"digit = 0\nregister_only = true\nrm = {value}"), "r/m field value 0-7")
-        # A second form on the same opcode and digit is an overlap, whatever its r/m field.
-        self.rejects(self.form('op = "nop"\nopcode = 0xDB\ndigit = 4\nenc = "rm_unread"\nsize = "n"\n'
-                               "register_only = true\nrm = 2"), "overlapping")
-        # The valid shape loads, and the key reaches the generated table.
-        operations, forms, _lane_rules = generate_x86.load(self.form(base + "digit = 0\nregister_only = true\nrm = 7"))
-        self.assertEqual([f["rm"] for f in forms if f["map"] == "1" and f["opcode"] == 0xD9], [7])
-        self.assertIn("register_only: true, fixed_rm: Some(7),", generate_x86.generate(operations, forms, _lane_rules))
+        self.rejects(self.form(base + "digit = 0\nregister_only = true\nrm = [2, 2]"),
+                     "duplicate fixed r/m field values")
 
-    def test_fninit_is_the_only_form_with_a_fixed_rm_field_and_the_only_x87_form(self):
+        # A group can have only one form per digit even when r/m masks are disjoint.
+        for value in ("2", "3", "[2, 3]"):
+            self.rejects(self.form('op = "nop"\nopcode = 0xDB\ndigit = 4\nenc = "rm_unread"\nsize = "n"\n'
+                                   f"register_only = true\nrm = {value}"), "overlapping")
+
+        # The generated byte is a mask, not the immediate ModRM r/m value.
+        # Test both ends of the range, list ordering, and all eight bits.
+        for value, mask in [(str(i), 1 << i) for i in range(8)] + [
+            ("[0, 7]", 0x81), ("[7, 0]", 0x81), ("[0, 1, 2, 3, 4, 5, 6, 7]", 0xFF),
+        ]:
+            operations, forms, lane_rules = generate_x86.load(self.form(base + f"digit = 0\nregister_only = true\nrm = {value}"))
+            indices = [i for i, f in enumerate(forms) if f["map"] == "1" and f["opcode"] == 0xD9]
+            self.assertEqual(len(indices), 1)
+            index = indices[0]
+            self.assertEqual(forms[index]["rm"], mask)
+            rust = generate_x86.generate(operations, forms, lane_rules)
+            records = [line for line in rust.splitlines() if line.startswith("    Form {")]
+            self.assertIn(f"register_only: true, fixed_rm: Some({mask}),", records[index])
+            table = rust.split("pub static ONE_BYTE:", 1)[1].split("\n];", 1)[0]
+            entries = re.findall(r"Entry::(?:Unsupported|Form\(\d+\)|Group\(\d+\))", table)
+            self.assertEqual(len(entries), 256)
+            group = re.fullmatch(r"Entry::Group\((\d+)\)", entries[0xD9])
+            self.assertIsNotNone(group)
+            groups = rust.split("pub static GROUPS:", 1)[1].split(" = [\n", 1)[1].split("\n];", 1)[0].splitlines()
+            expected = [index] + [65535] * 7
+            self.assertEqual(groups[int(group.group(1))].strip(), f"{expected},")
+
+    def test_fixed_rm_fields_match_endbr_rdtscp_and_fninit(self):
         _operations, forms, _lane_rules = generate_x86.load(REGISTRY)
-        fixed = [(f["op"], f["map"], f["opcode"], f["digit"], f["rm"]) for f in forms if f["rm"] is not None]
-        self.assertEqual(fixed, [("fninit", "1", 0xDB, 4, 3)])
+        # Intel SDM Vol. 2: F3 0F 1E FA/FB, 0F 01 F9, DB E3.
+        fixed = [(f["op"], f["map"], f["prefix"], f["opcode"], f["digit"], f["rm"],
+                  f["enc"], f["size"], bool(f.get("register_only")), bool(f.get("memory_only")))
+                 for f in forms if f["rm"] is not None]
+        self.assertCountEqual(fixed, [
+            ("nop", "0f", "f3", 0x1E, 7, 0b00001100, "rm_unread", "n", True, False),
+            ("rdtscp", "0f", "", 0x01, 7, 0b00000010, "rm_unread", "n", True, False),
+            ("fninit", "1", "", 0xDB, 4, 0b00001000, "rm_unread", "n", True, False),
+        ])
         x87 = [f["op"] for f in forms if f["map"] == "1" and 0xD8 <= f["opcode"] <= 0xDF]
         self.assertEqual(x87, ["fninit"])
 

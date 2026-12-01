@@ -1,0 +1,82 @@
+# Run-time lane-divergent EXEC in structured control flow
+
+This page is the contract for the first dynamic execution-mask subset: EXEC
+masks whose value depends on lane data, produced by the SOP1 EXEC-writing
+forms and consumed by vector instructions, `s_mov_b32` restores and the
+EXEC-testing branches. It extends [sop1-saveexec.md](sop1-saveexec.md), which
+covers the forms' bit arithmetic, and [vector-compare.md](vector-compare.md),
+whose section 6 covers run-time uniform branches. Everything here is derived
+from the public AMD "RDNA 2" ISA guide only.
+
+## Model
+
+The compiler does not emit divergent SIMD control flow. As with lane-derived
+VCC (vector-compare.md section 8), every value a wave observes is a pure
+function of the dispatch input words: instructions are evaluated
+unconditionally and each vector register write is a per-lane select between
+the new value and the lane's previous value. A run-time EXEC mask is a
+wave-uniform 32-bit value recomputed by every thread of the wave without any
+cross-thread operation, exactly like a lane-derived VCC_LO. Divergence is
+therefore observational, not structural: inactive lanes compute and discard.
+
+## Producing a run-time EXEC
+
+`s_and_saveexec_b32`, `s_or_saveexec_b32` and `s_xor_saveexec_b32` accept a
+lane-derived VCC_LO as their source while EXEC or VCC is run-time. The
+combination is wave-uniform bit arithmetic on the two masks (guide 12.3):
+the destination SGPR receives the previous EXEC_LO as a run-time wave-uniform
+value, EXEC_LO becomes the combined mask, and SCC becomes a run-time wave
+uniform. The other nine EXEC-writing forms keep their compile-time-only
+restriction in this subset. A run-time EXEC may be restored by
+`s_mov_b32 exec_lo, sD` when `sD` holds a saved run-time mask; the same move
+with a compile-time source resolves EXEC statically as before.
+
+## Consuming a run-time EXEC
+
+- The integer vector instructions of the run-time-branch region contract
+  (vector-compare.md section 6) execute under a run-time EXEC. Each write is
+  predicated per lane: a lane whose EXEC bit is clear keeps its previous
+  value, so the destination must be initialized before the mask first becomes
+  run-time.
+- Vector compares and carry-out forms produce lane masks under a run-time
+  EXEC: the recomputation loop gates each lane with its bit of the
+  recomputed mask, so inactive lanes contribute zero (guide 3.9).
+- Vector memory, scalar memory, image samples, waits and nested run-time
+  branches still require a compile-time full EXEC, as documented for the
+  memory contracts.
+- Scalar instructions execute regardless of the mask (guide 3.3), but a
+  scalar instruction that reads or writes a run-time EXEC or SCC value is
+  limited to the forms above; arbitrary scalar arithmetic on run-time masks
+  is refused.
+
+## Branches on a run-time EXEC
+
+`s_cbranch_execz` and `s_cbranch_execnz` test EXEC_LO as a whole, so they are
+wave-uniform even when the mask is run-time. They share the structured-region
+contract of run-time `s_cbranch_vccz`: forward targets only, the region holds
+only the integer vector forms listed there, every written VGPR was initialized
+before the branch, and the join selects each written VGPR per lane between
+the two paths. `s_cbranch_execnz` enters the subset with the same rules; it
+was not previously decoded.
+
+## Loops
+
+Backward branches remain refused in this subset. Bounded structured loops
+whose trip count is compile-time are already unrolled by the forward-branch
+machinery and need no dynamic support; data-dependent loop masks are future
+work and are documented as a limitation.
+
+## Metal
+
+A run-time EXEC or VCC mask lowers to the wave-recomputation loop of
+vector-compare.md section 8, extended so the recomputation cone reaches
+through the merge selects introduced by predicated writes. Predication itself
+is a per-lane select on the lane's bit of the recomputed mask. No simd or
+threadgroup primitive is used, and memory bounds behavior is unchanged.
+
+## Verification
+
+Expectations are derived lane by lane from the guide, including interleaved
+active sets (alternating bits, boundary lanes, empty and full masks) and the
+exact SCC value after each EXEC-writing form. Both CPU interpreters and
+native Metal with shader validation run the same programs.

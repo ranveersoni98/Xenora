@@ -76,6 +76,22 @@ fn flag_and_byte_operations_match_llvm() {
         ("sxtb w30, w0", |a| a.sxtb_32(30, 0), 0x13001c1e),
         ("sxth w9, w10", |a| a.sxth_32(9, 10), 0x13003d49),
         ("sxth w0, w30", |a| a.sxth_32(0, 30), 0x13003fc0),
+        ("lsl x1, x2, x3", |a| a.lslv(1, 2, 3, true), 0x9ac32041),
+        ("lsl w1, w2, w3", |a| a.lslv(1, 2, 3, false), 0x1ac32041),
+        ("lsr x1, x2, x3", |a| a.lsrv(1, 2, 3, true), 0x9ac32441),
+        ("lsr w1, w2, w3", |a| a.lsrv(1, 2, 3, false), 0x1ac32441),
+        ("asr x4, x5, x6", |a| a.asrv(4, 5, 6, true), 0x9ac628a4),
+        ("asr w4, w5, w6", |a| a.asrv(4, 5, 6, false), 0x1ac628a4),
+        (
+            "ror x10, x11, #17",
+            |a| a.ror_imm(10, 11, 17, true),
+            0x93cb456a,
+        ),
+        (
+            "ror w12, w13, #9",
+            |a| a.ror_imm(12, 13, 9, false),
+            0x138d25ac,
+        ),
     ];
     for (text, emit, word) in cases {
         let mut assembler = Arm64Assembler::new();

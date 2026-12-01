@@ -128,6 +128,9 @@ pub(crate) enum RuntimeLoadError {
         symbol: String,
         detail: String,
     },
+    Registration {
+        detail: String,
+    },
     Memory(crate::memory::MemoryError),
 }
 
@@ -175,6 +178,9 @@ impl fmt::Display for RuntimeLoadError {
                 f,
                 "import {module}!{symbol} is structurally unbindable: {detail}"
             ),
+            Self::Registration { detail } => {
+                write!(f, "catalog registration rejected before mutation: {detail}")
+            }
             Self::Memory(error) => write!(f, "memory error: {error}"),
         }
     }
@@ -262,6 +268,7 @@ pub(crate) fn prepare_runtime_module_load(
     store: &ProvisionedModuleStore,
     root: &str,
     services: &RuntimeServiceKeys,
+    catalog: &crate::services::modules::Modules,
     thread_tls_base: u64,
     memory: &mut GuestMemory,
 ) -> Result<RuntimeLoadPreparation, RuntimeLoadError> {
@@ -413,6 +420,32 @@ pub(crate) fn prepare_runtime_module_load(
         }
     }
 
+    // Validate every catalog registration before the memory transaction, so
+    // a registration failure can never strand prepared memory or a partially
+    // published batch. Execution is single-threaded and cooperative, so the
+    // validation stays exact through the registration itself.
+    let registration_metadata: Vec<_> = graph
+        .modules()
+        .iter()
+        .enumerate()
+        .map(
+            |(index, node)| crate::services::modules::DynamicModuleRegistration {
+                name: node.file_name.clone(),
+                base: bases[index],
+                size: parsed[index].size_of_image,
+                exports: node.exports.clone(),
+                // Validation-only metadata: the registration closure captures
+                // the real detach initializers from the attach sequence.
+                detach: None,
+            },
+        )
+        .collect();
+    if let Err(error) = catalog.validate_dynamic_batch(&registration_metadata) {
+        return Err(RuntimeLoadError::Registration {
+            detail: error.to_string(),
+        });
+    }
+
     let before = memory.clone();
     let prepared = (|| {
         let reservations =
@@ -426,6 +459,13 @@ pub(crate) fn prepare_runtime_module_load(
         let tls = prepare_module_tls(&images, &reservations, memory, thread_tls_base)
             .map_err(RuntimeLoadError::Tls)?;
         for &(index, slot_address) in &service_slots {
+            // Trampoline exposure is deliberately outside the memory
+            // transaction: it is deterministic and idempotent per service
+            // index, and the exposed trampolines are host service dispatch
+            // entries the guest could already reach through any static import
+            // of the same service. A rolled-back preparation therefore leaves
+            // no exploitable guest-visible state behind — nothing in guest
+            // memory references the trampoline.
             let trampoline = services.trampolines.expose(index);
             memory
                 .write_u64_bypass(slot_address, trampoline)
@@ -438,24 +478,26 @@ pub(crate) fn prepare_runtime_module_load(
                 total: binding_plan.slots().len(),
             });
         }
-        Ok((reservations, tls))
+        // Initialization planning stays inside the rollback closure: the
+        // contract is that any preparation error leaves the address space
+        // unchanged.
+        let init_plan = plan_module_initialization(
+            &selected_package,
+            &images,
+            &graph,
+            &reservations,
+            Some(&tls),
+        )
+        .map_err(RuntimeLoadError::InitializationPlan)?;
+        Ok(init_plan)
     })();
-    let (reservations, tls) = match prepared {
+    let init_plan = match prepared {
         Ok(done) => done,
         Err(error) => {
             *memory = before;
             return Err(error);
         }
     };
-
-    let init_plan = plan_module_initialization(
-        &selected_package,
-        &images,
-        &graph,
-        &reservations,
-        Some(&tls),
-    )
-    .map_err(RuntimeLoadError::InitializationPlan)?;
 
     let mut initializers = Vec::new();
     for component in &init_plan.components {
@@ -481,16 +523,14 @@ pub(crate) fn prepare_runtime_module_load(
         }
     }
 
-    let registrations = graph
-        .modules()
-        .iter()
-        .enumerate()
-        .map(|(index, node)| {
+    let registrations = registration_metadata
+        .into_iter()
+        .map(|registration| {
             (
-                node.file_name.clone(),
-                bases[index],
-                parsed[index].size_of_image,
-                node.exports.clone(),
+                registration.name,
+                registration.base,
+                registration.size,
+                registration.exports,
             )
         })
         .collect();
@@ -518,12 +558,25 @@ pub(crate) struct RuntimeLoadTask {
     /// Host service state, for the `ERROR_DLL_INIT_FAILED` last-error of a
     /// zero `DllMain` result.
     pub state: std::sync::Arc<crate::services::ServicesState>,
-    /// Module catalog the batch registered in, for reference retraction.
+    /// Module catalog the batch registered in, so a refused attach unwinds
+    /// every registration.
     pub catalog: crate::services::modules::ModuleCatalog,
-    /// Bases of every module in the batch, retracted together when one
-    /// `DllMain` refuses the attach: the batch's images stay mapped but
-    /// invisible, since memory is never reclaimed.
+    /// Bases of every module in the batch, unwound together when one
+    /// `DllMain` refuses the attach: each leaves the catalog and its image
+    /// memory releases, exactly as the `FreeLibrary` unload path.
     pub bases: Vec<u64>,
+    /// Bases whose `DllMain` attach already completed successfully, in
+    /// initialization order. A refused attach runs their detach sequences
+    /// in reverse before the teardown, matching the failed-attach unwind on
+    /// Windows — the failing module itself never initialized, so it is not
+    /// detached.
+    pub initialized: Vec<u64>,
+    /// Base of the `DllMain` currently in flight, recorded when it is
+    /// entered so a nonzero result completes its module's initialization.
+    pub in_flight: u64,
+    /// Set once a refusal starts the unwind: detach results are ignored and
+    /// the sequence end tears the batch down instead of answering a handle.
+    pub unwinding: bool,
 }
 
 impl crate::imports::CallbackTask for RuntimeLoadTask {
@@ -531,30 +584,78 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
         &mut self,
         result: u64,
         _teb: u64,
-        _memory: &mut GuestMemory,
+        memory: &mut GuestMemory,
     ) -> Result<CallbackStep, ExitReason> {
         if self.pending_dll_main {
             self.pending_dll_main = false;
             if result == 0 {
                 self.calls.clear();
                 self.state.set_last_error(_teb, ERROR_DLL_INIT_FAILED);
+                self.unwinding = true;
+                // The failed attach unwinds completely. Modules whose own
+                // attach already completed receive their detach sequences
+                // first, in reverse initialization order — Windows delivers
+                // DLL_PROCESS_DETACH for a failure-to-load unload, and the
+                // failing module itself is not among them because it never
+                // initialized. When the detach queue is empty the batch
+                // tears down below.
                 if let Some(modules) = self.catalog.get() {
-                    for &base in &self.bases {
-                        modules.retract_dynamic_reference(base);
+                    let mut detaches = VecDeque::new();
+                    for &base in self.initialized.iter().rev() {
+                        if let Some(init) = modules.detach_init(base) {
+                            for callback in init.tls_callbacks {
+                                detaches.push_back(InitializerCall {
+                                    entry: callback,
+                                    args: [base, 0, 0, 0],
+                                    dll_main: false,
+                                });
+                            }
+                            if init.dll_main != 0 {
+                                detaches.push_back(InitializerCall {
+                                    entry: init.dll_main,
+                                    args: [base, 0, 0, 0],
+                                    dll_main: true,
+                                });
+                            }
+                        }
                     }
+                    self.calls = detaches;
                 }
-                return Ok(CallbackStep::Return(0));
+            } else {
+                self.initialized.push(self.in_flight);
             }
         }
         match self.calls.pop_front() {
             Some(call) => {
-                self.pending_dll_main = call.dll_main;
+                if call.dll_main {
+                    // Detach results are ignored, so a `DllMain` inside the
+                    // unwind never re-enters the refusal path.
+                    self.pending_dll_main = !self.unwinding;
+                    self.in_flight = call.args[0];
+                }
                 Ok(CallbackStep::Call {
                     entry: call.entry,
                     args: call.args,
                 })
             }
-            None => Ok(CallbackStep::Return(self.handle)),
+            None => {
+                if self.unwinding {
+                    // Teardown after the last detach: every batch module
+                    // leaves the catalog and its image memory releases,
+                    // exactly as the FreeLibrary unload path does. A later
+                    // load of the same name maps and initializes a fresh
+                    // copy. Static TLS indexes are never reused.
+                    if let Some(modules) = self.catalog.get() {
+                        for &base in &self.bases {
+                            modules.clean_references(base);
+                            let _name = modules.remove_dynamic(base);
+                            memory.release_module_image(base);
+                        }
+                    }
+                    return Ok(CallbackStep::Return(0));
+                }
+                Ok(CallbackStep::Return(self.handle))
+            }
         }
     }
 }
@@ -640,14 +741,103 @@ mod tests {
         memory
             .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
             .unwrap();
-        let first = prepare_runtime_module_load(&store, "aaa.dll", &keys, 0x30000, &mut memory)
-            .expect("first runtime load prepares");
-        let second = prepare_runtime_module_load(&store, "bbb.dll", &keys, 0x30000, &mut memory)
-            .expect("second concurrent runtime load prepares");
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().expect("built-in module catalog");
+        let first =
+            prepare_runtime_module_load(&store, "aaa.dll", &keys, modules, 0x30000, &mut memory)
+                .expect("first runtime load prepares");
+        let second =
+            prepare_runtime_module_load(&store, "bbb.dll", &keys, modules, 0x30000, &mut memory)
+                .expect("second concurrent runtime load prepares");
         assert_ne!(first.root_handle, second.root_handle);
         let intervals = memory.occupied_intervals();
         for pair in intervals.windows(2) {
             assert!(pair[0].1 <= pair[1].0, "overlapping emission: {pair:?}");
+        }
+    }
+
+    /// A refused attach runs the detach sequences of the modules whose own
+    /// attach already completed, in reverse initialization order, then tears
+    /// the whole batch down exactly once: catalog entries, reference traces
+    /// and image memory all leave.
+    #[test]
+    fn refused_attach_detaches_initialized_members_before_teardown() {
+        use crate::services::modules::{DetachInit, DynamicModuleRegistration};
+
+        let mut registry = ImportRegistry::new();
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let catalog_handle = registry.module_catalog.clone();
+        let mut memory = GuestMemory::new();
+        let dep = 0x180_0000_0000u64;
+        let mid = 0x180_0001_0000u64;
+        let root = 0x180_0002_0000u64;
+        for (name, base) in [("dep.dll", dep), ("mid.dll", mid), ("root.dll", root)] {
+            memory
+                .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory
+                .reserve_module_image_span(base, base + 0x1000)
+                .unwrap();
+            catalog_handle
+                .register_dynamic_module(DynamicModuleRegistration {
+                    name: name.to_owned(),
+                    base,
+                    size: 0x1000,
+                    exports: None,
+                    detach: Some(DetachInit {
+                        tls_callbacks: vec![base + 0x100],
+                        dll_main: base + 0x200,
+                    }),
+                })
+                .expect("registration");
+        }
+        let modules = catalog_handle.get().expect("module catalog");
+        // Initialization in progress: dep and mid attached, root's DllMain
+        // is in flight and about to refuse.
+        let mut task = RuntimeLoadTask {
+            calls: VecDeque::new(),
+            handle: root,
+            pending_dll_main: true,
+            state: Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+            catalog: catalog_handle.clone(),
+            bases: vec![dep, mid, root],
+            initialized: vec![dep, mid],
+            in_flight: root,
+            unwinding: false,
+        };
+        // The refusal rebuilds the sequence: mid detaches before dep —
+        // reverse initialization order — each TLS callback before its
+        // DllMain, all with the detach reason zero.
+        use crate::imports::CallbackTask;
+
+        let mut sequence = Vec::new();
+        let mut result = 0u64;
+        loop {
+            match task.resume(result, 0, &mut memory).expect("task steps") {
+                crate::imports::CallbackStep::Call { entry, args } => {
+                    sequence.push(entry);
+                    assert_eq!(args[1], 0, "detach reason");
+                    result = 0;
+                }
+                crate::imports::CallbackStep::Return(value) => {
+                    assert_eq!(value, 0, "a refused attach answers null");
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            sequence,
+            vec![mid + 0x100, mid + 0x200, dep + 0x100, dep + 0x200,],
+            "mid detaches fully before dep, TLS before DllMain each"
+        );
+        // The teardown unwound everything: no catalog entry resolves, the
+        // image memory is gone, and reference traces left nothing behind.
+        for base in [dep, mid, root] {
+            assert!(modules.detach_init(base).is_none(), "catalog {base:x}");
+            assert!(memory.read_u64(base).is_err(), "memory {base:x}");
         }
     }
 }

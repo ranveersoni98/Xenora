@@ -1,0 +1,9 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = trunc.f32 t0
+0014: t2 = ceil.f32 t0
+001c: t3 = rndne.f32 t0
+0024: t4 = floor.f32 t0
+002c: t5 = xor.b32 t1, t2
+0030: t6 = xor.b32 t3, t5
+0034: t7 = xor.b32 t4, t6
+0038: store.u32 output[index], t7

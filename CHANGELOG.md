@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Added an original LLVM-linked PE32+ delay-import witness for named and ordinal exports through the existing provisioned-module runtime. The guest-owned helper checks first-use loading and import address table caching, with unused and missing dependency controls and a missing-export control. The synthetic fixture runs under scheduled DBT and interpreter execution at three quanta. Stock Microsoft helper compatibility, Windows and Xbox execution, and independent acceptance remain unverified (#2368).
+
 - The cooperative guest scheduler exposes an interpreter entry point using the same import registry, thread lifecycle, wait handling and scheduler reports as the ARM64 dynamic binary translator. Interpreted turns have exact instruction budgets and require no native translation cache (#2375).
 
 - Extend the dependency-chain fixture with guest-observed unload ordering and exact-once release. The original load checksum remains required, and both module handles must disappear after the root cascade. A second consumer verifies that a separately referenced dependency stays callable after root release and unloads after its own final release (#2066).

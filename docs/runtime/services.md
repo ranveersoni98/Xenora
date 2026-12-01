@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 457 |
+| Services with a declared ABI | 459 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 442 |
-| Unique handler implementations | 398 |
+| Generated adapters | 444 |
+| Unique handler implementations | 400 |
 | Implemented | 141 |
-| Partial | 316 |
+| Partial | 318 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 457 |
-| API-set aliases (not services) | 400 |
+| Conformance-tested through guest dispatch | 459 |
+| API-set aliases (not services) | 406 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -468,10 +468,12 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!GetFileSize` | `(handle: ptr, high_out: ptr) -> u64` | partial | with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable high word, answering the documented 0xFFFFFFFF failure value exactly as documented |
-| `kernel32.dll!GetFileSizeEx` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for a null or unwritable output, exactly as documented |
-| `kernel32.dll!GetFileTime` | `(handle: ptr, creation_out: ptr, access_out: ptr, write_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable output, exactly as documented; the times are the tracked ones, defaulting to the Unix epoch rather than an invented time |
-| `kernel32.dll!FlushFileBuffers` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_ACCESS_DENIED for a file without write access, exactly as documented |
+| `kernel32.dll!GetFileAttributesW` | `(path: ptr) -> u64` | partial | with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented |
+| `kernel32.dll!GetFileAttributesA` | `(path: ptr) -> u64` | partial | with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented |
+| `kernel32.dll!GetFileAttributesExW` | `(path: ptr, class: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented |
+| `kernel32.dll!GetFileAttributesExA` | `(path: ptr, class: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented |
+| `kernel32.dll!SetFileAttributesW` | `(path: ptr, attributes: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented |
+| `kernel32.dll!SetFileAttributesA` | `(path: ptr, attributes: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

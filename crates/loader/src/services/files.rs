@@ -4079,3 +4079,140 @@ pub(super) fn get_file_time_typed(
     }
     Ok(1)
 }
+
+pub(super) fn get_file_attributes_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    class: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if class != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw) = reader(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(path) = resolve_bare_path(state, &raw) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if output == 0 {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let (attributes, size) = if path.is_empty() || objects.directories.contains(&path) {
+        (0x10u32, 0u64)
+    } else if objects.symlinks.contains_key(&path) {
+        (0x80u32 | 0x400, 0u64)
+    } else if let Some(content) = objects.files.get(
+        objects
+            .hardlinks
+            .get(&path)
+            .map_or(path.as_str(), String::as_str),
+    ) {
+        (0x80u32, content.len() as u64)
+    } else {
+        let parent = parent(&path);
+        let error = if parent.is_empty() || objects.directories.contains(parent) {
+            FILE_NOT_FOUND
+        } else {
+            PATH_NOT_FOUND
+        };
+        return state.fail(teb, error, 0);
+    };
+    memory
+        .write_u32(output, attributes)
+        .map_err(ExitReason::MemoryFault)?;
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str);
+    let times = objects
+        .file_times
+        .get(times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    for (slot, offset) in [4u64, 12, 20].into_iter().enumerate() {
+        memory
+            .write_u64(output + offset, times[slot])
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    memory
+        .write_u32(output + 28, (size >> 32) as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(output + 32, size as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn set_file_attributes_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    attributes: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if attributes != 0x80 && attributes != 0x20 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    if !objects.files.contains_key(&path)
+        && !objects.hardlinks.contains_key(&path)
+        && !objects.directories.contains(&path)
+    {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_attributes_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
+    let reader = if narrow {
+        kernel32_path_a
+    } else {
+        kernel32_path_w
+    };
+    let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_ATTRIBUTES);
+    };
+    let objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&path) {
+        return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
+    }
+    if objects.symlinks.contains_key(&path) {
+        return Ok(0x80 | 0x400); // normal bits under FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
+        return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
+    }
+    let parent = parent(&path);
+    let error = if parent.is_empty() || objects.directories.contains(parent) {
+        FILE_NOT_FOUND
+    } else {
+        PATH_NOT_FOUND
+    };
+    state.fail(teb, error, INVALID_ATTRIBUTES)
+}

@@ -5414,3 +5414,22 @@ service ucrtbase.dll wcsncpy(dst: ptr, src: ptr, count: u64) -> u64
     fails never of its own: the copy zero-pads the remaining width exactly as the CRT documents; stops the guest for memory it cannot read or write
     ref wchar.h wcsncpy
     test crt_probe_strings::wcsncpy_pads_the_remaining_width_with_zeroes
+
+
+service kernel32.dll ReadFile(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64
+    handler read_file
+    status partial
+    fails zero with ERROR_NOT_SUPPORTED for the overlapped form or a blocking pipe read the synchronous world cannot serve, ERROR_ACCESS_DENIED for a write-end read, a read without access or a directory handle, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer or count the guest cannot write, and the broken-pipe error when the read end is gone, exactly as documented
+    ref fileapi.h ReadFile
+    test runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file
+    test crt_files::a_file_written_through_a_c_stream_is_read_through_win32
+
+
+service kernel32.dll WriteFile(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64
+    handler write_file
+    status partial
+    fails zero with ERROR_NOT_SUPPORTED for the overlapped form, ERROR_ACCESS_DENIED for a read-end write or a write without access, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer the guest cannot read, and disk-full when the transfer would exceed the machine's byte budget, exactly as documented
+    ref fileapi.h WriteFile
+    test runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file
+    test crt_files::a_file_written_through_win32_is_read_through_a_c_stream
+

@@ -257,7 +257,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         }
         let mut context = ServiceContext {
             state: &query_state,
-            state_arc: &query_state,
             memory,
             teb,
         };

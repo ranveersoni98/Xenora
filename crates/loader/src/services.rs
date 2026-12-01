@@ -1669,6 +1669,52 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// ReadFile transfers bytes from the file or pipe at its position.
+    pub fn read_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            false,
+        )
+    }
+
+    /// WriteFile transfers bytes into the file or pipe at its position.
+    pub fn write_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            true,
+        )
+    }
+
     // The probe string and conversion services; `crt_probe_strings.rs`
     // documents the secure-copy and tokenizing contracts.
     pub use super::crt_probe_strings::{

@@ -51,10 +51,20 @@ done
 # The typed throw/catch produces a direct type_info vftable relocation. Keep
 # the compiler object intact without supplying Microsoft runtime data.
 compile -DTHROW_WITNESS -o "$out/typed-throw.obj"
+"$clang" --target=x86_64-pc-windows-msvc -c "$here/../msvc-eh3-scalar/inert_type_info_vtable.s" -o type-info.obj
 compile -DRETHROW_WITNESS -o rethrow.obj
+compile -DCLASS_WITNESS -o class.obj
+compile -DCLASS_VALUE_WITNESS -o class-value.obj
+compile -DCLASS_COPY_WITNESS -o class-copy.obj
 compile -o normal.obj
 
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/rethrow.exe" rethrow.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/class.exe" class.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/class-value.exe" class-value.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/class-copy.exe" class-copy.obj type-info.obj kernel32.lib vcruntime140.lib
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/normal.exe" normal.obj kernel32.lib

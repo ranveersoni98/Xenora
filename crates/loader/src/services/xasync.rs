@@ -551,6 +551,59 @@ mod tests {
     }
 
     #[test]
+    fn waiting_status_blocks_only_pending_operations() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1300;
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let status = registry
+            .resolve(MODULE, &ImportName::Name("XAsyncGetStatus".into()))
+            .unwrap();
+        let complete = registry
+            .resolve(MODULE, &ImportName::Name("XAsyncComplete".into()))
+            .unwrap();
+        let mut cpu = CpuState::new(0, args.rsp);
+        memory.write_u64(block, queue).unwrap();
+        args.rcx = block;
+        assert!(matches!(
+            xasync_begin_start(&state, &args, &mut memory),
+            Ok(CallbackStart::Call { .. })
+        ));
+        args.rdx = 0;
+        assert_eq!(
+            (status.handler)(&args, &mut cpu, &mut memory),
+            Ok(E_PENDING)
+        );
+        args.rdx = 1;
+        assert_eq!(
+            (status.handler)(&args, &mut cpu, &mut memory),
+            Err(ExitReason::GuestBlocked)
+        );
+        args.rcx = block + 64;
+        assert_eq!(
+            (status.handler)(&args, &mut cpu, &mut memory),
+            Ok(E_INVALIDARG)
+        );
+        args.rcx = block;
+        args.rdx = E_PENDING;
+        assert_eq!((complete.handler)(&args, &mut cpu, &mut memory), Ok(0));
+        args.rdx = 1;
+        assert_eq!(
+            (status.handler)(&args, &mut cpu, &mut memory),
+            Err(ExitReason::GuestBlocked)
+        );
+        args.rdx = E_INVALIDARG;
+        assert_eq!((complete.handler)(&args, &mut cpu, &mut memory), Ok(0));
+        for wait in [0, 1] {
+            args.rdx = wait;
+            assert_eq!(
+                (status.handler)(&args, &mut cpu, &mut memory),
+                Ok(E_INVALIDARG)
+            );
+        }
+    }
+
+    #[test]
     fn begin_does_not_publish_or_write_partially_when_provider_data_is_unmapped() {
         let (state, mut memory, mut args, queue) = begin_fixture();
         let block = 0x1fd8;

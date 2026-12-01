@@ -1654,6 +1654,132 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// OpenFixturePlatform: flip the lifecycle flag open.
+    pub fn open_fixture_platform(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::set_fixture_platform_active(context.state, context.teb, true)
+    }
+
+    /// CloseFixturePlatform: flip the lifecycle flag closed.
+    pub fn close_fixture_platform(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::set_fixture_platform_active(context.state, context.teb, false)
+    }
+
+    /// GetFixtureApplicationId: the fixture application identifier while open.
+    pub fn get_fixture_application_id(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_application_id(context.state, context.teb)
+    }
+
+    /// SetFixtureSetting: store one setting value.
+    pub fn set_fixture_setting(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::platform_fixture::set_fixture_setting(context.state, context.teb, key, value)
+    }
+
+    /// GetFixtureSetting: read one setting value through the out pointer.
+    pub fn get_fixture_setting(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_setting(
+            context.state,
+            context.memory,
+            context.teb,
+            key,
+            output,
+        )
+    }
+
+    /// GetFixturePlatformCapabilities: the local capability bits while open.
+    pub fn get_fixture_platform_capabilities(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_platform_capabilities(context.state, context.teb)
+    }
+
+    /// GetFixtureSaveQuota: the byte quota and the bytes in use.
+    pub fn get_fixture_save_quota(context: &mut ServiceContext<'_>, output: u64) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_save_quota(
+            context.state,
+            context.memory,
+            context.teb,
+            output,
+        )
+    }
+
+    /// WriteFixtureSave: store one slot payload within the quotas.
+    pub fn write_fixture_save(
+        context: &mut ServiceContext<'_>,
+        slot: u64,
+        source: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        super::platform_fixture::write_fixture_save(
+            context.state,
+            context.memory,
+            context.teb,
+            slot,
+            source,
+            size,
+        )
+    }
+
+    /// GetFixtureSaveSize: the payload byte count.
+    pub fn get_fixture_save_size(context: &mut ServiceContext<'_>, slot: u64) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_save_size(context.state, context.teb, slot)
+    }
+
+    /// ReadFixtureSave: copy the slot payload into the caller's buffer.
+    pub fn read_fixture_save(
+        context: &mut ServiceContext<'_>,
+        slot: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        super::platform_fixture::read_fixture_save(
+            context.state,
+            context.memory,
+            context.teb,
+            slot,
+            output,
+            capacity,
+        )
+    }
+
+    /// DeleteFixtureSave: drop the slot.
+    pub fn delete_fixture_save(context: &mut ServiceContext<'_>, slot: u64) -> Outcome<u64> {
+        super::platform_fixture::delete_fixture_save(context.state, context.teb, slot)
+    }
+
+    /// CreateFixtureProfile: mint the next profile identifier.
+    pub fn create_fixture_profile(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::create_fixture_profile(context.state, context.teb)
+    }
+
+    /// SelectFixtureProfile: select an existing profile.
+    pub fn select_fixture_profile(context: &mut ServiceContext<'_>, next: u64) -> Outcome<u64> {
+        super::platform_fixture::select_fixture_profile(context.state, context.teb, next)
+    }
+
+    /// GetSelectedFixtureProfile: the current selection.
+    pub fn get_selected_fixture_profile(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::get_selected_fixture_profile(context.state, context.teb)
+    }
+
+    /// PollFixtureProfileChange: deliver the oldest queued change record.
+    pub fn poll_fixture_profile_change(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        super::platform_fixture::poll_fixture_profile_change(
+            context.state,
+            context.memory,
+            context.teb,
+            output,
+        )
+    }
+
     pub fn crypt_acquire_context_a(
         context: &mut ServiceContext<'_>,
         output: u64,

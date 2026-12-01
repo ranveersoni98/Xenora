@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 953 |
+| Services with a declared ABI | 975 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 938 |
-| Unique handler implementations | 864 |
+| Generated adapters | 960 |
+| Unique handler implementations | 885 |
 | Implemented | 208 |
-| Partial | 738 |
+| Partial | 760 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 953 |
-| API-set aliases (not services) | 805 |
+| Conformance-tested through guest dispatch | 975 |
+| API-set aliases (not services) | 827 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -972,3 +972,25 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!CopyFileW` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
 | `kernel32.dll!CopyFileA` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
 | `kernel32.dll!GetTempFileNameA` | `(directory: ptr, prefix: ptr, unique: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented |
+| `ucrtbase.dll!_findfirst64i32` | `(input: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for an invalid pattern; unreadable guest memory can fault, ENOENT for a missing directory or no match, EACCES for an output the guest cannot write, and ENOMEM beyond the snapshot budget, exactly as the CRT error channel documents them |
+| `ucrtbase.dll!_findnext64i32` | `(handle: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for a handle that is not a search, ENOENT when the snapshot is exhausted, and EACCES for an output the guest cannot write, exactly as the CRT error channel documents them |
+| `ucrtbase.dll!_findclose` | `(handle: ptr) -> u64` | partial | with -1 and EBADF for a handle that is not a search, exactly as the CRT error channel documents it |
+| `ucrtbase.dll!_fullpath` | `(buffer: ptr, input: ptr, size: u64) -> u64` | partial | null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated or the output cannot be written in this model; unreadable guest input can fault |
+| `kernel32.dll!FindFirstVolumeW` | `(buffer: ptr, capacity: u64) -> u64` | partial | with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model |
+| `kernel32.dll!FindFirstVolumeA` | `(buffer: ptr, capacity: u64) -> u64` | partial | with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model |
+| `kernel32.dll!FindNextVolumeW` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model |
+| `kernel32.dll!FindNextVolumeA` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model |
+| `kernel32.dll!GetVolumeInformationW` | `(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model |
+| `kernel32.dll!GetVolumeInformationA` | `(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model |
+| `kernel32.dll!GetVolumeNameForVolumeMountPointW` | `(point: ptr, out: ptr, capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model |
+| `kernel32.dll!GetVolumeNameForVolumeMountPointA` | `(point: ptr, out: ptr, capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model |
+| `kernel32.dll!GetVolumePathNamesForVolumeNameW` | `(name: ptr, out: ptr, capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model |
+| `kernel32.dll!GetVolumePathNamesForVolumeNameA` | `(name: ptr, out: ptr, capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model |
+| `kernel32.dll!GetDiskFreeSpaceA` | `(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64` | partial | 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter |
+| `kernel32.dll!GetDiskFreeSpaceW` | `(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64` | partial | 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter |
+| `kernel32.dll!ReadFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero for unsupported transfer sizes, unsupported overlapped/pipe shapes or a blocking pipe read, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unwritable output or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled |
+| `kernel32.dll!WriteFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero for unsupported transfer sizes or overlapped/pipe shapes, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unreadable input or unwritable count, disk or pipe budget exhaustion, a closed pipe reader or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled |
+| `kernel32.dll!WriteConsoleOutputW` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
+| `kernel32.dll!WriteConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
+| `kernel32.dll!ReadConsoleOutputW` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
+| `kernel32.dll!ReadConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |

@@ -12,7 +12,7 @@ retired prototype's fixture and coverage record is in
 ## Architecture and technical design
 
 - [Interface contracts](interfaces.md) — Translated shader stages, guest services, native command submission, and synthetic textures.
-- [Fixture memory model](adr/0003-demo-memory-model.md) and [CPU boundary](adr/0004-cpu-boundary.md) — Buffer bindings, guest address translation, and dependency direction.
+- [Fixture memory model](adr/0003-demo-memory-model.md), [shared MUBUF output memory](adr/0005-mubuf-shared-output-memory.md) and [CPU boundary](adr/0004-cpu-boundary.md) — Buffer bindings, bounded multi-word access, atomics, guest address translation, and dependency direction.
 
 ## Native Metal graphics
 
@@ -29,6 +29,7 @@ retired prototype's fixture and coverage record is in
 - [gfx1030 semantic campaign](coordination/rdna2-campaign.md) — P0 family backlog, ownership, and verification checkpoints.
 - [MIMG explicit-LOD 2D sampling](shaders/mimg.md) — `IMAGE_SAMPLE_LZ` and `IMAGE_SAMPLE_L`, their T#/S# contract, refusals and Metal binding.
 - [RDNA 2 execution-semantics preparation](shaders/rdna2-preparation.md) — Research-only vectors, contracts and syntax fixtures for packed dot products, EXEC-writing compares, FMA, image loads, DS, multi-word MUBUF, loops and DPP.
+- [Indexed buffer memory and atomics](shaders/buffer-memory.md) — Multi-word MUBUF accesses, disjoint output memory, atomic wait rules and the Metal mapping.
 - [SOP1 EXEC-writing forms](shaders/sop1-saveexec.md) — The twelve Wave32 forms that read, combine and rewrite the execution mask.
 - [SOP2 scalar ALU](shaders/scalar-alu.md) — Supported scalar add, subtract and bitwise forms, their SCC rules and sources.
 - [Semantic registry](shaders/semantic-registry.md) — How to add an instruction form: registry fields, validation, generation and the independence rule.

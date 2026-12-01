@@ -1,0 +1,11 @@
+0000: t0 = lane.index
+0000: t1 = const.u32 0x00000002
+0004: t2 = lshl.b32 t0, t1
+0008: t3 = buffer.load.u32 input[t2 + 0]
+0008: t4 = buffer.load.u32 input[t2 + 1]
+0008: t5 = buffer.load.u32 input[t2 + 2]
+0008: t6 = buffer.load.u32 input[t2 + 3]
+0014: t7 = add.u32 t3, t4
+001c: t8 = add.u32 t5, t6
+0024: t9 = add.u32 t7, t8
+002c: store.u32 output[index], t9

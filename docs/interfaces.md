@@ -332,8 +332,8 @@ Service imports resolve through a snapshot of the registry's resolution keys
 captured before the registry moved into the engine, and bind through the
 shared dynamic-trampoline table; explicit stubs and service data imports are
 refused before mutation. After preparation, each image registers in the
-kernel32 dynamic-module catalog — process-resident and pinned, since
-unloading does not exist — and then the initializers run as a bounded
+kernel32 dynamic-module catalog with its incoming references, and then the
+initializers run as a bounded
 callback-task sequence on the calling thread: TLS callbacks first, then
 `DllMain(DLL_PROCESS_ATTACH)`, in dependency order. A zero `DllMain` result
 fails the load with `ERROR_DLL_INIT_FAILED` and unwinds the batch completely:
@@ -344,6 +344,42 @@ module then leaves the catalog, its reference traces drop and its image memory
 releases. Acquired references to pre-existing providers are released without
 resetting providers still owned by another root. A later load of the same name maps and
 initializes a fresh copy.
+The extended forms `LoadLibraryExA/W` use the same callback-driven module
+lifecycle when the flags are zero. The reserved file handle must be null.
+For `LOAD_LIBRARY_SEARCH_APPLICATION_DIR`, `LOAD_LIBRARY_SEARCH_SYSTEM32`
+and `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`, the host can place immutable
+snapshots at the corresponding synthetic application or system location using
+`ProvisionedModuleStore::insert_at`. Ordinary insertion places a snapshot
+in the application location. Default directories include both provisioned
+locations; dynamically added user directories are unsupported. The selected
+locations restrict fresh roots and their fresh dependencies, while resident
+modules remain available for reference acquisition. Built-ins remain
+available through the service registry. A catalog-only built-in that has
+no live references cannot be loaded as a data view, since its executable
+identity has no provisioned file snapshot. No guest request searches a host
+directory.
+
+The data-file, exclusive data-file and image-resource flags
+(`LOAD_LIBRARY_AS_DATAFILE`, `LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE`,
+`LOAD_LIBRARY_AS_IMAGE_RESOURCE`) reuse a counted executable module if it
+is resident. Nested loads of a module that is initializing or unloading
+are refused, including data modes. Otherwise each call returns its own
+opaque handle with an immutable, read-only and non-executable mapping of the
+authorized snapshot.
+File views retain file offsets and image views expand sections to their
+virtual offsets with zero-filled gaps. A combination of the image-resource
+flag and either data-file flag selects image layout. All snapshots are
+immutable independently of the mode; Xenora owns no live host file to lock
+exclusively. These mappings neither bind imports nor run initializers and
+do not enter module-name, image-range or export lookup. They retain at most
+64 MiB of mapped data over 1024 simultaneous handles, and `FreeLibrary`
+releases exactly the selected mapping. Resource lookup APIs and host
+file-sharing semantics remain outside this contract. The legacy
+`DONT_RESOLVE_DLL_REFERENCES`, dynamic-directory, alternate-search and
+trust-control flags are explicitly unsupported, and the two data-file flags
+cannot be combined. This bounded behavior follows the public
+[LoadLibraryEx contract](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexa)
+and [FreeLibrary contract](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-freelibrary).
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
 Every scheduled worker reserves a static TLS pointer array, even before the
 process has loaded any TLS-bearing DLL. Runtime module preparation chooses
@@ -408,7 +444,7 @@ as specified by PE/COFF, while `DllMain` receives a nonnull termination
 argument. During detach, loaded modules remain visible and callable while all
 new owning loads, pins and releases are refused. Completed shutdown releases
 the runtime ownership set (including unfinished loads, references, pins and TLS
-storage), signals the calling thread with the first requested status and closes
+storage and nonexecuting module views), signals the calling thread with the first requested status and closes
 process service state. The scheduler later reclaims an exiting worker's active
 stack, while retaining main startup memory for inspection.
 `TerminateProcess` on the current-process pseudo-handle and recursive calls to

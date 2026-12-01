@@ -320,15 +320,17 @@ fn allocation_result(
 
 const ERANGE: u32 = 34;
 
+#[allow(clippy::too_many_arguments)]
 fn parse_integer(
     memory: &mut GuestMemory,
-    args: &Win64Args,
+    address: u64,
+    end: u64,
+    mut radix: u32,
     teb: u64,
     signed: bool,
     wide_result: bool,
     unit: StringUnit,
 ) -> Result<u64, ExitReason> {
-    let (address, end, mut radix) = (args.rcx, args.rdx, args.r8 as u32);
     if address == 0 || (radix != 0 && !(2..=36).contains(&radix)) {
         if end != 0 {
             memory
@@ -413,31 +415,45 @@ fn parse_integer(
     })
 }
 
-pub(super) fn register_conversions(registry: &mut ImportRegistry) {
-    for (symbol, signed, wide_result, unit) in [
-        ("strtol", true, false, StringUnit::Byte),
-        ("strtoul", false, false, StringUnit::Byte),
-        ("wcstol", true, false, StringUnit::Wide),
-        ("wcstoul", false, false, StringUnit::Wide),
-        ("strtoll", true, true, StringUnit::Byte),
-        ("strtoull", false, true, StringUnit::Byte),
-        ("wcstoll", true, true, StringUnit::Wide),
-        ("wcstoull", false, true, StringUnit::Wide),
-        ("_strtoi64", true, true, StringUnit::Byte),
-        ("_strtoui64", false, true, StringUnit::Byte),
-        ("_wcstoi64", true, true, StringUnit::Wide),
-        ("_wcstoui64", false, true, StringUnit::Wide),
-    ] {
-        registry.register(UCRT, symbol, move |args, cpu, memory| {
-            parse_integer(memory, args, cpu.gs_base, signed, wide_result, unit)
-        });
-        registry.alias("api-ms-win-crt-convert-l1-1-0.dll", UCRT, symbol);
-        // The legacy CRT exports the narrow integer parses under the same
-        // names; the wide forms are the legacy CRT's own spellings too.
-        registry.alias(MSVCRT, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
-    }
+// ---- typed integer conversions, one per catalog handler ----
+
+macro_rules! integer_conversion {
+    ($name:ident, $signed:expr, $wide_result:expr, $unit:expr) => {
+        /// The integer parse reads the text, reports the end pointer and the
+        /// conversion errors through errno exactly as documented.
+        pub(super) fn $name(
+            memory: &mut GuestMemory,
+            teb: u64,
+            text: u64,
+            end: u64,
+            radix: u64,
+        ) -> Result<u64, ExitReason> {
+            parse_integer(
+                memory,
+                text,
+                end,
+                radix as u32,
+                teb,
+                $signed,
+                $wide_result,
+                $unit,
+            )
+        }
+    };
 }
+
+integer_conversion!(crt_strtol, true, false, StringUnit::Byte);
+integer_conversion!(crt_strtoul, false, false, StringUnit::Byte);
+integer_conversion!(crt_wcstol, true, false, StringUnit::Wide);
+integer_conversion!(crt_wcstoul, false, false, StringUnit::Wide);
+integer_conversion!(crt_strtoll, true, true, StringUnit::Byte);
+integer_conversion!(crt_strtoull, false, true, StringUnit::Byte);
+integer_conversion!(crt_wcstoll, true, true, StringUnit::Wide);
+integer_conversion!(crt_wcstoull, false, true, StringUnit::Wide);
+integer_conversion!(crt_strtoi64, true, true, StringUnit::Byte);
+integer_conversion!(crt_strtoui64, false, true, StringUnit::Byte);
+integer_conversion!(crt_wcstoi64, true, true, StringUnit::Wide);
+integer_conversion!(crt_wcstoui64, false, true, StringUnit::Wide);
 
 /// The console key input of the legacy CRT. `_getch` reads one key
 /// without echo and `_getche` with it, directly from the console rather
@@ -968,36 +984,47 @@ pub(super) fn register_conio(registry: &mut ImportRegistry) {
     }
 }
 
-pub(super) fn register_errno(registry: &mut ImportRegistry) {
-    registry.register(UCRT, "_errno", |_, cpu, memory| {
-        memory
-            .crt_errno_address(cpu.gs_base)
-            .map_err(ExitReason::MemoryFault)
-    });
-    registry.register(UCRT, "_set_errno", |args, cpu, memory| {
-        set_errno(memory, cpu.gs_base, args.rcx as u32)?;
-        Ok(0)
-    });
-    registry.register(UCRT, "_get_errno", |args, cpu, memory| {
-        if args.rcx == 0 {
-            set_errno(memory, cpu.gs_base, EINVAL)?;
-            return Ok(u64::from(EINVAL));
-        }
-        let address = memory
-            .crt_errno_address(cpu.gs_base)
-            .map_err(ExitReason::MemoryFault)?;
-        let value = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_u32(args.rcx, value)
-            .map_err(ExitReason::MemoryFault)?;
-        Ok(0)
-    });
-    for symbol in ["_errno", "_set_errno", "_get_errno"] {
-        registry.alias("api-ms-win-crt-runtime-l1-1-0.dll", UCRT, symbol);
-        // The legacy CRT carries the same errno accessors.
-        registry.alias(MSVCRT, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
+// ---- typed errno accessors, one per catalog handler ----
+
+/// _errno answers the address of the calling thread's errno.
+pub(super) fn crt_errno_address_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+) -> Result<u64, ExitReason> {
+    memory
+        .crt_errno_address(teb)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// _set_errno stores the value in the calling thread's errno.
+pub(super) fn crt_set_errno_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+    value: u64,
+) -> Result<u64, ExitReason> {
+    set_errno(memory, teb, value as u32)?;
+    Ok(0)
+}
+
+/// _get_errno copies the calling thread's errno through the out pointer; a
+/// null pointer is itself the EINVAL error exactly as documented.
+pub(super) fn crt_get_errno_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    if out == 0 {
+        set_errno(memory, teb, EINVAL)?;
+        return Ok(u64::from(EINVAL));
     }
+    let address = memory
+        .crt_errno_address(teb)
+        .map_err(ExitReason::MemoryFault)?;
+    let value = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(out, value)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(0)
 }
 
 // ---- typed heap allocation, one per catalog handler ----
@@ -1945,8 +1972,10 @@ fn the_legacy_crt_aliases_the_integer_parses_and_the_console_keys_stop() {
     use crate::import_table::ImportName;
 
     let mut registry = ImportRegistry::new();
-    register_conversions(&mut registry);
-    register_conio(&mut registry);
+    let state = std::sync::Arc::new(super::ServicesState::new(std::sync::Arc::new(
+        super::MockClock::new(0),
+    )));
+    super::register_standard_services(&mut registry, state);
     // The legacy CRT resolves the integer parses through the alias: the
     // strtol family busybox imports from msvcrt.dll is the ucrtbase engine.
     for symbol in [

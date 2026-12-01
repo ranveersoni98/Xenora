@@ -39,8 +39,10 @@ fn interpolated_lod_selects_distinct_mips_in_one_draw() {
     let shader = compile_graphics(Architecture::Gfx1030, VS, &pixel_shader(true)).unwrap();
     assert_eq!(shader.msl.matches(".sample(").count(), 1);
     let gpu = NativeCompute::new().unwrap();
-    let l0 = [11, 12, 13, 14].repeat(4);
-    let l1 = [51, 52, 53, 54].repeat(2);
+    let l0 = [
+        11, 12, 13, 14, 21, 22, 23, 24, 31, 32, 33, 34, 41, 42, 43, 44,
+    ];
+    let l1 = [51, 52, 53, 54, 61, 62, 63, 64];
     let l2 = [91, 92, 93, 94];
     let levels = [
         Rgba8MipLevel::new_packed(0, 4, 1, &l0),
@@ -53,30 +55,47 @@ fn interpolated_lod_selects_distinct_mips_in_one_draw() {
         &levels,
     )
     .unwrap();
-    let sampler = MetalSampler::new(gpu.device(), SamplerDesc::nearest_clamp()).unwrap();
-    // At pixel centers the interpolated LOD is 0, 1, 2, 3. Level 3 clamps
-    // to the last available mip. The selected channels occupy v2,v3,v4.
     let positions = [[-1., -1., 0., 1.], [3., -1., 0., 1.], [-1., 3., 0., 1.]];
-    let attrs = [
-        [0.5, 0.5, -0.5, 1.],
-        [0.5, 0.5, 7.5, 1.],
-        [0.5, 0.5, -0.5, 1.],
-    ];
-    let frame = gpu
-        .render_rgba8_sampled(
-            &shader.msl,
-            [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
-            &positions,
-            &attrs,
-            [4, 1],
-            [0; 4],
-            Some((&texture, &sampler)),
-        )
-        .unwrap();
-    assert_eq!(
-        frame,
-        [
-            11, 13, 14, 255, 51, 53, 54, 255, 91, 93, 94, 255, 91, 93, 94, 255
-        ]
-    );
+    let nearest = SamplerDesc::nearest_clamp();
+    // Each row names the expected texels directly (R,B,A from the texture,
+    // then the original v5). U at the four pixel centers is 1/8,3/8,5/8,7/8.
+    const LEVEL0_X0: [u8; 4] = [11, 13, 14, 255];
+    const LEVEL0_X1: [u8; 4] = [21, 23, 24, 255];
+    const LEVEL1_X0: [u8; 4] = [51, 53, 54, 255];
+    const LEVEL1_X1: [u8; 4] = [61, 63, 64, 255];
+    const LEVEL2_X0: [u8; 4] = [91, 93, 94, 255];
+    for (first_lod, desc, expected) in [
+        (0.0, nearest, [LEVEL0_X0, LEVEL1_X0, LEVEL2_X0, LEVEL2_X0]), // level 3 clamps to the texture extent
+        (-0.75, nearest, [LEVEL0_X0, LEVEL0_X1, LEVEL1_X1, LEVEL2_X0]), // nearest levels 0,0,1,2
+        (-0.25, nearest, [LEVEL0_X0, LEVEL1_X0, LEVEL2_X0, LEVEL2_X0]), // nearest levels 0,1,2,2
+        (
+            0.0,
+            nearest.with_lod_range(1.0, 1.0),
+            [LEVEL1_X0, LEVEL1_X0, LEVEL1_X1, LEVEL1_X1],
+        ),
+    ] {
+        let sampler = MetalSampler::new(gpu.device(), desc).unwrap();
+        let left = first_lod - 0.5;
+        let attrs = [
+            [0., 0.5, left, 1.],
+            [2., 0.5, left + 8., 1.],
+            [0., 0.5, left, 1.],
+        ];
+        let frame = gpu
+            .render_rgba8_sampled(
+                &shader.msl,
+                [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
+                &positions,
+                &attrs,
+                [4, 1],
+                [0; 4],
+                Some((&texture, &sampler)),
+            )
+            .unwrap();
+        assert_eq!(
+            frame,
+            expected.as_flattened(),
+            "first LOD {first_lod}, sampler {desc:?}"
+        );
+    }
 }

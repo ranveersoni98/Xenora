@@ -5067,6 +5067,7 @@ service kernel32.dll FileTimeToSystemTime(filetime: ptr, system_time: ptr) -> u6
     handler filetime_to_system_time
     status partial
     fails 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented
+    alias api-ms-win-core-timezone-l1-1-0.dll
     ref timezoneapi.h FileTimeToSystemTime
     test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
 
@@ -5074,6 +5075,7 @@ service kernel32.dll SystemTimeToFileTime(system_time: ptr, filetime: ptr) -> u6
     handler system_time_to_filetime
     status partial
     fails 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented
+    alias api-ms-win-core-timezone-l1-1-0.dll
     ref timezoneapi.h SystemTimeToFileTime
     test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
 
@@ -5081,6 +5083,7 @@ service kernel32.dll QueryUnbiasedInterruptTime(out: ptr) -> u64
     handler query_unbiased_interrupt_time
     status partial
     fails never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented
+    alias api-ms-win-core-realtime-l1-1-0.dll
     ref realtimeapiset.h QueryUnbiasedInterruptTime
     test runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit
     test runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock
@@ -7473,3 +7476,23 @@ service ucrtbase.dll asinf(x: f32) -> f32
     fails the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input
     ref math.h asinf
     test crt_math_special_values_follow_annex_f
+
+# The sleeping surface of kernel32. No APCs can be queued, so an alertable
+# SleepEx always runs to completion; a thread attached to the scheduler
+# yields through it while a detached one advances the injected clock.
+
+service kernel32.dll Sleep(millis: u32) -> u64
+    handler sleep
+    status partial
+    fails never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported
+    ref synchapi.h Sleep
+    alias api-ms-win-core-synch-l1-2-0.dll
+    test runtime_sysinfo::sleeping_advances_the_injected_clock
+
+service kernel32.dll SleepEx(millis: u32, alertable: u64) -> u64
+    handler sleep_ex
+    status partial
+    fails never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported
+    ref synchapi.h SleepEx
+    alias api-ms-win-core-synch-l1-1-0.dll
+    test runtime_sysinfo::sleeping_advances_the_injected_clock

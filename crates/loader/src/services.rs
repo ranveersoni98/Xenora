@@ -6805,4 +6805,43 @@ pub(crate) mod handlers {
         let teb = context.teb;
         super::sysinfo::get_version_ex_w_typed(context.state, context.memory, teb, address)
     }
+
+    pub fn create_event_ex(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_event_ex_typed(context.state, teb, attributes, name, flags, access)
+    }
+
+    pub fn set_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::set_or_reset_event_typed(context.state, teb, handle, true)
+    }
+
+    pub fn create_event(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        manual_reset: u64,
+        signaled: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_event_typed(
+            context.state,
+            teb,
+            attributes,
+            manual_reset,
+            signaled,
+            name,
+        )
+    }
+
+    pub fn reset_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::set_or_reset_event_typed(context.state, teb, handle, false)
+    }
 }

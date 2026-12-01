@@ -3819,45 +3819,29 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The CRT heap allocation family. `_expand` stays handwritten: it is a
-# callback task behind the invalid-parameter machine.
+# The file-time conversion pair and the unbiased interrupt-time query.
 
-service ucrtbase.dll malloc(size: u64) -> u64
-    handler crt_malloc
+service kernel32.dll FileTimeToSystemTime(filetime: ptr, system_time: ptr) -> u64
+    handler filetime_to_system_time
     status partial
-    alias api-ms-win-crt-heap-l1-1-0.dll
-    alias msvcrt.dll
-    fails 0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented
-    ref malloc.h malloc
-    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
-    test legacy_function_imports_run_the_same_services
+    fails 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented
+    ref timezoneapi.h FileTimeToSystemTime
+    test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
 
-service ucrtbase.dll calloc(count: u64, size: u64) -> u64
-    handler crt_calloc
+service kernel32.dll SystemTimeToFileTime(system_time: ptr, filetime: ptr) -> u64
+    handler system_time_to_filetime
     status partial
-    alias api-ms-win-crt-heap-l1-1-0.dll
-    alias msvcrt.dll
-    fails 0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented
-    ref malloc.h calloc
-    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
+    fails 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented
+    ref timezoneapi.h SystemTimeToFileTime
+    test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
 
-service ucrtbase.dll realloc(address: ptr, size: u64) -> u64
-    handler crt_realloc
+service kernel32.dll QueryUnbiasedInterruptTime(out: ptr) -> u64
+    handler query_unbiased_interrupt_time
     status partial
-    alias api-ms-win-crt-heap-l1-1-0.dll
-    alias msvcrt.dll
-    fails 0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented
-    ref malloc.h realloc
-    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
-
-service ucrtbase.dll free(address: ptr) -> u64
-    handler crt_free
-    status partial
-    alias api-ms-win-crt-heap-l1-1-0.dll
-    alias msvcrt.dll
-    fails never of its own: a null address is a no-op exactly as documented; releasing a non-allocation stops the guest with the memory fault
-    ref malloc.h free
-    test legacy_function_imports_run_the_same_services
+    fails never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented
+    ref realtimeapiset.h QueryUnbiasedInterruptTime
+    test runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit
+    test runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock
 
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
@@ -3978,6 +3962,43 @@ service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
     fails never; the argument tail of the wide command line
     ref Microsoft CRT startup source, _get_wide_winmain_command_line
     test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service ucrtbase.dll malloc(size: u64) -> u64
+    handler crt_malloc
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    alias msvcrt.dll
+    fails 0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented
+    ref malloc.h malloc
+    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
+    test legacy_function_imports_run_the_same_services
+
+service ucrtbase.dll calloc(count: u64, size: u64) -> u64
+    handler crt_calloc
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    alias msvcrt.dll
+    fails 0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented
+    ref malloc.h calloc
+    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
+
+service ucrtbase.dll realloc(address: ptr, size: u64) -> u64
+    handler crt_realloc
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    alias msvcrt.dll
+    fails 0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented
+    ref malloc.h realloc
+    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
+
+service ucrtbase.dll free(address: ptr) -> u64
+    handler crt_free
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: a null address is a no-op exactly as documented; releasing a non-allocation stops the guest with the memory fault
+    ref malloc.h free
+    test legacy_function_imports_run_the_same_services
 
 service ucrtbase.dll memset(dest: ptr, value: u64, count: u64) -> u64
     handler crt_memset

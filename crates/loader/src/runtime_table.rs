@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 463] = [
+pub static SERVICES: [ServiceMetadata; 462] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4955,48 +4955,37 @@ pub static SERVICES: [ServiceMetadata; 463] = [
         tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
     },
     ServiceMetadata {
-        library: "ucrtbase.dll",
-        symbol: "malloc",
-        parameters: &[Parameter { name: "size", kind: "u64" }],
+        library: "kernel32.dll",
+        symbol: "FileTimeToSystemTime",
+        parameters: &[Parameter { name: "filetime", kind: "ptr" }, Parameter { name: "system_time", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-crt-heap-l1-1-0.dll", "msvcrt.dll"],
-        failure: "0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented",
-        reference: "malloc.h malloc",
-        tests: &["runtime_x15::test_guest_crt_allocation_and_resize_through_iat", "legacy_function_imports_run_the_same_services"],
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented",
+        reference: "timezoneapi.h FileTimeToSystemTime",
+        tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
     },
     ServiceMetadata {
-        library: "ucrtbase.dll",
-        symbol: "calloc",
-        parameters: &[Parameter { name: "count", kind: "u64" }, Parameter { name: "size", kind: "u64" }],
+        library: "kernel32.dll",
+        symbol: "SystemTimeToFileTime",
+        parameters: &[Parameter { name: "system_time", kind: "ptr" }, Parameter { name: "filetime", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-crt-heap-l1-1-0.dll", "msvcrt.dll"],
-        failure: "0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented",
-        reference: "malloc.h calloc",
-        tests: &["runtime_x15::test_guest_crt_allocation_and_resize_through_iat"],
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented",
+        reference: "timezoneapi.h SystemTimeToFileTime",
+        tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
     },
     ServiceMetadata {
-        library: "ucrtbase.dll",
-        symbol: "realloc",
-        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        library: "kernel32.dll",
+        symbol: "QueryUnbiasedInterruptTime",
+        parameters: &[Parameter { name: "out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-crt-heap-l1-1-0.dll", "msvcrt.dll"],
-        failure: "0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented",
-        reference: "malloc.h realloc",
-        tests: &["runtime_x15::test_guest_crt_allocation_and_resize_through_iat"],
-    },
-    ServiceMetadata {
-        library: "ucrtbase.dll",
-        symbol: "free",
-        parameters: &[Parameter { name: "address", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-crt-heap-l1-1-0.dll", "msvcrt.dll"],
-        failure: "never of its own: a null address is a no-op exactly as documented; releasing a non-allocation stops the guest with the memory fault",
-        reference: "malloc.h free",
-        tests: &["legacy_function_imports_run_the_same_services"],
+        aliases: &[],
+        failure: "never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented",
+        reference: "realtimeapiset.h QueryUnbiasedInterruptTime",
+        tests: &["runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit", "runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -8967,37 +8956,29 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("ucrtbase.dll", "malloc", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::crt_malloc(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("ucrtbase.dll", "calloc", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "FileTimeToSystemTime", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::crt_calloc(&mut context, a0, a1)?;
+        let result: u64 = handlers::filetime_to_system_time(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("ucrtbase.dll", "realloc", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "SystemTimeToFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::crt_realloc(&mut context, a0, a1)?;
+        let result: u64 = handlers::system_time_to_filetime(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("ucrtbase.dll", "free", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "QueryUnbiasedInterruptTime", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::crt_free(&mut context, a0)?;
+        let result: u64 = handlers::query_unbiased_interrupt_time(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

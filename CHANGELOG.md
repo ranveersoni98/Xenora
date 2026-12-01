@@ -224,6 +224,8 @@ exact revision and known limitations.
 - An original freestanding lock-free ring-buffer guest now stress-tests SPSC and MPMC once-only delivery, per-producer ordering and thread completion through the cooperative scheduler at quanta 1, 64 and 1024. The evidence covers deterministic one-host-thread interleaving only, not host-parallel x86 TSO certification (#2188).
 - Added bounded `MTLHeap` placement resource allocation and `MTLResidencySet` residency tracking (`HeapArena`, `HeapBuffer`, `HeapTexture`) in `xenora-metal` with guest virtual address range checking, deterministic drop-time coalescing, explicit refusal of sparse/managed/console-ABI requests, and native GPU tests in `crates/metal/tests/heap_resources.rs` (#2035).
 
+- `kernel32.dll` now generates the file-time conversion pair `FileTimeToSystemTime` and `SystemTimeToFileTime` and the `QueryUnbiasedInterruptTime` query from the typed runtime-service catalog. The documented range failures with `ERROR_INVALID_PARAMETER`, the sixteen-byte system-time layout and the unbiased elapsed count in 100-nanosecond units are unchanged. The compiled round-trip conversion guest and the clock coherence and monotonicity guests pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - The VOP3P packed forms now transport the `OP_SEL`/`OP_SEL_HI` half-selection
   fields for the fourteen integer and five binary16 forms: each result half
   reads the low or high 16-bit operand bits of each source as the encoding
@@ -311,7 +313,7 @@ exact revision and known limitations.
   scheduling primitive, not guest graphics or a benchmark result (#2182).
 
 - `ucrtbase.dll` now generates the CRT heap allocation family from the typed runtime-service catalog: `malloc`, `calloc`, `realloc` and `free`, each resolving through the heap API set and the legacy `msvcrt.dll` spelling. The zero-length clamp, the overflowing-product refusal, the null-address and zero-size `realloc` forms and the ENOMEM reporting through the thread errno are unchanged. `_expand` stays handwritten as a callback task behind the invalid-parameter machine. The thread-isolation unit test now resolves through the full standard registry and confirms the cataloged allocation failure lands in the same TEB-derived errno slot the handwritten accessors read. The compiled allocation and resize IAT guests, the legacy-import guest and the full x15 suite pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
-- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+
 - The compute and graphics MSL emitters now append only the binary16 helper
   blocks an operation needs instead of a monolithic preamble: classification
   and rounding, arithmetic, packed templates, conversions and integer-to-half

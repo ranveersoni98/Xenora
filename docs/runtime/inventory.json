@@ -657,7 +657,7 @@
       "canonical_symbol": "UnhandledExceptionFilter",
       "kind": "name",
       "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "UnhandledExceptionFilter"
     },
     {
@@ -15352,8 +15352,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "UnhandledExceptionFilter"
     },
@@ -25297,13 +25297,13 @@
     "implemented": 301,
     "implicit_status_services": 33,
     "libraries": 31,
-    "manual_services": 450,
+    "manual_services": 449,
     "ordinal_aliases": 35,
-    "partial": 1069,
+    "partial": 1068,
     "structural_consistency_findings": 4,
-    "stub": 7,
-    "typed_registry_entries": 927,
-    "typed_services": 927,
+    "stub": 8,
+    "typed_registry_entries": 928,
+    "typed_services": 928,
     "wanted_imports": null,
     "wanted_missing": null
   },

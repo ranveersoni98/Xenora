@@ -3232,6 +3232,15 @@ pub(crate) mod handlers {
         super::process::cross_process_unsupported_typed(context.state, teb)
     }
 
+    /// UnhandledExceptionFilter answers the fail-safe zero.
+    pub fn unhandled_exception_filter(
+        context: &mut ServiceContext<'_>,
+        exception_pointers: u64,
+    ) -> Outcome<u64> {
+        let _ = (context, exception_pointers);
+        super::errors::unhandled_exception_filter_typed()
+    }
+
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
     pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::synch::tls_alloc(context.state, context.teb)

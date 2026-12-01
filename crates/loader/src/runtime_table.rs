@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 927] = [
+pub static SERVICES: [ServiceMetadata; 928] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -8208,7 +8208,7 @@ pub static SERVICES: [ServiceMetadata; 927] = [
         aliases: &["api-ms-win-core-windowserrorreporting-l1-1-0.dll"],
         failure: "never: registration is accepted and forgotten, since no host WER integration exists",
         reference: "werapi.h WerRegisterFile",
-        tests: &["runtime_services::wer_register_file_accepts_and_forgets_the_registration"],
+        tests: &["runtime_services::wer_register_file_accepts_and_forgets_the_registration", "runtime_errors::the_error_reporting_tail_answers_its_constant_zero"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -10212,6 +10212,17 @@ pub static SERVICES: [ServiceMetadata; 927] = [
         failure: "with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process",
         reference: "namedpipeapi.h CreateNamedPipeA",
         tests: &["runtime_snapshot::cross_process_machinery_is_honestly_unsupported"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "UnhandledExceptionFilter",
+        parameters: &[Parameter { name: "exception_pointers", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll"],
+        failure: "never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act",
+        reference: "errhandlingapi.h UnhandledExceptionFilter",
+        tests: &["runtime_errors::the_error_reporting_tail_answers_its_constant_zero"],
     },
 ];
 
@@ -18364,6 +18375,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a7 = call.u64(7)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::create_named_pipe_a(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "UnhandledExceptionFilter", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unhandled_exception_filter(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

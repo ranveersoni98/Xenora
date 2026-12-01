@@ -23,6 +23,9 @@ mod decode;
 #[cfg(feature = "metal-io")]
 pub mod metal_io;
 
+#[cfg(feature = "metal-staging")]
+pub mod staging;
+
 use std::fmt;
 
 const MAGIC: &[u8; 8] = b"XSTRM01\0";
@@ -109,13 +112,12 @@ fn parse_chunk<'a>(input: &mut &'a [u8], index: usize) -> Result<Chunk<'a>, Deco
     })
 }
 
-/// Decode a complete synthetic archive into its concatenated payload.
-///
-/// Framing, chunk count and aggregate decoded size are checked before any
-/// payload decoding or decoded-data allocation. Each codec must consume its
-/// entire chunk and produce exactly the declared length. A failed archive
-/// returns an error and discards any partially decoded output.
-pub fn decode_archive(mut input: &[u8]) -> Result<Vec<u8>, DecodeError> {
+struct Archive<'a> {
+    chunks: Vec<Chunk<'a>>,
+    decoded_len: usize,
+}
+
+fn parse_archive(mut input: &[u8]) -> Result<Archive<'_>, DecodeError> {
     if input.len() > MAX_ARCHIVE_BYTES {
         return Err(DecodeError::SizeLimit);
     }
@@ -146,34 +148,77 @@ pub fn decode_archive(mut input: &[u8]) -> Result<Vec<u8>, DecodeError> {
         return Err(DecodeError::TrailingData);
     }
 
-    let mut output = Vec::new();
+    Ok(Archive {
+        chunks,
+        decoded_len: total,
+    })
+}
+
+fn zeroed_bytes(len: usize) -> Result<Vec<u8>, DecodeError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| DecodeError::Allocation)?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+impl Archive<'_> {
+    // Both callers own their output exclusively and discard it on failure. A
+    // contiguous trailing byte is used as an inflation overflow guard whenever
+    // possible. Exact-sized destinations need at most one chunk of scratch,
+    // for a final DEFLATE chunk with no trailing byte.
+    fn decode_into(self, output: &mut [u8]) -> Result<(), DecodeError> {
+        debug_assert!(output.len() == self.decoded_len || output.len() == self.decoded_len + 1);
+        let mut start = 0usize;
+        for (index, chunk) in self.chunks.into_iter().enumerate() {
+            let end = start + chunk.decoded_len;
+            let valid = match chunk.codec {
+                Codec::Stored => {
+                    if chunk.encoded.len() != chunk.decoded_len {
+                        false
+                    } else {
+                        output[start..end].copy_from_slice(chunk.encoded);
+                        true
+                    }
+                }
+                Codec::Zlib | Codec::Deflate => {
+                    let wrapped = matches!(chunk.codec, Codec::Zlib);
+                    if let Some(destination) = output.get_mut(start..=end) {
+                        decode::inflate(chunk.encoded, destination, wrapped)
+                    } else {
+                        let mut scratch = zeroed_bytes(chunk.decoded_len + 1)?;
+                        let valid = decode::inflate(chunk.encoded, &mut scratch, wrapped);
+                        if valid {
+                            output[start..end].copy_from_slice(&scratch[..chunk.decoded_len]);
+                        }
+                        valid
+                    }
+                }
+                Codec::Lz4 => decode::lz4(chunk.encoded, &mut output[start..end]),
+            };
+            if !valid {
+                return Err(DecodeError::InvalidChunkData { chunk: index });
+            }
+            start = end;
+        }
+        Ok(())
+    }
+}
+
+/// Decode a complete synthetic archive into its concatenated payload.
+///
+/// Framing, chunk count and aggregate decoded size are checked before any
+/// payload decoding or decoded-data allocation. Each codec must consume its
+/// entire chunk and produce exactly the declared length. A failed archive
+/// returns an error and discards any partially decoded output.
+pub fn decode_archive(input: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let archive = parse_archive(input)?;
+    let total = archive.decoded_len;
     // One extra byte allows zlib to finish after producing exactly the expected
     // size, and exposes attempts to produce even one byte too many.
-    output
-        .try_reserve_exact(total + 1)
-        .map_err(|_| DecodeError::Allocation)?;
-    for (index, chunk) in chunks.into_iter().enumerate() {
-        let start = output.len();
-        let end = start + chunk.decoded_len;
-        output.resize(end + 1, 0);
-        let destination = &mut output[start..=end];
-        let valid = match chunk.codec {
-            Codec::Stored => {
-                if chunk.encoded.len() != chunk.decoded_len {
-                    false
-                } else {
-                    destination[..chunk.decoded_len].copy_from_slice(chunk.encoded);
-                    true
-                }
-            }
-            Codec::Zlib => decode::inflate(chunk.encoded, destination, true),
-            Codec::Deflate => decode::inflate(chunk.encoded, destination, false),
-            Codec::Lz4 => decode::lz4(chunk.encoded, &mut destination[..chunk.decoded_len]),
-        };
-        if !valid {
-            return Err(DecodeError::InvalidChunkData { chunk: index });
-        }
-        output.truncate(end);
-    }
+    let mut output = zeroed_bytes(total + 1)?;
+    archive.decode_into(&mut output)?;
+    output.truncate(total);
     Ok(output)
 }

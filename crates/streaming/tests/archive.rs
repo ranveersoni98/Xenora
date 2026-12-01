@@ -312,3 +312,117 @@ fn decodes_known_dynamic_huffman_block() {
         expected
     );
 }
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn mixed_archive_stages_directly_to_uma_and_is_consumed_by_metal() {
+    use xenora_metal::{APPLE_VM_PAGE_SIZE, NativeCompute};
+    use xenora_streaming::staging::decode_archive_to_uma;
+
+    let context = NativeCompute::new().expect("native Metal context");
+    let (archive, expected) = mixed_archive();
+    let staged = decode_archive_to_uma(&context, &archive).expect("decode into UMA");
+    assert_eq!(staged.logical_bytes(), expected.len());
+    assert_eq!(staged.host_address(), staged.metal_address());
+    assert_eq!(staged.host_address() % APPLE_VM_PAGE_SIZE, 0);
+    assert_eq!(staged.as_bytes(), expected.as_slice());
+
+    // Sample each of the four independently encoded 1 MiB chunks through
+    // the same Metal buffer. Every invocation touches one word from each
+    // chunk, exercising stored, zlib, raw DEFLATE and raw LZ4 data.
+    const WORDS: usize = 1024;
+    const KERNEL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void sample_chunks(device const uint *source [[buffer(0)]],
+                          device uint *destination [[buffer(1)]],
+                          uint index [[thread_position_in_grid]]) {
+    uint a = source[index];
+    uint b = source[262144u + index];
+    uint c = source[524288u + index];
+    uint d = source[786432u + index];
+    destination[index] = (a * 17u) ^ (b + 0x12345678u) ^ (c * 3u) ^ d;
+}
+"#;
+    let mut output = context.allocate_uma_buffer(WORDS * 4).expect("GPU output");
+    context
+        .dispatch_uma_words(KERNEL, "sample_chunks", &staged, &mut output, WORDS)
+        .expect("GPU consumes the staged archive");
+    let read_word = |offset: usize| {
+        u32::from_le_bytes(expected[offset..offset + 4].try_into().expect("four bytes"))
+    };
+    for (index, &actual) in output
+        .as_u32_slice()
+        .expect("output words")
+        .iter()
+        .enumerate()
+    {
+        let offset = index * 4;
+        let a = read_word(offset);
+        let b = read_word(MIB + offset);
+        let c = read_word(2 * MIB + offset);
+        let d = read_word(3 * MIB + offset);
+        assert_eq!(
+            actual,
+            a.wrapping_mul(17) ^ b.wrapping_add(0x1234_5678) ^ c.wrapping_mul(3) ^ d,
+            "word {index}"
+        );
+    }
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn uma_staging_preserves_an_odd_final_chunk_and_rejects_later_decode_failure() {
+    use xenora_metal::NativeCompute;
+    use xenora_streaming::DecodeError;
+    use xenora_streaming::staging::{StagingError, decode_archive_to_uma};
+
+    let context = NativeCompute::new().expect("native Metal context");
+    let tail = [0, 255, 128, 42, 0, 9, 173];
+    for (codec, payload) in [(1, zlib(&tail, 9)), (2, raw_deflate(&tail, 9))] {
+        let mut archive = archive_header(2);
+        chunk(&mut archive, 0, 4, b"last");
+        chunk(&mut archive, codec, tail.len(), &payload);
+        let staged = decode_archive_to_uma(&context, &archive).expect("odd decoded tail");
+        assert_eq!(staged.logical_bytes(), 11);
+        assert_eq!(staged.host_address(), staged.metal_address());
+        assert_eq!(staged.as_bytes(), b"last\0\xff\x80*\0\x09\xad");
+
+        // One decoded byte exceeds the declared length, first in the final
+        // scratch buffer and then at the next chunk's logical byte guard.
+        let mut final_overflow = archive_header(2);
+        chunk(&mut final_overflow, 0, 4, b"last");
+        chunk(&mut final_overflow, codec, tail.len() - 1, &payload);
+        assert!(matches!(
+            decode_archive_to_uma(&context, &final_overflow),
+            Err(StagingError::Archive(DecodeError::InvalidChunkData {
+                chunk: 1
+            }))
+        ));
+
+        let mut next_guard = archive_header(2);
+        chunk(&mut next_guard, codec, tail.len() - 1, &payload);
+        chunk(&mut next_guard, 0, 4, b"last");
+        assert!(matches!(
+            decode_archive_to_uma(&context, &next_guard),
+            Err(StagingError::Archive(DecodeError::InvalidChunkData {
+                chunk: 0
+            }))
+        ));
+    }
+
+    // The entire frame remains well-formed, so this error occurs only when
+    // the second payload's zlib checksum is validated.
+    let mut corrupted = zlib(&tail, 9);
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 1;
+    let mut invalid = archive_header(2);
+    chunk(&mut invalid, 0, 4, b"last");
+    chunk(&mut invalid, 1, tail.len(), &corrupted);
+    assert!(matches!(
+        decode_archive_to_uma(&context, &invalid),
+        Err(StagingError::Archive(DecodeError::InvalidChunkData {
+            chunk: 1
+        }))
+    ));
+}

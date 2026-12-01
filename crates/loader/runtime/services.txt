@@ -3830,11 +3830,77 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The file-attribute services of kernel32. The memory drive knows exactly
-# what each path is, so the attribute bits are the truth of the object:
-# directory, reparse point over the normal bits for a symlink, normal for a
-# file, and the documented failure value with the error telling missing
-# parents apart.
+# The file-time writing and search cleanup of kernel32. The drive tracks
+# real times now, so setting them replaces the tracked slots exactly as
+# Windows does; the system clock is a different matter the machine honestly
+# refuses.
+
+service kernel32.dll SetFileTime(handle: ptr, creation: ptr, access: ptr, write: ptr) -> u64
+    handler set_file_time
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write or write-attributes access, and ERROR_NOACCESS for an unreadable time pointer, exactly as documented
+    ref fileapi.h SetFileTime
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::set_file_time_writes_times_the_attributes_read_back
+
+service kernel32.dll SetSystemTime(time: ptr) -> u64
+    handler set_system_time
+    status implemented
+    fails 0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have
+    ref sysinfoapi.h SetSystemTime
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::set_file_time_writes_times_the_attributes_read_back
+
+service kernel32.dll FindClose(handle: ptr) -> u64
+    handler find_close
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented
+    ref fileapi.h FindClose
+    test runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries
+
+service kernel32.dll FindVolumeClose(handle: ptr) -> u64
+    handler find_volume_close
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented
+    ref fileapi.h FindVolumeClose
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+# The spawn family. A spawn creates another process, and the machine is one
+# process: there is no loader for a child and no kernel to schedule it, so
+# the child runs synchronously inside the call. Only the program's own image
+# can run; anything else is honestly ENOENT.
 
 service kernel32.dll GetFileAttributesW(path: ptr) -> u64
     handler get_file_attributes_w
@@ -3883,42 +3949,6 @@ service kernel32.dll SetFileAttributesA(path: ptr, attributes: u64) -> u64
     ref fileapi.h SetFileAttributesA
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::narrow_attributes_round_trip
-
-service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
-    handler nexttowardf
-    status partial
-    alias api-ms-win-crt-math-l1-1-0.dll
-    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
-    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
-    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
-
-service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
-    handler wait_on_address
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
-    ref synchapi.h WaitOnAddress
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressSingle(address: ptr) -> void
-    handler wake_by_address_single
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressSingle
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressAll(address: ptr) -> void
-    handler wake_by_address_all
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressAll
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-# The spawn family. A spawn creates another process, and the machine is one
-# process: there is no loader for a child and no kernel to schedule it, so
-# the child runs synchronously inside the call. Only the program's own image
-# can run; anything else is honestly ENOENT.
 
 service kernel32.dll GetFileSize(handle: ptr, high_out: ptr) -> u64
     handler get_file_size

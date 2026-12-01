@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 459] = [
+pub static SERVICES: [ServiceMetadata; 457] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4956,69 +4956,47 @@ pub static SERVICES: [ServiceMetadata; 459] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetFileAttributesW",
-        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        symbol: "SetFileTime",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "creation", kind: "ptr" }, Parameter { name: "access", kind: "ptr" }, Parameter { name: "write", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented",
-        reference: "fileapi.h GetFileAttributesW",
-        tests: &["runtime_file_types::api_set_aliases_reach_the_existing_file_handlers"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write or write-attributes access, and ERROR_NOACCESS for an unreadable time pointer, exactly as documented",
+        reference: "fileapi.h SetFileTime",
+        tests: &["runtime_file_types::set_file_time_writes_times_the_attributes_read_back"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetFileAttributesA",
-        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        symbol: "SetSystemTime",
+        parameters: &[Parameter { name: "time", kind: "ptr" }],
         result: "u64",
-        status: ServiceStatus::Partial,
+        status: ServiceStatus::Implemented,
         aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented",
-        reference: "fileapi.h GetFileAttributesA",
-        tests: &["runtime_file_types::api_set_aliases_reach_the_existing_file_handlers"],
+        failure: "0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have",
+        reference: "sysinfoapi.h SetSystemTime",
+        tests: &["runtime_file_types::set_file_time_writes_times_the_attributes_read_back"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetFileAttributesExW",
-        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "class", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        symbol: "FindClose",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented",
-        reference: "fileapi.h GetFileAttributesExW",
-        tests: &["runtime_file_types::the_extended_attributes_pack_attributes_times_and_size"],
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented",
+        reference: "fileapi.h FindClose",
+        tests: &["runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetFileAttributesExA",
-        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "class", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        symbol: "FindVolumeClose",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented",
-        reference: "fileapi.h GetFileAttributesExA",
-        tests: &["runtime_file_types::the_extended_attributes_pack_attributes_times_and_size"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "SetFileAttributesW",
-        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "attributes", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented",
-        reference: "fileapi.h SetFileAttributesW",
-        tests: &["runtime_file_types::narrow_attributes_round_trip"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "SetFileAttributesA",
-        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "attributes", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented",
-        reference: "fileapi.h SetFileAttributesA",
-        tests: &["runtime_file_types::narrow_attributes_round_trip"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented",
+        reference: "fileapi.h FindVolumeClose",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -8923,57 +8901,38 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetFileAttributesW", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_file_attributes_w(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetFileAttributesA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_file_attributes_a(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetFileAttributesExW", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "SetFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_file_attributes_ex_w(&mut context, a0, a1, a2)?;
+        let result: u64 = handlers::set_file_time(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetFileAttributesExA", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "SetSystemTime", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_file_attributes_ex_a(&mut context, a0, a1, a2)?;
+        let result: u64 = handlers::set_system_time(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SetFileAttributesW", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "FindClose", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_file_attributes_w(&mut context, a0, a1)?;
+        let result: u64 = handlers::find_close(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SetFileAttributesA", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "FindVolumeClose", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_file_attributes_a(&mut context, a0, a1)?;
+        let result: u64 = handlers::find_volume_close(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

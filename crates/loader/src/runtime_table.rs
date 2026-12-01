@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 457] = [
+pub static SERVICES: [ServiceMetadata; 463] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4956,47 +4956,47 @@ pub static SERVICES: [ServiceMetadata; 457] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "LockFile",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
-        reference: "fileapi.h LockFile",
-        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "UnlockFile",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
-        reference: "fileapi.h UnlockFile",
-        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "LockFileEx",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
+        symbol: "WriteConsoleOutputW",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
-        reference: "fileapi.h LockFileEx",
-        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension, exactly as documented",
+        reference: "wincon.h WriteConsoleOutputW",
+        tests: &["runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "UnlockFileEx",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
+        symbol: "WriteConsoleOutputA",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
-        reference: "fileapi.h UnlockFileEx",
-        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension, exactly as documented",
+        reference: "wincon.h WriteConsoleOutputA",
+        tests: &["runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleOutputW",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension, exactly as documented",
+        reference: "wincon.h ReadConsoleOutputW",
+        tests: &["runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleOutputA",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension, exactly as documented",
+        reference: "wincon.h ReadConsoleOutputA",
+        tests: &["runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -5041,6 +5041,72 @@ pub static SERVICES: [ServiceMetadata; 457] = [
         failure: "never; waking an address nobody waits on is a documented no-op",
         reference: "synchapi.h WakeByAddressAll",
         tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetStartupInfoA",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll", "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll", "api-ms-win-core-processthreads-l1-1-4.dll", "api-ms-win-core-processthreads-l1-1-5.dll", "api-ms-win-core-processthreads-l1-1-6.dll", "api-ms-win-core-processthreads-l1-1-7.dll", "api-ms-win-core-processthreads-l1-1-8.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll"],
+        failure: "never; the structure that cannot be written stops the guest — no window, console or handle follows from it",
+        reference: "Microsoft Learn, GetStartupInfoA and STARTUPINFOA",
+        tests: &["startup_info::a_c_program_reads_the_startup_information_it_was_given"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetStartupInfoW",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll", "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll", "api-ms-win-core-processthreads-l1-1-4.dll", "api-ms-win-core-processthreads-l1-1-5.dll", "api-ms-win-core-processthreads-l1-1-6.dll", "api-ms-win-core-processthreads-l1-1-7.dll", "api-ms-win-core-processthreads-l1-1-8.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll"],
+        failure: "never; the structure that cannot be written stops the guest — no window, console or handle follows from it",
+        reference: "Microsoft Learn, GetStartupInfoW and STARTUPINFOW",
+        tests: &["startup_info::a_c_program_reads_the_startup_information_it_was_given"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetCommandLineA",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll", "api-ms-win-core-processenvironment-l1-2-0.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll"],
+        failure: "never; the process code page is always UTF-8",
+        reference: "Microsoft Learn, GetCommandLineA",
+        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetCommandLineW",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll", "api-ms-win-core-processenvironment-l1-2-0.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll"],
+        failure: "never",
+        reference: "Microsoft Learn, GetCommandLineW",
+        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_get_narrow_winmain_command_line",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll"],
+        failure: "never; the argument tail of the narrow command line, as the CRT winmain startup consumes it",
+        reference: "Microsoft CRT startup source, _get_narrow_winmain_command_line",
+        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_get_wide_winmain_command_line",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll"],
+        failure: "never; the argument tail of the wide command line",
+        reference: "Microsoft CRT startup source, _get_wide_winmain_command_line",
+        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
     },
 ];
 
@@ -8901,7 +8967,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "LockFile", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "WriteConsoleOutputW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -8909,11 +8975,11 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::lock_file(&mut context, a0, a1, a2, a3, a4)?;
+        let result: u64 = handlers::write_console_output_w(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "UnlockFile", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "WriteConsoleOutputA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -8921,24 +8987,23 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::unlock_file(&mut context, a0, a1, a2, a3, a4)?;
+        let result: u64 = handlers::write_console_output_a(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "LockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "ReadConsoleOutputW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let a5 = call.u64(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::lock_file_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        let result: u64 = handlers::read_console_output_w(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "UnlockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "ReadConsoleOutputA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -8946,7 +9011,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::unlock_file_ex(&mut context, a0, a1, a2, a3, a4)?;
+        let result: u64 = handlers::read_console_output_a(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -8984,6 +9049,50 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::wake_by_address_all(&mut context, a0)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetStartupInfoA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::get_startup_info_a(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetStartupInfoW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::get_startup_info_w(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetCommandLineA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_command_line_a(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetCommandLineW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_command_line_w(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_get_narrow_winmain_command_line", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_narrow_winmain(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_get_wide_winmain_command_line", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_wide_winmain(&mut context)?;
+        Ok(result.place(cpu))
     });
     for service in &SERVICES {
         for alias in service.aliases {

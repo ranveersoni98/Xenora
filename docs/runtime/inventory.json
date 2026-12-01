@@ -394,26 +394,6 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
-      "canonical_symbol": "ReadConsoleOutputA",
-      "kind": "name",
-      "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "partial",
-      "symbol": "ReadConsoleOutputA"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
-      "canonical_symbol": "ReadConsoleOutputW",
-      "kind": "name",
-      "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "partial",
-      "symbol": "ReadConsoleOutputW"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
       "canonical_symbol": "SetConsoleActiveScreenBuffer",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
@@ -479,26 +459,6 @@
       "library": "api-ms-win-core-console-l2-1-0.dll",
       "status": "partial",
       "symbol": "SetConsoleTextAttribute"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
-      "canonical_symbol": "WriteConsoleOutputA",
-      "kind": "name",
-      "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "partial",
-      "symbol": "WriteConsoleOutputA"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
-      "canonical_symbol": "WriteConsoleOutputW",
-      "kind": "name",
-      "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "partial",
-      "symbol": "WriteConsoleOutputW"
     },
     {
       "api_set": true,
@@ -13125,7 +13085,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineA"
@@ -13135,7 +13095,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineW"
@@ -13795,7 +13755,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoA"
@@ -13805,7 +13765,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoW"
@@ -14555,7 +14515,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LockFile"
@@ -14565,7 +14525,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LockFileEx"
@@ -14855,7 +14815,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReadConsoleOutputA"
@@ -14865,7 +14825,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReadConsoleOutputW"
@@ -15585,7 +15545,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "UnlockFile"
@@ -15595,7 +15555,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "UnlockFileEx"
@@ -15815,7 +15775,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WriteConsoleOutputA"
@@ -15825,7 +15785,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WriteConsoleOutputW"
@@ -19955,7 +19915,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_narrow_winmain_command_line"
@@ -19985,7 +19945,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_wide_winmain_command_line"
@@ -25662,21 +25622,21 @@
     }
   ],
   "summary": {
-    "aliases": 1112,
-    "api_set_aliases": 897,
+    "aliases": 1108,
+    "api_set_aliases": 893,
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 33,
-    "manual_services": 935,
+    "manual_services": 929,
     "ordinal_aliases": 35,
     "partial": 1070,
     "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 457,
-    "typed_services": 457,
+    "typed_registry_entries": 463,
+    "typed_services": 463,
     "wanted_imports": null,
     "wanted_missing": null
   },

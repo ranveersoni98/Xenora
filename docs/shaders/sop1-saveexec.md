@@ -2,7 +2,8 @@
 
 Twelve gfx1030 SOP1 forms read the Wave32 execution mask, combine it with a
 source and write the result back. They are the only forms in the registry that
-change EXEC.
+change EXEC through these bitwise combinations. The first three forms also
+accept the [run-time EXEC subset](exec-divergence.md).
 
 | Form | Opcode | D | EXEC_LO after | SCC |
 | --- | --- | --- | --- | --- |

@@ -1065,6 +1065,210 @@ pub(super) fn get_disk_free_space_typed(
 
 // ---- typed file services ----
 
+/// Shared CreateFile open or create logic with the existing A/W path widths.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    path_ptr: u64,
+    access: u32,
+    share: u32,
+    security: u64,
+    disposition: u32,
+    flags: u32,
+    template: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    // Backup semantics permits directory opens. Reparse and overlapped
+    // flags retain their existing bounded behavior.
+    let backup_semantics = flags & 0x0200_0000 != 0;
+    let open_reparse = flags & 0x0020_0000 != 0;
+    let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
+    if security != 0
+        // BACKUP_SEMANTICS and OPEN_REPARSE_POINT are accepted beside
+        // the zero and normal attribute flags: on a file the first is a
+        // no-op on Windows itself, the machine models no backup
+        // privilege, and directories refuse on their own path below.
+        || template != 0
+        || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
+        || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
+        || share & !3 != 0
+    {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
+    }
+    if !(1..=5).contains(&disposition) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
+    if matches!(disposition, 2 | 5) && access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
+    }
+    let read = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = read(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    // Relative names resolve against the working directory exactly as
+    // the kernel32 paths of Windows do - the raw reparse chain of a
+    // mingw guest depends on it - while the NUL device keeps its
+    // literal name because it is no file of any directory.
+    let Some(path) = (if is_nul_path(&path) {
+        Some(path)
+    } else {
+        resolve_bare_path(state, &path)
+    }) else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if is_nul_path(&path) {
+        // The NUL device needs no directory behind it, exists under every
+        // disposition and takes no part in sharing or the drive's space:
+        // the open is the handle alone.
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::File(OpenFile {
+                path,
+                position: Arc::new(AtomicU64::new(0)),
+                open_access: access,
+                access,
+                share,
+                overlapped,
+                completion: None,
+                directory: false,
+                reparse: false,
+            }),
+        );
+        return Ok(handle);
+    }
+    // A symlink opens as itself only through the reparse-point flag;
+    // anything else follows the chain exactly as Windows does, with a
+    // dangling link naming its missing target so the ordinary
+    // disposition logic below can still create through it.
+    let mut path = path;
+    let mut reparse_open = false;
+    if objects.symlinks.contains_key(&path) {
+        if open_reparse {
+            reparse_open = true;
+        } else {
+            match objects.drive_follow(&path, true) {
+                Some(resolved) => path = resolved,
+                None => return state.fail(teb, 1921, INVALID_HANDLE),
+            }
+        }
+    }
+    if reparse_open {
+        if disposition != 3 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
+        }
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::File(OpenFile {
+                path,
+                position: Arc::new(AtomicU64::new(0)),
+                open_access: access,
+                access,
+                share,
+                overlapped,
+                completion: None,
+                directory: false,
+                reparse: true,
+            }),
+        );
+        return Ok(handle);
+    }
+    let parent = parent(&path);
+    if !parent.is_empty() && !objects.directories.contains(parent) {
+        return state.fail(teb, PATH_NOT_FOUND, INVALID_HANDLE);
+    }
+    if objects.directories.contains(&path) {
+        // CreateFile never creates or truncates a directory, so only the
+        // plain open of an existing one is meaningful, and the
+        // documentation gates even that behind the backup-semantics
+        // flag.
+        if !backup_semantics || disposition != 3 {
+            return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
+        }
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::File(OpenFile {
+                path,
+                position: Arc::new(AtomicU64::new(0)),
+                open_access: access,
+                access,
+                share,
+                overlapped,
+                completion: None,
+                directory: true,
+                reparse: false,
+            }),
+        );
+        return Ok(handle);
+    }
+    // Opening a hard link opens the one file: the path canonicalizes
+    // here, so the sharing checks compare the file rather than the
+    // name and the handle tracks the canonical name, exactly as the
+    // object of Windows belongs to the file rather than the link.
+    let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
+    let exists = objects.files.contains_key(&path);
+    if exists && disposition == 1 {
+        return state.fail(teb, FILE_EXISTS, INVALID_HANDLE);
+    }
+    if !exists && matches!(disposition, 3 | 5) {
+        return state.fail(teb, FILE_NOT_FOUND, INVALID_HANDLE);
+    }
+    for object in objects.handles.values() {
+        if let GuestObject::File(file) = object
+            && file.path == path
+            && (share_mask(access) & !file.share != 0 || share_mask(file.open_access) & !share != 0)
+        {
+            return state.fail(teb, SHARING_VIOLATION, INVALID_HANDLE);
+        }
+    }
+    let Some(handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+    };
+    if !exists {
+        if objects.files.len() >= MAX_FILES {
+            return state.fail(teb, DISK_FULL, INVALID_HANDLE);
+        }
+        objects.files.insert(path.clone(), Vec::new());
+        let now = state.clock.now_filetime();
+        objects.file_times.insert(path.clone(), [now; 3]);
+    } else if matches!(disposition, 2 | 5) {
+        *objects.files.get_mut(&path).expect("existing file") = Vec::new();
+    }
+    if matches!(disposition, 2 | 4) {
+        state.fail(teb, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
+    }
+    objects.insert_handle(
+        handle,
+        GuestObject::File(OpenFile {
+            path,
+            position: Arc::new(AtomicU64::new(0)),
+            open_access: access,
+            access,
+            share,
+            overlapped,
+            completion: None,
+            directory: false,
+            reparse: false,
+        }),
+    );
+    Ok(handle)
+}
+
 /// Transfers file or pipe bytes, including the supported immediate IOCP form.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_write_file_typed(
@@ -1971,460 +2175,9 @@ pub(super) fn get_temp_file_name_typed(
     Ok(u64::from(number))
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let open = Arc::clone(state);
-    registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
-        let access = args.rdx as u32;
-        let share = args.r8 as u32;
-        let disposition = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let flags = args.get(5, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let template = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-        // FILE_FLAG_BACKUP_SEMANTICS is a flag, no attribute: it is the only
-        // flag bit the machine models, and it matters only for directories.
-        let backup_semantics = flags & 0x0200_0000 != 0;
-        let open_reparse = flags & 0x0020_0000 != 0;
-        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
-        if args.r9 != 0
-            // BACKUP_SEMANTICS and OPEN_REPARSE_POINT are accepted beside
-            // the zero and normal attribute flags: on a file the first is a
-            // no-op on Windows itself, the machine models no backup
-            // privilege, and directories refuse on their own path below.
-            || template != 0
-            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
-            || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
-            || share & !3 != 0
-        {
-            return open.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
-        }
-        if !(1..=5).contains(&disposition) {
-            return open.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
-        }
-        if matches!(disposition, 2 | 5) && access & WRITE == 0 {
-            return open.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-        }
-        let Some(path) = read_guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-            return open.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        };
-        // Relative names resolve against the working directory exactly as
-        // the kernel32 paths of Windows do - the raw reparse chain of a
-        // mingw guest depends on it - while the NUL device keeps its
-        // literal name because it is no file of any directory.
-        let Some(path) = (if is_nul_path(&path) {
-            Some(path)
-        } else {
-            resolve_bare_path(&open, &path)
-        }) else {
-            return open.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        };
-        let mut objects = open.objects.lock().expect("guest object state");
-        if is_nul_path(&path) {
-            // The NUL device needs no directory behind it, exists under every
-            // disposition and takes no part in sharing or the drive's space:
-            // the open is the handle alone.
-            let Some(handle) = objects.next_handle() else {
-                return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: false,
-                    reparse: false,
-                }),
-            );
-            return Ok(handle);
-        }
-        // A symlink opens as itself only through the reparse-point flag;
-        // anything else follows the chain exactly as Windows does, with a
-        // dangling link naming its missing target so the ordinary
-        // disposition logic below can still create through it.
-        let mut path = path;
-        let mut reparse_open = false;
-        if objects.symlinks.contains_key(&path) {
-            if open_reparse {
-                reparse_open = true;
-            } else {
-                match objects.drive_follow(&path, true) {
-                    Some(resolved) => path = resolved,
-                    None => return open.fail(cpu.gs_base, 1921, INVALID_HANDLE),
-                }
-            }
-        }
-        if reparse_open {
-            if disposition != 3 {
-                return open.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
-            }
-            let Some(handle) = objects.next_handle() else {
-                return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: false,
-                    reparse: true,
-                }),
-            );
-            return Ok(handle);
-        }
-        let parent = parent(&path);
-        if !parent.is_empty() && !objects.directories.contains(parent) {
-            return open.fail(cpu.gs_base, PATH_NOT_FOUND, INVALID_HANDLE);
-        }
-        if objects.directories.contains(&path) {
-            // CreateFile never creates or truncates a directory, so only the
-            // plain open of an existing one is meaningful, and the
-            // documentation gates even that behind the backup-semantics
-            // flag.
-            if !backup_semantics || disposition != 3 {
-                return open.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-            }
-            let Some(handle) = objects.next_handle() else {
-                return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: true,
-                    reparse: false,
-                }),
-            );
-            return Ok(handle);
-        }
-        // Opening a hard link opens the one file: the path canonicalizes
-        // here, so the sharing checks compare the file rather than the
-        // name and the handle tracks the canonical name, exactly as the
-        // object of Windows belongs to the file rather than the link.
-        let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
-        let exists = objects.files.contains_key(&path);
-        if exists && disposition == 1 {
-            return open.fail(cpu.gs_base, FILE_EXISTS, INVALID_HANDLE);
-        }
-        if !exists && matches!(disposition, 3 | 5) {
-            return open.fail(cpu.gs_base, FILE_NOT_FOUND, INVALID_HANDLE);
-        }
-        for object in objects.handles.values() {
-            if let GuestObject::File(file) = object
-                && file.path == path
-                && (share_mask(access) & !file.share != 0
-                    || share_mask(file.open_access) & !share != 0)
-            {
-                return open.fail(cpu.gs_base, SHARING_VIOLATION, INVALID_HANDLE);
-            }
-        }
-        let Some(handle) = objects.next_handle() else {
-            return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-        };
-        if !exists {
-            if objects.files.len() >= MAX_FILES {
-                return open.fail(cpu.gs_base, DISK_FULL, INVALID_HANDLE);
-            }
-            objects.files.insert(path.clone(), Vec::new());
-            let now = open.clock.now_filetime();
-            objects.file_times.insert(path.clone(), [now; 3]);
-        } else if matches!(disposition, 2 | 5) {
-            *objects.files.get_mut(&path).expect("existing file") = Vec::new();
-        }
-        if matches!(disposition, 2 | 4) {
-            open.fail(cpu.gs_base, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
-        }
-        objects.insert_handle(
-            handle,
-            GuestObject::File(OpenFile {
-                path,
-                position: Arc::new(AtomicU64::new(0)),
-                open_access: access,
-                access,
-                share,
-                overlapped,
-                completion: None,
-                directory: false,
-                reparse: false,
-            }),
-        );
-        Ok(handle)
-    });
-
-    let open_a = Arc::clone(state);
-    registry.register(KERNEL32, "CreateFileA", move |args, cpu, memory| {
-        let access = args.rdx as u32;
-        let share = args.r8 as u32;
-        let disposition = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let flags = args.get(5, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let template = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-        // FILE_FLAG_BACKUP_SEMANTICS is a flag, no attribute: it is the only
-        // flag bit the machine models, and it matters only for directories.
-        let backup_semantics = flags & 0x0200_0000 != 0;
-        let open_reparse = flags & 0x0020_0000 != 0;
-        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
-        if args.r9 != 0
-            || template != 0
-            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
-            || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
-            || share & !3 != 0
-        {
-            return open_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
-        }
-        if !(1..=5).contains(&disposition) {
-            return open_a.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
-        }
-        if matches!(disposition, 2 | 5) && access & WRITE == 0 {
-            return open_a.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-        }
-        let Some(path) = read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return open_a.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        };
-        // Relative names resolve against the working directory exactly as
-        // the kernel32 paths of Windows do, the NUL device excepted.
-        let Some(path) = (if is_nul_path(&path) {
-            Some(path)
-        } else {
-            resolve_bare_path(&open_a, &path)
-        }) else {
-            return open_a.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        };
-        let mut objects = open_a.objects.lock().expect("guest object state");
-        if is_nul_path(&path) {
-            // The NUL device needs no directory behind it, exists under every
-            // disposition and takes no part in sharing or the drive's space:
-            // the open is the handle alone.
-            let Some(handle) = objects.next_handle() else {
-                return open_a.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: false,
-                    reparse: false,
-                }),
-            );
-            return Ok(handle);
-        }
-        // A symlink opens as itself only through the reparse-point flag;
-        // anything else follows the chain exactly as Windows does, with a
-        // dangling link naming its missing target so the ordinary
-        // disposition logic below can still create through it.
-        let mut path = path;
-        if objects.symlinks.contains_key(&path) {
-            if open_reparse {
-                if disposition != 3 {
-                    return open_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
-                }
-                let Some(handle) = objects.next_handle() else {
-                    return open_a.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-                };
-                objects.insert_handle(
-                    handle,
-                    GuestObject::File(OpenFile {
-                        path,
-                        position: Arc::new(AtomicU64::new(0)),
-                        open_access: access,
-                        access,
-                        share,
-                        overlapped,
-                        completion: None,
-                        directory: false,
-                        reparse: true,
-                    }),
-                );
-                return Ok(handle);
-            }
-            match objects.drive_follow(&path, true) {
-                Some(resolved) => path = resolved,
-                None => return open_a.fail(cpu.gs_base, 1921, INVALID_HANDLE),
-            }
-        }
-        let parent = parent(&path);
-        if !parent.is_empty() && !objects.directories.contains(parent) {
-            return open_a.fail(cpu.gs_base, PATH_NOT_FOUND, INVALID_HANDLE);
-        }
-        if objects.directories.contains(&path) {
-            if !backup_semantics || disposition != 3 {
-                return open_a.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-            }
-            let Some(handle) = objects.next_handle() else {
-                return open_a.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: true,
-                    reparse: false,
-                }),
-            );
-            return Ok(handle);
-        }
-        // Opening a hard link opens the one file: the path canonicalizes
-        // here, so the sharing checks compare the file rather than the
-        // name and the handle tracks the canonical name, exactly as the
-        // object of Windows belongs to the file rather than the link.
-        let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
-        let exists = objects.files.contains_key(&path);
-        if exists && disposition == 1 {
-            return open_a.fail(cpu.gs_base, FILE_EXISTS, INVALID_HANDLE);
-        }
-        if !exists && matches!(disposition, 3 | 5) {
-            return open_a.fail(cpu.gs_base, FILE_NOT_FOUND, INVALID_HANDLE);
-        }
-        for object in objects.handles.values() {
-            if let GuestObject::File(file) = object
-                && file.path == path
-                && (share_mask(access) & !file.share != 0
-                    || share_mask(file.open_access) & !share != 0)
-            {
-                return open_a.fail(cpu.gs_base, SHARING_VIOLATION, INVALID_HANDLE);
-            }
-        }
-        let Some(handle) = objects.next_handle() else {
-            return open_a.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-        };
-        if !exists {
-            if objects.files.len() >= MAX_FILES {
-                return open_a.fail(cpu.gs_base, DISK_FULL, INVALID_HANDLE);
-            }
-            objects.files.insert(path.clone(), Vec::new());
-            let now = open_a.clock.now_filetime();
-            objects.file_times.insert(path.clone(), [now; 3]);
-        } else if matches!(disposition, 2 | 5) {
-            *objects.files.get_mut(&path).expect("existing file") = Vec::new();
-        }
-        if matches!(disposition, 2 | 4) {
-            open_a.fail(cpu.gs_base, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
-        }
-        objects.insert_handle(
-            handle,
-            GuestObject::File(OpenFile {
-                path,
-                position: Arc::new(AtomicU64::new(0)),
-                open_access: access,
-                access,
-                share,
-                overlapped,
-                completion: None,
-                directory: false,
-                reparse: false,
-            }),
-        );
-        Ok(handle)
-    });
-
-    let create = Arc::clone(state);
-
-    let create_a = Arc::clone(state);
-
-    let remove = Arc::clone(state);
-
-    let remove_a = Arc::clone(state);
-
-    let delete = Arc::clone(state);
-
-    let attributes = Arc::clone(state);
-
-    let attributes_a = Arc::clone(state);
-
-    let rename = Arc::clone(state);
-
-    let rename_a = Arc::clone(state);
-
-    let rename_ex = Arc::clone(state);
-
-    let rename_ex_w = Arc::clone(state);
-
-    let volume_close = Arc::clone(state);
-
-    let find_close = Arc::clone(state);
-
-    let size = Arc::clone(state);
-
-    let seek = Arc::clone(state);
-
-    let truncate = Arc::clone(state);
-
-    // SetFileAttributesW: only the normal/archive bit is modelled - the
-    // drive keeps no attribute state yet, so setting normal succeeds and
-    // anything else is refused rather than silently dropped.
-    let set_attributes = Arc::clone(state);
-
-    let set_attributes_a = Arc::clone(state);
-
-    // SetFilePointer: the 32-bit distance plus the high word in/out, the
-    // pre-Ex form. Its error answer is u32::MAX with NO_ERROR ambiguity the
-    // page documents; the guest reads GetLastError to disambiguate.
-    let pointer = Arc::clone(state);
-
-    // The Ex forms take their 64-bit offset from the two DWORDs after
-    // the Internal fields of the x64 OVERLAPPED. UnlockFileEx has no flags,
-    // so its length and pointer arguments appear one place earlier.
-
-    let peek = Arc::clone(state);
-
-    // The drive the hosted machine has: one fixed disk, letter C, large and
-    // empty enough that the exact numbers do not matter to a correct program.
-
-    let size = Arc::clone(state);
-
-    let flush = Arc::clone(state);
-
-    // GetFileAttributesEx packs the attributes with the times and size.
-    // The drive tracks no times: they answer the Unix epoch, a fixed valid
-    // time rather than an invented one.
-
-    // SetFileTime writes the times the drive now tracks: each non-null
-    // FILETIME pointer replaces its slot of the file's creation, access and
-    // write times, exactly as Windows does. SetSystemTime would move the
-    // injected clock for the one process, machinery the machine does not
-    // have.
-    let set_file_time = Arc::clone(state);
-
-    let get_file_time = Arc::clone(state);
-
+pub(super) fn register(registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {
     registry.alias(FILE_API, KERNEL32, "GetFileTime");
-    let set_system_time = Arc::clone(state);
-
-    // DeviceIoControl needs device drivers the machine does not have -
-    // except the one control code the file system itself answers:
-    // FSCTL_GET_REPARSE_POINT on a handle opened through the reparse-point
-    // flag serializes the symlink exactly as the IO_REPARSE_TAG_SYMLINK
-    // buffer of Windows lays it out, which is the entire readlink chain of
-    // a mingw guest.
-    let device_control = Arc::clone(state);
-
     for symbol in [
-        "CreateFileW",
         "GetFileSizeEx",
         "SetFilePointerEx",
         "SetEndOfFile",
@@ -2916,343 +2669,6 @@ impl super::ObjectState {
         }
         self.hardlinks.insert(link.to_owned(), canonical.to_owned());
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::ObjectState;
-    use super::{EPOCH_FILETIME3, read_guest_path, read_guest_path_a};
-    use crate::memory::GuestMemory;
-    use crate::services::Clock;
-
-    fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
-        memory.write_bytes(address, text.as_bytes()).expect("write");
-        memory
-            .write_u8(address + text.len() as u64, 0)
-            .expect("terminator");
-    }
-
-    fn mapped_memory() -> GuestMemory {
-        let mut memory = GuestMemory::new();
-        memory
-            .map_region(0x1000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
-            .expect("map");
-        memory
-    }
-
-    /// The write time moves with the clock on creation, writes and
-    /// truncation, exactly as Windows moves it: creation and access stay at
-    /// the birth, and a bare drive without a clock stamps the fixed epoch
-    /// as before. The freshness lattice of `find -newer` and make's
-    /// rebuild decisions reads exactly this.
-    #[test]
-    fn file_times_follow_the_drive_clock() {
-        use std::sync::Arc;
-        let clock = Arc::new(crate::services::MockClock::new(
-            EPOCH_FILETIME3[0] + 10_000_000,
-        ));
-        let mut objects = ObjectState {
-            clock: Some(Arc::clone(&clock) as Arc<dyn crate::services::Clock>),
-            ..ObjectState::default()
-        };
-        let born = clock.now_filetime();
-        assert!(objects.drive_create("timed.txt"));
-        assert_eq!(objects.file_times["timed.txt"], [born; 3]);
-        // A write later moves only the write time.
-        clock.advance(10_000_000);
-        let written = clock.now_filetime();
-        assert_eq!(objects.drive_write("timed.txt", 0, b"abc"), Some(true));
-        assert_eq!(objects.file_times["timed.txt"], [born, born, written]);
-        // Truncation is a write: the write time moves again.
-        clock.advance(10_000_000);
-        let truncated = clock.now_filetime();
-        assert!(objects.drive_truncate("timed.txt"));
-        assert_eq!(objects.file_times["timed.txt"], [born, born, truncated]);
-        // A bare drive stamps the fixed epoch exactly as before.
-        let mut bare = ObjectState::default();
-        assert!(bare.drive_create("plain.txt"));
-        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
-        assert_eq!(bare.drive_write("plain.txt", 0, b"x"), Some(true));
-        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
-    }
-
-    /// Unicode names are the names NTFS holds: the narrow path arrives as
-    /// the UTF-8 of the process code page, and the folding is the Unicode
-    /// lowercase, so `fünf.txt` and `FÜNF.TXT` name the one file exactly as
-    /// `plain.txt` and `PLAIN.TXT` do. Before the acceptance the CRT entry
-    /// point rejected every non-ASCII name outright (#1510).
-    #[test]
-    fn unicode_names_fold_like_the_ascii_ones() {
-        assert_eq!(
-            ObjectState::drive_path("fünf.txt".as_bytes()),
-            Some("fünf.txt".to_owned())
-        );
-        // The uppercase form folds onto the same key, accented letters
-        // included - pure ASCII folding would leave the Ü untouched.
-        assert_eq!(
-            ObjectState::drive_path("FÜNF.TXT".as_bytes()),
-            Some("fünf.txt".to_owned())
-        );
-        // ASCII folding is unchanged.
-        assert_eq!(
-            ObjectState::drive_path(b"PLAIN.TXT"),
-            Some("plain.txt".to_owned())
-        );
-        let mut objects = ObjectState::default();
-        assert!(objects.drive_create("fünf.txt"));
-        objects.drive_write("fünf.txt", 0, "données".as_bytes());
-        assert_eq!(objects.drive_file("fünf.txt"), Some("données".as_bytes()));
-    }
-
-    /// Hard links share the one file under several names, exactly as the
-    /// directory entries of Windows do: content written through either name
-    /// reads back through both, deleting one name keeps the file alive
-    /// through the other - with the first surviving alias taking over the
-    /// canonical entry when the canonical name goes - and renaming a link
-    /// moves only that name.
-    #[test]
-    fn hard_links_share_one_file_under_several_names() {
-        let mut objects = ObjectState::default();
-        objects.directories.insert("d".to_owned());
-        assert!(objects.drive_create("d\\orig"));
-        objects.drive_write("d\\orig", 0, b"one");
-
-        // The link is a second name of the same file, not a copy.
-        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
-        assert_eq!(objects.drive_file("d\\alias"), Some(b"one".as_slice()));
-        // A write through either name is visible through both.
-        objects.drive_write("d\\alias", 3, b"two");
-        assert_eq!(objects.drive_file("d\\orig"), Some(b"onetwo".as_slice()));
-        objects.drive_write("d\\orig", 6, b"three");
-        assert_eq!(
-            objects.drive_file("d\\alias"),
-            Some(b"onetwothree".as_slice())
-        );
-
-        // Linking a link links the file rather than chaining.
-        assert!(objects.drive_hardlink("d\\alias", "d\\second"));
-        assert_eq!(
-            objects.hardlinks.get("d\\second").map(String::as_str),
-            Some("d\\orig")
-        );
-
-        // Deleting an alias only drops that name.
-        assert!(objects.drive_remove("d\\second"));
-        assert_eq!(
-            objects.drive_file("d\\orig"),
-            Some(b"onetwothree".as_slice())
-        );
-
-        // Deleting the canonical name promotes a surviving alias, and the
-        // file lives on under it.
-        assert!(objects.drive_remove("d\\orig"));
-        assert_eq!(objects.drive_file("d\\orig"), None);
-        assert_eq!(
-            objects.drive_file("d\\alias"),
-            Some(b"onetwothree".as_slice())
-        );
-        assert!(!objects.hardlinks.contains_key("d\\alias"));
-
-        // A further write through the survivor keeps the file growing.
-        objects.drive_write("d\\alias", 11, b"!");
-        assert_eq!(
-            objects.drive_file("d\\alias"),
-            Some(b"onetwothree!".as_slice())
-        );
-        // The last name dying ends the file.
-        assert!(objects.drive_remove("d\\alias"));
-        assert_eq!(objects.drive_file("d\\alias"), None);
-    }
-
-    /// Hard link naming rules: the target must be a file, the link name
-    /// must be free, and chmod through either name marks the one file.
-    #[test]
-    fn hard_link_names_follow_the_one_file_rules() {
-        let mut objects = ObjectState::default();
-        objects.directories.insert("d".to_owned());
-        assert!(objects.drive_create("d\\orig"));
-        // A missing target cannot be linked, nor can a directory.
-        assert!(!objects.drive_hardlink("d\\missing", "d\\link"));
-        assert!(objects.drive_mkdir("d\\sub").is_ok());
-        assert!(!objects.drive_hardlink("d\\sub", "d\\link"));
-        // A taken name cannot become a link.
-        assert!(objects.drive_create("d\\taken"));
-        assert!(!objects.drive_hardlink("d\\orig", "d\\taken"));
-        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
-        // The alias name is taken now: nothing else may claim it.
-        assert!(!objects.drive_hardlink("d\\taken", "d\\alias"));
-        // chmod through the alias marks the one file behind both names.
-        assert!(objects.drive_chmod("d\\alias", true));
-        assert!(objects.drive_is_readonly("d\\orig"));
-        assert_eq!(objects.drive_write("d\\orig", 0, b"x"), Some(false));
-        assert_eq!(objects.drive_write("d\\alias", 0, b"x"), Some(false));
-        // A read-only file keeps its names, exactly as Windows refuses the
-        // deletion of the file rather than of one directory entry.
-        assert!(!objects.drive_remove("d\\orig"));
-        assert!(!objects.drive_remove("d\\alias"));
-        assert!(objects.drive_chmod("d\\orig", false));
-        assert!(!objects.drive_is_readonly("d\\alias"));
-    }
-
-    /// Symlinks resolve relatively to their own parent directory, anchor
-    /// absolute targets at the volume root, and answer their missing target
-    /// when dangling - while removal, renaming and cycles keep the shapes
-    /// Windows reparse points keep.
-    #[test]
-    fn symlinks_resolve_survive_and_terminate() {
-        let mut objects = ObjectState::default();
-        objects.directories.insert("dir".to_owned());
-        objects
-            .files
-            .insert("dir\\real.txt".to_owned(), b"content".to_vec());
-        // A link beside its target resolves relatively to its own parent.
-        assert!(objects.drive_symlink("real.txt", "dir\\link.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\link.txt", true).as_deref(),
-            Some("dir\\real.txt")
-        );
-        // An absolute target anchors at the volume root.
-        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\abs.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\abs.txt", true).as_deref(),
-            Some("dir\\real.txt")
-        );
-        // A dangling link still answers its missing target.
-        assert!(objects.drive_symlink("missing.txt", "dir\\dang.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\dang.txt", true).as_deref(),
-            Some("dir\\missing.txt")
-        );
-        // Removing the link itself leaves the target untouched.
-        assert!(objects.drive_remove("dir\\link.txt"));
-        assert!(objects.files.contains_key("dir\\real.txt"));
-        assert!(objects.symlinks.contains_key("dir\\dang.txt"));
-        // Cycles terminate at the reparse limit rather than looping.
-        assert!(objects.drive_symlink("b.txt", "dir\\a.txt"));
-        assert!(objects.drive_symlink("a.txt", "dir\\b.txt"));
-        assert_eq!(objects.drive_follow("dir\\a.txt", true), None);
-        // Renaming the link carries its target text with the name.
-        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\mv.txt"));
-        objects.drive_rename("dir\\mv.txt", "dir\\moved.txt");
-        assert_eq!(
-            objects.symlinks.get("dir\\moved.txt").map(String::as_str),
-            Some("\\dir\\real.txt")
-        );
-        // Dot segments inside the link text resolve lexically.
-        assert!(objects.drive_symlink("sub\\..\\real.txt", "dir\\dots.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\dots.txt", true).as_deref(),
-            Some("dir\\real.txt")
-        );
-        // A `..` climbing out of the link's parent resolves after the
-        // join: the target text alone cannot express the climb.
-        objects.directories.insert("dir\\sub".to_owned());
-        assert!(objects.drive_symlink("..\\real.txt", "dir\\sub\\up.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\sub\\up.txt", true).as_deref(),
-            Some("dir\\real.txt")
-        );
-    }
-
-    /// Renaming a hard link moves only that name; renaming the canonical
-    /// name carries the aliases along to the file's new home.
-    #[test]
-    fn hard_link_renames_move_names_not_files() {
-        let mut objects = ObjectState::default();
-        objects.directories.insert("d".to_owned());
-        assert!(objects.drive_create("d\\orig"));
-        objects.drive_write("d\\orig", 0, b"data");
-        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
-        // Moving the alias leaves the canonical name and content alone.
-        objects.drive_rename("d\\alias", "d\\renamed");
-        assert_eq!(objects.drive_file("d\\orig"), Some(b"data".as_slice()));
-        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
-        assert_eq!(objects.drive_file("d\\alias"), None);
-        // Moving the canonical name carries the alias along.
-        objects.drive_rename("d\\orig", "d\\moved");
-        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
-        assert_eq!(
-            objects.hardlinks.get("d\\renamed").map(String::as_str),
-            Some("d\\moved")
-        );
-    }
-
-    /// A drive-rooted path keeps its anchor through the kernel32 path
-    /// readers exactly as it does on Windows: `c:\f` is absolute, so it
-    /// reads as the rooted `\f` rather than the relative `f` - which would
-    /// resolve against the working directory and stop resolving the moment
-    /// the process leaves its start directory. busybox-w32 stats its own
-    /// executable through this very path before every spawn, and the spawn
-    /// broke after `cd` because the absolute answer of GetModuleFileName
-    /// lost its anchor here (#1342).
-    #[test]
-    fn drive_rooted_paths_keep_their_anchor_through_the_readers() {
-        let mut memory = mapped_memory();
-        narrow_at(&mut memory, 0x1000, "c:\\d\\f");
-        assert_eq!(
-            read_guest_path_a(&memory, 0x1000).expect("read"),
-            Some("\\d\\f".to_owned())
-        );
-        narrow_at(&mut memory, 0x1100, "C:/d/f");
-        assert_eq!(
-            read_guest_path_a(&memory, 0x1100).expect("read"),
-            Some("\\d\\f".to_owned())
-        );
-        // A relative name keeps no anchor, so the working directory still
-        // reaches it.
-        narrow_at(&mut memory, 0x1200, "d\\f");
-        assert_eq!(
-            read_guest_path_a(&memory, 0x1200).expect("read"),
-            Some("d\\f".to_owned())
-        );
-        // An already-rooted name is unchanged, as is a drive-relative one.
-        narrow_at(&mut memory, 0x1300, "\\d\\f");
-        assert_eq!(
-            read_guest_path_a(&memory, 0x1300).expect("read"),
-            Some("\\d\\f".to_owned())
-        );
-        // The wide reader canonicalises the same way.
-        let wide: Vec<u16> = "c:\\d\\f".encode_utf16().collect();
-        for (index, unit) in wide.iter().enumerate() {
-            memory
-                .write_u16(0x1400 + index as u64 * 2, *unit)
-                .expect("write");
-        }
-        memory
-            .write_u16(0x1400 + wide.len() as u64 * 2, 0)
-            .expect("terminator");
-        assert_eq!(
-            read_guest_path(&memory, 0x1400).expect("read"),
-            Some("\\d\\f".to_owned())
-        );
-    }
-
-    /// The trailing separator of the Windows path grammar: `dir/` names
-    /// `dir`, as the shell's mkdir -p idiom depends on when it creates
-    /// parents through the slashed form (#1270).
-    #[test]
-    fn drive_path_collapses_trailing_separators_to_the_directory_key() {
-        assert_eq!(
-            ObjectState::drive_path(b"u/").as_deref(),
-            ObjectState::drive_path(b"u").as_deref()
-        );
-        assert_eq!(
-            ObjectState::drive_path(b"a/b/").as_deref(),
-            ObjectState::drive_path(b"a\\b").as_deref()
-        );
-        // A bare separator resolves to the root rather than vanishing into
-        // an invalid key.
-        assert_eq!(ObjectState::drive_path(b"/").as_deref(), Some(""));
-    }
-
-    /// mkdir of an existing directory is EEXIST, as the CRT contract busybox
-    /// keys its -p continuation on (#1270).
-    #[test]
-    fn drive_mkdir_of_an_existing_directory_is_eexist() {
-        let mut drive = ObjectState::default();
-        drive.drive_mkdir("u").expect("first mkdir");
-        assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
     }
 }
 
@@ -3748,6 +3164,8 @@ pub(super) fn delete_file_typed(
     Ok(1)
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lock_file_ex_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -3802,6 +3220,8 @@ pub(super) fn unlock_file_ex_typed(
     }
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lock_file_plain_typed(
     state: &ServicesState,
     teb: u64,
@@ -3879,6 +3299,8 @@ pub(super) fn set_file_pointer_typed(
     Ok(new_position as u64 & 0xFFFF_FFFF)
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn peek_named_pipe_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -4032,6 +3454,8 @@ pub(super) fn set_file_pointer_ex_typed(
     Ok(1)
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn device_io_control_typed(
     state: &ServicesState,
     teb: u64,
@@ -4094,4 +3518,341 @@ pub(super) fn device_io_control_typed(
             .map_err(ExitReason::MemoryFault)?;
     }
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ObjectState;
+    use super::{EPOCH_FILETIME3, read_guest_path, read_guest_path_a};
+    use crate::memory::GuestMemory;
+    use crate::services::Clock;
+
+    fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
+        memory.write_bytes(address, text.as_bytes()).expect("write");
+        memory
+            .write_u8(address + text.len() as u64, 0)
+            .expect("terminator");
+    }
+
+    fn mapped_memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
+            .expect("map");
+        memory
+    }
+
+    /// The write time moves with the clock on creation, writes and
+    /// truncation, exactly as Windows moves it: creation and access stay at
+    /// the birth, and a bare drive without a clock stamps the fixed epoch
+    /// as before. The freshness lattice of `find -newer` and make's
+    /// rebuild decisions reads exactly this.
+    #[test]
+    fn file_times_follow_the_drive_clock() {
+        use std::sync::Arc;
+        let clock = Arc::new(crate::services::MockClock::new(
+            EPOCH_FILETIME3[0] + 10_000_000,
+        ));
+        let mut objects = ObjectState {
+            clock: Some(Arc::clone(&clock) as Arc<dyn crate::services::Clock>),
+            ..ObjectState::default()
+        };
+        let born = clock.now_filetime();
+        assert!(objects.drive_create("timed.txt"));
+        assert_eq!(objects.file_times["timed.txt"], [born; 3]);
+        // A write later moves only the write time.
+        clock.advance(10_000_000);
+        let written = clock.now_filetime();
+        assert_eq!(objects.drive_write("timed.txt", 0, b"abc"), Some(true));
+        assert_eq!(objects.file_times["timed.txt"], [born, born, written]);
+        // Truncation is a write: the write time moves again.
+        clock.advance(10_000_000);
+        let truncated = clock.now_filetime();
+        assert!(objects.drive_truncate("timed.txt"));
+        assert_eq!(objects.file_times["timed.txt"], [born, born, truncated]);
+        // A bare drive stamps the fixed epoch exactly as before.
+        let mut bare = ObjectState::default();
+        assert!(bare.drive_create("plain.txt"));
+        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
+        assert_eq!(bare.drive_write("plain.txt", 0, b"x"), Some(true));
+        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
+    }
+
+    /// Unicode names are the names NTFS holds: the narrow path arrives as
+    /// the UTF-8 of the process code page, and the folding is the Unicode
+    /// lowercase, so `fünf.txt` and `FÜNF.TXT` name the one file exactly as
+    /// `plain.txt` and `PLAIN.TXT` do. Before the acceptance the CRT entry
+    /// point rejected every non-ASCII name outright (#1510).
+    #[test]
+    fn unicode_names_fold_like_the_ascii_ones() {
+        assert_eq!(
+            ObjectState::drive_path("fünf.txt".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // The uppercase form folds onto the same key, accented letters
+        // included - pure ASCII folding would leave the Ü untouched.
+        assert_eq!(
+            ObjectState::drive_path("FÜNF.TXT".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // ASCII folding is unchanged.
+        assert_eq!(
+            ObjectState::drive_path(b"PLAIN.TXT"),
+            Some("plain.txt".to_owned())
+        );
+        let mut objects = ObjectState::default();
+        assert!(objects.drive_create("fünf.txt"));
+        objects.drive_write("fünf.txt", 0, "données".as_bytes());
+        assert_eq!(objects.drive_file("fünf.txt"), Some("données".as_bytes()));
+    }
+
+    /// Hard links share the one file under several names, exactly as the
+    /// directory entries of Windows do: content written through either name
+    /// reads back through both, deleting one name keeps the file alive
+    /// through the other - with the first surviving alias taking over the
+    /// canonical entry when the canonical name goes - and renaming a link
+    /// moves only that name.
+    #[test]
+    fn hard_links_share_one_file_under_several_names() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        objects.drive_write("d\\orig", 0, b"one");
+
+        // The link is a second name of the same file, not a copy.
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        assert_eq!(objects.drive_file("d\\alias"), Some(b"one".as_slice()));
+        // A write through either name is visible through both.
+        objects.drive_write("d\\alias", 3, b"two");
+        assert_eq!(objects.drive_file("d\\orig"), Some(b"onetwo".as_slice()));
+        objects.drive_write("d\\orig", 6, b"three");
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree".as_slice())
+        );
+
+        // Linking a link links the file rather than chaining.
+        assert!(objects.drive_hardlink("d\\alias", "d\\second"));
+        assert_eq!(
+            objects.hardlinks.get("d\\second").map(String::as_str),
+            Some("d\\orig")
+        );
+
+        // Deleting an alias only drops that name.
+        assert!(objects.drive_remove("d\\second"));
+        assert_eq!(
+            objects.drive_file("d\\orig"),
+            Some(b"onetwothree".as_slice())
+        );
+
+        // Deleting the canonical name promotes a surviving alias, and the
+        // file lives on under it.
+        assert!(objects.drive_remove("d\\orig"));
+        assert_eq!(objects.drive_file("d\\orig"), None);
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree".as_slice())
+        );
+        assert!(!objects.hardlinks.contains_key("d\\alias"));
+
+        // A further write through the survivor keeps the file growing.
+        objects.drive_write("d\\alias", 11, b"!");
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree!".as_slice())
+        );
+        // The last name dying ends the file.
+        assert!(objects.drive_remove("d\\alias"));
+        assert_eq!(objects.drive_file("d\\alias"), None);
+    }
+
+    /// Hard link naming rules: the target must be a file, the link name
+    /// must be free, and chmod through either name marks the one file.
+    #[test]
+    fn hard_link_names_follow_the_one_file_rules() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        // A missing target cannot be linked, nor can a directory.
+        assert!(!objects.drive_hardlink("d\\missing", "d\\link"));
+        assert!(objects.drive_mkdir("d\\sub").is_ok());
+        assert!(!objects.drive_hardlink("d\\sub", "d\\link"));
+        // A taken name cannot become a link.
+        assert!(objects.drive_create("d\\taken"));
+        assert!(!objects.drive_hardlink("d\\orig", "d\\taken"));
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        // The alias name is taken now: nothing else may claim it.
+        assert!(!objects.drive_hardlink("d\\taken", "d\\alias"));
+        // chmod through the alias marks the one file behind both names.
+        assert!(objects.drive_chmod("d\\alias", true));
+        assert!(objects.drive_is_readonly("d\\orig"));
+        assert_eq!(objects.drive_write("d\\orig", 0, b"x"), Some(false));
+        assert_eq!(objects.drive_write("d\\alias", 0, b"x"), Some(false));
+        // A read-only file keeps its names, exactly as Windows refuses the
+        // deletion of the file rather than of one directory entry.
+        assert!(!objects.drive_remove("d\\orig"));
+        assert!(!objects.drive_remove("d\\alias"));
+        assert!(objects.drive_chmod("d\\orig", false));
+        assert!(!objects.drive_is_readonly("d\\alias"));
+    }
+
+    /// Symlinks resolve relatively to their own parent directory, anchor
+    /// absolute targets at the volume root, and answer their missing target
+    /// when dangling - while removal, renaming and cycles keep the shapes
+    /// Windows reparse points keep.
+    #[test]
+    fn symlinks_resolve_survive_and_terminate() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("dir".to_owned());
+        objects
+            .files
+            .insert("dir\\real.txt".to_owned(), b"content".to_vec());
+        // A link beside its target resolves relatively to its own parent.
+        assert!(objects.drive_symlink("real.txt", "dir\\link.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\link.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // An absolute target anchors at the volume root.
+        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\abs.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\abs.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // A dangling link still answers its missing target.
+        assert!(objects.drive_symlink("missing.txt", "dir\\dang.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\dang.txt", true).as_deref(),
+            Some("dir\\missing.txt")
+        );
+        // Removing the link itself leaves the target untouched.
+        assert!(objects.drive_remove("dir\\link.txt"));
+        assert!(objects.files.contains_key("dir\\real.txt"));
+        assert!(objects.symlinks.contains_key("dir\\dang.txt"));
+        // Cycles terminate at the reparse limit rather than looping.
+        assert!(objects.drive_symlink("b.txt", "dir\\a.txt"));
+        assert!(objects.drive_symlink("a.txt", "dir\\b.txt"));
+        assert_eq!(objects.drive_follow("dir\\a.txt", true), None);
+        // Renaming the link carries its target text with the name.
+        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\mv.txt"));
+        objects.drive_rename("dir\\mv.txt", "dir\\moved.txt");
+        assert_eq!(
+            objects.symlinks.get("dir\\moved.txt").map(String::as_str),
+            Some("\\dir\\real.txt")
+        );
+        // Dot segments inside the link text resolve lexically.
+        assert!(objects.drive_symlink("sub\\..\\real.txt", "dir\\dots.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\dots.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // A `..` climbing out of the link's parent resolves after the
+        // join: the target text alone cannot express the climb.
+        objects.directories.insert("dir\\sub".to_owned());
+        assert!(objects.drive_symlink("..\\real.txt", "dir\\sub\\up.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\sub\\up.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+    }
+
+    /// Renaming a hard link moves only that name; renaming the canonical
+    /// name carries the aliases along to the file's new home.
+    #[test]
+    fn hard_link_renames_move_names_not_files() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        objects.drive_write("d\\orig", 0, b"data");
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        // Moving the alias leaves the canonical name and content alone.
+        objects.drive_rename("d\\alias", "d\\renamed");
+        assert_eq!(objects.drive_file("d\\orig"), Some(b"data".as_slice()));
+        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
+        assert_eq!(objects.drive_file("d\\alias"), None);
+        // Moving the canonical name carries the alias along.
+        objects.drive_rename("d\\orig", "d\\moved");
+        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
+        assert_eq!(
+            objects.hardlinks.get("d\\renamed").map(String::as_str),
+            Some("d\\moved")
+        );
+    }
+
+    /// A drive-rooted path keeps its anchor through the kernel32 path
+    /// readers exactly as it does on Windows: `c:\f` is absolute, so it
+    /// reads as the rooted `\f` rather than the relative `f` - which would
+    /// resolve against the working directory and stop resolving the moment
+    /// the process leaves its start directory. busybox-w32 stats its own
+    /// executable through this very path before every spawn, and the spawn
+    /// broke after `cd` because the absolute answer of GetModuleFileName
+    /// lost its anchor here (#1342).
+    #[test]
+    fn drive_rooted_paths_keep_their_anchor_through_the_readers() {
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "c:\\d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1000).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        narrow_at(&mut memory, 0x1100, "C:/d/f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1100).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        // A relative name keeps no anchor, so the working directory still
+        // reaches it.
+        narrow_at(&mut memory, 0x1200, "d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1200).expect("read"),
+            Some("d\\f".to_owned())
+        );
+        // An already-rooted name is unchanged, as is a drive-relative one.
+        narrow_at(&mut memory, 0x1300, "\\d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1300).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        // The wide reader canonicalises the same way.
+        let wide: Vec<u16> = "c:\\d\\f".encode_utf16().collect();
+        for (index, unit) in wide.iter().enumerate() {
+            memory
+                .write_u16(0x1400 + index as u64 * 2, *unit)
+                .expect("write");
+        }
+        memory
+            .write_u16(0x1400 + wide.len() as u64 * 2, 0)
+            .expect("terminator");
+        assert_eq!(
+            read_guest_path(&memory, 0x1400).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+    }
+
+    /// The trailing separator of the Windows path grammar: `dir/` names
+    /// `dir`, as the shell's mkdir -p idiom depends on when it creates
+    /// parents through the slashed form (#1270).
+    #[test]
+    fn drive_path_collapses_trailing_separators_to_the_directory_key() {
+        assert_eq!(
+            ObjectState::drive_path(b"u/").as_deref(),
+            ObjectState::drive_path(b"u").as_deref()
+        );
+        assert_eq!(
+            ObjectState::drive_path(b"a/b/").as_deref(),
+            ObjectState::drive_path(b"a\\b").as_deref()
+        );
+        // A bare separator resolves to the root rather than vanishing into
+        // an invalid key.
+        assert_eq!(ObjectState::drive_path(b"/").as_deref(), Some(""));
+    }
+
+    /// mkdir of an existing directory is EEXIST, as the CRT contract busybox
+    /// keys its -p continuation on (#1270).
+    #[test]
+    fn drive_mkdir_of_an_existing_directory_is_eexist() {
+        let mut drive = ObjectState::default();
+        drive.drive_mkdir("u").expect("first mkdir");
+        assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
+    }
 }

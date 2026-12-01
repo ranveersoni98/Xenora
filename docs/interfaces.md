@@ -2624,20 +2624,24 @@ that every backend performs every check in the same place.
 ### Guest-visible resource limits
 
 - The `xenora_graphics.dll` command path exposes opaque, generation-checked
-  handles, not host pointers. One draw is at most one instance: a flat
+  handles, not host pointers. A flat
   `DrawInstanced` is a triangle list that starts at `startVertex`, reads every
   vertex at the bound vertex buffer view's stride (at least 16 bytes) and
   draws each complete triangle in order, discarding a trailing partial
-  triangle; a textured `DrawInstanced` accepts three vertices; and
-  `DrawIndexedInstanced` accepts
-  three indices. A nonempty flat draw also requires one instance and zero
-  `startInstance`; a textured draw requires zero `startInstance` and allows
-  any `startVertex`. Flat draws with fewer than three vertices and non-indexed
-  draws with zero instances draw nothing. Before the first flat triangle, the
-  complete vertices must fit in a buffer on the command list and queue device
-  and contain readable, finite `float4` positions. The indexed path skips
-  zero index or instance counts only after rejecting an instance count above
-  one or a nonzero start instance. Each
+  triangle. A textured `DrawInstanced` accepts three vertices and
+  `DrawIndexedInstanced` accepts three indices. A flat draw accepts any
+  instance count. Each positive count draws the image of one instance, since
+  the flat pipeline has no per-instance input or instance-dependent shader
+  behavior. The host command API accepts any `startInstance` for a flat draw;
+  the guest `XenoraDraw` service provides zero. A textured or indexed draw
+  accepts one instance with zero `startInstance`; a textured draw allows any
+  `startVertex`. Flat draws with fewer than three vertices and non-indexed
+  draws with zero instances draw nothing. Before the first flat triangle,
+  the complete vertices must fit in a buffer on the command list and queue
+  device and contain readable, finite `float4` positions. A flat draw
+  refuses a vertex buffer also bound as its render target. The indexed path
+  skips zero index or instance counts only after rejecting an instance count
+  above one or a nonzero start instance. Each
   vertex holds a `float4` position plus, for a textured draw, a `float4`
   texture coordinate; sampling is point filtering with clamp addressing.
   Render targets are `R8G8B8A8_UNORM`;

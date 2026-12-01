@@ -1047,16 +1047,23 @@ pub fn execute(
                 cpu.gpr[register] = u64::from(value);
             }
         }
-        Op::Rdtsc => {
+        Op::Rdtsc | Op::Rdtscp => {
             // EDX takes the high 32 bits of the counter and EAX the low 32,
             // and bits 63:32 of RAX and RDX are cleared. No flag changes
-            // (Intel SDM Vol. 2B, "RDTSC"). The counter is the guest's own
-            // (`GuestMemory::time_stamp_counter`), never a host timer, so both
-            // engines read the same sequence. CR4.TSD is not modelled; RDTSC
-            // behaves as with that flag clear, at any privilege level.
+            // (Intel SDM Vol. 2B, "RDTSC" and "RDTSCP"). The counter is the
+            // guest's own (`GuestMemory::time_stamp_counter`), never a host
+            // timer, so both engines read the same sequence. CR4.TSD is not
+            // modelled; both instructions behave as with that flag clear.
             let value = memory.read_time_stamp_counter();
             cpu.gpr[RAX] = value & 0xFFFF_FFFF;
             cpu.gpr[RDX] = value >> 32;
+            if insn.op == Op::Rdtscp {
+                // RDTSCP also returns IA32_TSC_AUX in ECX. Xenora is the
+                // privileged environment and fixes that synthetic value to zero;
+                // with no MSR write interface, every read is zero and bits
+                // 63:32 of RCX are cleared.
+                cpu.gpr[RCX] = 0;
+            }
         }
         Op::Movs | Op::Stos | Op::Lods | Op::Scas | Op::Cmps => {
             // One element per execution. A repeated form with elements left

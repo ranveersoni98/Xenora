@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 847] = [
+pub static SERVICES: [ServiceMetadata; 849] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3686,6 +3686,28 @@ pub static SERVICES: [ServiceMetadata; 847] = [
         failure: "never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires",
         reference: "xnotify.cpp _Cnd_do_broadcast_at_thread_exit",
         tests: &["guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract"],
+    },
+    ServiceMetadata {
+        library: "msvcp140_atomic_wait.dll",
+        symbol: "__std_atomic_wait_get_deadline",
+        parameters: &[Parameter { name: "timeout", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never: the arithmetic always answers, the infinite sentinel passing through unchanged",
+        reference: "atomic_wait.cpp __std_atomic_wait_get_deadline",
+        tests: &["guest_msvc_atomic_deadline::atomic_deadlines_follow_the_guest_clock"],
+    },
+    ServiceMetadata {
+        library: "msvcp140_atomic_wait.dll",
+        symbol: "__std_atomic_wait_get_remaining_timeout",
+        parameters: &[Parameter { name: "deadline", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never: the saturating arithmetic always answers, the infinite sentinel answering the documented maximum",
+        reference: "atomic_wait.cpp __std_atomic_wait_get_remaining_timeout",
+        tests: &["guest_msvc_atomic_deadline::atomic_deadlines_follow_the_guest_clock"],
     },
     ServiceMetadata {
         library: "msvcp140_codecvt_ids.dll",
@@ -12234,6 +12256,22 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_do_broadcast_at_thread_exit(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140_atomic_wait.dll", "__std_atomic_wait_get_deadline", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::atomic_wait_get_deadline(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140_atomic_wait.dll", "__std_atomic_wait_get_remaining_timeout", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::atomic_wait_get_remaining_timeout(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

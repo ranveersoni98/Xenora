@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 847 |
+| Services with a declared ABI | 849 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 832 |
-| Unique handler implementations | 762 |
+| Generated adapters | 834 |
+| Unique handler implementations | 764 |
 | Implemented | 196 |
-| Partial | 647 |
+| Partial | 649 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 847 |
+| Conformance-tested through guest dispatch | 849 |
 | API-set aliases (not services) | 706 |
 | Independently accepted | 0 |
 
@@ -353,6 +353,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Cnd_register_at_thread_exit` | `(cnd: ptr, mtx: ptr, res: ptr) -> u64` | implemented | never: recording the notification always succeeds |
 | `msvcp140.dll!_Cnd_unregister_at_thread_exit` | `(mtx: ptr) -> u64` | implemented | never: dropping the registrations always succeeds |
 | `msvcp140.dll!_Cnd_do_broadcast_at_thread_exit` | `() -> u64` | implemented | never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires |
+| `msvcp140_atomic_wait.dll!__std_atomic_wait_get_deadline` | `(timeout: u64) -> u64` | partial | never: the arithmetic always answers, the infinite sentinel passing through unchanged |
+| `msvcp140_atomic_wait.dll!__std_atomic_wait_get_remaining_timeout` | `(deadline: u64) -> u64` | partial | never: the saturating arithmetic always answers, the infinite sentinel answering the documented maximum |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |

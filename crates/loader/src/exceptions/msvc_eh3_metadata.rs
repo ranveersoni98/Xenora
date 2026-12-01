@@ -5,8 +5,8 @@
 //! The layouts are the public LLVM Win64 emitter's `FuncInfo`, unwind map,
 //! try-block map, handler type, `ThrowInfo`, catchable-type array and
 //! catchable-type records. They are image-relative on x64. This module only
-//! describes scalar exception objects and ordinary non-polymorphic class objects
-//! caught by reference; record copying and virtual-base adjustment remain explicit
+//! describes scalar exception objects and ordinary non-polymorphic class objects;
+//! copy-constructor records and virtual-base adjustment remain explicit
 //! boundaries.
 
 use super::{at, fault};
@@ -240,7 +240,7 @@ fn optional_rva(memory: &GuestMemory, base: u64, address: u64) -> Result<u64, Ex
 }
 
 /// Read and validate the supported subset of a `ThrowInfo`. Scalar objects and
-/// ordinary non-polymorphic class objects are accepted; copy construction,
+/// ordinary non-polymorphic class objects are accepted; copy constructors,
 /// virtual bases and other type shapes are refused rather than silently mishandled.
 pub(super) fn throw_info(
     memory: &GuestMemory,

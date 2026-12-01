@@ -17,5 +17,5 @@ kernel void xenora_compute(
     uint t9 = t0 + t3;
     uint t10 = 0x00000000u;
     uint t11 = 0u; if (t8 < grid) { uint expected = atomic_load_explicit(&output[t8], memory_order_relaxed); while (expected == t10) { if (atomic_compare_exchange_weak_explicit(&output[t8], &expected, t9, memory_order_relaxed, memory_order_relaxed)) { break; } } t11 = expected; }
-    if ((t2 + 0u) < grid) { atomic_store_explicit(&output[(t2 + 0u)], t11, memory_order_relaxed); }
+    if ((ulong(t2) + 0ul) < grid) { atomic_store_explicit(&output[(ulong(t2) + 0ul)], t11, memory_order_relaxed); }
 }

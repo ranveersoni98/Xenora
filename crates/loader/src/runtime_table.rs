@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 478] = [
+pub static SERVICES: [ServiceMetadata; 465] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4956,212 +4956,135 @@ pub static SERVICES: [ServiceMetadata; 478] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetSystemInfo",
-        parameters: &[Parameter { name: "out", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "never of its own: the system-information structure of the simulated guest machine is written exactly as documented",
-        reference: "sysinfoapi.h GetSystemInfo",
-        tests: &["runtime_sysinfo::system_info_reports_the_simulated_guest_machine"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetNativeSystemInfo",
-        parameters: &[Parameter { name: "out", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-2-0.dll"],
-        failure: "never of its own: the native structure equals the emulated one on the simulated machine exactly as documented",
-        reference: "sysinfoapi.h GetNativeSystemInfo",
-        tests: &["runtime_sysinfo::system_info_reports_the_simulated_guest_machine"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GlobalMemoryStatusEx",
-        parameters: &[Parameter { name: "status", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented",
-        reference: "sysinfoapi.h GlobalMemoryStatusEx",
-        tests: &["runtime_sysinfo::memory_status_tracks_guest_allocations_against_the_budget"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetSystemTime",
-        parameters: &[Parameter { name: "out", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "never of its own: the injected clock system-time fields are written exactly as documented",
-        reference: "sysinfoapi.h GetSystemTime",
-        tests: &["runtime_sysinfo::calendar_time_comes_from_the_injected_clock"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetLocalTime",
-        parameters: &[Parameter { name: "out", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "never of its own: the guest time zone is UTC, so local time equals system time exactly as documented",
-        reference: "sysinfoapi.h GetLocalTime",
-        tests: &["runtime_sysinfo::calendar_time_comes_from_the_injected_clock"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetSystemTimePreciseAsFileTime",
-        parameters: &[Parameter { name: "out", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-2-0.dll"],
-        failure: "never of its own: the injected clock file time is written exactly as documented",
-        reference: "sysinfoapi.h GetSystemTimePreciseAsFileTime",
-        tests: &["runtime_sysinfo::calendar_time_comes_from_the_injected_clock"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetWindowsDirectoryA",
-        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "u32" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "never of its own: a small buffer answers the required size, terminator included, exactly as documented",
-        reference: "sysinfoapi.h GetWindowsDirectoryA",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetSystemDirectoryA",
-        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "u32" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "never of its own: a small buffer answers the required size, terminator included, exactly as documented",
-        reference: "sysinfoapi.h GetSystemDirectoryA",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetVersionExW",
-        parameters: &[Parameter { name: "info", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-version-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented",
-        reference: "sysinfoapi.h GetVersionExW",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetVersionExA",
-        parameters: &[Parameter { name: "info", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-version-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented",
-        reference: "sysinfoapi.h GetVersionExA",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetComputerNameW",
-        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented",
-        reference: "sysinfoapi.h GetComputerNameW",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetComputerNameA",
-        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented",
-        reference: "sysinfoapi.h GetComputerNameA",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetCurrentProcessorNumber",
-        parameters: &[],
+        symbol: "FindFirstVolumeW",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "never of its own: the answer is zero, the one virtual processor of the simulated machine",
-        reference: "sysinfoapi.h GetCurrentProcessorNumber",
-        tests: &["kernel32_processor_number::the_current_processor_number_is_always_zero_on_the_simulated_machine"],
+        failure: "with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit, exactly as documented",
+        reference: "fileapi.h FindFirstVolumeW",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetActiveProcessorCount",
-        parameters: &[Parameter { name: "group", kind: "u32" }],
+        symbol: "FindFirstVolumeA",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "never of its own: the answer is one for the one group and the all-groups selector, zero otherwise, exactly as documented",
-        reference: "sysinfoapi.h GetActiveProcessorCount",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+        aliases: &[],
+        failure: "with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit, exactly as documented",
+        reference: "fileapi.h FindFirstVolumeA",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetProcessAffinityMask",
-        parameters: &[Parameter { name: "process", kind: "ptr" }, Parameter { name: "process_mask", kind: "ptr" }, Parameter { name: "system_mask", kind: "ptr" }],
+        symbol: "FindNextVolumeW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for any process but the current one exactly as documented",
-        reference: "sysinfoapi.h GetProcessAffinityMask",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume, exactly as documented",
+        reference: "fileapi.h FindNextVolumeW",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "SetThreadAffinityMask",
-        parameters: &[Parameter { name: "thread", kind: "ptr" }, Parameter { name: "mask", kind: "u64" }],
+        symbol: "FindNextVolumeA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a zero mask or bits outside the one processor exactly as documented",
-        reference: "sysinfoapi.h SetThreadAffinityMask",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume, exactly as documented",
+        reference: "fileapi.h FindNextVolumeA",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "IsProcessorFeaturePresent",
-        parameters: &[Parameter { name: "feature", kind: "u32" }],
+        symbol: "GetVolumeInformationW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "label", kind: "ptr" }, Parameter { name: "label_capacity", kind: "u64" }, Parameter { name: "serial_out", kind: "ptr" }, Parameter { name: "component_out", kind: "ptr" }, Parameter { name: "flags_out", kind: "ptr" }, Parameter { name: "fs", kind: "ptr" }, Parameter { name: "fs_capacity", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processthreads-l1-1-1.dll"],
-        failure: "never of its own: the answer reflects the guest CPUID table, never the Apple host, exactly as documented",
-        reference: "processthreadsapi.h IsProcessorFeaturePresent",
-        tests: &["runtime_sysinfo::processor_features_follow_the_guest_cpuid_table"],
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "fileapi.h GetVolumeInformationW",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetLogicalProcessorInformation",
-        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
+        symbol: "GetVolumeInformationA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "label", kind: "ptr" }, Parameter { name: "label_capacity", kind: "u64" }, Parameter { name: "serial_out", kind: "ptr" }, Parameter { name: "component_out", kind: "ptr" }, Parameter { name: "flags_out", kind: "ptr" }, Parameter { name: "fs", kind: "ptr" }, Parameter { name: "fs_capacity", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented",
-        reference: "sysinfoapi.h GetLogicalProcessorInformation",
-        tests: &["runtime_sysinfo::legacy_processor_topology_reports_one_node_core_and_package"],
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "fileapi.h GetVolumeInformationA",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetLogicalProcessorInformationEx",
-        parameters: &[Parameter { name: "relation", kind: "u32" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
+        symbol: "GetVolumeNameForVolumeMountPointW",
+        parameters: &[Parameter { name: "point", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
-        failure: "0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented",
-        reference: "sysinfoapi.h GetLogicalProcessorInformationEx",
-        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit, exactly as documented",
+        reference: "fileapi.h GetVolumeNameForVolumeMountPointW",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumeNameForVolumeMountPointA",
+        parameters: &[Parameter { name: "point", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit, exactly as documented",
+        reference: "fileapi.h GetVolumeNameForVolumeMountPointA",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumePathNamesForVolumeNameW",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit, exactly as documented",
+        reference: "fileapi.h GetVolumePathNamesForVolumeNameW",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumePathNamesForVolumeNameA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit, exactly as documented",
+        reference: "fileapi.h GetVolumePathNamesForVolumeNameA",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDiskFreeSpaceA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "sectors_out", kind: "ptr" }, Parameter { name: "bytes_out", kind: "ptr" }, Parameter { name: "free_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for an unreadable root and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "fileapi.h GetDiskFreeSpaceA",
+        tests: &["runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDiskFreeSpaceW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "sectors_out", kind: "ptr" }, Parameter { name: "bytes_out", kind: "ptr" }, Parameter { name: "free_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for an unreadable root and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "fileapi.h GetDiskFreeSpaceW",
+        tests: &["runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -5206,72 +5129,6 @@ pub static SERVICES: [ServiceMetadata; 478] = [
         failure: "never; waking an address nobody waits on is a documented no-op",
         reference: "synchapi.h WakeByAddressAll",
         tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetStartupInfoA",
-        parameters: &[Parameter { name: "output", kind: "ptr" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll", "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll", "api-ms-win-core-processthreads-l1-1-4.dll", "api-ms-win-core-processthreads-l1-1-5.dll", "api-ms-win-core-processthreads-l1-1-6.dll", "api-ms-win-core-processthreads-l1-1-7.dll", "api-ms-win-core-processthreads-l1-1-8.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll"],
-        failure: "never; the structure that cannot be written stops the guest — no window, console or handle follows from it",
-        reference: "Microsoft Learn, GetStartupInfoA and STARTUPINFOA",
-        tests: &["startup_info::a_c_program_reads_the_startup_information_it_was_given"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetStartupInfoW",
-        parameters: &[Parameter { name: "output", kind: "ptr" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll", "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll", "api-ms-win-core-processthreads-l1-1-4.dll", "api-ms-win-core-processthreads-l1-1-5.dll", "api-ms-win-core-processthreads-l1-1-6.dll", "api-ms-win-core-processthreads-l1-1-7.dll", "api-ms-win-core-processthreads-l1-1-8.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll"],
-        failure: "never; the structure that cannot be written stops the guest — no window, console or handle follows from it",
-        reference: "Microsoft Learn, GetStartupInfoW and STARTUPINFOW",
-        tests: &["startup_info::a_c_program_reads_the_startup_information_it_was_given"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetCommandLineA",
-        parameters: &[],
-        result: "ptr",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll", "api-ms-win-core-processenvironment-l1-2-0.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll"],
-        failure: "never; the process code page is always UTF-8",
-        reference: "Microsoft Learn, GetCommandLineA",
-        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetCommandLineW",
-        parameters: &[],
-        result: "ptr",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll", "api-ms-win-core-processenvironment-l1-2-0.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll"],
-        failure: "never",
-        reference: "Microsoft Learn, GetCommandLineW",
-        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
-    },
-    ServiceMetadata {
-        library: "ucrtbase.dll",
-        symbol: "_get_narrow_winmain_command_line",
-        parameters: &[],
-        result: "ptr",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll"],
-        failure: "never; the argument tail of the narrow command line, as the CRT winmain startup consumes it",
-        reference: "Microsoft CRT startup source, _get_narrow_winmain_command_line",
-        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
-    },
-    ServiceMetadata {
-        library: "ucrtbase.dll",
-        symbol: "_get_wide_winmain_command_line",
-        parameters: &[],
-        result: "ptr",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll"],
-        failure: "never; the argument tail of the wide command line",
-        reference: "Microsoft CRT startup source, _get_wide_winmain_command_line",
-        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
     },
 ];
 
@@ -9132,164 +8989,131 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetSystemInfo", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_system_info(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetNativeSystemInfo", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_system_info(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GlobalMemoryStatusEx", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::global_memory_status_ex(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetSystemTime", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_system_time(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetLocalTime", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_system_time(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetSystemTimePreciseAsFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_system_time_precise_as_file_time(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetWindowsDirectoryA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_windows_directory_a(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetSystemDirectoryA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_system_directory_a(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetVersionExW", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_version_ex_w(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetVersionExA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_version_ex_a(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetComputerNameW", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "FindFirstVolumeW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_computer_name_w(&mut context, a0, a1)?;
+        let result: u64 = handlers::find_first_volume_w(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetComputerNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "FindFirstVolumeA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_computer_name_a(&mut context, a0, a1)?;
+        let result: u64 = handlers::find_first_volume_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetCurrentProcessorNumber", ServiceStatus::Partial, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_current_processor_number(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetActiveProcessorCount", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "FindNextVolumeW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
-        let a0 = call.u32(0)?;
+        let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_active_processor_count(&mut context, a0)?;
+        let result: u64 = handlers::find_next_volume(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetProcessAffinityMask", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "FindNextVolumeA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_next_volume(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeInformationW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_information_w(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeInformationA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_information_a(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeNameForVolumeMountPointW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_process_affinity_mask(&mut context, a0, a1, a2)?;
+        let result: u64 = handlers::get_volume_name_for_mount_point_w(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SetThreadAffinityMask", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "GetVolumeNameForVolumeMountPointA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_thread_affinity_mask(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "IsProcessorFeaturePresent", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::is_processor_feature_present(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetLogicalProcessorInformation", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_logical_processor_information(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetLogicalProcessorInformationEx", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u32(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_logical_processor_information_ex(&mut context, a0, a1, a2)?;
+        let result: u64 = handlers::get_volume_name_for_mount_point_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumePathNamesForVolumeNameW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_path_names_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumePathNamesForVolumeNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_path_names_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_disk_free_space_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_disk_free_space_w(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -9327,50 +9151,6 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::wake_by_address_all(&mut context, a0)?;
         Ok(0)
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetStartupInfoA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::get_startup_info_a(&mut context, a0)?;
-        Ok(0)
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetStartupInfoW", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::get_startup_info_w(&mut context, a0)?;
-        Ok(0)
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetCommandLineA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_command_line_a(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetCommandLineW", ServiceStatus::Partial, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_command_line_w(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("ucrtbase.dll", "_get_narrow_winmain_command_line", ServiceStatus::Partial, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_narrow_winmain(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("ucrtbase.dll", "_get_wide_winmain_command_line", ServiceStatus::Partial, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_wide_winmain(&mut context)?;
-        Ok(result.place(cpu))
     });
     for service in &SERVICES {
         for alias in service.aliases {

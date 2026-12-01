@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 939] = [
+pub static SERVICES: [ServiceMetadata; 941] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -5307,6 +5307,28 @@ pub static SERVICES: [ServiceMetadata; 939] = [
         tests: &["advapi_security_info::the_query_answers_the_one_identity_and_refuses_acls"],
     },
     ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFullPathNameW",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "file_part", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service",
+        reference: "fileapi.h GetFullPathNameW",
+        tests: &["runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFullPathNameA",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "file_part", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service",
+        reference: "fileapi.h GetFullPathNameA",
+        tests: &["runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths"],
+    },
+    ServiceMetadata {
         library: "ucrtbase.dll",
         symbol: "nexttowardf",
         parameters: &[Parameter { name: "from", kind: "f32" }, Parameter { name: "toward", kind: "f64" }],
@@ -8204,7 +8226,7 @@ pub static SERVICES: [ServiceMetadata; 939] = [
         symbol: "WerRegisterFile",
         parameters: &[Parameter { name: "file", kind: "ptr" }, Parameter { name: "kind", kind: "u32" }, Parameter { name: "flags", kind: "u32" }],
         result: "i32",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-windowserrorreporting-l1-1-0.dll"],
         failure: "never: registration is accepted and forgotten, since no host WER integration exists",
         reference: "werapi.h WerRegisterFile",
@@ -14500,6 +14522,28 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFullPathNameW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_full_path_name_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFullPathNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_full_path_name_a(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "nexttowardf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
@@ -16883,7 +16927,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WerRegisterFile", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "WerRegisterFile", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;

@@ -5117,7 +5117,7 @@
       "canonical_symbol": "WerRegisterFile",
       "kind": "name",
       "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "WerRegisterFile"
     },
     {
@@ -13285,7 +13285,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFullPathNameA"
@@ -13295,7 +13295,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFullPathNameW"
@@ -15566,7 +15566,7 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "WerRegisterFile"
     },
@@ -25300,13 +25300,13 @@
     "implemented": 300,
     "implicit_status_services": 32,
     "libraries": 31,
-    "manual_services": 438,
+    "manual_services": 436,
     "ordinal_aliases": 35,
-    "partial": 1069,
+    "partial": 1070,
     "structural_consistency_findings": 4,
-    "stub": 8,
-    "typed_registry_entries": 939,
-    "typed_services": 939,
+    "stub": 7,
+    "typed_registry_entries": 941,
+    "typed_services": 941,
     "wanted_imports": null,
     "wanted_missing": null
   },

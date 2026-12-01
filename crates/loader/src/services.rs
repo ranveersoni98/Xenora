@@ -1710,7 +1710,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
         gfx.cmd_set_render_targets(list, None, clear_color)
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_set_vertex_buffer(list, vb, 0, 48)
+        gfx.cmd_set_vertex_buffer(list, vb, 0, 16)
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
         gfx.cmd_draw_instanced(list, 3, 1, 0, 0)
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
@@ -4234,6 +4234,48 @@ pub(crate) mod handlers {
         memory: &mut GuestMemory,
     ) -> Result<u64, MemoryError> {
         codecvt_id_data(state, memory, 3)
+    }
+
+    /// GetFullPathNameW resolves the name against the synthetic drive in the wide width.
+    pub fn get_full_path_name_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        size: u64,
+        buffer: u64,
+        file_part: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = file_part;
+        super::files::get_full_path_name_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            size,
+            buffer,
+            false,
+        )
+    }
+
+    /// GetFullPathNameA resolves the name against the synthetic drive in the narrow width.
+    pub fn get_full_path_name_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        size: u64,
+        buffer: u64,
+        file_part: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = file_part;
+        super::files::get_full_path_name_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            size,
+            buffer,
+            true,
+        )
     }
 
     /// _Thrd_start: launch the guest thread with the documented handoff.

@@ -73,11 +73,14 @@ exact revision and known limitations.
 
 - The ARM64 dynamic binary translator now lowers SSE4.2 CRC32 directly through AArch64 CRC32C instructions when runtime feature detection reports host support. Byte, word, dword and qword sources preserve x86 little-endian consumption, initial-CRC truncation, destination widths and fault-before-commit behavior; hosts without the extension keep the interpreter fallback (#2320).
 
+- The ARM64 dynamic binary translator now lowers legacy SSE4.1 PTEST directly for XMM register and checked memory operands. The scalar two-qword lowering preserves the unchanged destination, computes ZF from `destination AND source` and CF from `(NOT destination) AND source`, clears OF/SF/AF/PF, and commits no flags when the memory source faults. VEX and 256-bit forms remain outside this lowering; CPUID reporting is unchanged (#2353).
 - The ARM64 dynamic binary translator now lowers register-destination CMPXCHG directly for byte through qword widths. The lowering preserves exact comparison flags, high-byte access, partial-register rules, operand aliasing and the rule that equality does not write the accumulator; memory destinations and locked forms deliberately remain on the shared semantics pending a sound atomic guest-memory backing (#2324).
 
 ### Fixed
 
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).
+
+- Classify `WerRegisterFile` as a partial runtime service: the synthetic guest receives `S_OK` and the registration is forgotten because Xenora provides no host Windows Error Reporting integration. The conformance fixture checks both documented file kinds and the API-set alias. Remove stale CRT spawn comments and an unused local (#2247).
 
 - Restore the 31 handwritten service module registrations accidentally dropped during prior catalog merges (`threads`, `static_cxx`, `msvc_stl`, `crt_float`, `crt_fpenv`, `synch`, `sysinfo`, `console`, `graphics`, `crt_callbacks`, `environment`, `errors`, `registry`, `file_mapping`, `user32`, `xinput`, `advapi`, `crt_legacy`, `heap`, `cxx`, `winsock`, `winhttp`, `task_fixture`, `gdk_queue`, `xasync`, `process`, `threadpool`, and related C++ runtime hooks), remove the stale duplicate registrations remaining in `msvc_stl.rs`, `console.rs`, `sysinfo.rs`, and `files.rs`, declare `XTaskQueueCreate` and `MoveFileExW`'s `api-ms-win-core-file-l2-1-0.dll` alias in `services.txt`, expand the `runtime_services` synthetic PE section limits for the restored registry, and refresh `docs/runtime/inventory.*` and `docs/runtime/services.md`.
 
@@ -118,6 +121,12 @@ exact revision and known limitations.
   rounding cases, class A readback). The 17 added forms pass the focused
   LLVM three-way fixture comparison. Independent acceptance remains pending
   (#2336).
+
+- Added reproducible ARM64 Metal precision probes for safe and fast binary32
+  division and reciprocals, plus direct and expanded power, with deterministic
+  synthetic inputs and error reports in units in the last place. The
+  reciprocal corpus includes both limits for normal results. Local Apple M1 Max
+  readback completed all six 4,096-case probes with Metal validation (#660).
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 
@@ -347,6 +356,8 @@ exact revision and known limitations.
 
 - The pointer encoding pair `EncodePointer` and `DecodePointer` now generates from the runtime catalog, preserving the contract exactly: a deterministic synthetic cookie derived from the guest process id, exactly invertible inside one process without claiming Windows cookie compatibility. Verified locally against the synthetic fixtures of `runtime_services`.
 
+- The kernel32 path resolution services `GetFullPathNameW` and `GetFullPathNameA` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: a relative input resolves against the working directory of the synthetic drive and answers the `c:\` form in either width, the drive canonicalizes lowercase with dot segments folded the way it does everywhere, and the buffer-too-small answer counts the terminator as the pages document. The synthetic `runtime_fullpath` fixtures cover the bounded resolution and buffer sizing behavior. The optional file-part output remains unused.
+
 - The x86 MFENCE, LFENCE and SFENCE forms now lower in the ARM64 DBT to one conservative inner-shareable data memory barrier each instead of using interpreter fallbacks. Guest state is unchanged under the current single-host-thread scheduler; this is preparation for future concurrent execution, not multi-thread TSO validation (#2183).
 
 - Moved the UCRT probe string and conversion services — `atoll`, `strtof`,
@@ -392,6 +403,18 @@ exact revision and known limitations.
   readback is verified locally on Apple Silicon with Metal validation. The
   guest ABI, descriptor model, upload/readback ring and PE fixture are not yet
   exposed or claimed (#2179).
+- A flat `DrawInstanced` draws a triangle list: it starts at the start
+  vertex, reads one `float4` position per vertex at the bound vertex buffer
+  view's stride, and draws every complete triangle in order, discarding a
+  trailing partial triangle. A flat draw with fewer than three vertices still
+  draws nothing and is not counted, and a flat draw with other than one
+  instance is still refused. Flat draws require a vertex buffer on the
+  command list and queue device with a stride of at least 16 bytes. They
+  check that every complete vertex fits in the resource, is readable and
+  contains a finite position before drawing any triangle. Synthetic
+  pixel tests and late non-finite rejection passed locally on the software
+  reference and native Apple Silicon Metal with validation enabled; other
+  rejection tests passed locally on the software path (#2101).
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
@@ -416,6 +439,16 @@ exact revision and known limitations.
   or involving an unsupported resource shape is refused. Execution requires
   copy-source and copy-destination states after preceding barriers. The command is not exposed to guests yet
   (#2076).
+- Host `GraphicsContext` D3D12-shaped samplers accept the `BORDER` (4) address mode beside `WRAP` (1),
+  `MIRROR` (2), `CLAMP` (3) and `MIRROR_ONCE` (5), with the three border
+  colours a native Metal sampler can hold: transparent black, opaque black
+  and opaque white. A border colour outside those three, including one with
+  a NaN component, is refused when an axis uses border addressing, and the
+  colour is ignored when no axis does, as in D3D12. The software reference
+  reads the border colour instead of a texel when a border axis is outside
+  the texture, and the native Metal sampler maps the mode to
+  `ClampToBorderColor` with the matching border colour. The guest
+  `XenoraCreateSampler` ABI still exposes clamp-only point sampling (#2085).
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - `advapi32.dll` now generates the security-token surface from the typed runtime-service catalog: `OpenProcessToken`, `DuplicateToken`, `GetTokenInformation`, `EqualSid`, `AccessCheck`, `CheckTokenMembership` and the honestly-refused `SetTokenInformation`, completing `register_tokens`. The fixed-identity answers are unchanged: one user, one logon session, one token, duplication yielding the same identity, the TokenUser record with its self-referencing header, byte-exact SID comparison, and the access grant that is machine truth on a machine without privilege separation. **New witness coverage written first**: `advapi_token_family.rs` pins the duplication, comparison, membership, access-check and refusal contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 

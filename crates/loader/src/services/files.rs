@@ -829,6 +829,71 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed full-path resolution services, one per catalog handler ----
+
+/// GetFullPathName in either width: a relative input resolves against the
+/// working directory of the synthetic drive and answers the `c:\` form.
+/// The buffer-too-small answer counts the terminator as the pages
+/// document.
+pub(super) fn get_full_path_name_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    size: u64,
+    buffer: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(name) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let cwd = state.crt_streams().working_directory();
+    let Some(full_path) = full_name(&cwd, &name) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let size = size as usize;
+    if narrow {
+        let bytes = full_path.as_bytes();
+        if size < bytes.len() + 1 {
+            return Ok((bytes.len() + 1) as u64);
+        }
+        if memory.write_bytes(buffer, bytes).is_err()
+            || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
+        {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        Ok(bytes.len() as u64)
+    } else {
+        let units: Vec<u16> = full_path.encode_utf16().collect();
+        if size < units.len() + 1 {
+            return Ok((units.len() + 1) as u64);
+        }
+        let mut ok = true;
+        for (index, unit) in units.iter().enumerate() {
+            if memory.write_u16(buffer + index as u64 * 2, *unit).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if ok
+            && memory
+                .write_u16(buffer + units.len() as u64 * 2, 0)
+                .is_err()
+        {
+            ok = false;
+        }
+        if !ok {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        Ok(units.len() as u64)
+    }
+}
+
 // ---- typed file-mode and type-query services, one per catalog handler ----
 
 /// AreFileApisANSI answers the selected file API mode exactly as documented.
@@ -1785,67 +1850,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let truncate = Arc::clone(state);
 
-    // GetFullPathName resolves a relative name against the synthetic root
-    // and answers the `c:\` form, in either width. There is no current
-    // directory yet, so a relative input is relative to the root - which
-    // is what every fixture uses; the buffer-too-small answer counts the
-    // terminator as the pages document.
-    for (symbol, narrow) in [("GetFullPathNameW", false), ("GetFullPathNameA", true)] {
-        let full = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            let Some(name) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return full.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let cwd = full.crt_streams().working_directory();
-            let Some(full_path) = full_name(&cwd, &name) else {
-                return full.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            // args: rcx input, rdx buffer size in characters, r8 buffer, r9 file-part output.
-            let size = args.rdx as usize;
-            let buffer = args.r8;
-            if narrow {
-                let bytes = full_path.as_bytes();
-                if size < bytes.len() + 1 {
-                    return Ok((bytes.len() + 1) as u64);
-                }
-                if memory.write_bytes(buffer, bytes).is_err()
-                    || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
-                {
-                    return full.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                Ok(bytes.len() as u64)
-            } else {
-                let units: Vec<u16> = full_path.encode_utf16().collect();
-                if size < units.len() + 1 {
-                    return Ok((units.len() + 1) as u64);
-                }
-                let mut ok = true;
-                for (index, unit) in units.iter().enumerate() {
-                    if memory.write_u16(buffer + index as u64 * 2, *unit).is_err() {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok
-                    && memory
-                        .write_u16(buffer + units.len() as u64 * 2, 0)
-                        .is_err()
-                {
-                    ok = false;
-                }
-                if !ok {
-                    return full.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                Ok(units.len() as u64)
-            }
-        });
-    }
-
     // GetFileInformationByHandle: the attributes, size and index of an open
     // file in the fixed BY_HANDLE_FILE_INFORMATION layout, times included:
     // creation, access and write at offsets 4, 12 and 20, exactly as the
@@ -2374,8 +2378,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "CopyFileA",
         "FindFirstFileA",
         "FindNextFileA",
-        "GetFullPathNameW",
-        "GetFullPathNameA",
         "GetFileInformationByHandle",
         "SetFileAttributesW",
         "SetFilePointer",

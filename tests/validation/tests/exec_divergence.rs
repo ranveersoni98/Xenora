@@ -197,6 +197,55 @@ fn cases() -> Vec<Case> {
             expected,
         });
     }
+    // s_or_saveexec_b32 and s_xor_saveexec_b32 compose a lane-derived mask
+    // with the current EXEC. The guide defines compare results as
+    // VCC[n] = EXEC[n] & test(n), so a mask produced under a narrowed EXEC
+    // is always a subset of it: or-saveexec then leaves EXEC unchanged
+    // (widening requires a mask saved in a scalar register), while
+    // xor-saveexec subtracts the overlapping lanes — EXEC becomes
+    // mask1 & ~mask2 for the lanes active in mask1.
+    let bit_or: fn(bool, bool) -> bool = |a, b| a | b;
+    let bit_xor: fn(bool, bool) -> bool = |a, b| a ^ b;
+    for (saveexec_op, form, combine) in [
+        (61u32, "s_or_saveexec_b32", bit_or),
+        (62u32, "s_xor_saveexec_b32", bit_xor),
+    ] {
+        for (limit1, limit2) in [(8u32, 20u32), (16, 28)] {
+            let mut code = lanes();
+            code.extend(literal(5, 0x100));
+            code.extend(literal(6, limit1));
+            code.extend(literal(7, limit2));
+            code.push(0x7d88_0000 | 6 << 9 | 257); // v_cmp_gt_u32 vcc_lo, v1, v6
+            // s_and_saveexec_b32 s12, vcc_lo: EXEC = mask1, s12 = full mask.
+            code.push(0xbe80_0000 | 12 << 16 | 60 << 8 | 106);
+            code.push(0x7d82_0000 | 7 << 9 | 257); // v_cmp_lt_u32 vcc_lo, v1, v7
+            // s_<op>_saveexec_b32 s13, vcc_lo: EXEC = mask2 op EXEC.
+            code.push(0xbe80_0000 | 13 << 16 | saveexec_op << 8 | 106);
+            code.push(add_v5_v2());
+            code.push(RESTORE); // back to the full mask saved in s12
+            code.extend(store_v5());
+            let input: Vec<u32> = (0..32u32).collect();
+            let expected = input
+                .iter()
+                .map(|&v1| {
+                    let mask1 = v1 > limit1;
+                    // VCC[n] = EXEC[n] & test(n): the second compare is
+                    // confined to the lanes active in mask1.
+                    let vcc = mask1 & (v1 < limit2);
+                    if combine(mask1, vcc) { 0x102 } else { 0x100 }
+                })
+                .collect();
+            cases.push(Case {
+                form,
+                family: "exec-divergence",
+                label: format!("saveexec op {saveexec_op} limits {limit1}/{limit2}"),
+                code: words(&code),
+                input,
+                expected,
+            });
+        }
+    }
+
     // Compile-time bounded loops: a scalar countdown controls backward
     // branches unrolled statically by the lifter. s20 = trips, and each
     // iteration adds v2 to v5 before decrementing; s_cmpk_lg_u32 sets SCC

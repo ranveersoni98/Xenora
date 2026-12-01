@@ -194,9 +194,10 @@ exact revision and known limitations.
   null-block inheritance (#1823).
 
 ### Added
+- An original freestanding lock-free ring-buffer guest now stress-tests SPSC and MPMC once-only delivery, per-producer ordering and thread completion through the cooperative scheduler at quanta 1, 64 and 1024. The evidence covers deterministic one-host-thread interleaving only, not host-parallel x86 TSO certification (#2188).
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - Added bounded `MTLHeap` placement resource allocation and `MTLResidencySet` residency tracking (`HeapArena`, `HeapBuffer`, `HeapTexture`) in `xenora-metal` with guest virtual address range checking, deterministic drop-time coalescing, explicit refusal of sparse/managed/console-ABI requests, and native GPU tests in `crates/metal/tests/heap_resources.rs` (#2035).
 
-- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - A research-only RDNA 2 preparation pack for `v_dot2_f32_f16`, `v_cmpx_eq_u32`, `v_fma_f32`, `image_load`, basic DS access, multi-word MUBUF, bounded loops and DPP lane controls: original llvm-mc syntax fixtures, exact arithmetic and lane tables, open semantic questions, and trusted-MSL probes. No decoder, compiler, reference-execution or independent-acceptance support is claimed for these forms (#526, #190, #188, #1898).
 - The MSVCP140_2 special-math-function surface (`__std_smf_hypot3` and `__std_smf_hypot3f`) moved into the typed runtime-service catalog as implemented-status entries, the scaled three-argument norm traveling through the typed floating-point ABI exactly as before — the first catalog surface for the msvcp140_2 module.
 
@@ -480,7 +481,6 @@ exact revision and known limitations.
 ### Fixed
 
 - The `lstrcmpW` catalog entry again carries its documented `api-ms-win-core-string-obsolete-l1-1-0.dll` alias beside the supported string set, repairing the resolution the migration to the catalog dropped — the witness `candidate_string_api_set_imports_resolve_to_existing_handlers` of `runtime_services` passes again, and the suite is fully green at 172 tests. The obsolete string API set joins the validated list as the documented carrier of the legacy lstr family.
-
 
 - The QA runtime-inventory parser now accepts typed-catalog data-export records and preserves their provider separately from function handlers, restoring the QA/release tooling tests on current `main` (#2148).
 - Strict Clippy passes the stream-buffer pointer service documentation after its catalog migration.

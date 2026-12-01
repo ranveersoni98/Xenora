@@ -12666,7 +12666,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindFirstVolumeA"
@@ -12676,7 +12676,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindFirstVolumeW"
@@ -12706,7 +12706,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindNextVolumeA"
@@ -12716,7 +12716,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindNextVolumeW"
@@ -13086,7 +13086,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetDiskFreeSpaceA"
@@ -13116,7 +13116,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetDiskFreeSpaceW"
@@ -13816,7 +13816,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVolumeInformationA"
@@ -13826,7 +13826,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVolumeInformationW"
@@ -13836,7 +13836,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVolumeNameForVolumeMountPointA"
@@ -13846,7 +13846,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVolumeNameForVolumeMountPointW"
@@ -13856,7 +13856,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVolumePathNamesForVolumeNameA"
@@ -13866,7 +13866,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVolumePathNamesForVolumeNameW"
@@ -25321,13 +25321,13 @@
     "implemented": 293,
     "implicit_status_services": 25,
     "libraries": 31,
-    "manual_services": 424,
+    "manual_services": 412,
     "ordinal_aliases": 35,
     "partial": 1077,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 953,
-    "typed_services": 953,
+    "typed_registry_entries": 965,
+    "typed_services": 965,
     "wanted_imports": null,
     "wanted_missing": null
   },

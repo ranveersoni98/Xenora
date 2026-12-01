@@ -830,6 +830,240 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed volume services, one per catalog handler ----
+
+/// FindFirstVolume opens the volume enumeration exactly as documented: the
+/// machine's one volume answers its GUID string, then the enumeration ends.
+pub(super) fn find_first_volume_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    buffer: u64,
+    capacity: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+    };
+    if !write_string(memory, buffer, capacity, VOLUME_GUID, wide) {
+        return state.fail(teb, ERROR_MORE_DATA, INVALID_HANDLE);
+    }
+    let entries = vec![SearchEntry {
+        name: VOLUME_GUID.to_owned(),
+        attributes: 0,
+        size: 0,
+        times: EPOCH_FILETIME3,
+        tag: 0,
+    }];
+    objects.insert_handle(handle, GuestObject::Search(Search { entries, next: 1 }));
+    Ok(handle)
+}
+
+/// FindNextVolume ends the enumeration exactly as documented: the machine
+/// has exactly one volume, so the first call after the start always ends it.
+pub(super) fn find_next_volume_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    {
+        let objects = state.objects.lock().expect("guest object state");
+        if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        }
+    }
+    state.fail(teb, ERROR_NO_MORE_FILES, 0)
+}
+
+/// GetVolumeInformation answers the fixed facts of the one volume exactly as
+/// documented: one label, one serial, the hosted filesystem's limits.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn get_volume_information_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    root_ptr: u64,
+    label_ptr: u64,
+    label_capacity: u64,
+    serial_out: u64,
+    component_out: u64,
+    flags_out: u64,
+    fs_ptr: u64,
+    fs_capacity: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let root = if wide {
+        read_guest_path(memory, root_ptr).map_err(ExitReason::MemoryFault)?
+    } else {
+        read_guest_path_a(memory, root_ptr).map_err(ExitReason::MemoryFault)?
+    };
+    let Some(root) = root else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if !is_volume_root(&root) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    if label_ptr != 0 && !write_string(memory, label_ptr, label_capacity, VOLUME_LABEL, wide) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    if serial_out != 0 {
+        memory
+            .write_u32(serial_out, VOLUME_SERIAL)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if component_out != 0 {
+        memory
+            .write_u32(component_out, 255)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if flags_out != 0 {
+        // Case-preserving names, Unicode stored on disk, persistent ACLs absent.
+        memory
+            .write_u32(flags_out, 0x2 | 0x4)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if fs_ptr != 0 && !write_string(memory, fs_ptr, fs_capacity, VOLUME_FS, wide) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+/// GetVolumeNameForVolumeMountPoint translates the mount point into the
+/// volume GUID exactly as documented on a one-volume machine.
+pub(super) fn get_volume_name_for_mount_point_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    point_ptr: u64,
+    out: u64,
+    capacity: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if wide {
+        read_guest_path
+    } else {
+        read_guest_path_a
+    };
+    let Some(point) = reader(memory, point_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if !is_volume_root(&point) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    if !write_string(memory, out, capacity, VOLUME_GUID, wide) {
+        return state.fail(teb, ERROR_MORE_DATA, 0);
+    }
+    Ok(1)
+}
+
+/// GetVolumePathNamesForVolumeName answers the one mounting of the one
+/// volume exactly as documented: a multi-string of `C:\` then the empty
+/// terminator.
+pub(super) fn get_volume_path_names_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    name_ptr: u64,
+    out: u64,
+    capacity: u64,
+    wide: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if wide {
+        read_guest_path
+    } else {
+        read_guest_path_a
+    };
+    let Some(name) = reader(memory, name_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    // The reader lowercases: compare case-insensitively, with or without
+    // the trailing separator.
+    let canonical = VOLUME_GUID.to_ascii_lowercase();
+    if name != canonical && name != canonical.trim_end_matches('\\') {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    let needed = if wide { 10 } else { 5 };
+    if capacity < needed {
+        return state.fail(teb, ERROR_MORE_DATA, 0);
+    }
+    if wide {
+        for (index, unit) in "C:\\".encode_utf16().enumerate() {
+            memory
+                .write_u16(out + index as u64 * 2, unit)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        memory
+            .write_u16(out + 6, 0)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u16(out + 8, 0)
+            .map_err(ExitReason::MemoryFault)?;
+    } else {
+        memory
+            .write_bytes(out, b"C:\\")
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_bytes(out + 3, b"\0\0")
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
+/// GetDiskFreeSpace answers the confined synthetic volume exactly as
+/// documented: the drive's byte budget and the bytes its files hold, in
+/// clusters of one 4096-byte sector.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn get_disk_free_space_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    root_ptr: u64,
+    sectors_out: u64,
+    bytes_out: u64,
+    free_out: u64,
+    total_out: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    // A null root selects the current drive. An explicit C:\ root keeps its
+    // root anchor in both string readers since #1342.
+    if root_ptr != 0 {
+        let read = if narrow {
+            read_guest_path_a
+        } else {
+            read_guest_path
+        };
+        match read(memory, root_ptr) {
+            Ok(Some(root)) if is_volume_root(&root) => {}
+            Ok(Some(_)) => return state.fail(teb, PATH_NOT_FOUND, 0),
+            Ok(None) => return state.fail(teb, INVALID_NAME, 0),
+            Err(_) => return state.fail(teb, ERROR_NOACCESS, 0),
+        }
+    }
+    let outputs = [sectors_out, bytes_out, free_out, total_out];
+    if outputs
+        .iter()
+        .any(|&at| at == 0 || memory.check_write(at, 4).is_err())
+    {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let used = objects.files.values().map(Vec::len).sum::<usize>();
+    const SECTOR_BYTES: usize = 4096;
+    let clusters = |bytes: usize| (bytes / SECTOR_BYTES) as u32;
+    for (at, value) in outputs.into_iter().zip([
+        1,
+        SECTOR_BYTES as u32,
+        clusters(MAX_BYTES.saturating_sub(used)),
+        clusters(MAX_BYTES),
+    ]) {
+        memory
+            .write_u32(at, value)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
 // ---- typed find-files services, one per catalog handler ----
 
 /// FindFirstFile of either width: the search root resolves exactly as
@@ -1742,225 +1976,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let rename_ex_w = Arc::clone(state);
 
-    // The volume enumeration walks the machine's one volume, then ends.
-    for (symbol, wide) in [("FindFirstVolumeW", true), ("FindFirstVolumeA", false)] {
-        let first_volume = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let mut objects = first_volume.objects.lock().expect("guest object state");
-            let Some(handle) = objects.next_handle() else {
-                return first_volume.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            if !write_string(memory, args.rcx, args.rdx, VOLUME_GUID, wide) {
-                return first_volume.fail(cpu.gs_base, ERROR_MORE_DATA, INVALID_HANDLE);
-            }
-            let entries = vec![SearchEntry {
-                name: VOLUME_GUID.to_owned(),
-                attributes: 0,
-                size: 0,
-                times: EPOCH_FILETIME3,
-                tag: 0,
-            }];
-            objects.insert_handle(handle, GuestObject::Search(Search { entries, next: 1 }));
-            Ok(handle)
-        });
-    }
-
-    for (symbol, _wide) in [("FindNextVolumeW", true), ("FindNextVolumeA", false)] {
-        let next_volume = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let _ = memory;
-            {
-                let objects = next_volume.objects.lock().expect("guest object state");
-                if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
-                    return next_volume.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-                }
-            }
-            // The machine has exactly one volume; the first call after the
-            // enumeration always ends it.
-            next_volume.fail(cpu.gs_base, ERROR_NO_MORE_FILES, 0)
-        });
-    }
-
     let volume_close = Arc::clone(state);
-
-    // The volume information is fixed: one label, one serial, the hosted
-    // filesystem's limits.
-    for (symbol, wide) in [
-        ("GetVolumeInformationW", true),
-        ("GetVolumeInformationA", false),
-    ] {
-        let volume_info = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let root = if wide {
-                read_guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-            } else {
-                read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-            };
-            let Some(root) = root else {
-                return volume_info.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            if !is_volume_root(&root) {
-                return volume_info.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-            }
-            let serial_out = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
-            let component_out = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let flags_out = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-            let fs_name = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-            let fs_capacity = args.get(7, memory).map_err(ExitReason::MemoryFault)?;
-            if args.rdx != 0 && !write_string(memory, args.rdx, args.r8, VOLUME_LABEL, wide) {
-                return volume_info.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            if serial_out != 0 {
-                memory
-                    .write_u32(serial_out, VOLUME_SERIAL)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            if component_out != 0 {
-                memory
-                    .write_u32(component_out, 255)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            if flags_out != 0 {
-                // Case-preserving names, Unicode stored on disk, persistent ACLs absent.
-                memory
-                    .write_u32(flags_out, 0x2 | 0x4)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            if fs_name != 0 && !write_string(memory, fs_name, fs_capacity, VOLUME_FS, wide) {
-                return volume_info.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            Ok(1)
-        });
-    }
-
-    // Mount point and volume name translations are exact on a one-volume
-    // machine.
-    for (symbol, wide) in [
-        ("GetVolumeNameForVolumeMountPointW", true),
-        ("GetVolumeNameForVolumeMountPointA", false),
-    ] {
-        let mount_point = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if wide {
-                read_guest_path
-            } else {
-                read_guest_path_a
-            };
-            let Some(point) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return mount_point.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            if !is_volume_root(&point) {
-                return mount_point.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-            }
-            if !write_string(memory, args.rdx, args.r8, VOLUME_GUID, wide) {
-                return mount_point.fail(cpu.gs_base, ERROR_MORE_DATA, 0);
-            }
-            Ok(1)
-        });
-    }
-
-    for (symbol, wide) in [
-        ("GetVolumePathNamesForVolumeNameW", true),
-        ("GetVolumePathNamesForVolumeNameA", false),
-    ] {
-        let path_names = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if wide {
-                read_guest_path
-            } else {
-                read_guest_path_a
-            };
-            let Some(name) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return path_names.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            // The reader lowercases: compare case-insensitively, with or
-            // without the trailing separator.
-            let canonical = VOLUME_GUID.to_ascii_lowercase();
-            if name != canonical && name != canonical.trim_end_matches('\\') {
-                return path_names.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-            }
-            // A multi-string of one entry: C:\ then the terminating empty string.
-            let needed = if wide { 10 } else { 5 };
-            if args.r8 < needed {
-                return path_names.fail(cpu.gs_base, ERROR_MORE_DATA, 0);
-            }
-            if wide {
-                for (index, unit) in "C:\\".encode_utf16().enumerate() {
-                    memory
-                        .write_u16(args.rdx + index as u64 * 2, unit)
-                        .map_err(ExitReason::MemoryFault)?;
-                }
-                memory
-                    .write_u16(args.rdx + 6, 0)
-                    .map_err(ExitReason::MemoryFault)?;
-                memory
-                    .write_u16(args.rdx + 8, 0)
-                    .map_err(ExitReason::MemoryFault)?;
-            } else {
-                memory
-                    .write_bytes(args.rdx, b"C:\\")
-                    .map_err(ExitReason::MemoryFault)?;
-                memory
-                    .write_bytes(args.rdx + 3, b"\0\0")
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(1)
-        });
-    }
 
     let find_close = Arc::clone(state);
 
     let size = Arc::clone(state);
-
-    // Free space of the confined synthetic volume: the drive's byte budget
-    // and the bytes its files hold, in clusters of one 4096-byte sector.
-    // The volume is memory-backed, so the budget is the honest capacity.
-    for (symbol, narrow) in [("GetDiskFreeSpaceA", true), ("GetDiskFreeSpaceW", false)] {
-        let disk = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            // A null root selects the current drive. An explicit C:\ root
-            // keeps its root anchor in both string readers since #1342.
-            if args.rcx != 0 {
-                let read = if narrow {
-                    read_guest_path_a
-                } else {
-                    read_guest_path
-                };
-                match read(memory, args.rcx) {
-                    Ok(Some(root)) if is_volume_root(&root) => {}
-                    Ok(Some(_)) => return disk.fail(cpu.gs_base, PATH_NOT_FOUND, 0),
-                    Ok(None) => return disk.fail(cpu.gs_base, INVALID_NAME, 0),
-                    Err(_) => return disk.fail(cpu.gs_base, ERROR_NOACCESS, 0),
-                }
-            }
-            let fourth = match args.get(4, memory) {
-                Ok(p) => p,
-                Err(_) => return disk.fail(cpu.gs_base, ERROR_NOACCESS, 0),
-            };
-            let outputs = [args.rdx, args.r8, args.r9, fourth];
-            if outputs
-                .iter()
-                .any(|&at| at == 0 || memory.check_write(at, 4).is_err())
-            {
-                return disk.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            let objects = disk.objects.lock().expect("guest object state");
-            let used = objects.files.values().map(Vec::len).sum::<usize>();
-            const SECTOR_BYTES: usize = 4096;
-            let clusters = |bytes: usize| (bytes / SECTOR_BYTES) as u32;
-            for (at, value) in outputs.into_iter().zip([
-                1,
-                SECTOR_BYTES as u32,
-                clusters(MAX_BYTES.saturating_sub(used)),
-                clusters(MAX_BYTES),
-            ]) {
-                memory
-                    .write_u32(at, value)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(1)
-        });
-    }
 
     let seek = Arc::clone(state);
 
@@ -2418,8 +2438,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "AreFileApisANSI",
         "SetFileApisToANSI",
         "SetFileApisToOEM",
-        "GetDiskFreeSpaceA",
-        "GetDiskFreeSpaceW",
         "GetDiskFreeSpaceExW",
         "GetFileAttributesA",
         "LockFile",
@@ -2428,17 +2446,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "UnlockFileEx",
         "FlushFileBuffers",
         "GetFileType",
-        "FindFirstVolumeW",
-        "FindFirstVolumeA",
-        "FindNextVolumeW",
-        "FindNextVolumeA",
         "FindVolumeClose",
-        "GetVolumeInformationW",
-        "GetVolumeInformationA",
-        "GetVolumeNameForVolumeMountPointW",
-        "GetVolumeNameForVolumeMountPointA",
-        "GetVolumePathNamesForVolumeNameW",
-        "GetVolumePathNamesForVolumeNameA",
         "GetFileAttributesExW",
         "GetFileAttributesExA",
         "UnlockFile",

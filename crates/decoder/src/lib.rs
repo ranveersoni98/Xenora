@@ -69,6 +69,7 @@ impl DecodedInstruction {
             Instruction::Branch { target }
             | Instruction::BranchSccZero { target }
             | Instruction::BranchExecZero { target }
+            | Instruction::BranchExecNonzero { target }
             | Instruction::BranchVccZero { target } => Some(target),
             _ => None,
         }
@@ -83,7 +84,7 @@ impl fmt::Display for DecodedInstruction {
 
 /// Decoder failures classified for callers.
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeErrorKind {
     /// An instruction, second word or literal extends past the available input.
     Truncated {
@@ -113,7 +114,7 @@ pub enum DecodeErrorKind {
 
 /// A decoder error and the offset of the offending instruction.
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeError {
     /// Byte offset from the start of the stream.
     pub offset: usize,

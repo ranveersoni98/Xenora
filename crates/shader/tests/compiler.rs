@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use xenora_shader::{Architecture, CompileError, CompileOptions, compile, compile_with};
+use xenora_shader::{
+    Architecture, CompileError, CompileOptions, ComputeOutputMemory, compile, compile_with,
+};
 
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
 
 #[test]
 fn compiles_original_fixture() {
     let result = compile(Architecture::Gfx1030, FIXTURE).unwrap();
+    assert_eq!(result.compute_output, Some(ComputeOutputMemory::LaneLocal));
     assert_eq!(result.ir, include_str!("../../../fixtures/golden/add.ir"));
     assert_eq!(
         result.msl,
@@ -2544,6 +2547,10 @@ fn mubuf_memory_fixtures_match_ir_and_msl_goldens() {
         ($name:literal) => {{
             let code = include_bytes!(concat!("../../../fixtures/rdna2/", $name, ".bin"));
             let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            assert_eq!(
+                compiled.compute_output,
+                Some(ComputeOutputMemory::SharedIndexed)
+            );
             assert_eq!(
                 compiled.ir,
                 include_str!(concat!("../../../fixtures/golden/", $name, ".ir"))

@@ -3,12 +3,14 @@
 use std::fmt;
 
 pub use xenora_isa::{
-    Architecture, CompareRelation, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase,
-    PackedSelect, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarSource, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
-    VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp,
-    VectorTernaryVop3Op, VectorUnaryOp,
+    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, ExportTarget, ImageSampleOp,
+    Instruction, InterpolationPhase, PackedSelect, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp,
+    ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, SoppControlOp,
+    VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op,
+    VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op,
+    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op,
+    VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
+    VectorUnaryOp, VectorUnaryVop3Op,
 };
 use xenora_isa::{
     BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
@@ -26,6 +28,7 @@ pub use xenora_isa::semantics::{
 /// the semantic registry ([`xenora_isa::semantics::FORM_IDS`]). Operand
 /// restrictions are listed in docs/status.toml; every other form in
 /// [`xenora_isa::meta::FORMS`] is rejected as unsupported.
+
 pub const SEMANTIC_FORMS: [(&str, EncodingFamily); HANDWRITTEN_FORMS.len() + FORM_IDS.len()] =
     concat_forms();
 
@@ -44,21 +47,11 @@ const fn concat_forms<const N: usize>() -> [(&'static str, EncodingFamily); N] {
 }
 
 /// Decoded forms not yet described by the semantic registry.
-const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 10] = [
-    ("BUFFER_LOAD_DWORD", EncodingFamily::Mubuf),
-    ("BUFFER_STORE_DWORD", EncodingFamily::Mubuf),
-    ("EXP", EncodingFamily::Exp),
-    ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),
-    ("S_BUFFER_LOAD_DWORDX2", EncodingFamily::Smem),
-    ("S_BUFFER_LOAD_DWORDX4", EncodingFamily::Smem),
-    ("S_WAITCNT_VSCNT", EncodingFamily::Sopk),
-    ("V_INTERP_P1_F32", EncodingFamily::Vintrp),
-    ("V_INTERP_P2_F32", EncodingFamily::Vintrp),
-    ("V_MOV_B32", EncodingFamily::Vop1),
-];
 
 /// A successfully decoded instruction and its location in the input stream.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+
 pub struct DecodedInstruction {
     /// Byte offset from the start of the stream.
     pub offset: usize,
@@ -89,7 +82,8 @@ impl fmt::Display for DecodedInstruction {
 }
 
 /// Decoder failures classified for callers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DecodeErrorKind {
     /// An instruction, second word or literal extends past the available input.
     Truncated {
@@ -118,7 +112,8 @@ pub enum DecodeErrorKind {
 }
 
 /// A decoder error and the offset of the offending instruction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodeError {
     /// Byte offset from the start of the stream.
     pub offset: usize,
@@ -155,13 +150,19 @@ impl fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 /// Decodes a stream of instructions. Program termination, memory hazards and
+
 /// register initialization are checked by later stages.
+
 ///
+
 /// # Errors
-///
+
 /// Returns the failing byte offset for a truncated instruction, unsupported
+
 /// opcode, unsupported form or invalid branch target. An empty stream
+
 /// decodes to an empty list.
+
 pub fn decode(
     architecture: Architecture,
     bytes: &[u8],
@@ -189,13 +190,15 @@ pub fn decode(
 }
 
 /// Decodes the one instruction that starts at `offset` in `bytes`. Branch
+
 /// targets are stream offsets, but whether they land on an instruction
+
 /// boundary is left to the caller, which knows the rest of the stream.
-///
-/// # Errors
-///
+
 /// Returns `offset` with a truncated instruction, unsupported opcode or
+
 /// unsupported form. An `offset` at or past the end is truncated.
+
 pub fn decode_at(
     architecture: Architecture,
     bytes: &[u8],
@@ -235,28 +238,47 @@ fn unsupported(mnemonic: &'static str, detail: &'static str) -> DecodeErrorKind 
 fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), DecodeErrorKind> {
     let first = word(bytes, 4)?;
 
-    if BUFFER_LOAD_DWORD.matches(first) {
-        let len = BUFFER_LOAD_DWORD.byte_len();
+    const MUBUF_OPCODE_MASK: u32 = 0xfffc_0000;
+    let load_width = [
+        (0xe020_0000, BufferLoadWidth::U8, "buffer_load_ubyte"),
+        (0xe024_0000, BufferLoadWidth::S8, "buffer_load_sbyte"),
+        (0xe028_0000, BufferLoadWidth::U16, "buffer_load_ushort"),
+        (0xe02c_0000, BufferLoadWidth::S16, "buffer_load_sshort"),
+        (0xe030_0000, BufferLoadWidth::Dword, "buffer_load_dword"),
+    ]
+    .into_iter()
+    .find(|(bits, _, _)| first & MUBUF_OPCODE_MASK == *bits);
+    if let Some((_, width, mnemonic)) = load_width {
+        let len = 8;
         let second = word(bytes, len)?;
-        let (data, index, resource) = buffer_operands(first, second, "buffer_load_dword")?;
+        let (data, index, resource) = buffer_operands(first, second, mnemonic)?;
         return Ok((
-            Instruction::BufferLoadDword {
+            Instruction::BufferLoad {
                 data,
                 index,
                 resource,
+                width,
             },
             len,
         ));
     }
-    if BUFFER_STORE_DWORD.matches(first) {
-        let len = BUFFER_STORE_DWORD.byte_len();
+    let store_width = [
+        (0xe060_0000, BufferStoreWidth::Byte, "buffer_store_byte"),
+        (0xe068_0000, BufferStoreWidth::Short, "buffer_store_short"),
+        (0xe070_0000, BufferStoreWidth::Dword, "buffer_store_dword"),
+    ]
+    .into_iter()
+    .find(|(bits, _, _)| first & MUBUF_OPCODE_MASK == *bits);
+    if let Some((_, width, mnemonic)) = store_width {
+        let len = 8;
         let second = word(bytes, len)?;
-        let (data, index, resource) = buffer_operands(first, second, "buffer_store_dword")?;
+        let (data, index, resource) = buffer_operands(first, second, mnemonic)?;
         return Ok((
-            Instruction::BufferStoreDword {
+            Instruction::BufferStore {
                 data,
                 index,
                 resource,
+                width,
             },
             len,
         ));
@@ -402,6 +424,40 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             8,
         ));
     }
+    if let Some(op) = VectorCompareVop3PairOp::from_word(first) {
+        let second = word(bytes, 8)?;
+        let sdst = first as u8;
+        if sdst > VCC_LO {
+            return Err(unsupported(
+                op.assembly_name(),
+                "expected a destination of s0-s105 or vcc_lo",
+            ));
+        }
+        let (src0, src1) = vop3_cmp_vgpr2_sources(op.assembly_name(), first, second)?;
+        if first & 0x700 != 0 || second & 0xe000_0000 != 0 || src0 == 255 || src1 == 255 {
+            return Err(unsupported(
+                op.assembly_name(),
+                "integer pair compare modifiers and v255 pair bases are unsupported",
+            ));
+        }
+        return Ok((
+            Instruction::VectorCompareVop3Pair {
+                op,
+                sdst,
+                src0,
+                src1,
+            },
+            8,
+        ));
+    }
+    if let Some(op) = VectorCndmaskVop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
+        return Ok((vop3_cndmask_vgpr(op, first, second)?, 8));
+    }
+    if let Some(op) = VectorCarryVop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
+        return Ok((vop3sdst_carry_vcc(op, first, second)?, 8));
+    }
     if let Some(op) = VectorTernaryVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
         return vop3_f32_ternary(op, first, second, bytes);
@@ -430,9 +486,21 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let second = word(bytes, 8)?;
         return vop3_f32_legacy(op, first, second, bytes);
     }
+    if let Some(op) = VectorIntegerTernaryVop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
+        return Ok((vop3_int3_vgpr(op, first, second)?, 8));
+    }
+    if let Some(op) = VectorUnaryVop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
+        return Ok((vop3_unary_vgpr(op, first, second)?, 8));
+    }
     if let Some(op) = VectorAluVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
         return Ok((vop3_vgpr2(op, first, second)?, 8));
+    }
+    if let Some(op) = VectorBinaryVop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
+        return Ok((vop3_int2_vgpr(op, first, second)?, 8));
     }
     if let Some(op) = ScalarUnaryOp::from_word(first) {
         // SOP1: SSRC0 in bits 0-7, SDST in bits 16-22.
@@ -463,6 +531,23 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let mnemonic = op.mnemonic();
         let src0_bits = first as u8;
         let src1_bits = (first >> 8) as u8;
+        if op.width() == 64 {
+            if src0_bits > 104
+                || !src0_bits.is_multiple_of(2)
+                || src1_bits > 104
+                || !src1_bits.is_multiple_of(2)
+            {
+                return Err(unsupported(mnemonic, "expected an even normal SGPR pair"));
+            }
+            return Ok((
+                Instruction::ScalarCompare {
+                    op,
+                    src0: ScalarSource::Register(src0_bits),
+                    src1: ScalarSource::Register(src1_bits),
+                },
+                4,
+            ));
+        }
         if src0_bits == 255 && src1_bits == 255 {
             return Err(unsupported(
                 mnemonic,
@@ -474,6 +559,29 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return Ok((
             Instruction::ScalarCompare { op, src0, src1 },
             len0.max(len1),
+        ));
+    }
+    if let Some(op) = ScalarBitTestOp::from_word(first) {
+        let mnemonic = op.mnemonic();
+        let src0_bits = first as u8;
+        let src1_bits = (first >> 8) as u8;
+        if op.width() == 64 {
+            if src0_bits > 104 || !src0_bits.is_multiple_of(2) {
+                return Err(unsupported(mnemonic, "expected an even normal SGPR pair"));
+            }
+        } else if src0_bits > 105 {
+            return Err(unsupported(mnemonic, "expected a normal SGPR"));
+        }
+        if src1_bits > 105 {
+            return Err(unsupported(mnemonic, "expected a normal SGPR"));
+        }
+        return Ok((
+            Instruction::ScalarBitTest {
+                op,
+                src0: src0_bits,
+                src1: src1_bits,
+            },
+            4,
         ));
     }
     if let Some(op) = ScalarImmediateOp::from_word(first) {
@@ -583,7 +691,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
 }
 
 /// SOP2: SSRC0 in bits 0-7, SSRC1 in bits 8-15, SDST in bits 16-22.
+
 /// Other SOP2 opcodes stay unsupported.
+
 fn scalar_alu(
     op: ScalarAluOp,
     first: u32,
@@ -727,10 +837,13 @@ fn image_sample_operands(
 }
 
 /// SOPP `s_waitcnt lgkmcnt(0)` alone: the other counters at their maximum.
+
 const S_WAITCNT_LGKMCNT_0: u32 = 0xbf8c_c07f;
 
 /// Words loaded by an SMEM `s_buffer_load_dword`, `_x2` or `_x4` (guide Tables
+
 /// 73 and 74: encoding in bits 26-31, opcode in bits 18-25).
+
 fn scalar_buffer_load_dwords(first: u32) -> Option<u8> {
     match first >> 18 {
         0x3d08 => Some(1),
@@ -741,7 +854,9 @@ fn scalar_buffer_load_dwords(first: u32) -> Option<u8> {
 }
 
 /// Guide 7.1 and 7.5: SBASE names an SGPR pair and must be even, SDATA is
+
 /// aligned to the number of words, and the offset must be positive.
+
 fn scalar_buffer_load(first: u32, second: u32, dwords: u8) -> Result<Instruction, DecodeErrorKind> {
     const NULL: u8 = 125;
     let mnemonic = match dwords {
@@ -829,8 +944,11 @@ fn buffer_operands(
 }
 
 /// VOPC: SRC0 in bits 0-8, VSRC1 in bits 9-16 (RDNA 2 ISA section 12.9). The
+
 /// destination is implicitly `vcc_lo`. SRC0 excludes inline float constants,
+
 /// `vcc_hi`, EXEC, M0, TTMPs and the condition selectors (SDWA 249, DPP 250/233).
+
 fn vector_compare(
     op: VectorCompareOp,
     first: u32,
@@ -865,7 +983,9 @@ fn vector_compare(
 }
 
 /// The 9-bit SRC0 of a VOP1, VOP2 or VOPC word: a VGPR, `s0-s105`, `vcc_lo`, an
+
 /// inline integer -16..64 or a literal word; everything else is unsupported.
+
 fn vector_src0(
     first: u32,
     bytes: &[u8],
@@ -925,7 +1045,9 @@ fn move_b32(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), DecodeErrorKi
 }
 
 /// VOP3 three-input binary32 form. OP_SEL, CLAMP and OMOD are refused;
+
 /// all three ABS/NEG source modifier bits are meaningful.
+
 fn vop3_f32_ternary(
     op: VectorTernaryVop3Op,
     first: u32,
@@ -982,12 +1104,19 @@ fn vop3_f32_ternary(
 }
 
 /// VOP3P packed 16-bit operation (RDNA 2 ISA section 13.3.6, printed pages
+
 /// 263-265). VDST is the low byte of the first word. The first batch keeps the
+
 /// default element-wise pairing: OP_SEL is 0 for the low result half and
+
 /// OP_SEL_HI (with OP_SEL_HI2 for SRC2) is 1 for the high half, so every result
+
 /// half reads the same half of each source. CLAMP, NEG and NEG_HI are clear,
+
 /// every source is a VGPR, and a two-source form requires its unused SRC2 field
+
 /// to select inline integer zero.
+
 fn vop3p_packed(
     op: VectorPackedOp,
     first: u32,
@@ -1097,7 +1226,9 @@ fn vop3p_packed(
 }
 
 /// VOP3 encoding of the DX9 legacy binary32 multiply. OP_SEL, CLAMP, OMOD
+
 /// and the unused SRC2 are refused; ABS/NEG are transported per source.
+
 fn vop3_f32_legacy(
     op: VectorFloatAluVop3Op,
     first: u32,
@@ -1159,6 +1290,85 @@ fn vop3_f32_legacy(
         },
         len,
     ))
+}
+
+fn vop3_vgpr2(
+    op: VectorAluVop3Op,
+    first: u32,
+    second: u32,
+) -> Result<Instruction, DecodeErrorKind> {
+    let (src0, src1) = vop3_vgpr2_sources(op.assembly_name(), first, second)?;
+    Ok(Instruction::VectorAluVop3 {
+        op,
+        dst: first as u8,
+        src0,
+        src1,
+    })
+}
+
+/// VOP3A compare source and modifier checks (RDNA 2 ISA section 13.3.4).
+
+/// SRC0 and SRC1 are VGPRs, the unused SRC2 is inline zero, and OP_SEL,
+
+/// CLAMP and OMOD are clear. ABS/NEG are decoded separately so the compare's
+
+/// operand kind can decide whether they are meaningful.
+
+fn vop3_cmp_vgpr2_sources(
+    mnemonic: &'static str,
+    first: u32,
+    second: u32,
+) -> Result<(u8, u8), DecodeErrorKind> {
+    let src0 = second & 0x1ff;
+    let src1 = (second >> 9) & 0x1ff;
+    if first & 0xf800 != 0
+        || second & 0x1800_0000 != 0
+        || (second >> 18) & 0x1ff != 128
+        || src0 < 256
+        || src1 < 256
+    {
+        return Err(unsupported(
+            mnemonic,
+            "expected two VGPR sources, SRC2 inline zero, and no output modifiers",
+        ));
+    }
+    Ok((src0 as u8, src1 as u8))
+}
+
+/// Common VOP3A source and modifier checks (RDNA 2 ISA section 13.3.4).
+
+/// SRC0 and SRC1 are VGPRs, the unused SRC2 is inline zero, and ABS, OP_SEL,
+
+/// CLAMP, OMOD and NEG are clear.
+
+fn vop3_vgpr2_sources(
+    mnemonic: &'static str,
+    first: u32,
+    second: u32,
+) -> Result<(u8, u8), DecodeErrorKind> {
+    let src0 = second & 0x1ff;
+    let src1 = (second >> 9) & 0x1ff;
+    if first & 0xff00 != 0 || second >> 18 != 128 || src0 < 256 || src1 < 256 {
+        return Err(unsupported(
+            mnemonic,
+            "expected two VGPR sources and no modifiers",
+        ));
+    }
+    Ok((src0 as u8, src1 as u8))
+}
+
+fn scalar_form(
+    word: u32,
+    byte_len: u8,
+    expected: u32,
+    instruction: Instruction,
+    detail: &'static str,
+) -> Result<(Instruction, u8), DecodeErrorKind> {
+    if word == expected {
+        Ok((instruction, byte_len))
+    } else {
+        Err(unsupported(instruction.mnemonic(), detail))
+    }
 }
 
 fn vop3_f16(
@@ -1393,74 +1603,142 @@ fn vop3_ldexp_f16(
     ))
 }
 
-fn vop3_vgpr2(
-    op: VectorAluVop3Op,
+const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 16] = [
+    ("BUFFER_LOAD_UBYTE", EncodingFamily::Mubuf),
+    ("BUFFER_LOAD_SBYTE", EncodingFamily::Mubuf),
+    ("BUFFER_LOAD_USHORT", EncodingFamily::Mubuf),
+    ("BUFFER_LOAD_SSHORT", EncodingFamily::Mubuf),
+    ("BUFFER_LOAD_DWORD", EncodingFamily::Mubuf),
+    ("BUFFER_STORE_BYTE", EncodingFamily::Mubuf),
+    ("BUFFER_STORE_SHORT", EncodingFamily::Mubuf),
+    ("BUFFER_STORE_DWORD", EncodingFamily::Mubuf),
+    ("EXP", EncodingFamily::Exp),
+    ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),
+    ("S_BUFFER_LOAD_DWORDX2", EncodingFamily::Smem),
+    ("S_BUFFER_LOAD_DWORDX4", EncodingFamily::Smem),
+    ("S_WAITCNT_VSCNT", EncodingFamily::Sopk),
+    ("V_INTERP_P1_F32", EncodingFamily::Vintrp),
+    ("V_INTERP_P2_F32", EncodingFamily::Vintrp),
+    ("V_MOV_B32", EncodingFamily::Vop1),
+];
+
+fn vop3_unary_vgpr(
+    op: VectorUnaryVop3Op,
+    first: u32,
+    second: u32,
+) -> Result<Instruction, DecodeErrorKind> {
+    // SRC0 is a VGPR. Unused SRC1/SRC2 both encode inline zero (selector 128):
+    // SRC1 makes the second word's high bits 1 and SRC2 makes its low flag
+    // bits 2. All input and output modifiers are clear.
+    let src0 = second & 0x1ff;
+    if first & 0xff00 != 0
+        || second >> 27 != 0
+        || src0 < 256
+        || (second >> 9) & 0x1ff != 128
+        || (second >> 18) & 0x1ff != 128
+    {
+        return Err(unsupported(
+            op.assembly_name(),
+            "expected one VGPR source, inline-zero unused sources and no modifiers",
+        ));
+    }
+    Ok(Instruction::VectorUnaryVop3 {
+        op,
+        dst: first as u8,
+        src: src0 as u8,
+    })
+}
+
+fn vop3_int3_vgpr(
+    op: VectorIntegerTernaryVop3Op,
+    first: u32,
+    second: u32,
+) -> Result<Instruction, DecodeErrorKind> {
+    let src0 = second & 0x1ff;
+    let src1 = (second >> 9) & 0x1ff;
+    let src2 = (second >> 18) & 0x1ff;
+    if first & 0xff00 != 0 || second >> 27 != 0 || src0 < 256 || src1 < 256 || src2 < 256 {
+        return Err(unsupported(
+            op.assembly_name(),
+            "expected three VGPR sources and no modifiers",
+        ));
+    }
+    Ok(Instruction::VectorIntegerTernaryVop3 {
+        op,
+        dst: first as u8,
+        src0: src0 as u8,
+        src1: src1 as u8,
+        src2: src2 as u8,
+    })
+}
+
+fn vop3_cndmask_vgpr(
+    op: VectorCndmaskVop3Op,
+    first: u32,
+    second: u32,
+) -> Result<Instruction, DecodeErrorKind> {
+    let src0 = second & 0x1ff;
+    let src1 = (second >> 9) & 0x1ff;
+    let src2 = (second >> 18) & 0x1ff;
+    if first & 0xff00 != 0
+        || second >> 27 != 0
+        || src0 < 256
+        || src1 < 256
+        || src2 != u32::from(VCC_LO)
+    {
+        return Err(unsupported(
+            op.assembly_name(),
+            "expected two VGPR numeric sources, vcc_lo as SRC2, and no modifiers",
+        ));
+    }
+    Ok(Instruction::VectorCndmaskVop3 {
+        op,
+        dst: first as u8,
+        src0: src0 as u8,
+        src1: src1 as u8,
+    })
+}
+
+fn vop3sdst_carry_vcc(
+    op: VectorCarryVop3Op,
+    first: u32,
+    second: u32,
+) -> Result<Instruction, DecodeErrorKind> {
+    let sdst = ((first >> 8) & 0x7f) as u8;
+    let src0 = second & 0x1ff;
+    let src1 = (second >> 9) & 0x1ff;
+    let src2 = (second >> 18) & 0x1ff;
+    if first & 0x8000 != 0
+        || sdst != VCC_LO
+        || second >> 27 != 0
+        || src0 < 256
+        || src1 < 256
+        || src2 != u32::from(VCC_LO)
+    {
+        return Err(unsupported(
+            op.assembly_name(),
+            "expected two VGPR numeric sources and vcc_lo as SDST and SRC2",
+        ));
+    }
+    Ok(Instruction::VectorCarryVop3 {
+        op,
+        dst: first as u8,
+        sdst,
+        src0: src0 as u8,
+        src1: src1 as u8,
+    })
+}
+
+fn vop3_int2_vgpr(
+    op: VectorBinaryVop3Op,
     first: u32,
     second: u32,
 ) -> Result<Instruction, DecodeErrorKind> {
     let (src0, src1) = vop3_vgpr2_sources(op.assembly_name(), first, second)?;
-    Ok(Instruction::VectorAluVop3 {
+    Ok(Instruction::VectorBinaryVop3 {
         op,
         dst: first as u8,
         src0,
         src1,
     })
-}
-
-/// VOP3A compare source and modifier checks (RDNA 2 ISA section 13.3.4).
-/// SRC0 and SRC1 are VGPRs, the unused SRC2 is inline zero, and OP_SEL,
-/// CLAMP and OMOD are clear. ABS/NEG are decoded separately so the compare's
-/// operand kind can decide whether they are meaningful.
-fn vop3_cmp_vgpr2_sources(
-    mnemonic: &'static str,
-    first: u32,
-    second: u32,
-) -> Result<(u8, u8), DecodeErrorKind> {
-    let src0 = second & 0x1ff;
-    let src1 = (second >> 9) & 0x1ff;
-    if first & 0xf800 != 0
-        || second & 0x1800_0000 != 0
-        || (second >> 18) & 0x1ff != 128
-        || src0 < 256
-        || src1 < 256
-    {
-        return Err(unsupported(
-            mnemonic,
-            "expected two VGPR sources, SRC2 inline zero, and no output modifiers",
-        ));
-    }
-    Ok((src0 as u8, src1 as u8))
-}
-
-/// Common VOP3A source and modifier checks (RDNA 2 ISA section 13.3.4).
-/// SRC0 and SRC1 are VGPRs, the unused SRC2 is inline zero, and ABS, OP_SEL,
-/// CLAMP, OMOD and NEG are clear.
-fn vop3_vgpr2_sources(
-    mnemonic: &'static str,
-    first: u32,
-    second: u32,
-) -> Result<(u8, u8), DecodeErrorKind> {
-    let src0 = second & 0x1ff;
-    let src1 = (second >> 9) & 0x1ff;
-    if first & 0xff00 != 0 || second >> 18 != 128 || src0 < 256 || src1 < 256 {
-        return Err(unsupported(
-            mnemonic,
-            "expected two VGPR sources and no modifiers",
-        ));
-    }
-    Ok((src0 as u8, src1 as u8))
-}
-
-fn scalar_form(
-    word: u32,
-    byte_len: u8,
-    expected: u32,
-    instruction: Instruction,
-    detail: &'static str,
-) -> Result<(Instruction, u8), DecodeErrorKind> {
-    if word == expected {
-        Ok((instruction, byte_len))
-    } else {
-        Err(unsupported(instruction.mnemonic(), detail))
-    }
 }

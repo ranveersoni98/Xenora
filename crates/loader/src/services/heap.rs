@@ -4,12 +4,12 @@
 
 use super::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    ERROR_NOT_SUPPORTED, KERNEL32, ServicesState,
+    ERROR_NOT_SUPPORTED, ServicesState,
 };
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::ImportRegistry;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use crate::memory::PROCESS_HEAP;
 
@@ -18,7 +18,6 @@ mod local;
 const HEAP_NO_SERIALIZE: u32 = 1;
 const HEAP_ZERO_MEMORY: u32 = 8;
 const HEAP_REALLOC_IN_PLACE_ONLY: u32 = 16;
-const HEAP_API: &str = "api-ms-win-core-heap-l1-1-0.dll";
 const HEAP_OBSOLETE_API: &str = "api-ms-win-core-heap-obsolete-l1-1-0.dll";
 // The legacy allocation services accept the movable and zero-initialization
 // flags, plus the obsolete discardable, nocompact and nodiscard hints.
@@ -38,157 +37,198 @@ fn heap_flags_supported(handle: u64, flags: u32, allowed: u32) -> bool {
     flags & !(allowed | private_flags) == 0
 }
 
-fn public_heap(memory: &crate::memory::GuestMemory, backing_heap: &AtomicU64, handle: u64) -> bool {
-    handle != backing_heap.load(Ordering::Relaxed) && memory.has_heap(handle)
+// ---- typed heap services, one per catalog handler ----
+
+fn backing(state: &ServicesState) -> u64 {
+    state.local_heap_backing.load(Ordering::Relaxed)
+}
+
+fn is_public_heap(state: &ServicesState, memory: &crate::memory::GuestMemory, handle: u64) -> bool {
+    handle != backing(state) && memory.has_heap(handle)
+}
+
+/// GetProcessHeap answers the process heap handle exactly as documented.
+pub(super) fn get_process_heap_typed() -> Result<u64, ExitReason> {
+    Ok(PROCESS_HEAP)
+}
+
+/// HeapAlloc allocates from a public heap, refusing the hidden backing heap
+/// of the movable local-memory path and any unsupported flags exactly as the
+/// handwritten implementation documented.
+pub(super) fn heap_alloc_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    handle: u64,
+    flags: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    if !is_public_heap(state, memory, handle)
+        || !heap_flags_supported(handle, flags, HEAP_ZERO_MEMORY)
+    {
+        return Ok(0);
+    }
+    Ok(memory
+        .map_heap_allocation(handle, size.max(1) as usize)
+        .unwrap_or(0))
+}
+
+/// HeapReAlloc resizes a live allocation of a public heap with the same
+/// refusals as HeapAlloc plus the in-place-only flag exactly as documented.
+pub(super) fn heap_realloc_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    handle: u64,
+    flags: u64,
+    address: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    if !is_public_heap(state, memory, handle)
+        || !heap_flags_supported(handle, flags, HEAP_ZERO_MEMORY | HEAP_REALLOC_IN_PLACE_ONLY)
+    {
+        return Ok(0);
+    }
+    let in_place_only = flags & HEAP_REALLOC_IN_PLACE_ONLY != 0;
+    Ok(memory
+        .resize_heap_allocation(handle, address, size.max(1) as usize, in_place_only)
+        .unwrap_or(0))
+}
+
+/// HeapCompact answers zero: allocations use separate guest memory regions,
+/// with no free-block list to compact, for valid heaps and invalid handles
+/// alike.
+pub(super) fn heap_compact_typed() -> Result<u64, ExitReason> {
+    Ok(0)
+}
+
+/// HeapValidate checks the heap handle or the exact base of a live
+/// allocation owned by that heap exactly as documented.
+pub(super) fn heap_validate_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    handle: u64,
+    address: u64,
+) -> Result<u64, ExitReason> {
+    let valid = is_public_heap(state, memory, handle)
+        && (address == 0 || memory.heap_allocation_size(handle, address).is_some());
+    Ok(u64::from(valid))
+}
+
+/// HeapSize answers the size of a live allocation, or u64::MAX for invalid
+/// handles and unsupported flags exactly as documented.
+pub(super) fn heap_size_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    handle: u64,
+    flags: u64,
+    address: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    if !is_public_heap(state, memory, handle) || !heap_flags_supported(handle, flags, 0) {
+        return Ok(u64::MAX);
+    }
+    Ok(memory
+        .heap_allocation_size(handle, address)
+        .map_or(u64::MAX, |size| size as u64))
+}
+
+/// HeapCreate creates a private heap, refusing flags beyond no-serialize and
+/// any maximum size exactly as documented.
+pub(super) fn heap_create_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    flags: u64,
+    initial: u64,
+    maximum: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    if flags & !HEAP_NO_SERIALIZE != 0 || maximum != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    match memory.create_private_heap(initial) {
+        Some(handle) => Ok(handle),
+        None => state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0),
+    }
+}
+
+/// HeapDestroy destroys a private heap exactly as documented.
+pub(super) fn heap_destroy_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    if !is_public_heap(state, memory, handle) || !memory.destroy_private_heap(handle) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    Ok(1)
+}
+
+/// HeapFree releases a live allocation of a public heap exactly as
+/// documented.
+pub(super) fn heap_free_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+    flags: u64,
+    address: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    if !is_public_heap(state, memory, handle) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if !heap_flags_supported(handle, flags, 0) {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    if address != 0 && !memory.release_heap_allocation(handle, address) {
+        return state.fail(teb, ERROR_INVALID_ADDRESS, 0);
+    }
+    Ok(1)
+}
+
+/// GlobalAlloc allocates a fixed block of the process heap: Xenora's bounded
+/// compatibility path accepts the movable and zero-initialization flags plus
+/// the obsolete inert hints exactly as documented.
+pub(super) fn global_alloc_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    flags: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    if flags & !LEGACY_ACCEPTED != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    match memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize) {
+        Ok(address) => Ok(address),
+        Err(_) => state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0),
+    }
+}
+
+/// GlobalFree releases a fixed process-heap block exactly as documented,
+/// answering zero for the null handle.
+pub(super) fn global_free_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    if handle == 0 || memory.release_heap_allocation(PROCESS_HEAP, handle) {
+        Ok(0)
+    } else {
+        state.fail(teb, ERROR_INVALID_HANDLE, handle)
+    }
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    registry.register(KERNEL32, "GetProcessHeap", |_, _, _| Ok(PROCESS_HEAP));
-
-    // Heap* must not expose the internal heap behind movable local handles.
-    let local_heap = Arc::new(AtomicU64::new(0));
-    let backing_heap = Arc::clone(&local_heap);
-    registry.register(KERNEL32, "HeapAlloc", move |args, _, memory| {
-        let handle = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
-        let flags = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let size = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
-        if !public_heap(memory, &backing_heap, handle)
-            || !heap_flags_supported(handle, flags, HEAP_ZERO_MEMORY)
-        {
-            return Ok(0);
-        }
-        Ok(memory
-            .map_heap_allocation(handle, size.max(1) as usize)
-            .unwrap_or(0))
-    });
-
-    let backing_heap = Arc::clone(&local_heap);
-    registry.register(KERNEL32, "HeapReAlloc", move |args, _, memory| {
-        let handle = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
-        let flags = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let address = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
-        let size = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
-        if !public_heap(memory, &backing_heap, handle)
-            || !heap_flags_supported(handle, flags, HEAP_ZERO_MEMORY | HEAP_REALLOC_IN_PLACE_ONLY)
-        {
-            return Ok(0);
-        }
-        let in_place_only = flags & HEAP_REALLOC_IN_PLACE_ONLY != 0;
-        Ok(memory
-            .resize_heap_allocation(handle, address, size.max(1) as usize, in_place_only)
-            .unwrap_or(0))
-    });
-
-    // Heap allocations use separate guest memory regions, with no free-block
-    // list to compact. Return zero for both this case and an invalid handle.
-    registry.register(KERNEL32, "HeapCompact", |_, _, _| Ok(0));
-
-    // The allocator keeps its bookkeeping outside guest memory. Check the
-    // heap handle or the exact base of a live allocation owned by that heap.
-    let backing_heap = Arc::clone(&local_heap);
-    registry.register(KERNEL32, "HeapValidate", move |args, _, memory| {
-        let valid = public_heap(memory, &backing_heap, args.rcx)
-            && (args.r8 == 0 || memory.heap_allocation_size(args.rcx, args.r8).is_some());
-        Ok(u64::from(valid))
-    });
-
-    let backing_heap = Arc::clone(&local_heap);
-    registry.register(KERNEL32, "HeapSize", move |args, _, memory| {
-        let handle = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
-        let flags = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let address = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
-        if !public_heap(memory, &backing_heap, handle) || !heap_flags_supported(handle, flags, 0) {
-            return Ok(u64::MAX);
-        }
-        Ok(memory
-            .heap_allocation_size(handle, address)
-            .map_or(u64::MAX, |size| size as u64))
-    });
-
-    let service_state = Arc::clone(state);
-    registry.register(KERNEL32, "HeapCreate", move |args, cpu, memory| {
-        let flags = args.get(0, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let initial = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
-        let maximum = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
-        if flags & !HEAP_NO_SERIALIZE != 0 || maximum != 0 {
-            return service_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        match memory.create_private_heap(initial) {
-            Some(handle) => Ok(handle),
-            None => service_state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0),
-        }
-    });
-
-    let service_state = Arc::clone(state);
-    let backing_heap = Arc::clone(&local_heap);
-    registry.register(KERNEL32, "HeapDestroy", move |args, cpu, memory| {
-        let handle = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
-        if !public_heap(memory, &backing_heap, handle) || !memory.destroy_private_heap(handle) {
-            return service_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        Ok(1)
-    });
-
-    let service_state = Arc::clone(state);
-    let backing_heap = Arc::clone(&local_heap);
-    registry.register(KERNEL32, "HeapFree", move |args, cpu, memory| {
-        let handle = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
-        let flags = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let address = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
-        if !public_heap(memory, &backing_heap, handle) {
-            return service_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-        }
-        if !heap_flags_supported(handle, flags, 0) {
-            return service_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-        }
-        if address != 0 && !memory.release_heap_allocation(handle, address) {
-            return service_state.fail(cpu.gs_base, ERROR_INVALID_ADDRESS, 0);
-        }
-        Ok(1)
-    });
-
-    // Xenora's bounded GlobalAlloc compatibility path uses fixed blocks.
-    let service_state = Arc::clone(state);
-    registry.register(KERNEL32, "GlobalAlloc", move |args, cpu, memory| {
-        let flags = args.rcx as u32;
-        if flags & !LEGACY_ACCEPTED != 0 {
-            return service_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        match memory.map_heap_allocation(PROCESS_HEAP, args.rdx.max(1) as usize) {
-            Ok(address) => Ok(address),
-            Err(_) => service_state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0),
-        }
-    });
-
-    let service_state = Arc::clone(state);
-    registry.register(KERNEL32, "GlobalFree", move |args, cpu, memory| {
-        let handle = args.rcx;
-        if handle == 0 || memory.release_heap_allocation(PROCESS_HEAP, handle) {
-            Ok(0)
-        } else {
-            service_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, handle)
-        }
-    });
-    local::register(registry, state, local_heap);
-
-    for symbol in [
-        "GetProcessHeap",
-        "HeapAlloc",
-        "HeapReAlloc",
-        "HeapSize",
-        "HeapCompact",
-        "HeapValidate",
-        "HeapFree",
-        "HeapCreate",
-        "HeapDestroy",
-    ] {
-        registry.alias(HEAP_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
-    for symbol in ["GlobalAlloc", "GlobalFree"] {
-        registry.alias(HEAP_OBSOLETE_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
+    // The movable local-memory machinery stays handwritten; it shares its
+    // hidden backing heap with the cataloged public heap services through
+    // the state cell so neither side ever accepts the other's handles.
+    local::register(registry, state, Arc::clone(&state.local_heap_backing));
 }
 
 #[cfg(test)]
@@ -198,11 +238,11 @@ fn public_heap_calls_cannot_access_movable_local_backing() {
     use crate::import_table::ImportName;
     use crate::imports::Win64Args;
     use crate::memory::GuestMemory;
-    use crate::services::MockClock;
+    use crate::services::{KERNEL32, MockClock};
 
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     let mut registry = ImportRegistry::new();
-    register(&mut registry, &state);
+    crate::services::register_standard_services(&mut registry, Arc::clone(&state));
     let mut memory = GuestMemory::new();
     let call = |memory: &mut GuestMemory, name: &str, [rcx, rdx, r8, r9]: [u64; 4]| {
         let entry = registry

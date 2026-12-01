@@ -2239,17 +2239,9 @@ fn compares_fixture_instructions_against_llvm() {
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 #[test]
 fn flat_global_forms_match_llvm() {
-    let assembly = b"flat_load_dword v4, v[1:2]\nflat_load_dwordx4 v[252:255], v[254:255]\nflat_store_dword v[1:2], v4\nflat_store_dwordx4 v[254:255], v[252:255]\nglobal_load_dword v4, v[1:2], off\nglobal_load_dwordx4 v[252:255], v[254:255], off\nglobal_store_dword v[1:2], v4, off\nglobal_store_dwordx4 v[254:255], v[252:255], off\ns_endpgm\n";
-    let output = llvm_mc(&[], assembly);
-    assert_llvm_success(&output);
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let bytes: Vec<_> = stdout
-        .lines()
-        .filter_map(|line| line.split_once("; encoding: ["))
-        .flat_map(|(_, encoding)| encoding_bytes(encoding))
-        .collect();
+    let bytes = include_bytes!("../../../fixtures/rdna2/flat-global-forms.bin");
     let mut forms = std::collections::BTreeSet::new();
-    assert_eq!(compare_against_llvm(&bytes, &mut forms), 9);
+    assert_eq!(compare_against_llvm(bytes, &mut forms), 9);
     assert_eq!(forms.len(), 9);
 }
 

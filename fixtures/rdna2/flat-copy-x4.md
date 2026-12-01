@@ -16,6 +16,10 @@ Loads outside the input words read zero; every store footprint is disjoint
 across lanes. Neither aperture resembles AMD hardware flat addressing, which
 the contract documents as out of scope.
 
+The companion `flat-global-forms.s` encoding-only fixture covers all eight
+FLAT/GLOBAL forms and the highest representable VGPR spans. Its addresses are
+uninitialized, so it is exercised by the decoder and LLVM, not dispatched.
+
 ## Reproduce the encoding
 
 From the repository root with native ARM64 LLVM 23.1.6:

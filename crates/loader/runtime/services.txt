@@ -7271,3 +7271,33 @@ service kernel32.dll InterlockedFlushSList(header: ptr) -> u64
     ref interlockedapi.h InterlockedFlushSList
     alias api-ms-win-core-interlocked-l1-1-0.dll
     test runtime_synch::slists_push_and_pop_in_lifo_order_using_the_x64_header_layout
+
+# The errno accessors: the thread-local errno lives at the TEB-derived
+# address, identical across the CRT spellings.
+
+service ucrtbase.dll _errno() -> u64
+    handler crt_errno
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the thread errno address exactly as documented
+    ref errno.h _errno
+    test runtime_x15::test_guest_crt_errno_through_iat
+
+service ucrtbase.dll _set_errno(value: u64) -> u64
+    handler crt_set_errno
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the value lands in the thread errno exactly as documented
+    ref errno.h _set_errno
+    test runtime_x15::test_guest_crt_errno_through_iat
+
+service ucrtbase.dll _get_errno(out: ptr) -> u64
+    handler crt_get_errno
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    alias msvcrt.dll
+    fails EINVAL for a null out pointer and stores EINVAL in the thread errno, exactly as documented
+    ref errno.h _get_errno
+    test runtime_x15::test_guest_crt_errno_through_iat

@@ -1378,7 +1378,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     graphics::register(registry, &state);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
-    crt::register_errno(registry);
     crt_float::register(registry);
     crt::register_conio(registry);
 
@@ -2780,6 +2779,24 @@ pub(crate) mod handlers {
     ) -> Outcome<u64> {
         let teb = context.teb;
         super::crt::crt_wcstoui64(context.memory, teb, text, end, radix)
+    }
+
+    /// _errno answers the thread errno address.
+    pub fn crt_errno(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_errno_address_typed(context.memory, teb)
+    }
+
+    /// _set_errno stores the errno value.
+    pub fn crt_set_errno(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_set_errno_typed(context.memory, teb, value)
+    }
+
+    /// _get_errno copies the errno value through the out pointer.
+    pub fn crt_get_errno(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_get_errno_typed(context.memory, teb, out)
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.

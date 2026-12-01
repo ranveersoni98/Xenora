@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 878 |
+| Services with a declared ABI | 881 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 863 |
-| Unique handler implementations | 790 |
+| Generated adapters | 866 |
+| Unique handler implementations | 793 |
 | Implemented | 196 |
-| Partial | 679 |
+| Partial | 682 |
 | Stub | 3 |
-| Conformance-tested through guest dispatch | 878 |
-| API-set aliases (not services) | 730 |
+| Conformance-tested through guest dispatch | 881 |
+| API-set aliases (not services) | 736 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -897,3 +897,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!InterlockedPushEntrySList` | `(header: ptr, entry: ptr) -> u64` | partial | never of its own: a null or misaligned entry or a full list stops the guest as honestly unsupported |
 | `kernel32.dll!InterlockedPopEntrySList` | `(header: ptr) -> u64` | partial | never of its own: an empty list answers null as documented and a corrupt entry stops the guest as honestly unsupported |
 | `kernel32.dll!InterlockedFlushSList` | `(header: ptr) -> u64` | partial | never of its own: a null or misaligned header is a memory fault exactly as documented |
+| `ucrtbase.dll!_errno` | `() -> u64` | partial | never of its own: the answer is the thread errno address exactly as documented |
+| `ucrtbase.dll!_set_errno` | `(value: u64) -> u64` | partial | never of its own: the value lands in the thread errno exactly as documented |
+| `ucrtbase.dll!_get_errno` | `(out: ptr) -> u64` | partial | EINVAL for a null out pointer and stores EINVAL in the thread errno, exactly as documented |

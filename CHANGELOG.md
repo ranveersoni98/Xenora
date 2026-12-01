@@ -8,7 +8,7 @@ exact revision and known limitations.
 
 ### Added
 
-- Wave32 pixel shaders can select a 2D texture mip level per fragment with `image_sample_l`. On a local Apple M1 Max, one synthetic draw sampled three distinct RGBA8 mip levels and preserved sparse channel packing. This does not add guest mipmapped resource creation (#2400).
+- Wave32 pixel shaders can select a 2D texture mip level per fragment with `image_sample_l`. On a local Apple M1 Max, one synthetic draw sampled three distinct RGBA8 mip levels and preserved sparse channel packing. The native GPU gate now runs the packed-mask and explicit-mip pixel tests, including their device-only cases. This does not add guest mipmapped resource creation (#2400).
 
 - Add structured Wave32 execution-mask divergence for gfx1030. `s_and_saveexec_b32`, `s_or_saveexec_b32` and `s_xor_saveexec_b32` combine a lane-derived comparison mask with EXEC, and `s_mov_b32 exec_lo, sD` restores saved masks. The compiler predicates bounded integer writes per lane, gates recomputed compare and carry masks, supports forward run-time EXEC branches, and statically unrolls bounded scalar countdown loops with a lifting budget. Input-dependent backward branches and backward else targets remain controlled refusals even when the actual execution mask is empty, as do runtime-mask memory access and wave-mask recomputation of mutable memory. The known-answer cases cover empty, full and partial masks, carry results, saved run-time mask restore, bounded loops and the new assembled `s_cbranch_execnz` fixture. Local Apple M1 Max readback passed 29 programs with API and shader validation. Independent acceptance is pending (#2254).
 

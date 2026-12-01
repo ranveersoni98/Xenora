@@ -7,7 +7,7 @@
 //! of a voice and a clock the guest stopped.
 
 use std::sync::Arc;
-use xenora_loader::cpu::CpuState;
+use xenora_loader::cpu::{CpuState, Register};
 use xenora_loader::import_table::ImportName;
 use xenora_loader::imports::{ImportRegistry, Win64Args};
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
@@ -25,7 +25,6 @@ const AUDIO: u64 = 0x9_0000;
 
 const S_OK: u32 = 0;
 const E_POINTER: u32 = 0x8000_4003;
-const E_NOTIMPL: u32 = 0x8000_4001;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const XAUDIO2_E_INVALID_CALL: u32 = 0x8896_0001;
 
@@ -48,7 +47,7 @@ impl Guest {
                 .map_region(address, size, MemoryPermissions::READ_WRITE)
                 .unwrap();
         }
-        let cpu = CpuState::new(0, STACK);
+        let cpu = CpuState::new(0, STACK + 0x800);
         Self {
             registry,
             state,
@@ -59,6 +58,31 @@ impl Guest {
 
     /// Calls a service with the four register arguments.
     fn call(&mut self, module: &str, symbol: &str, args: Win64Args) -> u32 {
+        // Callback-capable methods must run through the service dispatcher.
+        let callback_slot = match symbol {
+            "IXAudio2SourceVoice.GetState" => Some(25),
+            "IXAudio2SourceVoice.FlushSourceBuffers" => Some(22),
+            _ => None,
+        };
+        if let Some(slot) = callback_slot {
+            let table = self.memory.read_u64(args.rcx).unwrap();
+            let entry = self.memory.read_u64(table + slot * 8).unwrap();
+            self.cpu.set(Register::Rsp, args.rsp);
+            for (register, value) in [
+                (Register::Rcx, args.rcx),
+                (Register::Rdx, args.rdx),
+                (Register::R8, args.r8),
+                (Register::R9, args.r9),
+            ] {
+                self.cpu.set(register, value);
+            }
+            self.memory.write_u64(args.rsp, 0x1234).unwrap();
+            self.registry
+                .dispatch(entry, &mut self.cpu, &mut self.memory)
+                .unwrap();
+            assert_eq!(self.cpu.rip, 0x1234);
+            return self.cpu.get(Register::Rax) as u32;
+        }
         let descriptor = self
             .registry
             .resolve(module, &ImportName::Name(symbol.to_owned()))
@@ -70,7 +94,7 @@ impl Guest {
 
     /// Writes one stack argument of a call.
     fn push(&mut self, index: usize, value: u64) {
-        let at = STACK + 40 + ((index - 4) as u64) * 8;
+        let at = STACK + 0x800 + 40 + ((index - 4) as u64) * 8;
         self.memory.write_u64(at, value).unwrap();
     }
 
@@ -88,7 +112,7 @@ impl Guest {
             rdx,
             r8,
             r9,
-            rsp: STACK,
+            rsp: STACK + 0x800,
         }
     }
 
@@ -323,7 +347,13 @@ fn exit_loop_reports_noop_and_error_boundaries() {
         "IXAudio2SourceVoice.ExitLoop",
         Guest::args(voice, 9, 0, 0),
     );
-    assert_eq!(result, E_NOTIMPL);
+    assert_eq!(result, S_OK);
+    let result = guest.call(
+        MODULE,
+        "IXAudio2.CommitChanges",
+        Guest::args(engine, 9, 0, 0),
+    );
+    assert_eq!(result, S_OK);
     let result = guest.call(
         MODULE,
         "IXAudio2SourceVoice.ExitLoop",

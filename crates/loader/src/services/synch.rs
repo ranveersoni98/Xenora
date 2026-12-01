@@ -11,18 +11,12 @@
 
 pub(super) use super::threads::SrwMode;
 use super::threads::{AddressWait, ConditionSleep, Pending, SleepLock, SleepPhase};
-use super::{
-    ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, KERNEL32, ServicesState,
-};
+use super::{ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ServicesState};
 use crate::cpu::ExitReason;
-use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
+use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry};
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
-const SYNCH_API_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
-const FLS_API: &str = "api-ms-win-core-fibers-l1-1-0.dll";
 
 const ERROR_GEN_FAILURE: u32 = 31;
 const ERROR_TIMEOUT: u32 = 1460;
@@ -1034,6 +1028,7 @@ pub(super) fn init_once_complete(
 
 /// `InitOnceExecuteOnce`: the callback form - run the initializer through the
 /// task machinery when the cell is fresh, observe completion when it is not.
+#[allow(clippy::too_many_arguments)] // Mirrors the guest callback ABI.
 pub(super) fn init_once_execute_once(
     state: &Arc<ServicesState>,
     memory: &mut GuestMemory,
@@ -1166,9 +1161,6 @@ pub(super) fn interlocked_flush_slist_typed(
     write_slist(memory, header, 0, sequence, 0)?;
     Ok(first)
 }
-
-/// `TlsAlloc`: allocate a slot index, clearing any leftover values of a
-/// recycled one.
 
 /// `TlsAlloc`: allocate a slot index, clearing any leftover values of a
 /// recycled one.

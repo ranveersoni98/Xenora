@@ -166,7 +166,7 @@ fn cxx_throw_exception(
     };
     // Validate the complete supported metadata before raising. Unsupported or
     // nontrivially copied object shapes must not become partial catches later.
-    let throw = metadata::throw_info(memory, args.rdx, base)?;
+    metadata::throw_info(memory, args.rdx, base)?;
     // The record carries the exception object by reference. EH3 catch
     // funclets are entered below the throwing frame so that object storage is
     // not reused before its lifetime ends.

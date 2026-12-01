@@ -1392,9 +1392,10 @@ malformed-pointer cases, so they are Xenora's memory-safety boundary rather
 than Windows comparison evidence. A connected virtual controller succeeds with
 zero counts and empty strings where capacity exists because Xenora exposes no
 headset endpoint. A disconnected slot returns `ERROR_DEVICE_NOT_CONNECTED`.
-Omitted optional count pointers leave the corresponding buffers untouched. No
-WASAPI endpoint identifier is invented and no audio render/capture path is
-implemented.
+Omitted optional count pointers leave the corresponding buffers untouched.
+These XInput calls expose no controller-specific WASAPI endpoint identifiers or
+headset audio paths. The default guest render endpoint is documented in the
+[guest audio runtime](runtime/xaudio2.md).
 
 `XInputGetDSoundAudioDeviceGuids` is available only on the legacy
 `xinput1_3.dll` and `xinput9_1_0.dll` surfaces, matching public documentation;
@@ -2203,6 +2204,20 @@ accepts them was not checked. `memcpy` also resolves through
 `api-ms-win-crt-private-l1-1-0.dll`, the API set the mingw-w64 runtime imports
 it from. None of this has been compared with Windows.
 
+## Guest audio path
+
+`xaudio2_9.dll` exposes bounded XAudio2 engine and voice objects, deferred
+operation sets, source/submix routing, validated linear PCM and Microsoft
+RIFF ADPCM. The scheduled loader reads guest audio through its memory
+controller, renders 48 kHz stereo, and dispatches guest voice callbacks
+at playback boundaries. The limited WASAPI default render endpoint uses
+local COM activation and joins the same mix. The native `xenora-audio` crate
+uses an opt-in CoreAudio AudioUnit and a bounded atomic pull ring.
+The headless PCM capture and guest audio diagnostics remain available
+through `ServicesState`. See the [guest audio contract](runtime/xaudio2.md)
+for supported formats, guest ABI, reproducible tests and limits. Commercial
+Xbox execution is unsupported.
+
 ## Synthetic tiled textures
 
 The texture crate reads original fixtures in an array-layer-major layout. Each
@@ -2876,7 +2891,7 @@ the guest-run lifetime. Custom security descriptors and additional value types
 are unsupported. An original AMD64 PE verifies creation, reopening, queries,
 handle lifetime and fresh-session isolation locally on Apple Silicon.
 
-### Memory mappings and process creation
+### Memory mappings
 
 `CreateFileMappingA/W` support paging-file-backed shared memory only:
 `INVALID_HANDLE_VALUE` creates an object tracked in the central handle
@@ -2884,6 +2899,26 @@ table, a real file fails honestly with ERROR_NOT_SUPPORTED rather than
 serving content writes could not reach. `MapViewOfFile` allocates the
 zero-filled view fresh pages document; views from offsets or at chosen
 addresses are not modelled. `UnmapViewOfFile` releases the view.
+
+### Chunked streaming acceptance guest
+
+`tests/compat_fixtures/stream_archive.c` is an original freestanding witness
+for the bounded overlapped-I/O and paging-backed mapping services. It creates
+a synthetic archive in the guest file system, associates the overlapped file
+with a completion port, writes four compressed chunks and then the header at
+explicit offsets, rereads and validates the header to obtain chunk lengths,
+reads the chunks back and drains the completion packets FIFO. It decompresses
+1,600,500 compressed payload bytes into a shared 2 MiB paging-backed view
+on four guest threads and verifies independently derived 64-bit FNV-1a
+checksums ([RFC 9923](https://www.rfc-editor.org/rfc/rfc9923.html)).
+`crates/loader/tests/guest_stream_archive.rs` builds the witness from source
+and runs it under scheduler quanta 1 and 64. The current service slice
+completes these overlapped transfers immediately before queueing their
+packets; the witness exercises the asynchronous completion contract and
+cooperative multi-thread interleaving, not deferred device I/O, host-parallel
+execution or host file-system access.
+
+### Process creation
 
 `CreateProcessA/W` support one bounded re-execution shape. The child image
 must name the retained root executable; another image fails honestly rather

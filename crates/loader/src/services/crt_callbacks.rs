@@ -800,6 +800,7 @@ pub(super) fn qsort_typed(
 
 /// `qsort_s`: the context-carrying form, rejecting the documented null
 /// shapes through the invalid-parameter machinery.
+#[allow(clippy::too_many_arguments)] // Mirrors the guest callback ABI.
 pub(super) fn qsort_s_typed(
     state: &Arc<ServicesState>,
     memory: &mut GuestMemory,
@@ -839,6 +840,7 @@ pub(super) fn bsearch_typed(
 
 /// `bsearch_s`: the context-carrying form, rejecting the documented null
 /// shapes through the invalid-parameter machinery.
+#[allow(clippy::too_many_arguments)] // Mirrors the guest callback ABI.
 pub(super) fn bsearch_s_typed(
     state: &Arc<ServicesState>,
     memory: &mut GuestMemory,

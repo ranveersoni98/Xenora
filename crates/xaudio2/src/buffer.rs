@@ -9,6 +9,7 @@
 use crate::consts::{
     XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE, XAUDIO2_MAX_BUFFER_BYTES, XAUDIO2_MAX_LOOP_COUNT,
 };
+use crate::format::WaveFormat;
 use crate::hresult::Error;
 
 /// An XAUDIO2_BUFFER as the guest lays it out on x64.
@@ -67,7 +68,7 @@ impl BufferDesc {
     ///
     /// The plan is computed against the block alignment of the voice, because
     /// every offset and length in a buffer description is counted in frames.
-    pub(crate) fn plan(&self, block_align: u16) -> Result<BufferPlan, Error> {
+    pub(crate) fn plan(&self, format: &WaveFormat) -> Result<BufferPlan, Error> {
         if self.flags & !XAUDIO2_END_OF_STREAM != 0 {
             return Err(Error::InvalidArg("the buffer carries an unknown flag"));
         }
@@ -82,10 +83,13 @@ impl BufferDesc {
                 "the buffer is larger than the documented maximum",
             ));
         }
-        let align = u32::from(block_align);
-        if !self.audio_bytes.is_multiple_of(align) {
+        let frames = format.frame_count(self.audio_bytes)?;
+        let block_frames = format.frames_per_block();
+        if !self.play_length.is_multiple_of(block_frames)
+            || !self.loop_length.is_multiple_of(block_frames)
+        {
             return Err(Error::InvalidArg(
-                "the buffer is not a whole number of frames",
+                "the play and loop lengths must contain whole decoded blocks",
             ));
         }
         if self
@@ -96,7 +100,6 @@ impl BufferDesc {
             return Err(Error::InvalidArg("the buffer address range overflows"));
         }
 
-        let frames = self.audio_bytes / align;
         let (play_begin, play_end) = if self.play_length == 0 {
             // A play length of zero plays the whole buffer, so the play region must start at zero.
             if self.play_begin != 0 {
@@ -157,6 +160,11 @@ impl BufferDesc {
             if end <= play_begin {
                 return Err(Error::InvalidArg(
                     "the loop region ends before the play region begins",
+                ));
+            }
+            if !span.is_multiple_of(block_frames) {
+                return Err(Error::InvalidArg(
+                    "the loop length must contain whole decoded blocks",
                 ));
             }
             loop_end = Some(end);

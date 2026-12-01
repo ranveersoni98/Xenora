@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use xenora_loader::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, Mxcsr, RFlags};
 use xenora_loader::dbt::DbtEngine;
-use xenora_loader::memory::{GuestMemory, MemoryPermissions};
+use xenora_loader::memory::{GuestMemory, MemoryError, MemoryPermissions};
 
 const ENTRY: u64 = 0x1000;
 const DATA: u64 = 0x2000;
@@ -161,6 +161,88 @@ fn reference(
     };
     let mut out = [0; 32];
     match name {
+        "vpand" | "vpandn" | "vpor" | "vpxor" => {
+            let first = source_of(operands[1]);
+            let second = source_of(operands[2]);
+            for index in 0..length {
+                out[index] = match name {
+                    "vpand" => first[index] & second[index],
+                    "vpandn" => !first[index] & second[index],
+                    "vpor" => first[index] | second[index],
+                    _ => first[index] ^ second[index],
+                };
+            }
+        }
+        name if name.starts_with("vpmovsx") || name.starts_with("vpmovzx") => {
+            let source = source_of(operands[1]);
+            let width = |letter| match letter {
+                'b' => 1,
+                'w' => 2,
+                'd' => 4,
+                'q' => 8,
+                _ => unreachable!(),
+            };
+            let suffix = &name[7..];
+            let from = width(suffix.chars().next().unwrap());
+            let to = width(suffix.chars().nth(1).unwrap());
+            for index in 0..length / to {
+                let value = lane(&source, from, index);
+                let shift = 64 - 8 * from;
+                let extended = if name.starts_with("vpmovsx") {
+                    ((value << shift) as i64 >> shift) as u64
+                } else {
+                    value
+                };
+                put(&mut out, to, index, extended);
+            }
+        }
+        "vpalignr" | "vpblendw" | "vmpsadbw" => {
+            let first = source_of(operands[1]);
+            let second = source_of(operands[2]);
+            let control = usize::from(immediate(operands[3]));
+            for half in 0..length / 16 {
+                let base = half * 16;
+                match name {
+                    "vpalignr" => {
+                        for index in 0..16 {
+                            let source_index = index + control;
+                            out[base + index] = match source_index {
+                                0..=15 => second[base + source_index],
+                                16..=31 => first[base + source_index - 16],
+                                _ => 0,
+                            };
+                        }
+                    }
+                    "vpblendw" => {
+                        for index in 0..8 {
+                            let source = if control & (1 << index) == 0 {
+                                &first
+                            } else {
+                                &second
+                            };
+                            let offset = base + index * 2;
+                            out[offset..offset + 2].copy_from_slice(&source[offset..offset + 2]);
+                        }
+                    }
+                    _ => {
+                        let control = control >> (3 * half);
+                        let start_a = base + ((control >> 2) & 1) * 4;
+                        let start_b = base + (control & 3) * 4;
+                        for index in 0..8 {
+                            let sum: u64 = (0..4)
+                                .map(|byte| {
+                                    u64::from(
+                                        first[start_a + index + byte]
+                                            .abs_diff(second[start_b + byte]),
+                                    )
+                                })
+                                .sum();
+                            put(&mut out, 2, half * 8 + index, sum);
+                        }
+                    }
+                }
+            }
+        }
         // DEST[i] := SRC2[SRC1[i] & 7], the index in VEX.vvvv.
         "vpermd" | "vpermps" => {
             let indices = source_of(operands[1]);
@@ -477,6 +559,46 @@ fn every_avx2_form_matches_the_reference_in_both_engines() {
         }
     }
     assert!(checked > 900, "{checked}");
+}
+
+#[test]
+fn promoted_integer_memory_operands_read_the_exact_width() {
+    let code = fixture();
+    let machine = Random(0xBEEF).machine();
+    for (text, bytes) in &code {
+        let (name, operands) = split(text);
+        if !(name.starts_with("vpmovsx")
+            || name.starts_with("vpmovzx")
+            || matches!(
+                name,
+                "vpand" | "vpandn" | "vpor" | "vpxor" | "vpalignr" | "vpblendw" | "vmpsadbw"
+            ))
+        {
+            continue;
+        }
+        let Some(size) = operands.iter().find_map(|op| match *op {
+            Operand::Memory(size) => Some(size),
+            _ => None,
+        }) else {
+            continue;
+        };
+        for native in [false, true] {
+            let (mut cpu, mut memory) = load(&machine, bytes);
+            let end = DATA + 0x100;
+            cpu.gpr[6] = end - size as u64 - 32;
+            let result = run(native, &cpu, &mut memory);
+            assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded, "{text}");
+            cpu.gpr[6] += 1;
+            let result = run(native, &cpu, &mut memory);
+            assert_eq!(
+                result.exit_reason,
+                ExitReason::MemoryFault(MemoryError::UnmappedAddress(end)),
+                "{text}"
+            );
+            assert_eq!(result.final_state, cpu, "{text}");
+            assert_eq!(result.instructions_executed, 0, "{text}");
+        }
+    }
 }
 
 /// The value and the count of a variable shift are not interchangeable, so an

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 928 |
+| Services with a declared ABI | 935 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 913 |
-| Unique handler implementations | 839 |
+| Generated adapters | 920 |
+| Unique handler implementations | 846 |
 | Implemented | 208 |
-| Partial | 712 |
+| Partial | 719 |
 | Stub | 8 |
-| Conformance-tested through guest dispatch | 928 |
-| API-set aliases (not services) | 782 |
+| Conformance-tested through guest dispatch | 935 |
+| API-set aliases (not services) | 788 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -947,3 +947,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!ReadDirectoryChangesW` | `(directory: ptr, buffer: ptr, length: u64, subtree: u64, filter: u64, returned: ptr, overlapped: ptr, completion: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine |
 | `kernel32.dll!CreateNamedPipeA` | `(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process |
 | `kernel32.dll!UnhandledExceptionFilter` | `(exception_pointers: ptr) -> u64` | stub | never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act |
+| `kernel32.dll!CreateFileMappingW` | `(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices |
+| `kernel32.dll!CreateFileMappingA` | `(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices |
+| `kernel32.dll!MapViewOfFile` | `(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented |
+| `kernel32.dll!MapViewOfFileEx` | `(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64, base_address: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset and placed views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented |
+| `kernel32.dll!FlushViewOfFile` | `(base_address: ptr, size: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a range no live view contains, exactly as documented; paging-file-backed views have no file to write back, but the backing store observes the flush |
+| `kernel32.dll!UnmapViewOfFile` | `(base_address: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for an address no live view starts at, exactly as documented; the view copies out to its backing store before its memory releases |
+| `kernel32.dll!VirtualQueryEx` | `(process: ptr, address: ptr, information: out<48>, length: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is no process, and ERROR_NOT_SUPPORTED for another process whose address space is not live on a machine where one process executes at a time, exactly as documented |

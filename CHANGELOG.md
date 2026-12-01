@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The kernel32 file-mapping and virtual-query services `CreateFileMappingA/W`, `MapViewOfFile/Ex`, `FlushViewOfFile`, `UnmapViewOfFile` and `VirtualQueryEx` now generate from the typed runtime-service catalog while preserving `PAGE_WRITECOPY`/`FILE_MAP_COPY` view semantics (`#2141`).
+
 - The kernel32 error-reporting tail `UnhandledExceptionFilter` now generates from the typed runtime-service catalog alongside `WerRegisterFile`, preserving the fail-safe zero of a machine with no host unhandled-filter or error-reporting integration (`#2140`).
 
 - The kernel32 cross-process services `CreateRemoteThread`, `ReadDirectoryChangesW` and `CreateNamedPipeA` now generate from the typed runtime-service catalog as honestly unsupported stubs (`#2139`).

@@ -6,9 +6,9 @@
 //! tables for `__CxxFrameHandler3`. This implementation is original: it
 //! follows the public Microsoft catch-selection rules and LLVM's public
 //! emitter layout, while reusing Xenora's own two-phase x64 dispatcher.
-//! Rethrow, catch-by-value class objects, copy constructors, inherited or
-//! virtual-base object shapes, dynamic exception specifications and nested C++
-//! exceptions remain explicit boundaries rather than silent no-ops.
+//! Rethrow, copy constructors, inherited or virtual-base object shapes,
+//! dynamic exception specifications and nested C++ exceptions remain explicit
+//! boundaries rather than silent no-ops.
 
 use super::msvc_eh3_metadata as metadata;
 use super::{
@@ -324,9 +324,12 @@ fn search_phase(
 /// Bind a matched catch before any frame is collapsed. Scalar by-value catches
 /// receive the scalar bytes in their frame slot. Scalar reference catches receive
 /// a pointer to heap-owned storage so the object outlives the throwing frame.
-/// A simple class reference receives the exception object address directly; EH3
-/// funclets run below the throwing frame until the object is destroyed. An
-/// unused parameter has offset zero and needs no slot at all.
+/// A simple class reference receives the exception object address directly. A
+/// simple class value receives a byte copy in its frame slot; the compiler's
+/// catch funclet destroys that copy, while Xenora destroys the original
+/// exception object after the funclet returns. EH3 funclets run below the
+/// throwing frame until then. An unused parameter has offset zero and needs no
+/// slot at all.
 fn prepare_catch(
     memory: &mut GuestMemory,
     establisher: u64,
@@ -338,11 +341,15 @@ fn prepare_catch(
         return Ok(None);
     }
     if catchable.class_object {
-        if handler.adjectives & metadata::HANDLER_REFERENCE == 0 {
-            return Err(ExitReason::InvalidUnwind);
-        }
         let destination = frame_offset(establisher, handler.object_offset)?;
-        memory.write_u64(destination, object).map_err(fault)?;
+        if handler.adjectives & metadata::HANDLER_REFERENCE != 0 {
+            memory.write_u64(destination, object).map_err(fault)?;
+        } else {
+            let size = catchable.size as usize;
+            let mut bytes = vec![0; size];
+            memory.read_bytes(object, &mut bytes).map_err(fault)?;
+            memory.write_bytes(destination, &bytes).map_err(fault)?;
+        }
         return Ok(None);
     }
     let size = catchable.size as usize;
@@ -666,8 +673,15 @@ mod tests {
     }
 
     #[test]
-    fn class_catch_by_value_is_an_explicit_boundary() {
+    fn ordinary_class_value_exception_is_copied_caught_and_destroyed() {
         let result = run("class-value.exe").expect("class-by-value witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+        assert_eq!(result.bound_imports, 3);
+    }
+
+    #[test]
+    fn class_copy_constructor_metadata_is_an_explicit_boundary() {
+        let result = run("class-copy.exe").expect("class-copy witness startup");
         assert_eq!(result.execution.exit_reason, ExitReason::InvalidUnwind);
     }
 }

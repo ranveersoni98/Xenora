@@ -2414,11 +2414,16 @@ no-CRT C++ fixture exercises the compiler-emitted guard calls and all three
 services directly, and the hosted C++ fixture now uses the default thread-safe
 initialization.
 
-Microsoft x64 C++ EH3 is implemented for synchronous scalar throws: typed
-by-value and reference catches plus `catch(...)` can cross images, with
-non-scalar, nested, rethrow and consolidation cases explicitly refused. GNU
-C++ exception propagation is not implemented, so GNU C++ guests are still
-built with `-fno-exceptions`.
+Microsoft x64 C++ EH3 is implemented for synchronous scalar throws and a
+bounded ordinary class-object subset. Scalar by-value and reference catches
+plus `catch(...)` can cross images. A simple non-inherited class object can
+be caught by const reference or, when its metadata records trivial copying,
+by value: the catch parameter copy is destroyed by the compiler catch funclet
+and the original exception object is destroyed after the handler returns.
+Copy-constructor metadata, inherited or virtual-base shapes, nested, rethrow
+and consolidation cases remain explicit refusals. GNU C++ exception
+propagation is not implemented, so GNU C++ guests are still built with
+`-fno-exceptions`.
 
 ## Guest graphics command path
 

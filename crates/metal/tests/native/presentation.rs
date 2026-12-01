@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use objc2_metal::{
+    MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
+};
 use xenora_metal::{MAX_PRESENT_FRAMES_IN_FLIGHT, MetalPresenter};
 
 use super::{context, native};
@@ -91,6 +94,105 @@ fn ring_reuse_waits_for_the_frame_three_sequences_earlier() {
     let first_target = first_target.expect("first submitted ring texture");
     assert_eq!(fourth_target, objc2::rc::Retained::as_ptr(&first_target));
     assert!(presenter.completed_sequence() >= 4);
+}
+
+#[test]
+fn readback_rejects_incompatible_real_texture_metadata() {
+    let metal = context();
+    let mut presenter = native(metal.new_headless_presenter(4, 3));
+    let frame = native(presenter.acquire_frame());
+    native(frame.encode_clear([17, 91, 203, 255]));
+    let presented = native(frame.finish_and_wait());
+    for (width, height) in [(3, 3), (5, 3), (4, 2), (4, 4)] {
+        let error = MetalPresenter::read_texture_rgba8(&presented.texture, width, height)
+            .expect_err("mismatched extent was accepted");
+        assert_eq!(error.operation, "presentation readback");
+    }
+
+    // These are otherwise valid, allocated native textures; only the CPU
+    // readback contract rejects their format, storage mode or shape.
+    for (format, storage, texture_type, mipmapped) in [
+        (
+            MTLPixelFormat::RGBA16Float,
+            MTLStorageMode::Shared,
+            MTLTextureType::Type2D,
+            false,
+        ),
+        (
+            MTLPixelFormat::BGRA8Unorm,
+            MTLStorageMode::Shared,
+            MTLTextureType::Type2D,
+            false,
+        ),
+        (
+            MTLPixelFormat::RGBA8Unorm,
+            MTLStorageMode::Private,
+            MTLTextureType::Type2D,
+            false,
+        ),
+        (
+            MTLPixelFormat::RGBA8Unorm,
+            MTLStorageMode::Shared,
+            MTLTextureType::Type2DArray,
+            false,
+        ),
+        (
+            MTLPixelFormat::RGBA8Unorm,
+            MTLStorageMode::Shared,
+            MTLTextureType::Type2D,
+            true,
+        ),
+    ] {
+        // SAFETY: The requested extents are nonzero and all formats are valid
+        // native texture formats. A 2D array uses its default one layer.
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format, 4, 3, mipmapped,
+            )
+        };
+        descriptor.setStorageMode(storage);
+        descriptor.setTextureType(texture_type);
+        let texture = metal
+            .device()
+            .newTextureWithDescriptor(&descriptor)
+            .expect("valid alternative texture allocation failed");
+        let error = MetalPresenter::read_texture_rgba8(&texture, 4, 3)
+            .expect_err("incompatible texture metadata was accepted");
+        assert_eq!(error.operation, "presentation readback");
+    }
+    assert_eq!(
+        native(MetalPresenter::read_texture_rgba8(&presented.texture, 4, 3)).len(),
+        48
+    );
+}
+
+#[test]
+fn flush_checks_every_asynchronous_submission_before_readback() {
+    let metal = context();
+    let mut presenter = native(metal.new_headless_presenter(2, 2));
+    let colors = [[1, 2, 3, 255], [4, 5, 6, 255], [7, 8, 9, 255]];
+    let mut submitted = Vec::new();
+    for color in colors {
+        let frame = native(presenter.acquire_frame());
+        native(frame.encode_clear(color));
+        submitted.push(native(frame.finish()));
+    }
+    native(presenter.flush());
+    assert_eq!(presenter.completed_sequence(), 3);
+    native(presenter.flush());
+    for (frame, expected) in submitted.iter().zip(colors) {
+        let bytes = native(MetalPresenter::read_texture_rgba8(&frame.texture, 2, 2));
+        assert_eq!(bytes.len(), 16);
+        assert!(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == expected)
+        );
+    }
+    check_exact_frame(&mut presenter, 4, 2, 2, [10, 11, 12, 255]);
+    assert_eq!(presenter.completed_sequence(), 4);
 }
 
 #[test]

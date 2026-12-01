@@ -1,0 +1,44 @@
+[package]
+name = "xenora-streaming"
+description = "Bounded native host-side archive streaming for original synthetic assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+metal-io = ["dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
+metal-staging = ["dep:xenora-metal"]
+metal-codecs = ["dep:xenora-metal"]
+gpu-tests = ["metal-io", "metal-staging", "metal-codecs"]
+
+[[test]]
+name = "native_metal_io"
+path = "tests/native_metal_io.rs"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "gpu_codecs"
+path = "tests/gpu_codecs.rs"
+required-features = ["gpu-tests"]
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+xenora-metal = { path = "../metal", optional = true }
+block2 = { version = "=0.6.2", optional = true }
+objc2 = { version = "=0.6.5", optional = true }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSURL", "NSError", "NSString"], optional = true }
+objc2-metal = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLDevice",
+    "MTLResource",
+    "MTLIOCommandBuffer",
+    "MTLIOCommandQueue",
+    "MTLIOCompressor",
+    "MTLEvent",
+], optional = true }

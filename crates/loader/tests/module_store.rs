@@ -305,9 +305,12 @@ fn exhausted_tls_slots_keep_codecvt_cells_usable_on_retry() {
 }
 
 #[test]
-fn circular_dependency_is_refused_before_mapping() {
+fn self_referential_cycle_fails_on_binding_not_circularity() {
     // The chain image imports `xenora_math.dll`; storing those bytes under
     // that identity makes the import self-referential without new binaries.
+    // Circularity itself is no longer a refusal — but this binary does not
+    // export the symbols it imports, so preparation fails on unresolved
+    // imports exactly as Windows would, never on a circular diagnosis.
     let store = store_of(&[("xenora_math.dll", CHAIN)]);
     let mut services = registry();
     let mut memory = GuestMemory::new();
@@ -320,14 +323,10 @@ fn circular_dependency_is_refused_before_mapping() {
         TLS_BASE,
         &mut memory,
     )
-    .expect_err("a self-dependency is not a loadable package");
+    .expect_err("the binary does not export what it imports from itself");
     assert!(
-        matches!(
-            error,
-            RuntimeLoadPreparationError::CircularDependency { ref modules }
-                if modules == &["xenora_math.dll"]
-        ),
-        "unexpected circular diagnostic: {error:?}"
+        matches!(error, RuntimeLoadPreparationError::UnresolvedImports(_)),
+        "the failure must be binding-level, not circular: {error:?}"
     );
 }
 

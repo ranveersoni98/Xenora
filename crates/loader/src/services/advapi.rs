@@ -189,19 +189,15 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub(super) fn register_tokens(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
 
-
     let duplicate = Arc::clone(state);
-
 
     // TokenUser returns an AMD64 SID_AND_ATTRIBUTES header followed by the
     // fixed SID. The header points to the SID in the caller's buffer.
     let info = Arc::clone(state);
 
-
     // EqualSid compares byte-for-byte: on a machine with one identity it is
     // the honest implementation, not a shortcut.
     let equal = Arc::clone(state);
-
 
     // AccessCheck on a machine with one fully trusted identity and no
     // access control lists: validation is exact, the generic mapping is
@@ -210,7 +206,6 @@ pub(super) fn register_tokens(registry: &mut ImportRegistry, state: &Arc<Service
     // enough to know it is there - no DACL is evaluated, because there is
     // none.
     let check = Arc::clone(state);
-
 }
 
 // The SAFER surface and the remaining token queries. The machine has one
@@ -387,12 +382,10 @@ pub(super) fn register_safer(registry: &mut ImportRegistry, state: &Arc<Services
     // token, which is the same one.
     let membership = Arc::clone(state);
 
-
     // SetTokenInformation would reprogram the machine's one fixed
     // identity. Nothing here is reprogrammable, so the honest answer is
     // refusal, not silent acceptance.
     let set_info = Arc::clone(state);
-
 }
 
 #[cfg(test)]

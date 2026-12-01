@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 491] = [
+pub static SERVICES: [ServiceMetadata; 499] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4305,80 +4305,91 @@ pub static SERVICES: [ServiceMetadata; 491] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "InitializeSRWLock",
-        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        symbol: "InitializeCriticalSection",
+        parameters: &[Parameter { name: "section", kind: "ptr" }],
         result: "void",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "never for a free or absent lock; reinitializing live state is the documented unsupported case",
-        reference: "synchronization.h InitializeSRWLock",
-        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+        failure: "never for a fresh cell; reinitializing live state is the documented unsupported case",
+        reference: "synchronization.h InitializeCriticalSection",
+        tests: &["runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "AcquireSRWLockExclusive",
-        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        symbol: "InitializeCriticalSectionAndSpinCount",
+        parameters: &[Parameter { name: "section", kind: "ptr" }, Parameter { name: "spin", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete",
+        reference: "synchronization.h InitializeCriticalSectionAndSpinCount",
+        tests: &["runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "InitializeCriticalSectionEx",
+        parameters: &[Parameter { name: "section", kind: "ptr" }, Parameter { name: "spin", kind: "u32" }, Parameter { name: "flags", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for unknown flags, and 0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete",
+        reference: "synchronization.h InitializeCriticalSectionEx",
+        tests: &["runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "EnterCriticalSection",
+        parameters: &[Parameter { name: "section", kind: "ptr" }],
         result: "void",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
         failure: "never: contention blocks inside the guest wait machinery rather than failing",
-        reference: "synchronization.h AcquireSRWLockExclusive",
-        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+        reference: "synchronization.h EnterCriticalSection",
+        tests: &["runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "AcquireSRWLockShared",
-        parameters: &[Parameter { name: "lock", kind: "ptr" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "never: contention blocks inside the guest wait machinery rather than failing",
-        reference: "synchronization.h AcquireSRWLockShared",
-        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "TryAcquireSRWLockExclusive",
-        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        symbol: "TryEnterCriticalSection",
+        parameters: &[Parameter { name: "section", kind: "ptr" }],
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
         failure: "never: contention is the documented zero answer, not an error",
-        reference: "synchronization.h TryAcquireSRWLockExclusive",
-        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+        reference: "synchronization.h TryEnterCriticalSection",
+        tests: &["runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "TryAcquireSRWLockShared",
-        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        symbol: "LeaveCriticalSection",
+        parameters: &[Parameter { name: "section", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never for a section the caller owns; leaving unowned state is the documented unsupported case",
+        reference: "synchronization.h LeaveCriticalSection",
+        tests: &["runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "DeleteCriticalSection",
+        parameters: &[Parameter { name: "section", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never for an initialized section; deleting one never initialized is the documented unsupported case",
+        reference: "synchronization.h DeleteCriticalSection",
+        tests: &["runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetCriticalSectionSpinCount",
+        parameters: &[Parameter { name: "section", kind: "ptr" }, Parameter { name: "spin", kind: "u32" }],
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "never: contention is the documented zero answer, not an error",
-        reference: "synchronization.h TryAcquireSRWLockShared",
-        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "ReleaseSRWLockExclusive",
-        parameters: &[Parameter { name: "lock", kind: "ptr" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "never for a lock the caller holds; releasing unheld state is the documented unsupported case",
-        reference: "synchronization.h ReleaseSRWLockExclusive",
-        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "ReleaseSRWLockShared",
-        parameters: &[Parameter { name: "lock", kind: "ptr" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "never for a lock the caller holds; releasing unheld state is the documented unsupported case",
-        reference: "synchronization.h ReleaseSRWLockShared",
-        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+        failure: "never for an initialized section",
+        reference: "synchronization.h SetCriticalSectionSpinCount",
+        tests: &["runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -5074,6 +5085,83 @@ pub static SERVICES: [ServiceMetadata; 491] = [
         failure: "1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result",
         reference: "xinput.h XInputGetDSoundAudioDeviceGuids",
         tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "InitializeSRWLock",
+        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never for a free or absent lock; reinitializing live state is the documented unsupported case",
+        reference: "synchronization.h InitializeSRWLock",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "AcquireSRWLockExclusive",
+        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never: contention blocks inside the guest wait machinery rather than failing",
+        reference: "synchronization.h AcquireSRWLockExclusive",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "AcquireSRWLockShared",
+        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never: contention blocks inside the guest wait machinery rather than failing",
+        reference: "synchronization.h AcquireSRWLockShared",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TryAcquireSRWLockExclusive",
+        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never: contention is the documented zero answer, not an error",
+        reference: "synchronization.h TryAcquireSRWLockExclusive",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "TryAcquireSRWLockShared",
+        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never: contention is the documented zero answer, not an error",
+        reference: "synchronization.h TryAcquireSRWLockShared",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReleaseSRWLockExclusive",
+        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never for a lock the caller holds; releasing unheld state is the documented unsupported case",
+        reference: "synchronization.h ReleaseSRWLockExclusive",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReleaseSRWLockShared",
+        parameters: &[Parameter { name: "lock", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never for a lock the caller holds; releasing unheld state is the documented unsupported case",
+        reference: "synchronization.h ReleaseSRWLockShared",
+        tests: &["runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out"],
     },
     ServiceMetadata {
         library: "msvcp140_2.dll",
@@ -8754,60 +8842,72 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "InitializeSRWLock", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "InitializeCriticalSection", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::initialize_srw_lock(&mut context, a0)?;
+        let () = handlers::initialize_critical_section(&mut context, a0)?;
         Ok(0)
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "AcquireSRWLockExclusive", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "InitializeCriticalSectionAndSpinCount", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::acquire_srw_lock_exclusive(&mut context, a0)?;
-        Ok(0)
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "AcquireSRWLockShared", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::acquire_srw_lock_shared(&mut context, a0)?;
-        Ok(0)
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "TryAcquireSRWLockExclusive", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u32 = handlers::try_acquire_srw_lock_exclusive(&mut context, a0)?;
+        let result: u32 = handlers::initialize_critical_section_and_spin_count(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "TryAcquireSRWLockShared", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "InitializeCriticalSectionEx", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u32 = handlers::try_acquire_srw_lock_shared(&mut context, a0)?;
+        let result: u32 = handlers::initialize_critical_section_ex(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "ReleaseSRWLockExclusive", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "EnterCriticalSection", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::release_srw_lock_exclusive(&mut context, a0)?;
+        let () = handlers::enter_critical_section(&mut context, a0)?;
         Ok(0)
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "ReleaseSRWLockShared", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "TryEnterCriticalSection", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::release_srw_lock_shared(&mut context, a0)?;
+        let result: u32 = handlers::try_enter_critical_section(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "LeaveCriticalSection", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::leave_critical_section(&mut context, a0)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "DeleteCriticalSection", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::delete_critical_section(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetCriticalSectionSpinCount", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::set_critical_section_spin_count(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "LocaleNameToLCID", ServiceStatus::Partial, move |args, cpu, memory| {
@@ -9365,6 +9465,62 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_dsound_audio_device_guids(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "InitializeSRWLock", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::initialize_srw_lock(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "AcquireSRWLockExclusive", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::acquire_srw_lock_exclusive(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "AcquireSRWLockShared", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::acquire_srw_lock_shared(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TryAcquireSRWLockExclusive", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::try_acquire_srw_lock_exclusive(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "TryAcquireSRWLockShared", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::try_acquire_srw_lock_shared(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReleaseSRWLockExclusive", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::release_srw_lock_exclusive(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReleaseSRWLockShared", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::release_srw_lock_shared(&mut context, a0)?;
+        Ok(0)
     });
     let s = state.clone();
     registry.register_with_status("msvcp140_2.dll", "__std_smf_hypot3", ServiceStatus::Implemented, move |args, cpu, memory| {

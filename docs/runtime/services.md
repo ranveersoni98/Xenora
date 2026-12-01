@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 491 |
+| Services with a declared ABI | 499 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 476 |
-| Unique handler implementations | 432 |
+| Generated adapters | 484 |
+| Unique handler implementations | 440 |
 | Implemented | 161 |
-| Partial | 329 |
+| Partial | 337 |
 | Stub | 1 |
-| Conformance-tested through guest dispatch | 490 |
-| API-set aliases (not services) | 463 |
+| Conformance-tested through guest dispatch | 498 |
+| API-set aliases (not services) | 471 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -409,13 +409,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Mtx_unlock` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_current_owns` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
 | `msvcp140.dll!_Mtx_getconcrtcs` | `(mtx: ptr) -> u64` | implemented | with the object-validation answer malformed storage meets |
-| `kernel32.dll!InitializeSRWLock` | `(lock: ptr) -> void` | partial | never for a free or absent lock; reinitializing live state is the documented unsupported case |
-| `kernel32.dll!AcquireSRWLockExclusive` | `(lock: ptr) -> void` | partial | never: contention blocks inside the guest wait machinery rather than failing |
-| `kernel32.dll!AcquireSRWLockShared` | `(lock: ptr) -> void` | partial | never: contention blocks inside the guest wait machinery rather than failing |
-| `kernel32.dll!TryAcquireSRWLockExclusive` | `(lock: ptr) -> u32` | partial | never: contention is the documented zero answer, not an error |
-| `kernel32.dll!TryAcquireSRWLockShared` | `(lock: ptr) -> u32` | partial | never: contention is the documented zero answer, not an error |
-| `kernel32.dll!ReleaseSRWLockExclusive` | `(lock: ptr) -> void` | partial | never for a lock the caller holds; releasing unheld state is the documented unsupported case |
-| `kernel32.dll!ReleaseSRWLockShared` | `(lock: ptr) -> void` | partial | never for a lock the caller holds; releasing unheld state is the documented unsupported case |
+| `kernel32.dll!InitializeCriticalSection` | `(section: ptr) -> void` | partial | never for a fresh cell; reinitializing live state is the documented unsupported case |
+| `kernel32.dll!InitializeCriticalSectionAndSpinCount` | `(section: ptr, spin: u32) -> u32` | partial | 0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete |
+| `kernel32.dll!InitializeCriticalSectionEx` | `(section: ptr, spin: u32, flags: u32) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, and 0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete |
+| `kernel32.dll!EnterCriticalSection` | `(section: ptr) -> void` | partial | never: contention blocks inside the guest wait machinery rather than failing |
+| `kernel32.dll!TryEnterCriticalSection` | `(section: ptr) -> u32` | partial | never: contention is the documented zero answer, not an error |
+| `kernel32.dll!LeaveCriticalSection` | `(section: ptr) -> void` | partial | never for a section the caller owns; leaving unowned state is the documented unsupported case |
+| `kernel32.dll!DeleteCriticalSection` | `(section: ptr) -> void` | partial | never for an initialized section; deleting one never initialized is the documented unsupported case |
+| `kernel32.dll!SetCriticalSectionSpinCount` | `(section: ptr, spin: u32) -> u32` | partial | never for an initialized section |
 | `kernel32.dll!LocaleNameToLCID` | `(name: ptr, flags: u32) -> u32` | partial | returns zero for an unmodeled locale; last error is not set |
 | `kernel32.dll!GetUserDefaultGeoName` | `(buffer: ptr, count: i32) -> i32` | partial | returns zero when count is less than three; last error is not set |
 | `msvcp140.dll!_Mtxinit` | `(object: ptr) -> u64` | partial | unsupported for storage the critical-section machinery rejects |
@@ -479,6 +480,13 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
+| `kernel32.dll!InitializeSRWLock` | `(lock: ptr) -> void` | partial | never for a free or absent lock; reinitializing live state is the documented unsupported case |
+| `kernel32.dll!AcquireSRWLockExclusive` | `(lock: ptr) -> void` | partial | never: contention blocks inside the guest wait machinery rather than failing |
+| `kernel32.dll!AcquireSRWLockShared` | `(lock: ptr) -> void` | partial | never: contention blocks inside the guest wait machinery rather than failing |
+| `kernel32.dll!TryAcquireSRWLockExclusive` | `(lock: ptr) -> u32` | partial | never: contention is the documented zero answer, not an error |
+| `kernel32.dll!TryAcquireSRWLockShared` | `(lock: ptr) -> u32` | partial | never: contention is the documented zero answer, not an error |
+| `kernel32.dll!ReleaseSRWLockExclusive` | `(lock: ptr) -> void` | partial | never for a lock the caller holds; releasing unheld state is the documented unsupported case |
+| `kernel32.dll!ReleaseSRWLockShared` | `(lock: ptr) -> void` | partial | never for a lock the caller holds; releasing unheld state is the documented unsupported case |
 | `msvcp140_2.dll!__std_smf_hypot3` | `(x: f64, y: f64, z: f64) -> f64` | implemented | never: the scaled computation answers every finite or non-finite input, exactly as the contract requires |
 | `msvcp140_2.dll!__std_smf_hypot3f` | `(x: f32, y: f32, z: f32) -> f32` | implemented | never: the scaled computation answers every finite or non-finite input, exactly as the contract requires |
 | `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |

@@ -5903,4 +5903,73 @@ pub(crate) mod handlers {
             super::synch::SrwMode::Exclusive,
         )
     }
+
+    pub fn delete_critical_section(context: &mut ServiceContext<'_>, section: u64) -> Outcome<()> {
+        super::synch::delete_critical_section(context.state, section)
+    }
+
+    pub fn initialize_critical_section_ex(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+        spin: u32,
+        flags: u32,
+    ) -> Outcome<u32> {
+        super::synch::initialize_critical_section_ex(
+            context.state,
+            context.memory,
+            context.teb,
+            section,
+            spin,
+            flags,
+        )
+    }
+
+    pub fn enter_critical_section(context: &mut ServiceContext<'_>, section: u64) -> Outcome<()> {
+        super::synch::enter_critical_section(context.state, context.memory, context.teb, section)
+    }
+
+    pub fn initialize_critical_section(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+    ) -> Outcome<()> {
+        super::synch::initialize_critical_section(context.state, context.memory, section)
+    }
+
+    pub fn leave_critical_section(context: &mut ServiceContext<'_>, section: u64) -> Outcome<()> {
+        super::synch::leave_critical_section(context.state, context.memory, context.teb, section)
+    }
+
+    pub fn try_enter_critical_section(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+    ) -> Outcome<u32> {
+        super::synch::try_enter_critical_section(
+            context.state,
+            context.memory,
+            context.teb,
+            section,
+        )
+    }
+
+    pub fn initialize_critical_section_and_spin_count(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+        spin: u32,
+    ) -> Outcome<u32> {
+        super::synch::initialize_critical_section_and_spin_count(
+            context.state,
+            context.memory,
+            context.teb,
+            section,
+            spin,
+        )
+    }
+
+    pub fn set_critical_section_spin_count(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+        spin: u32,
+    ) -> Outcome<u32> {
+        super::synch::set_critical_section_spin_count(context.state, context.memory, section, spin)
+    }
 }

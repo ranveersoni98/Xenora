@@ -567,112 +567,123 @@ fn write_slist(
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    register_critical_sections(registry, state);
     register_srw_and_conditions(registry, state);
     register_init_once(registry, state);
     register_slist(registry, state);
     register_tls(registry, state);
 }
 
-fn register_critical_sections(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "InitializeCriticalSection",
-        move |args, _, mem| {
-            if !initialize_section(&s, mem, args.rcx, 0)? {
-                return unsupported();
-            }
-            Ok(0)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "InitializeCriticalSectionAndSpinCount",
-        move |args, cpu, mem| {
-            if !initialize_section(&s, mem, args.rcx, args.rdx & 0xffff_ffff)? {
-                return s.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            Ok(1)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "InitializeCriticalSectionEx",
-        move |args, cpu, mem| {
-            let flags = args.r8 as u32;
-            if flags & !CRITICAL_SECTION_NO_DEBUG_INFO != 0 {
-                return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            if !initialize_section(&s, mem, args.rcx, args.rdx & 0xffff_ffff)? {
-                return s.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            Ok(1)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "EnterCriticalSection", move |args, cpu, mem| {
-        if !enter_section(&s, mem, args.rcx, cpu.gs_base)? {
-            return blocked(&s);
-        }
-        Ok(0)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "TryEnterCriticalSection",
-        move |args, cpu, mem| Ok(u64::from(enter_section(&s, mem, args.rcx, cpu.gs_base)?)),
-    );
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "LeaveCriticalSection", move |args, cpu, mem| {
-        leave_section(&s, mem, args.rcx, cpu.gs_base)?;
-        Ok(0)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "DeleteCriticalSection", move |args, _, _| {
-        let mut synch = s.synch.lock().expect("guest synchronization state");
-        if synch.sections.remove(&args.rcx).is_none() {
-            return unsupported();
-        }
-        Ok(0)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SetCriticalSectionSpinCount",
-        move |args, _, mem| {
-            let mut synch = s.synch.lock().expect("guest synchronization state");
-            let section = synch.section(args.rcx)?;
-            let previous = section.spin;
-            section.spin = args.rdx & 0xffff_ffff & CS_SPIN_MASK;
-            mem.write_u64(args.rcx + CS_SPIN, section.spin)
-                .map_err(fault)?;
-            Ok(previous)
-        },
-    );
-
-    for symbol in [
-        "InitializeCriticalSection",
-        "InitializeCriticalSectionAndSpinCount",
-        "InitializeCriticalSectionEx",
-        "EnterCriticalSection",
-        "TryEnterCriticalSection",
-        "LeaveCriticalSection",
-        "DeleteCriticalSection",
-        "SetCriticalSectionSpinCount",
-    ] {
-        registry.alias(SYNCH_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
+/// `InitializeCriticalSection`: initialize the caller's cell with no spin
+/// count. Reinitializing live state is the documented unsupported case.
+pub(super) fn initialize_critical_section(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Result<(), ExitReason> {
+    if !initialize_section(state, memory, address, 0)? {
+        return unsupported();
     }
+    Ok(())
+}
+
+/// `InitializeCriticalSectionAndSpinCount`: the same initialization carrying
+/// the caller's spin count, Boolean-success as the contract documents.
+pub(super) fn initialize_critical_section_and_spin_count(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+    spin: u32,
+) -> Result<u32, ExitReason> {
+    if !initialize_section(state, memory, address, spin as u64 & 0xffff_ffff)? {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    Ok(1)
+}
+
+/// `InitializeCriticalSectionEx`: the flags-validating form of the same
+/// initialization.
+pub(super) fn initialize_critical_section_ex(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+    spin: u32,
+    flags: u32,
+) -> Result<u32, ExitReason> {
+    if flags & !CRITICAL_SECTION_NO_DEBUG_INFO != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if !initialize_section(state, memory, address, spin as u64 & 0xffff_ffff)? {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    Ok(1)
+}
+
+/// `EnterCriticalSection`: enter, or park the caller inside the guest wait
+/// machinery when another thread owns the section.
+pub(super) fn enter_critical_section(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<(), ExitReason> {
+    if !enter_section(state, memory, address, teb)? {
+        return blocked(state);
+    }
+    Ok(())
+}
+
+/// `TryEnterCriticalSection`: the non-blocking Boolean twin.
+pub(super) fn try_enter_critical_section(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<u32, ExitReason> {
+    Ok(u32::from(enter_section(state, memory, address, teb)?))
+}
+
+/// `LeaveCriticalSection`: release one entry of the caller's ownership.
+pub(super) fn leave_critical_section(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+) -> Result<(), ExitReason> {
+    leave_section(state, memory, address, teb)
+}
+
+/// `DeleteCriticalSection`: drop the section state. Deleting a section that
+/// was never initialized is the documented unsupported case.
+pub(super) fn delete_critical_section(
+    state: &ServicesState,
+    address: u64,
+) -> Result<(), ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    if synch.sections.remove(&address).is_none() {
+        return unsupported();
+    }
+    Ok(())
+}
+
+/// `SetCriticalSectionSpinCount`: replace the spin count, answering the
+/// previous one exactly as the contract documents.
+pub(super) fn set_critical_section_spin_count(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    spin: u32,
+) -> Result<u32, ExitReason> {
+    let (previous, spin) = {
+        let mut synch = state.synch.lock().expect("guest synchronization state");
+        let section = synch.section(address)?;
+        let previous = section.spin;
+        section.spin = spin as u64 & 0xffff_ffff & CS_SPIN_MASK;
+        (previous, section.spin)
+    };
+    memory.write_u64(address + CS_SPIN, spin).map_err(fault)?;
+    Ok(previous as u32)
 }
 
 /// `InitializeSRWLock`: zero the caller's cell. A lock with live state is

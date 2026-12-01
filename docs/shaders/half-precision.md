@@ -203,9 +203,11 @@ native Metal cases in 164 programs; the fixture and three-way comparison reach
 
 The compute fixture `vop3-f16` combines all 13 operation results with wrapping
 32-bit addition. The operand setup keeps the add and subtract destinations
-live through the final store. Independent expected values and native readback
-agree on 12 synthetic inputs on an Apple M1 Max (class A). Neutralizing any
-one of the 13 operations changes the output for at least one of those inputs.
+live through the final store. The CPU reference and native Metal readback on
+an Apple M1 Max match independent expected values for all 36,866 binary16
+encodings with magnitude at most 8 (class A for native readback). Neutralizing
+any one of the 13 operations changes the output for at least one of 12
+separately tested inputs.
 
 ## Graphics stages
 

@@ -623,6 +623,20 @@ fn export_target(table: &ExportTable, key: &ExportKey) -> Option<ExportTarget> {
         .map(|entry| entry.target.clone())
 }
 
+/// Only ordinary executable-module loading is modeled. The host-admitted
+/// store is a logical catalog, not Windows' System32 or a directory search
+/// path. Data-file, altered search path, and other flag modes need separate
+/// implementations; refusing them avoids accidentally executing a data DLL.
+fn wave60_ex_parameters(file: u64, flags: u32) -> Result<(), u32> {
+    if file != 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    if flags != 0 {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
+    Ok(())
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let modules = registry.module_catalog.clone();
     let catalog = |modules: &ModuleCatalog| modules.clone();
@@ -795,7 +809,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    for (symbol, wide) in [("LoadLibraryA", false), ("LoadLibraryW", true)] {
+    // Wave 60: all four APIs use the same closed-world loader and callback
+    // initialization path. Ex search flags are not silently treated as zero.
+    for (symbol, wide, extended) in [
+        ("LoadLibraryA", false, false),
+        ("LoadLibraryW", true, false),
+        ("LoadLibraryExA", false, true),
+        ("LoadLibraryExW", true, true),
+    ] {
         let state = Arc::clone(state);
         let load_state = Arc::clone(&state);
         let modules = catalog(&modules);
@@ -804,6 +825,21 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             symbol,
             ServiceStatus::Partial,
             move |args, teb, memory, _scratch| {
+                if extended {
+                    let tracing = std::env::var_os("XENORA_LOADER_TRACE").is_some();
+                    if tracing {
+                        eprintln!(
+                            "[loader-lookup] api={symbol} name={:?} hfile={:#x} flags={:#x}",
+                            wave58_module_request(memory, args.rcx, wide), args.rdx, args.r8
+                        );
+                    }
+                    if let Err(error) = wave60_ex_parameters(args.rdx, args.r8 as u32) {
+                        if tracing {
+                            eprintln!("[loader-result] api={symbol} error={error} reason=unsupported_parameters");
+                        }
+                        return state.fail(teb, error, CallbackStart::Return(0));
+                    }
+                }
                 let catalog_handle = modules.clone();
                 let modules = modules.get().expect("built-in module catalog");
                 // Already-loaded built-in or dynamic module: count one more reference.
@@ -954,55 +990,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
             },
         );
-    }
-
-    // The Ex forms add flags. hFile must be null as documented, and the
-    // flags do not alter built-in resolution: the catalog is not a search
-    // path, there are no DLL references to defer, and a data-file load of a
-    // built-in module is the same module. That is documented in the module
-    // rather than hidden.
-    for (symbol, wide) in [("LoadLibraryExA", false), ("LoadLibraryExW", true)] {
-        let state = Arc::clone(state);
-        let modules = catalog(&modules);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let tracing = std::env::var_os("XENORA_LOADER_TRACE").is_some();
-            if tracing {
-                eprintln!(
-                    "[loader-lookup] api={symbol} name={:?} hfile={:#x} flags={:#x}",
-                    wave58_module_request(memory, args.rcx, wide), args.rdx, args.r8
-                );
-            }
-            if args.rdx != 0 {
-                if tracing {
-                    eprintln!("[loader-result] api={symbol} error={ERROR_INVALID_PARAMETER} reason=non_null_hfile");
-                }
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let modules = modules.get().expect("built-in module catalog");
-            let handle = match args.rcx {
-                0 => None,
-                name => modules
-                    .named(memory, name, wide)
-                    .map_err(ExitReason::MemoryFault)?,
-            };
-            let Some(handle) = handle else {
-                if tracing {
-                    eprintln!("[loader-result] api={symbol} error={MODULE_NOT_FOUND} reason=no_catalog_match");
-                }
-                return state.fail(cpu.gs_base, MODULE_NOT_FOUND, 0);
-            };
-            let mut references = modules.references.lock().expect("module references");
-            if !references.add(handle) {
-                if tracing {
-                    eprintln!("[loader-result] api={symbol} error={ERROR_NOT_ENOUGH_MEMORY} reason=reference_limit");
-                }
-                return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            if tracing {
-                eprintln!("[loader-result] api={symbol} handle={handle:#x} source=catalog");
-            }
-            Ok(handle)
-        });
     }
 
     let release = catalog(&modules);
@@ -1351,6 +1338,109 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wave60_ex_flags_preserve_closed_world_policy() {
+        assert_eq!(wave60_ex_parameters(0, 0), Ok(()));
+        assert_eq!(wave60_ex_parameters(1, 0), Err(ERROR_INVALID_PARAMETER));
+        for flags in [1, 2, 8, 0x100, 0x200, 0x400, 0x800, 0x1000, u32::MAX] {
+            assert_eq!(wave60_ex_parameters(0, flags), Err(ERROR_NOT_SUPPORTED));
+        }
+    }
+
+    #[test]
+    fn wave60_ex_catalog_lookup_and_rejected_flags() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x30000, b"kernel32.dll\0").unwrap();
+        let wide: Vec<u8> = "kernel32.dll\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        memory.write_bytes(0x30100, &wide).unwrap();
+        memory
+            .write_bytes(0x30200, b"missing_fixture.dll\0")
+            .unwrap();
+        for (api, name) in [("LoadLibraryExA", 0x30000), ("LoadLibraryExW", 0x30100)] {
+            assert_eq!(call_service(&registry, &mut memory, api, name, 1, 0), 0);
+            assert_eq!(call_service(&registry, &mut memory, api, name, 0, 0x800), 0);
+            assert_eq!(
+                call_service(&registry, &mut memory, api, name, 0, 0),
+                MODULE_BASE
+            );
+        }
+        assert_eq!(
+            call_service(&registry, &mut memory, "LoadLibraryExA", 0x30200, 0, 0),
+            0
+        );
+    }
+
+    #[test]
+    fn wave60_ex_provisioned_fixture_starts_initializers() {
+        // Original repository-authored PE, no commercial or host DLLs.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pe/loadlib/xenora_loadlib.dll");
+        let bytes: Arc<[u8]> = std::fs::read(path).unwrap().into();
+        for (api, wide) in [("LoadLibraryExA", false), ("LoadLibraryExW", true)] {
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            let mut registry = ImportRegistry::new();
+            register_standard_services(&mut registry, Arc::clone(&state));
+            let mut store = crate::module_store::ProvisionedModuleStore::new();
+            store
+                .insert("xenora_loadlib.dll", Arc::clone(&bytes), &registry)
+                .unwrap();
+            state.set_provisioned_modules(store);
+            let mut memory = GuestMemory::new();
+            const TLS: u64 = 0x30000;
+            const TEB: u64 = 0x40000;
+            const NAME: u64 = 0x50000;
+            for base in [TLS, TEB, NAME] {
+                memory
+                    .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+            }
+            memory
+                .write_u64(TEB + crate::startup::TEB_TLS_POINTER, TLS)
+                .unwrap();
+            let name = "xenora_loadlib.dll\0";
+            if wide {
+                let encoded: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                memory.write_bytes(NAME, &encoded).unwrap();
+            } else {
+                memory.write_bytes(NAME, name.as_bytes()).unwrap();
+            }
+            let mut cpu = CpuState::default();
+            cpu.gs_base = TEB;
+            cpu.set(Register::Rcx, NAME);
+            cpu.set(Register::Rdx, 0);
+            cpu.set(Register::R8, 0);
+            let start = registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name(api.to_owned()),
+                    &Win64Args::new(&cpu),
+                    TEB,
+                    &mut memory,
+                    0x10F00,
+                )
+                .unwrap();
+            match start {
+                CallbackStart::Call { entry, args, .. } => {
+                    assert_ne!(entry, 0);
+                    assert_ne!(args[0], 0);
+                    assert_eq!(args[1], 1); // DLL_PROCESS_ATTACH
+                }
+                CallbackStart::Return(value) => {
+                    panic!("expected fixture initializer, got {value:#x}")
+                }
+            }
+        }
+    }
+
     const OPTIONAL: usize = 0x98;
     const CODE_RVA: u32 = 0x1000;
     const DATA_RVA: u32 = 0x2000;
@@ -1510,6 +1600,22 @@ mod tests {
         cpu.set(Register::Rcx, rcx);
         cpu.set(Register::Rdx, rdx);
         cpu.set(Register::R8, r8);
+        if matches!(symbol, "LoadLibraryExA" | "LoadLibraryExW") {
+            return match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name(symbol.to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10F00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("expected an immediate fixture result"),
+            };
+        }
         let service = registry
             .resolve(LOADER_API, &ImportName::Name(symbol.to_owned()))
             .unwrap();

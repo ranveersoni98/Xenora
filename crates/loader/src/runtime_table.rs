@@ -8204,7 +8204,7 @@ pub static SERVICES: [ServiceMetadata; 939] = [
         symbol: "WerRegisterFile",
         parameters: &[Parameter { name: "file", kind: "ptr" }, Parameter { name: "kind", kind: "u32" }, Parameter { name: "flags", kind: "u32" }],
         result: "i32",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-windowserrorreporting-l1-1-0.dll"],
         failure: "never: registration is accepted and forgotten, since no host WER integration exists",
         reference: "werapi.h WerRegisterFile",
@@ -16883,7 +16883,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WerRegisterFile", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "WerRegisterFile", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;

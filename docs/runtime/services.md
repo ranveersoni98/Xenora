@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 943 |
+| Services with a declared ABI | 953 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 928 |
-| Unique handler implementations | 854 |
+| Generated adapters | 938 |
+| Unique handler implementations | 864 |
 | Implemented | 208 |
-| Partial | 728 |
+| Partial | 738 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 943 |
-| API-set aliases (not services) | 795 |
+| Conformance-tested through guest dispatch | 953 |
+| API-set aliases (not services) | 805 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -504,6 +504,16 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!GetFullPathNameA` | `(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64` | partial | 0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service |
 | `kernel32.dll!GetFileInformationByHandle` | `(handle: ptr, out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not an open file, FILE_NOT_FOUND for a file no longer on the synthetic drive, and ERROR_NOACCESS for an unwritable output; file identity indexes remain zero in the bounded model |
 | `kernel32.dll!GetCompressedFileSizeA` | `(name: ptr, high_out: ptr) -> u64` | partial | 0 with INVALID_NAME for an invalid name and 0xFFFFFFFF with FILE_NOT_FOUND or ERROR_NOACCESS for a missing file or unwritable high word; unreadable guest memory can fault; the compressed size equals the size in this model |
+| `kernel32.dll!CreateHardLinkW` | `(link: ptr, target: ptr, security: ptr) -> u64` | partial | 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented |
+| `kernel32.dll!CreateHardLinkA` | `(link: ptr, target: ptr, security: ptr) -> u64` | partial | 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented |
+| `kernel32.dll!CreateSymbolicLinkW` | `(link: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags outside the directory and unprivileged-create mask 0x3, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires |
+| `kernel32.dll!CreateSymbolicLinkA` | `(link: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags outside the directory and unprivileged-create mask 0x3, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires |
+| `kernel32.dll!FindFirstFileW` | `(input: ptr, output: ptr) -> u64` | partial | with the invalid handle value and the invalid-name error for an invalid pattern; unreadable guest memory can fault, the path-gone error for a missing directory, the file-gone error for no match, the memory errors of the snapshot budget and ERROR_NOACCESS for unwritable output in this model |
+| `kernel32.dll!FindFirstFileA` | `(input: ptr, output: ptr) -> u64` | partial | with the invalid handle value and the invalid-name error for an invalid pattern; unreadable guest memory can fault, the path-gone error for a missing directory, the file-gone error for no match, the memory errors of the snapshot budget and ERROR_NOACCESS for unwritable output in this model |
+| `kernel32.dll!FindFirstFileExW` | `(input: ptr, level: u64, output: ptr, search_op: u64, filter: ptr, flags: u64) -> u64` | partial | with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileW, in this bounded model; filter and flags are unused |
+| `kernel32.dll!FindFirstFileExA` | `(input: ptr, level: u64, output: ptr, search_op: u64, filter: ptr, flags: u64) -> u64` | partial | with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileA, in this bounded model; filter and flags are unused |
+| `kernel32.dll!FindNextFileW` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search, ERROR_NOACCESS for unwritable output and ERROR_NO_MORE_FILES when the snapshot is exhausted |
+| `kernel32.dll!FindNextFileA` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search, ERROR_NOACCESS for unwritable output and ERROR_NO_MORE_FILES when the snapshot is exhausted |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

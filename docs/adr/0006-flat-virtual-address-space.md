@@ -36,7 +36,7 @@ The following are compile-time verification rejections when statically visible a
 - a byte offset not naturally aligned to the access width;
 - any byte of an access outside the aperture;
 - overlapping store footprints across lanes (Metal write ordering between lanes is undefined, so overlapping stores cannot be given one deterministic meaning);
-- mixing FLAT/GLOBAL memory with MUBUF vector memory in one program, since their output contracts differ.
+- mixing FLAT/GLOBAL memory with MUBUF vector memory or MIMG sampled textures in one program, since their buffer sizes and resource bindings differ.
 
 Accepted programs never fault, so CPU and GPU execution agree by construction. Generated MSL still emits defensive bounds checks with a never-taken defined fallback: Metal out-of-range indexing is undefined behavior, and a proof bug must produce a detectable CPU-versus-GPU divergence rather than undefined GPU behavior.
 

@@ -830,6 +830,220 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed find-files services, one per catalog handler ----
+
+/// FindFirstFile of either width: the search root resolves exactly as
+/// opening a file does, and only the trailing component is the wildcard
+/// pattern.
+pub(super) fn find_first_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    match find_first(state, memory, &path, output, write, 0) {
+        Ok(handle) => Ok(handle),
+        Err(error) => state.fail(teb, error, INVALID_HANDLE),
+    }
+}
+
+/// FindFirstFileEx of either width: the information levels Standard and
+/// Basic share the one output layout, the search operations filter the
+/// snapshot by kind. This bounded model ignores the filter and flags. An
+/// unknown level or operation returns ERROR_INVALID_PARAMETER.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_first_file_ex_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    level: u64,
+    output: u64,
+    search_op: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if level as u32 > 1 || search_op as u32 > 2 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    match find_first(state, memory, &path, output, write, search_op as u32) {
+        Ok(handle) => Ok(handle),
+        Err(error) => state.fail(teb, error, INVALID_HANDLE),
+    }
+}
+
+/// FindNextFile of either width answers the next entry of the snapshot the
+/// search handle carries, ending honestly when it is exhausted.
+pub(super) fn find_next_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Search(search)) = objects.handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let Some(entry) = search.entries.get(search.next) else {
+        return state.fail(teb, 18, 0); // ERROR_NO_MORE_FILES
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    // The entry fields copy out before the write so the borrow of the
+    // search state ends first.
+    let entry = SearchEntry {
+        name: entry.name.clone(),
+        attributes: entry.attributes,
+        size: entry.size,
+        times: entry.times,
+        tag: entry.tag,
+    };
+    if write(memory, output, &entry).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    search.next += 1;
+    Ok(1)
+}
+
+// ---- typed link creation services, one per catalog handler ----
+
+/// CreateHardLink of either width: the link names the file the target
+/// names, security attributes of the one machine unimplemented either way.
+/// Windows refuses directories here — hard links are file-only — and the
+/// one drive makes the same-volume rule vacuous. The link name comes first
+/// in the native order, exactly as busybox-w32's own link() shim passes
+/// them.
+pub(super) fn create_hard_link_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    raw_link_in: u64,
+    raw_target_in: u64,
+    security: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw_link) = reader(memory, raw_link_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, raw_target_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(link) = resolve_bare_path(state, &raw_link) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = resolve_bare_path(state, &raw_target) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if security != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&target) {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let link_parent = parent(&link);
+    if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    if !objects.files.contains_key(&target) && !objects.hardlinks.contains_key(&target) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    if objects.files.contains_key(&link)
+        || objects.hardlinks.contains_key(&link)
+        || objects.directories.contains(&link)
+    {
+        return state.fail(teb, ALREADY_EXISTS, 0);
+    }
+    if objects.drive_hardlink(&target, &link) {
+        Ok(1)
+    } else {
+        state.fail(teb, FILE_NOT_FOUND, 0)
+    }
+}
+
+/// CreateSymbolicLink of either width: the link points at the target text,
+/// needing it to exist no more than Windows does. The flags pick the
+/// directory bit, which the one drive stores only as a hint — resolution
+/// decides what the target is when the link is followed, exactly as the
+/// reparse text is re-evaluated. The link name comes first in the native
+/// order; the target text is stored in the drive-relative canonical form
+/// the path reader produces.
+pub(super) fn create_symbolic_link_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    raw_link_in: u64,
+    raw_target_in: u64,
+    flags: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw_link) = reader(memory, raw_link_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, raw_target_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(link) = resolve_bare_path(state, &raw_link) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if flags & !3 != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    let link_parent = parent(&link);
+    if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    let target = raw_target.replace('/', "\\").to_lowercase();
+    if objects.drive_symlink(&target, &link) {
+        Ok(1)
+    } else {
+        state.fail(teb, ALREADY_EXISTS, 0)
+    }
+}
+
 // ---- typed file information queries, one per catalog handler ----
 
 /// GetFileInformationByHandle: the attributes, size, link count, index and
@@ -1694,192 +1908,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    // CreateHardLink of either width: the link names the file the target
-    // names, security attributes of the one machine unimplemented either
-    // way. Windows refuses directories here - hard links are file-only -
-    // and the one drive makes the same-volume rule vacuous.
-    for (symbol, narrow) in [("CreateHardLinkW", false), ("CreateHardLinkA", true)] {
-        let hardlink = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            // The link name comes first in the native order, exactly as
-            // busybox-w32's own link() shim passes them. Both names resolve
-            // against the working directory as the kernel32 file services
-            // resolve them, since the shell's `ln` passes what the user
-            // typed without the CRT's own absolutizing.
-            let Some(raw_link) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(raw_target) = reader(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-            else {
-                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(link) = resolve_bare_path(&hardlink, &raw_link) else {
-                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(target) = resolve_bare_path(&hardlink, &raw_target) else {
-                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            if args.r8 != 0 {
-                return hardlink.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            let mut objects = hardlink.objects.lock().expect("guest object state");
-            if objects.directories.contains(&target) {
-                return hardlink.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-            }
-            let link_parent = parent(&link);
-            if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
-                return hardlink.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-            }
-            if !objects.files.contains_key(&target) && !objects.hardlinks.contains_key(&target) {
-                return hardlink.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-            }
-            if objects.files.contains_key(&link)
-                || objects.hardlinks.contains_key(&link)
-                || objects.directories.contains(&link)
-            {
-                return hardlink.fail(cpu.gs_base, ALREADY_EXISTS, 0);
-            }
-            if objects.drive_hardlink(&target, &link) {
-                Ok(1)
-            } else {
-                hardlink.fail(cpu.gs_base, FILE_NOT_FOUND, 0)
-            }
-        });
-    }
-
-    // CreateSymbolicLink of either width: the link points at the target
-    // text exactly as written, needing it to exist no more than Windows
-    // does. The flags pick the directory bit, which the one drive stores
-    // only as a hint - resolution decides what the target is when the
-    // link is followed, exactly as the reparse text is re-evaluated.
-    for (symbol, narrow) in [
-        ("CreateSymbolicLinkW", false),
-        ("CreateSymbolicLinkA", true),
-    ] {
-        let symlink = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            // The link name comes first in the native order, exactly as
-            // busybox-w32's own symlink() shim passes them. Both names
-            // resolve against the working directory as the kernel32 file
-            // services resolve them on Windows - except the target text,
-            // which is stored as written because a relative one belongs
-            // beside the link rather than beside the caller.
-            let Some(raw_link) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return symlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(raw_target) = reader(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-            else {
-                return symlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(link) = resolve_bare_path(&symlink, &raw_link) else {
-                return symlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            if args.r8 & !3 != 0 {
-                return symlink.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            let mut objects = symlink.objects.lock().expect("guest object state");
-            let link_parent = parent(&link);
-            if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
-                return symlink.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-            }
-            let target = raw_target.replace('/', "\\").to_lowercase();
-            if objects.drive_symlink(&target, &link) {
-                Ok(1)
-            } else {
-                symlink.fail(cpu.gs_base, ALREADY_EXISTS, 0)
-            }
-        });
-    }
-
-    for (symbol, narrow) in [("FindFirstFileW", false), ("FindFirstFileA", true)] {
-        let find = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            let Some(path) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return find.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-            };
-            let write = if narrow {
-                write_find_data_a
-            } else {
-                write_find_data
-            };
-            match find_first(&find, memory, &path, args.rdx, write, 0) {
-                Ok(handle) => Ok(handle),
-                Err(error) => find.fail(cpu.gs_base, error, INVALID_HANDLE),
-            }
-        });
-    }
-
-    // `FindFirstFileEx` of either width: the information levels Standard and
-    // Basic share the one output layout, the search operations filter the
-    // snapshot by kind, and the flags are performance hints the answers do
-    // not depend on. An unknown level or operation refuses honestly rather
-    // than guessing.
-    for (symbol, narrow) in [("FindFirstFileExW", false), ("FindFirstFileExA", true)] {
-        let find_ex = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let level = args.rdx as u32;
-            let search_op = args.r9 as u32;
-            if level > 1 || search_op > 2 {
-                return find_ex.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
-            }
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            let Some(path) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return find_ex.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-            };
-            let write = if narrow {
-                write_find_data_a
-            } else {
-                write_find_data
-            };
-            match find_first(&find_ex, memory, &path, args.r8, write, search_op) {
-                Ok(handle) => Ok(handle),
-                Err(error) => find_ex.fail(cpu.gs_base, error, INVALID_HANDLE),
-            }
-        });
-    }
-
-    for (symbol, narrow) in [("FindNextFileW", false), ("FindNextFileA", true)] {
-        let find_next = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let mut objects = find_next.objects.lock().expect("guest object state");
-            let Some(GuestObject::Search(search)) = objects.handles.get_mut(&args.rcx) else {
-                return find_next.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            let Some(entry) = search.entries.get(search.next) else {
-                return find_next.fail(cpu.gs_base, 18, 0); // ERROR_NO_MORE_FILES
-            };
-            let write = if narrow {
-                write_find_data_a
-            } else {
-                write_find_data
-            };
-            if write(memory, args.rdx, entry).is_err() {
-                return find_next.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            search.next += 1;
-            Ok(1)
-        });
-    }
-
     let find_close = Arc::clone(state);
 
     let size = Arc::clone(state);
@@ -2378,16 +2406,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "DeleteFileW",
         "GetFileAttributesW",
         "MoveFileW",
-        "FindFirstFileW",
-        "FindNextFileW",
         "FindClose",
         "CreateDirectoryA",
         "RemoveDirectoryA",
         "MoveFileA",
         "CopyFileW",
         "CopyFileA",
-        "FindFirstFileA",
-        "FindNextFileA",
         "SetFileAttributesW",
         "SetFilePointer",
         "GetTempFileNameA",

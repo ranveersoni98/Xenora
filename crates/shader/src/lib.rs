@@ -3427,6 +3427,19 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 | Instruction::BufferAtomicCmpSwap { .. }
         )
     });
+    if flat_mode
+        && decoded.iter().any(|instruction| {
+            matches!(
+                instruction.instruction,
+                Instruction::ImageSampleLz { .. } | Instruction::ImageSampleL { .. }
+            )
+        })
+    {
+        return Err(CompileError::Verify {
+            offset: 0,
+            reason: "flat and image memory cannot be mixed",
+        });
+    }
     if flat_mode && mubuf_mode {
         return Err(CompileError::Verify {
             offset: 0,

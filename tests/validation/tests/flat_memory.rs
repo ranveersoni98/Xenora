@@ -24,7 +24,7 @@ mod independent_ref;
 use std::collections::{BTreeMap, HashMap};
 
 use harness::{Case, Failures, Rejection, assert_counts, check_reference, check_rejected, words};
-use xenora_shader::{Architecture, ComputeOutputMemory, ENTRY_POINT, compile};
+use xenora_shader::{Architecture, CompileError, ComputeOutputMemory, ENTRY_POINT, compile};
 
 const LANES: usize = 64;
 
@@ -317,6 +317,39 @@ fn flat_memory_rejections_fault_in_compiler_and_reference() {
             independent_ref::execute(&rejection.code, &[0, 1]).is_err(),
             "independent reference accepted {}",
             rejection.label
+        );
+    }
+}
+
+#[test]
+fn flat_memory_rejects_sampled_texture_binding_contract() {
+    // These are the MIMG instruction words from the separately assembled
+    // image-sample-lz-dmask1 and image-sample-l-lod0 fixtures. No MUBUF
+    // instruction participates, so the rejection pins FLAT plus MIMG alone.
+    for sample in [[0xf09c_0108, 0x0082_0502], [0xf090_0f08, 0x0082_0502]] {
+        let code = program(
+            &address_setup(2, 0),
+            &[
+                0xdc30_0000,
+                0x047d_0001,
+                WAIT_LOAD,
+                sample[0],
+                sample[1],
+                0x7e04_0281,
+                0xdc70_0000,
+                0x007d_0401,
+                FENCE,
+            ],
+        );
+        let expected = "flat and image memory cannot be mixed";
+        assert!(matches!(compile(Architecture::Gfx1030, &code),
+            Err(CompileError::Verify { offset: 0, reason }) if reason == expected));
+        let error = xenora_ref::execute(&code, &[0, 1]).unwrap_err();
+        assert_eq!(error.offset, 0);
+        assert_eq!(error.detail, expected);
+        assert_eq!(
+            independent_ref::execute(&code, &[0, 1]).unwrap_err(),
+            expected
         );
     }
 }

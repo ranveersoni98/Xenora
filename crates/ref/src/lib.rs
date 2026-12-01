@@ -2660,6 +2660,13 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
             Op::Load { .. } | Op::Store { .. } | Op::AtomicAdd { .. } | Op::AtomicCmpSwap { .. }
         )
     });
+    if uses_flat
+        && program
+            .iter()
+            .any(|instruction| matches!(instruction.op, Op::ImageSample { .. }))
+    {
+        return Err(error(0, "flat and image memory cannot be mixed"));
+    }
     if uses_flat && uses_mubuf {
         return Err(error(0, "flat and buffer vector memory cannot be mixed"));
     }

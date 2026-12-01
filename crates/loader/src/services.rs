@@ -473,6 +473,37 @@ pub struct ServicesState {
     /// Lazy guest lock slots shared by the MSVC lock services.
     /// The live cryptographic provider tokens of the process, as a token
     /// lifecycle in the process table exactly as the API models it.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// The shared scan position of `strtok`, one per CRT instance exactly as
+    /// the CRT documents — the reason the CRT later grew `strtok_s`.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live cryptographic provider tokens of the process, as a token
+    /// lifecycle in the process table exactly as the API models it.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// The shared scan position of `strtok`, one per CRT instance exactly as
+    /// the CRT documents — the reason the CRT later grew `strtok_s`.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// The dynamic service trampolines of the registry, shared so procedure
+    /// lookup reads what dynamic module loading publishes.
+    pub(crate) dynamic_trampolines: crate::imports::DynamicTrampolines,
+    /// The process module catalog, shared with the import registry so
+    /// module services read what loading publishes through either handle.
+    pub(crate) module_catalog: modules::ModuleCatalog,
     pub(crate) crypto_providers: Mutex<advapi::CryptoProviders>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
@@ -647,6 +678,8 @@ impl ServicesState {
                 };
                 Arc::new(Mutex::new(objects))
             },
+            dynamic_trampolines: crate::imports::DynamicTrampolines::default(),
+            module_catalog: modules::ModuleCatalog::default(),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
             crt_strtok_position: Mutex::new(0),
             safer_levels: Mutex::new(advapi::SaferLevels::default()),
@@ -1653,6 +1686,12 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    pub(crate) use super::modules::{
+        get_module_file_name_a, get_module_file_name_w, get_module_handle_a,
+        get_module_handle_ex_a, get_module_handle_ex_w, get_module_handle_w, get_proc_address,
+        k32_get_module_information, load_library_ex_a, load_library_ex_w, rtl_pc_to_file_header,
+    };
 
     /// EncodePointer answers the reversibly encoded form of the process cookie.
     pub fn encode_pointer(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {

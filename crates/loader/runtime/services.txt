@@ -4102,6 +4102,28 @@ service advapi32.dll GetSecurityInfo(handle: ptr, object_type: u64, requested: u
     ref securitybaseapi.h GetSecurityInfo
     test advapi_security_info::the_query_answers_the_one_identity_and_refuses_acls
 
+# The full-path resolution of kernel32. A relative input resolves against
+# the working directory of the synthetic drive and answers the c:\ form in
+# either width; the drive canonicalizes the way it does everywhere —
+# lowercase, dot segments folded, forward slashes converted. The
+# buffer-too-small answer counts the terminator as the pages document.
+
+service kernel32.dll GetFullPathNameW(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64
+    handler get_full_path_name_w
+    status partial
+    fails 0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service
+    ref fileapi.h GetFullPathNameW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths
+
+service kernel32.dll GetFullPathNameA(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64
+    handler get_full_path_name_a
+    status partial
+    fails 0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service
+    ref fileapi.h GetFullPathNameA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths
+
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
     status partial

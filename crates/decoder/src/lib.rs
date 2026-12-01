@@ -51,7 +51,6 @@ const fn concat_forms<const N: usize>() -> [(&'static str, EncodingFamily); N] {
 /// Decoded forms not yet described by the semantic registry.
 /// A successfully decoded instruction and its location in the input stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-
 pub struct DecodedInstruction {
     /// Byte offset from the start of the stream.
     pub offset: usize,
@@ -69,6 +68,7 @@ impl DecodedInstruction {
             Instruction::Branch { target }
             | Instruction::BranchSccZero { target }
             | Instruction::BranchExecZero { target }
+            | Instruction::BranchExecNonzero { target }
             | Instruction::BranchVccZero { target } => Some(target),
             _ => None,
         }
@@ -912,7 +912,7 @@ fn scalar_source(
 ) -> Result<(ScalarSource, u8), DecodeErrorKind> {
     let value = u32::from(bits);
     match bits {
-        0..=105 => Ok((ScalarSource::Register(bits), 4)),
+        0..=107 => Ok((ScalarSource::Register(bits), 4)),
         128..=192 => Ok((ScalarSource::Immediate(value - 128), 4)),
         193..=208 => Ok((ScalarSource::Immediate(192u32.wrapping_sub(value)), 4)),
         255 => Ok((ScalarSource::Immediate(word(bytes, 8)?), 8)),
@@ -929,11 +929,8 @@ fn branch_target(
     mnemonic: &'static str,
 ) -> Result<usize, DecodeErrorKind> {
     let displacement = immediate as i16;
-    let words = usize::try_from(displacement)
-        .map_err(|_| unsupported(mnemonic, "expected a forward branch"))?;
-    offset
-        .checked_add(4 + words * 4)
-        .ok_or_else(|| unsupported(mnemonic, "target byte offset overflowed"))
+    let target = offset as i64 + 4 + i64::from(displacement) * 4;
+    usize::try_from(target).map_err(|_| unsupported(mnemonic, "target byte offset underflowed"))
 }
 
 fn vop2_registers(first: u32, mnemonic: &'static str) -> Result<(u8, u8, u8), DecodeErrorKind> {

@@ -745,6 +745,8 @@ pub enum Instruction {
     BranchSccZero { target: usize },
     /// SOPP jump when the Wave32 execution mask is empty.
     BranchExecZero { target: usize },
+    /// SOPP jump when the Wave32 execution mask is nonempty.
+    BranchExecNonzero { target: usize },
     /// SOPP jump when the Wave32 vector condition mask is empty.
     BranchVccZero { target: usize },
     /// SOPP unconditional jump to a stream byte offset.
@@ -923,6 +925,7 @@ impl Instruction {
             Self::Barrier => "s_barrier",
             Self::BranchSccZero { .. } => "s_cbranch_scc0",
             Self::BranchExecZero { .. } => "s_cbranch_execz",
+            Self::BranchExecNonzero { .. } => "s_cbranch_execnz",
             Self::BranchVccZero { .. } => "s_cbranch_vccz",
             Self::Branch { .. } => "s_branch",
             Self::Export { .. } => "exp",
@@ -1481,6 +1484,7 @@ impl fmt::Display for Instruction {
             Self::Branch { target }
             | Self::BranchSccZero { target }
             | Self::BranchExecZero { target }
+            | Self::BranchExecNonzero { target }
             | Self::BranchVccZero { target } => {
                 write!(formatter, " -> 0x{target:04x}")
             }

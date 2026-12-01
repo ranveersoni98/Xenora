@@ -372,7 +372,6 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0xbefc_0387], "s_mov_b32"),
         (&[0xbf06_87fe], "s_cmp_eq_u32"),
         (&[0xbf06_ffff, 0], "s_cmp_eq_u32"),
-        (&[0xbf82_ffff], "s_branch"),
         (&[0xbf84_fffe], "s_cbranch_scc0"),
         (&[0x3602_0680], "v_and_b32_e32"),
         (&[0x3803_fe80], "v_or_b32_e32"),
@@ -1477,6 +1476,10 @@ fn reference_op(instruction: Instruction) -> Op {
             target,
             condition: BranchCondition::ExecZero,
         },
+        Instruction::BranchExecNonzero { target } => Op::Branch {
+            target,
+            condition: BranchCondition::ExecNonzero,
+        },
         Instruction::BranchVccZero { target } => Op::Branch {
             target,
             condition: BranchCondition::VccZero,
@@ -2214,6 +2217,7 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/vop2-pkrtz.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-f16.bin"),
         include_bytes!("../../../fixtures/rdna2/scalar-memory.bin"),
+        include_bytes!("../../../fixtures/rdna2/sopp-execnz.bin"),
         include_bytes!("../../../fixtures/rdna2/runtime-branch.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmask1.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmask8.bin"),
@@ -2229,15 +2233,39 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    // Independently disassembling the 64 checked-in fixtures, high-register
+    // Independently disassembling the 65 checked-in fixtures, high-register
     // probe and 758-row assembled matrix with LLVM gfx1030 yields these
     // totals. Each mnemonic is checked against LLVM before it enters forms.
-    assert_eq!(count, 2387, "instructions compared");
-    assert_eq!(forms.len(), 395, "forms compared: {forms:?}");
+    assert_eq!(count, 2397, "instructions compared");
+    assert_eq!(forms.len(), 396, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()
     );
+}
+
+#[test]
+fn signed_sopp_back_edge_targets_an_instruction_boundary() {
+    let code = [0xbf82_ffff_u32, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let decoded = decode(Architecture::Gfx1030, &code).unwrap();
+    assert_eq!(decoded[0].branch_target(), Some(0));
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn sopp_execnz_fixture_matches_llvm() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/sopp-execnz.bin");
+    let mut forms = std::collections::BTreeSet::new();
+    assert_eq!(compare_against_llvm(fixture, &mut forms), 10);
+    assert!(forms.contains("s_cbranch_execnz"));
+    let backward = [0xbf82_ffff_u32, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(compare_against_llvm(&backward, &mut forms), 2);
 }
 
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
@@ -2716,9 +2744,16 @@ fn normalize_llvm_assembly(assembly: &str, next_offset: usize) -> String {
     let (mnemonic, operands) = assembly.split_once(' ').unwrap_or((assembly, ""));
     match mnemonic {
         "s_waitcnt_vscnt" if operands == "null, 0x0" => format!("{mnemonic} null, 0"),
-        "s_branch" | "s_cbranch_scc0" | "s_cbranch_execz" | "s_cbranch_vccz" => {
-            let displacement: usize = operands.parse().unwrap();
-            let target = next_offset + displacement * 4;
+        "s_branch" | "s_cbranch_scc0" | "s_cbranch_execz" | "s_cbranch_execnz"
+        | "s_cbranch_vccz" => {
+            // LLVM displays the immediate as its unsigned 16-bit encoding.
+            // The guide defines a signed dword displacement from the next word.
+            let displacement = operands
+                .parse::<u16>()
+                .map(|bits| bits as i16)
+                .or_else(|_| operands.parse::<i16>())
+                .unwrap();
+            let target = usize::try_from(next_offset as i64 + i64::from(displacement) * 4).unwrap();
             format!("{mnemonic} -> 0x{target:04x}")
         }
         // VOPC, registry VOP2 and the VOP1 integer to binary32 conversions

@@ -129,6 +129,9 @@ def cases():
                     f"{op} {reg(10, bits)}, {reg(12, bits)}, {mem(bits)}",
                     f"{op} {reg(2, bits)}, {reg(2, bits)}, {reg(2, bits)}",
                     f"{op} {reg(3, bits)}, {reg(9, bits)}, {reg(15, bits)}"]
+    for bits in (16, 32, 64):
+        out += [f"movbe {reg(3, bits)}, {mem(bits)}", f"movbe {reg(10, bits)}, {mem(bits)}",
+                f"movbe {mem(bits)}, {reg(2, bits)}"]
     for bits in (8, 16, 32, 64):
         out += [f"mov {reg(3, bits)}, {reg(9, bits)}", f"mov {reg(10, bits)}, {mem(bits)}",
                 f"mov {mem(bits)}, {reg(2, bits)}", f"mov {reg(14, bits)}, 0x5a",

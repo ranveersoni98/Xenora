@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 957] = [
+pub static SERVICES: [ServiceMetadata; 969] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10543,6 +10543,140 @@ pub static SERVICES: [ServiceMetadata; 957] = [
         reference: "stdlib.h _fullpath",
         tests: &["runtime_crtfullpath::the_crt_fullpath_resolves_with_the_errno_contract"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindFirstVolumeW",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model",
+        reference: "fileapi.h FindFirstVolumeW",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindFirstVolumeA",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model",
+        reference: "fileapi.h FindFirstVolumeA",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindNextVolumeW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model",
+        reference: "fileapi.h FindNextVolumeW",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindNextVolumeA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model",
+        reference: "fileapi.h FindNextVolumeA",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumeInformationW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "label", kind: "ptr" }, Parameter { name: "label_capacity", kind: "u64" }, Parameter { name: "serial_out", kind: "ptr" }, Parameter { name: "component_out", kind: "ptr" }, Parameter { name: "flags_out", kind: "ptr" }, Parameter { name: "fs", kind: "ptr" }, Parameter { name: "fs_capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model",
+        reference: "fileapi.h GetVolumeInformationW",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumeInformationA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "label", kind: "ptr" }, Parameter { name: "label_capacity", kind: "u64" }, Parameter { name: "serial_out", kind: "ptr" }, Parameter { name: "component_out", kind: "ptr" }, Parameter { name: "flags_out", kind: "ptr" }, Parameter { name: "fs", kind: "ptr" }, Parameter { name: "fs_capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model",
+        reference: "fileapi.h GetVolumeInformationA",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumeNameForVolumeMountPointW",
+        parameters: &[Parameter { name: "point", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model",
+        reference: "fileapi.h GetVolumeNameForVolumeMountPointW",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumeNameForVolumeMountPointA",
+        parameters: &[Parameter { name: "point", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model",
+        reference: "fileapi.h GetVolumeNameForVolumeMountPointA",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumePathNamesForVolumeNameW",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        // The legacy three-argument subset omits the returned length pointer and retains its existing buffer-capacity conventions.
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model",
+        reference: "fileapi.h GetVolumePathNamesForVolumeNameW",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumePathNamesForVolumeNameA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        // The legacy three-argument subset omits the returned length pointer and retains its existing buffer-capacity conventions.
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model",
+        reference: "fileapi.h GetVolumePathNamesForVolumeNameA",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDiskFreeSpaceA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "sectors_out", kind: "ptr" }, Parameter { name: "bytes_out", kind: "ptr" }, Parameter { name: "free_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter",
+        reference: "fileapi.h GetDiskFreeSpaceA",
+        tests: &["runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDiskFreeSpaceW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "sectors_out", kind: "ptr" }, Parameter { name: "bytes_out", kind: "ptr" }, Parameter { name: "free_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter",
+        reference: "fileapi.h GetDiskFreeSpaceW",
+        tests: &["runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -18997,6 +19131,134 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::crt_fullpath(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindFirstVolumeW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_first_volume_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindFirstVolumeA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_first_volume_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindNextVolumeW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_next_volume(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindNextVolumeA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_next_volume(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeInformationW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_information_w(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeInformationA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_information_a(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeNameForVolumeMountPointW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_name_for_mount_point_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeNameForVolumeMountPointA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_name_for_mount_point_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumePathNamesForVolumeNameW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_path_names_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumePathNamesForVolumeNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_path_names_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_disk_free_space_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_disk_free_space_w(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

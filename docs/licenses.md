@@ -4,6 +4,7 @@ The workspace is GPL-3.0-or-later. The following is the lead's preliminary compa
 
 | Component | Version and upstream revision | License used | Scope |
 |---|---|---|---|
+| block2 | 0.6.2, `b4167b582b2f75f9a1be75495c41b765344fd03c` | MIT | Optional Metal I/O completion binding (`xenora-streaming`) |
 | objc2 | 0.6.5, `d7d2fa23ceaa5e6096c923b081040e5d81b3b9df` | MIT | Runtime bindings |
 | objc2-encode | 4.1.0, `8d214f5477365ffcbcbb7de058c86ed9a518efb7` | MIT | Runtime transitive dependency |
 | objc2-foundation | 0.3.2, `7b1abfd750a2cacaea71d6a56ecfb83cb7de560b` | MIT | Foundation bindings |
@@ -17,6 +18,8 @@ The workspace is GPL-3.0-or-later. The following is the lead's preliminary compa
 ## Runtime redistribution review
 
 Reviewed 2026-11-22 against the locked Apple Silicon graph. Run `cargo tree --locked --target aarch64-apple-darwin --edges normal,build` and `cargo metadata --locked --format-version 1` to reproduce the graph and declared licenses. The external runtime graph comprises the six Cargo packages listed above. The reviewed registry packages identify their source revisions in `.cargo_vcs_info.json`. The five objc2 registry packages declare the listed licenses but contain no standalone license text. Each of the three pinned upstream `LICENSE.md` files matches the preserved copy byte for byte.
+
+**Streaming addition (2026-12-01).** The optional `metal-io` feature resolves `block2` 0.6.2. Its pinned registry revision and upstream Cargo manifest declare MIT, and the root `LICENSE.md` at that revision matches the preserved objc2 notice byte for byte. The six-package review above describes the original default runtime graph. Independent redistribution acceptance of the optional feature remains pending. The CPU codec links the macOS system zlib library and does not redistribute its source.
 
 The declared MIT terms are compatible with GPL-3.0-or-later for code the upstream authors have rights to license. MIT remains the selected option for objc2-core-foundation, objc2-metal and bitflags. Distribution of copies or substantial portions subject to MIT requires retaining the applicable copyright and permission notice. Preserve the project GPL text, AMD's MIT notice, the bitflags MIT notice, and the objc2 notices. For a linked Xenora binary, also satisfy the GPLv3 section 6 Corresponding Source requirements for the shipped build, including applicable linked dependency source and build scripts, subject to the license's System Libraries exception. See the [project GPL text](../LICENSE).
 

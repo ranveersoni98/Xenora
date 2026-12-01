@@ -7948,3 +7948,16 @@ service ucrtbase.dll _findclose(handle: ptr) -> u64
     ref corecrt_io.h _findclose
     alias api-ms-win-crt-filesystem-l1-1-0.dll
     test runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends
+
+# The CRT fullpath service of ucrtbase: GetFullPathName of the narrow form
+# with the CRT contract — errno and a null return instead of GetLastError
+# and zero. A null buffer means the caller wants a heap copy it frees, and
+# the display form is lowercase because the drive's names are case-folded.
+
+service ucrtbase.dll _fullpath(buffer: ptr, input: ptr, size: u64) -> u64
+    handler crt_fullpath
+    status partial
+    fails null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated or the output cannot be written in this model; unreadable guest input can fault
+    ref stdlib.h _fullpath
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    test runtime_crtfullpath::the_crt_fullpath_resolves_with_the_errno_contract

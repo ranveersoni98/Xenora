@@ -358,6 +358,8 @@ exact revision and known limitations.
 
 - The pointer encoding pair `EncodePointer` and `DecodePointer` now generates from the runtime catalog, preserving the contract exactly: a deterministic synthetic cookie derived from the guest process id, exactly invertible inside one process without claiming Windows cookie compatibility. Verified locally against the synthetic fixtures of `runtime_services`.
 
+- The CRT `_fullpath` service now generates from the typed runtime catalog. The existing bounded synthetic path resolution, heap-copy and errno behavior is covered by a focused guest fixture (#2161).
+
 - The three CRT search functions `_findfirst64i32`, `_findnext64i32` and `_findclose` now generate from the typed runtime catalog. They preserve the existing synthetic drive snapshot and errno behavior, with a focused CRT record-layout and enumeration fixture (#2159).
 
 - Six kernel32 file-enumeration services now generate from the typed runtime catalog, preserving the synthetic drive's snapshot, wildcard matching and bounded information-level and filter behavior. The Ex variants have focused selector and output tests (#2152).

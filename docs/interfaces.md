@@ -3084,19 +3084,27 @@ claimed.
 contract for native ARM64 macOS. A surface is either a configured
 `CAMetalLayer`/`CAMetalDrawable` target or a CI-safe headless ring of shared
 RGBA8 textures. Constructors accept dimensions from 1 through 4096 pixels per
-axis. Frame numbers start at one, and one `MTLSharedEvent` records GPU command
-completion. Before frame `n` is acquired the presenter waits for frame
-`n - 3`; therefore at most three frames are in flight and the headless ring
-does not reuse a texture until its earlier GPU work has completed. Waiting is
-bounded, and a `CAMetalLayer` that returns no drawable is surfaced as an
-explicit acquisition error rather than hidden or replaced with a fallback.
+axis. Frame numbers start at one. The presenter encodes one `MTLSharedEvent`
+signal per submitted command and retains at most three submitted command
+buffers. Before frame `n` is acquired, it waits for frame `n - 3` and verifies
+successful terminal command status for all preceding unretired frames. The
+headless ring cannot reuse a texture before its earlier GPU work succeeded.
+`completed_sequence` advances only through a contiguous prefix of signaled,
+successful commands. A later event signal cannot conceal an earlier failure.
+Acquisition retirement, resize, `finish_and_wait`, and `flush` each use a
+one-second wait budget; a timeout leaves the pending commands available for
+retry. A `CAMetalLayer` that returns no drawable surfaces an explicit error.
 Layer surfaces may be resized to zero while a native view is minimized; the
-next acquisition exercises the drawable-loss path. Resize first waits for already
+next acquisition may report drawable loss. Resize first waits for already
 submitted frames so the three-frame bound survives the target exchange, then
 recreates the headless ring or updates the layer drawable size. `flush` waits
-for all submitted frame numbers during deterministic shutdown. Completion of
-the shared event means GPU command completion only; it is not evidence that a
-frame reached a physical display.
+for all submitted frames to reach successful terminal command status during
+shutdown. `finish` returns a submitted frame; `finish_and_wait` returns only
+after successful bounded GPU completion. Readback requires completed GPU
+writes before the ring slot is reused and validates the exact extent and a
+shared, single-level, single-sample, non-framebuffer-only RGBA8 2D texture.
+GPU command completion provides no evidence that a frame reached a physical
+display.
 
 The CLI example `xenora present --mode headless` renders authored RGBA8 clear
 frames into the headless ring and checks exact CPU readback. On native macOS,
@@ -3106,6 +3114,21 @@ submits authored color frames and flushes before shutdown. These examples are
 synthetic host-authored frames only: they do not execute a game, do not use a
 compatibility layer, and make no display-compositor, Xbox hardware or
 independent-acceptance claim.
+
+The native adapter adds `objc2-app-kit` and `objc2-quartz-core` 0.3.2. The
+locked registry manifests declare Zlib OR Apache-2.0 OR MIT and identify
+[objc2 revision `7b1abfd750a2cacaea71d6a56ecfb83cb7de560b`](https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b).
+MIT is the selected option. Preserve the existing [upstream licensing notice](../licenses/objc2-LICENSE.md)
+and [MIT text](../licenses/objc2-LICENSE-MIT.txt) for both packages. The
+[redistribution review](licenses.md#runtime-redistribution-review) records the
+remaining SDK and earlier-attribution questions. No Apple SDK files ship here.
+
+On Apple M1 Max, all nine focused native presentation tests passed locally
+with Metal API and GPU validation enabled, including incompatible texture
+metadata refusal and readback after three asynchronous submissions. The
+headless command checked 105 exact RGBA8 pixels across five 7-by-3 frames
+under the same validation configuration. This is class A local synthetic
+evidence. A forced GPU command fault was not exercised.
 
 ### Native cross-queue shared-event timelines (#2182)
 

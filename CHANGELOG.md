@@ -403,12 +403,16 @@ exact revision and known limitations.
 - `kernel32.dll` now generates the semaphore surface from the typed runtime-service catalog: both `CreateSemaphore` forms, both extended forms with their documented API-set forwarders including the ANSI set, both `OpenSemaphore` forms and `ReleaseSemaphore`. The process-scoped named-semaphore identity now rides on a weak self-reference the one registration path populates, so the cataloged creations keep the exact sharing semantics: a name colliding with a live semaphore shares its count and records `ERROR_ALREADY_EXISTS`, a spawned child does not find the parent's names. The documented validation and `ERROR_TOO_MANY_POSTS` contracts are unchanged. The compiled sharing, extended-counts and open-by-name guests pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 - Native ARM64 macOS now has an original bounded presentation contract backed
   by `CAMetalLayer`/`CAMetalDrawable` or a CI-safe headless RGBA8 texture ring.
-  Frame pacing uses one `MTLSharedEvent` with at most three frames in flight,
-  positive and zero-sized layer resize are explicit, drawable acquisition loss
-  is surfaced rather than hidden, and deterministic shutdown can flush all
-  submitted frame numbers. `xenora present` provides headless exact-readback
-  and native AppKit window smoke examples using authored synthetic frames only;
-  this is not guest presentation or a display-compositor claim (#2181).
+  Frame pacing checks terminal command status as well as one `MTLSharedEvent`
+  with at most three retained submissions, so later signals cannot conceal an
+  earlier failure. Waiting is bounded, including synchronous finish and flush;
+  readback requires matching shared, single-sample RGBA8 texture metadata.
+  Positive and zero-sized layer resize and drawable acquisition loss have
+  explicit outcomes. `xenora present` provides headless exact-readback
+  and native AppKit window smoke examples using authored synthetic frames only.
+  Nine focused native tests and the five-frame headless command passed locally
+  on M1 Max with Metal API and GPU validation. Independent acceptance and
+  physical display execution remain open (#2181).
 
 - Added `NativeCompute::render_graphics_pass`, a bounded native Metal render
   primitive for the upcoming guest constant-buffer/multi-target ABI: trusted

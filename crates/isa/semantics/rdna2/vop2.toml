@@ -589,3 +589,187 @@ operands = "vop2_f32"
 spec = [{ document = "guide", section = "12.7", page = 133 }]
 verify = ["reference", "independent", "metal", "llvm_encoding"]
 # ---- end VOP2 binary32 arithmetic (#784) ----
+
+
+# ---- VOP2 binary16 arithmetic (#2226) ----
+# Guide 12.7, printed page 135: ADD (50), SUB (51), SUBREV (52), MUL (53),
+# MIN (58) and MAX (57) operate on the low FP16 halves of SRC0 and VSRC1 and
+# write the low half of VDST. 0.5 ULP, denormals supported, pinned round and
+# denormal modes. SRC0 is a VGPR, normal SGPR, vcc_lo or one literal; NaN
+# sources are outside the verified domain (NaN quieting is not pinned).
+
+[operand_rules.vop2_f16]
+family = "VOP2"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vector_source" },
+  { field = "VSRC1", class = "vgpr" },
+]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_nan",
+]
+
+[[form]]
+name = "V_ADD_F16"
+family = "VOP2"
+opcode = 50
+variant = "AddF16"
+operation = "add_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop2_f16"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_SUB_F16"
+family = "VOP2"
+opcode = 51
+variant = "SubF16"
+operation = "sub_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop2_f16"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_SUBREV_F16"
+family = "VOP2"
+opcode = 52
+variant = "SubrevF16"
+operation = "sub_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+source_order = "reversed"
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop2_f16"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MUL_F16"
+family = "VOP2"
+opcode = 53
+variant = "MulF16"
+operation = "mul_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop2_f16"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MIN_F16"
+family = "VOP2"
+opcode = 58
+variant = "MinF16"
+operation = "min_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop2_f16"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MAX_F16"
+family = "VOP2"
+opcode = 57
+variant = "MaxF16"
+operation = "max_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop2_f16"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+
+[[form]]
+name = "V_FMAC_F16"
+family = "VOP2"
+opcode = 54
+variant = "FmacF16"
+operation = "fmac_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop2_f16"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+
+[[form]]
+name = "V_CVT_PKRTZ_F16_F32"
+family = "VOP2"
+opcode = 47
+variant = "CvtPkrtzF16F32"
+operation = "cvt_pkrtz_f16_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop2_f32"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "6.4", page = 47 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]

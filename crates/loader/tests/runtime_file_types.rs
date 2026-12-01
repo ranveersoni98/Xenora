@@ -33,6 +33,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "GetDiskFreeSpaceExW"),
     (KERNEL32, "SetHandleInformation"),
     (KERNEL32, "GetFileSize"),
+    (KERNEL32, "GetFileInformationByHandle"),
     (KERNEL32, "WriteFile"),
     (KERNEL32, "MoveFileExA"),
     (KERNEL32, "LockFileEx"),
@@ -48,6 +49,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("msvcrt.dll", "_fullpath"),
     (KERNEL32, "CreateDirectoryA"),
     (KERNEL32, "FindFirstFileW"),
+    (KERNEL32, "FindFirstFileExW"),
+    (KERNEL32, "FindFirstFileExA"),
     (KERNEL32, "FindNextFileW"),
     (KERNEL32, "FindFirstFileA"),
     (KERNEL32, "FindNextFileA"),
@@ -509,6 +512,16 @@ fn handle_information_and_the_size_form() {
     const HIGH: u64 = SCRATCH + 0x810;
     assert_eq!(guest.call("GetFileSize", &[handle, HIGH]), 10);
     assert_eq!(guest.u32_at(HIGH), 0, "ten bytes need no high word");
+    const INFO: u64 = SCRATCH + 0x900;
+    assert_eq!(guest.call("GetFileInformationByHandle", &[handle, INFO]), 1);
+    assert_eq!(guest.u32_at(INFO), 0x80); // FILE_ATTRIBUTE_NORMAL
+    assert_eq!(guest.u32_at(INFO + 28), 0x58414E4F); // synthetic volume serial
+    assert_eq!(guest.u32_at(INFO + 32), 0); // file size high
+    assert_eq!(guest.u32_at(INFO + 36), 10); // file size low
+    assert_eq!(guest.u32_at(INFO + 40), 1); // number of links
+    assert_eq!(guest.u32_at(INFO + 44), 0); // unmodeled file identity
+    assert_eq!(guest.u32_at(INFO + 48), 0);
+
     assert_eq!(guest.call("GetFileSize", &[0xDEAD, 0]), 0xFFFF_FFFF);
     assert_eq!(last_error(&mut guest), ERROR_INVALID_HANDLE);
     assert_eq!(guest.call("CloseHandle", &[handle]), 1);
@@ -1176,4 +1189,38 @@ fn dot_components_resolve_lexically_before_lookup() {
     // name ending with a dot, and stays rejected exactly as before.
     let bad = create_file_disposition(&mut guest, "...", GENERIC_WRITE, 4);
     assert_eq!(bad, INVALID_HANDLE_VALUE);
+}
+
+#[test]
+fn find_first_ex_admits_bounded_levels_and_refuses_unknown_selectors() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let file = create_file(&mut guest, "find-ex.bin", GENERIC_WRITE);
+    assert_ne!(file, INVALID_HANDLE_VALUE);
+    assert_eq!(guest.call("CloseHandle", &[file]), 1);
+    let wide_name = wide(&mut guest, "c:\\find-ex.bin");
+    let narrow_name = narrow_at(&mut guest, SCRATCH + 0x200, "c:\\find-ex.bin");
+    let output = SCRATCH + 0x400;
+    for (service, name) in [
+        ("FindFirstFileExW", wide_name),
+        ("FindFirstFileExA", narrow_name),
+    ] {
+        let search = guest.call(service, &[name, 1, output, 0, 0, 0]);
+        assert_ne!(search, INVALID_HANDLE_VALUE, "{service}");
+        assert_eq!(guest.u32_at(output), 0x80);
+        if service.ends_with('W') {
+            assert_eq!(guest.u16_at(output + 44), u16::from(b'f'));
+        } else {
+            let mut first = [0];
+            guest.memory.read_bytes(output + 44, &mut first).unwrap();
+            assert_eq!(first, [b'f']);
+        }
+        assert_eq!(guest.call("FindClose", &[search]), 1);
+        for (level, op) in [(2, 0), (1, 3)] {
+            assert_eq!(
+                guest.call(service, &[name, level, output, op, 0, 0]),
+                INVALID_HANDLE_VALUE
+            );
+            assert_eq!(last_error(&mut guest), 87); // ERROR_INVALID_PARAMETER
+        }
+    }
 }

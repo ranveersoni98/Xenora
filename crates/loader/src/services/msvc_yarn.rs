@@ -31,9 +31,10 @@
 //! boundary must not turn them into successful no-ops.
 
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::ImportRegistry;
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 
+#[cfg(test)]
 const MODULE: &str = "msvcp140.dll";
 /// Offset of `_Myptr`.
 const MYPTR: u64 = 0;
@@ -171,125 +172,194 @@ fn assign_pointer(
 }
 
 /// Register all eleven exported members of one `_Yarn` specialization.
-fn register_family(registry: &mut ImportRegistry, suffix: &str, element_kind: Element) {
-    let prefix = format!("?$_Yarn@{suffix}@std@@");
-    let pointer_type = format!("PEB{suffix}");
-    let const_pointer_type = format!("QEBAPEB{suffix}XZ");
-
-    let default_ctor = format!("??0{prefix}QEAA@XZ");
-    registry.register_with_status(
-        MODULE,
-        &default_ctor,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            reset(memory, args.rcx, element_kind)?;
-            Ok(args.rcx)
-        },
-    );
-
-    let pointer_ctor = format!("??0{prefix}QEAA@{pointer_type}@Z");
-    registry.register_with_status(
-        MODULE,
-        &pointer_ctor,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            reset(memory, args.rcx, element_kind)?;
-            assign_pointer(memory, args.rcx, args.rdx, element_kind)
-        },
-    );
-
-    let copy_ctor = format!("??0{prefix}QEAA@AEBV01@@Z");
-    registry.register_with_status(
-        MODULE,
-        &copy_ctor,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            if args.rcx == args.rdx {
-                return Ok(args.rcx);
-            }
-            let source = owned_pointer(memory, args.rdx)?;
-            reset(memory, args.rcx, element_kind)?;
-            assign_pointer(memory, args.rcx, source, element_kind)
-        },
-    );
-
-    let destructor = format!("??1{prefix}QEAA@XZ");
-    registry.register_with_status(
-        MODULE,
-        &destructor,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            tidy(memory, args.rcx, element_kind)?;
-            Ok(args.rcx)
-        },
-    );
-
-    let copy_assign = format!("??4{prefix}QEAAAEAV01@AEBV01@@Z");
-    registry.register_with_status(
-        MODULE,
-        &copy_assign,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            let source = owned_pointer(memory, args.rdx)?;
-            assign_pointer(memory, args.rcx, source, element_kind)
-        },
-    );
-
-    let pointer_assign = format!("??4{prefix}QEAAAEAV01@{pointer_type}@Z");
-    registry.register_with_status(
-        MODULE,
-        &pointer_assign,
-        ServiceStatus::Partial,
-        move |args, _, memory| assign_pointer(memory, args.rcx, args.rdx, element_kind),
-    );
-
-    for symbol in [
-        format!("?empty@{prefix}QEBA_NXZ"),
-        format!("?_Empty@{prefix}QEBA_NXZ"),
-    ] {
-        registry.register_with_status(
-            MODULE,
-            &symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| Ok(u64::from(owned_pointer(memory, args.rcx)? == 0)),
-        );
-    }
-
-    for symbol in [
-        format!("?c_str@{prefix}{const_pointer_type}"),
-        format!("?_C_str@{prefix}{const_pointer_type}"),
-    ] {
-        registry.register_with_status(
-            MODULE,
-            &symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                let pointer = owned_pointer(memory, args.rcx)?;
-                Ok(if pointer == 0 {
-                    field(args.rcx, NUL)?
-                } else {
-                    pointer
-                })
-            },
-        );
-    }
-
-    let tidy_symbol = format!("?_Tidy@{prefix}AEAAXXZ");
-    registry.register_with_status(
-        MODULE,
-        &tidy_symbol,
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            tidy(memory, args.rcx, element_kind)?;
-            Ok(args.rcx)
-        },
-    );
+pub(super) fn register(_registry: &mut ImportRegistry) {
+    // Every service in this module lives in the typed runtime-service
+    // catalog: the Yarn string helper lifetimes, assignments and accessors
+    // across the narrow and wide element families.
 }
 
-pub(super) fn register(registry: &mut ImportRegistry) {
-    register_family(registry, "D", Element::Narrow);
-    register_family(registry, "_W", Element::Wide);
-    register_family(registry, "G", Element::Wide);
+// ---- typed implementations, one per catalog handler ----
+
+/// Default constructor (narrow elements): reset the object storage.
+pub(super) fn yarn_default_ctor_narrow_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    reset(memory, object, Element::Narrow)?;
+    Ok(object)
+}
+
+/// Pointer constructor (narrow elements): reset and copy the caller's string.
+pub(super) fn yarn_pointer_ctor_narrow_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+    source: u64,
+) -> Result<u64, ExitReason> {
+    reset(memory, object, Element::Narrow)?;
+    assign_pointer(memory, object, source, Element::Narrow)
+}
+
+/// Copy constructor (narrow elements): duplicate the source object's string.
+pub(super) fn yarn_copy_ctor_narrow_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+    source_object: u64,
+) -> Result<u64, ExitReason> {
+    if object == source_object {
+        return Ok(object);
+    }
+    let source = owned_pointer(memory, source_object)?;
+    reset(memory, object, Element::Narrow)?;
+    assign_pointer(memory, object, source, Element::Narrow)
+}
+
+/// Destructor (narrow elements): release the owned copy.
+pub(super) fn yarn_dtor_narrow_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    tidy(memory, object, Element::Narrow)?;
+    Ok(object)
+}
+
+/// Copy assignment (narrow elements): replace the contents with the source object's string.
+pub(super) fn yarn_copy_assign_narrow_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+    source_object: u64,
+) -> Result<u64, ExitReason> {
+    let source = owned_pointer(memory, source_object)?;
+    assign_pointer(memory, object, source, Element::Narrow)
+}
+
+/// Pointer assignment (narrow elements): replace the contents with the caller's string.
+pub(super) fn yarn_pointer_assign_narrow_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+    source: u64,
+) -> Result<u64, ExitReason> {
+    assign_pointer(memory, object, source, Element::Narrow)
+}
+
+/// empty/_Empty (narrow elements): the documented emptiness query.
+pub(super) fn yarn_empty_narrow_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    Ok(u64::from(owned_pointer(memory, object)? == 0))
+}
+
+/// c_str/_C_str (narrow elements): the owned string pointer, or the embedded terminator when empty.
+pub(super) fn yarn_c_str_narrow_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let pointer = owned_pointer(memory, object)?;
+    Ok(if pointer == 0 {
+        field(object, NUL)?
+    } else {
+        pointer
+    })
+}
+
+/// _Tidy (narrow elements): release the owned copy, answering the object.
+pub(super) fn yarn_tidy_narrow_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    tidy(memory, object, Element::Narrow)?;
+    Ok(object)
+}
+
+/// Default constructor (wide elements): reset the object storage.
+pub(super) fn yarn_default_ctor_wide_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    reset(memory, object, Element::Wide)?;
+    Ok(object)
+}
+
+/// Pointer constructor (wide elements): reset and copy the caller's string.
+pub(super) fn yarn_pointer_ctor_wide_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+    source: u64,
+) -> Result<u64, ExitReason> {
+    reset(memory, object, Element::Wide)?;
+    assign_pointer(memory, object, source, Element::Wide)
+}
+
+/// Copy constructor (wide elements): duplicate the source object's string.
+pub(super) fn yarn_copy_ctor_wide_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+    source_object: u64,
+) -> Result<u64, ExitReason> {
+    if object == source_object {
+        return Ok(object);
+    }
+    let source = owned_pointer(memory, source_object)?;
+    reset(memory, object, Element::Wide)?;
+    assign_pointer(memory, object, source, Element::Wide)
+}
+
+/// Destructor (wide elements): release the owned copy.
+pub(super) fn yarn_dtor_wide_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    tidy(memory, object, Element::Wide)?;
+    Ok(object)
+}
+
+/// Copy assignment (wide elements): replace the contents with the source object's string.
+pub(super) fn yarn_copy_assign_wide_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+    source_object: u64,
+) -> Result<u64, ExitReason> {
+    let source = owned_pointer(memory, source_object)?;
+    assign_pointer(memory, object, source, Element::Wide)
+}
+
+/// Pointer assignment (wide elements): replace the contents with the caller's string.
+pub(super) fn yarn_pointer_assign_wide_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+    source: u64,
+) -> Result<u64, ExitReason> {
+    assign_pointer(memory, object, source, Element::Wide)
+}
+
+/// empty/_Empty (wide elements): the documented emptiness query.
+pub(super) fn yarn_empty_wide_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    Ok(u64::from(owned_pointer(memory, object)? == 0))
+}
+
+/// c_str/_C_str (wide elements): the owned string pointer, or the embedded terminator when empty.
+pub(super) fn yarn_c_str_wide_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    let pointer = owned_pointer(memory, object)?;
+    Ok(if pointer == 0 {
+        field(object, NUL)?
+    } else {
+        pointer
+    })
+}
+
+/// _Tidy (wide elements): release the owned copy, answering the object.
+pub(super) fn yarn_tidy_wide_typed(
+    memory: &mut GuestMemory,
+    object: u64,
+) -> Result<u64, ExitReason> {
+    tidy(memory, object, Element::Wide)?;
+    Ok(object)
 }
 
 #[cfg(test)]

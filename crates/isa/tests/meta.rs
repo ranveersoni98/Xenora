@@ -23,7 +23,15 @@ fn name_of(values: &[u32]) -> (&'static str, usize) {
 fn source_mnemonics(source: &str) -> Vec<String> {
     source
         .lines()
-        .map(|line| line.split("//").next().unwrap().trim())
+        .map(|line| {
+            line.split("//")
+                .next()
+                .unwrap()
+                .split('#')
+                .next()
+                .unwrap()
+                .trim()
+        })
         .filter(|line| !line.is_empty() && !line.starts_with('.') && !line.ends_with(':'))
         .map(|line| {
             let mnemonic = line.split_whitespace().next().unwrap().to_ascii_uppercase();

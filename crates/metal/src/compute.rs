@@ -19,17 +19,23 @@ use objc2_metal::{
     MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction, MTLGPUFamily, MTLLibrary,
     MTLMathFloatingPointFunctions, MTLMathMode, MTLOrigin, MTLPixelFormat, MTLRegion,
-    MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent, MTLSize,
-    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLResidencySet, MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent,
+    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use xenora_texture::{
     AddressMode, Bc1Upload, BcAlphaFormat, BcAlphaUpload, BcChannelFormat, BcChannelUpload,
     BptcFormat, BptcUpload, FilterMode, TiledBc1,
 };
 
+#[path = "graphics_pass.rs"]
+mod graphics_pass;
 #[path = "render.rs"]
 mod render;
 
+pub use graphics_pass::{
+    ConstantBufferBinding, GraphicsColorFormat, GraphicsColorTarget, GraphicsPass,
+    GraphicsPassDraw, GraphicsPassOutput,
+};
 pub use render::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,
@@ -174,6 +180,11 @@ const BC_FLOAT_WORDS: usize = 4;
 
 enum ComputeInput<'a> {
     Words(&'a [u32]),
+    /// Word input whose output buffer implements a zero-initialized memory contract.
+    WordsZeroed(&'a [u32]),
+    /// Flat-memory contract input: the output aperture is four times the
+    /// dispatch width and starts zeroed, matching the CPU references.
+    FlatWords(&'a [u32]),
     Texture(&'a ProtocolObject<dyn MTLTexture>, usize),
     SampledTexture {
         texture: &'a ProtocolObject<dyn MTLTexture>,
@@ -195,7 +206,7 @@ enum ComputeInput<'a> {
 impl ComputeInput<'_> {
     fn len(&self) -> usize {
         match self {
-            Self::Words(words) => words.len(),
+            Self::Words(words) | Self::WordsZeroed(words) | Self::FlatWords(words) => words.len(),
             Self::Texture(_, pixels) => *pixels,
             Self::SampledTexture { coords, .. } => coords.len() / 2,
             Self::WordsSampled { words, .. } => words.len(),
@@ -237,11 +248,18 @@ impl MetalError {
     /// compression, which is a hardware capability, not an implementation fault.
     pub const BC_UNAVAILABLE: &'static str = "supportsBCTextureCompression";
 
+    /// Operation name when the Metal device or runtime lacks placement heaps or
+    /// `MTLResidencySet` support.
+    pub const RESIDENCY_UNAVAILABLE: &'static str = "residencySetUnsupported";
+
     /// Whether the device lacks a required capability, as opposed to a failure
     /// in Xenora's validation or Metal execution.
     #[must_use]
     pub fn is_capability_unavailable(&self) -> bool {
-        self.operation == Self::BC_UNAVAILABLE
+        matches!(
+            self.operation,
+            Self::BC_UNAVAILABLE | Self::RESIDENCY_UNAVAILABLE
+        )
     }
 
     pub(crate) fn new(operation: &'static str, detail: impl Into<String>) -> Self {
@@ -305,6 +323,8 @@ pub struct NativeCompute {
     buffer_pool: Mutex<BufferPool>,
     // Least recently used first. In-flight submissions retain their own reference.
     compute_pipelines: Mutex<VecDeque<CachedPipeline>>,
+    // Optional persistent MTLBinaryArchive cache synchronized after compute_pipelines.
+    binary_archive: Mutex<Option<crate::archive::PipelineBinaryArchive>>,
     // Number of buffer barriers encoded by the most recent successful batch.
     batch_barriers: AtomicUsize,
 }
@@ -576,6 +596,7 @@ impl NativeCompute {
                 submissions: Mutex::default(),
                 buffer_pool: Mutex::default(),
                 compute_pipelines: Mutex::default(),
+                binary_archive: Mutex::default(),
                 batch_barriers: AtomicUsize::new(0),
             })
         })
@@ -686,8 +707,153 @@ impl NativeCompute {
 
     /// Access the underlying native Metal command queue protocol object.
     #[inline]
+    /// Returns the Metal command queue used by this context.
     pub fn queue(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
         &self.queue
+    }
+
+    /// Allocates a bounded 16 KiB page-aligned zero-copy `StorageModeShared` buffer.
+    pub fn allocate_uma_buffer(
+        &self,
+        min_bytes: usize,
+    ) -> Result<crate::uma::UmaSharedBuffer, MetalError> {
+        crate::uma::UmaSharedBuffer::allocate_aligned(&self.device, min_bytes)
+    }
+
+    /// Allocates an exact page-multiple zero-copy `StorageModeShared` buffer.
+    pub fn allocate_uma_exact_pages(
+        &self,
+        byte_len: usize,
+    ) -> Result<crate::uma::UmaSharedBuffer, MetalError> {
+        crate::uma::UmaSharedBuffer::allocate_exact_pages(&self.device, byte_len)
+    }
+
+    /// Executes a synchronous compute dispatch reading `input` (`buffer(0)`) and
+    /// writing `output` (`buffer(1)`) directly in zero-copy UMA memory.
+    pub fn dispatch_uma_words(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &crate::uma::UmaSharedBuffer,
+        output: &mut crate::uma::UmaSharedBuffer,
+        word_count: usize,
+    ) -> Result<crate::uma::UmaRunTiming, MetalError> {
+        let required_bytes = word_count
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| MetalError::new("dispatch_uma_words", "word count overflows bytes"))?;
+        if word_count == 0
+            || required_bytes > input.logical_bytes()
+            || required_bytes > output.logical_bytes()
+        {
+            return Err(MetalError::new(
+                "dispatch_uma_words",
+                "dispatch word count exceeds UMA buffer bounds",
+            ));
+        }
+        autoreleasepool(|_| {
+            let start = Instant::now();
+            let (pipeline, library_seconds, pipeline_seconds) =
+                self.prepare_compute_pipeline(source, entry)?;
+            let limit = self.pipeline_group_width_limit(&pipeline);
+            let width = MAX_THREADS_PER_GROUP.min(word_count).min(limit);
+            if width == 0 || word_count.div_ceil(width) > MAX_GROUPS {
+                return Err(MetalError::new(
+                    "dispatch_uma_words",
+                    "device or pipeline would require too many threadgroups",
+                ));
+            }
+            let command = self.queue.commandBuffer().ok_or_else(|| {
+                MetalError::new("commandBuffer", "command buffer creation failed")
+            })?;
+            let encoder = command.computeCommandEncoder().ok_or_else(|| {
+                MetalError::new("computeCommandEncoder", "compute encoder creation failed")
+            })?;
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: Both `input` and `&mut output` are exclusively borrowed for
+            // this synchronous call and backed by live page-aligned `MTLBuffer`s;
+            // `complete_command` waits until GPU completion before returning.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(input.metal_buffer()), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(output.metal_buffer()), 0, 1);
+            }
+            encoder.dispatchThreads_threadsPerThreadgroup(size(word_count), size(width));
+            encoder.endEncoding();
+            complete_command(&command)?;
+            Ok(crate::uma::UmaRunTiming {
+                library_seconds,
+                pipeline_seconds,
+                gpu_seconds: command.GPUEndTime() - command.GPUStartTime(),
+                host_seconds: start.elapsed().as_secs_f64(),
+            })
+        })
+    }
+
+    /// Creates an empty archive or opens an existing serialized `MTLBinaryArchive`
+    /// after leaf symlink, regular-file, and bounded-size validation.
+    pub fn create_binary_archive(
+        &self,
+        path: Option<&std::path::Path>,
+    ) -> Result<crate::archive::PipelineBinaryArchive, MetalError> {
+        crate::archive::PipelineBinaryArchive::open_or_create(&self.device, path)
+    }
+
+    /// Opens an existing serialized `MTLBinaryArchive` at `path`.
+    pub fn open_binary_archive(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::archive::PipelineBinaryArchive, MetalError> {
+        crate::archive::PipelineBinaryArchive::open(&self.device, path)
+    }
+
+    /// Attaches a persistent binary archive whose validation mode matches the
+    /// active `MTL_SHADER_VALIDATION` configuration.
+    pub fn attach_binary_archive(
+        &self,
+        archive: crate::archive::PipelineBinaryArchive,
+    ) -> Result<(), MetalError> {
+        let validation = crate::archive::current_shader_validation();
+        if archive.shader_validation() != validation {
+            return Err(MetalError::new(
+                "attach_binary_archive",
+                "binary archive shader validation mode does not match MTL_SHADER_VALIDATION",
+            ));
+        }
+        let mut guard = self
+            .binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(archive);
+        Ok(())
+    }
+
+    /// Detaches and returns the attached binary archive, if any.
+    pub fn detach_binary_archive(&self) -> Option<crate::archive::PipelineBinaryArchive> {
+        self.binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Atomically saves the attached binary archive to `path`, returning `Ok(None)`
+    /// if no archive is attached.
+    pub fn save_binary_archive(&self, path: &std::path::Path) -> Result<Option<u64>, MetalError> {
+        let mut guard = self
+            .binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_mut()
+            .map(|archive| archive.save_to_path(path))
+            .transpose()
+    }
+
+    /// Returns telemetry for the currently attached binary archive, if any.
+    pub fn binary_archive_stats(&self) -> Option<crate::archive::BinaryArchiveStats> {
+        self.binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(crate::archive::PipelineBinaryArchive::stats)
     }
 
     /// Read an original synthetic BC1 subresource with a native Metal texture.
@@ -1044,6 +1210,50 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
     ) -> Result<Vec<u32>, MetalError> {
         self.run_words_profiled(source, entry, input)
             .map(|profile| profile.output)
+    }
+
+    /// Run trusted MSL under the flat memory contract: the output aperture is
+    /// four times the dispatch width, zero-initialized before the dispatch,
+    /// matching `xenora_ref`'s flat memory model. The bounds, completion and
+    /// trusted-kernel requirements of [`Self::run_words`] apply.
+    ///
+    /// # Errors
+    ///
+    /// Same error policy as [`Self::run_words`].
+    pub fn run_words_flat(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        autoreleasepool(|_| {
+            self.run_sized(source, entry, ComputeInput::FlatWords(input), None)
+                .map(|profile| profile.output)
+        })
+    }
+
+    /// Run trusted MSL with the output buffer zero-initialized instead of the
+    /// diagnostic poison fill used by [`Self::run_words`].
+    ///
+    /// This entry point is for trusted kernels whose documented memory model
+    /// includes readable or atomically updated output memory with a defined
+    /// initial value. It has the same bounds and completion requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::run_words`].
+    pub fn run_words_zeroed(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        autoreleasepool(|_| {
+            self.run_sized(source, entry, ComputeInput::WordsZeroed(input), None)
+                .map(|profile| profile.output)
+        })
     }
 
     /// Run trusted MSL that also samples a bound RGBA8 texture and sampler.
@@ -1745,7 +1955,9 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             ));
         }
 
-        let byte_len = input.len() * size_of::<u32>();
+        let flat = matches!(input, ComputeInput::FlatWords(_));
+        let output_word_count = input.len() * if flat { 4 } else { 1 };
+        let byte_len = output_word_count * size_of::<u32>();
         if byte_len > self.device.maxBufferLength() {
             return Err(MetalError::new(
                 "buffer bounds",
@@ -1758,14 +1970,20 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut input_buffer = match input {
-            ComputeInput::Words(words) => Some(pool.acquire(&self.device, words)?),
+            ComputeInput::Words(words)
+            | ComputeInput::WordsZeroed(words)
+            | ComputeInput::FlatWords(words) => Some(pool.acquire(&self.device, words)?),
             ComputeInput::SampledTexture { coords, .. } => {
                 Some(pool.acquire(&self.device, coords)?)
             }
             ComputeInput::WordsSampled { words, .. } => Some(pool.acquire(&self.device, words)?),
             ComputeInput::Texture(..) => None,
         };
-        let words = vec![0xA5A5_A5A5; input.len()];
+        let words = if flat || matches!(input, ComputeInput::WordsZeroed(_)) {
+            vec![0; output_word_count]
+        } else {
+            vec![0xA5A5_A5A5; input.len()]
+        };
         let output_buffer = match pool.acquire(&self.device, &words) {
             Ok(buffer) => buffer,
             Err(error) => {
@@ -1855,7 +2073,9 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                     encoder.setSamplerState_atIndex(Some(sampler), 0);
                     encoder.setBuffer_offset_atIndex(Some(fault), 0, 2);
                 }
-                ComputeInput::Words(..) => {}
+                ComputeInput::Words(..)
+                | ComputeInput::WordsZeroed(..)
+                | ComputeInput::FlatWords(..) => {}
             }
             if let Some(buffer) = input_buffer.as_deref() {
                 encoder.setBuffer_offset_atIndex(Some(buffer), 0, 0);
@@ -1866,6 +2086,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         encoder.endEncoding();
         let encode_seconds = encode_start.elapsed().as_secs_f64();
         let (texture, sampler, fault) = match input {
+            ComputeInput::FlatWords(_) => (None, None, None),
             ComputeInput::Texture(texture, _) => (Some(texture.retain()), None, None),
             ComputeInput::SampledTexture {
                 texture, sampler, ..
@@ -1880,7 +2101,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                 Some(sampler.retain()),
                 Some(fault.retain()),
             ),
-            ComputeInput::Words(_) => (None, None, None),
+            ComputeInput::Words(_) | ComputeInput::WordsZeroed(_) => (None, None, None),
         };
         let resources = InFlightResources {
             command,
@@ -1891,7 +2112,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             _sampler: sampler,
             _fault: fault,
             gate: gate.map(Message::retain),
-            word_counts: vec![input.len()],
+            word_counts: vec![output_word_count],
             output_slots: Vec::new(),
         };
         let commit_start = Instant::now();
@@ -1970,15 +2191,32 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         let library_seconds = library_start.elapsed().as_secs_f64();
         let function = find_function(&library, entry)?;
         let pipeline_start = Instant::now();
-        let pipeline = self
-            .device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|error| {
-                MetalError::new(
-                    "newComputePipelineStateWithFunction",
-                    error.localizedDescription().to_string(),
-                )
-            })?;
+        let pipeline = {
+            let mut archive_guard = self
+                .binary_archive
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(archive) = archive_guard.as_mut() {
+                if archive.shader_validation() != shader_validation {
+                    return Err(MetalError::new(
+                        "prepare_compute_pipeline",
+                        "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
+                    ));
+                }
+                let built = archive.compile_compute_pipeline(&self.device, &function)?;
+                archive.add_compute_function(&function)?;
+                built
+            } else {
+                self.device
+                    .newComputePipelineStateWithFunction_error(&function)
+                    .map_err(|error| {
+                        MetalError::new(
+                            "newComputePipelineStateWithFunction",
+                            error.localizedDescription().to_string(),
+                        )
+                    })?
+            }
+        };
         let pipeline_seconds = pipeline_start.elapsed().as_secs_f64();
         if shader_validation {
             verify_shader_validation(&pipeline)?;
@@ -2008,6 +2246,67 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             .maxThreadsPerThreadgroup()
             .width
             .min(pipeline.maxTotalThreadsPerThreadgroup())
+    }
+
+    pub(crate) fn run_resident_words(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &ProtocolObject<dyn MTLBuffer>,
+        output: &ProtocolObject<dyn MTLBuffer>,
+        word_count: usize,
+        residency_set: &ProtocolObject<dyn MTLResidencySet>,
+    ) -> Result<(), MetalError> {
+        if word_count == 0 || word_count > MAX_GRID_WORDS {
+            return Err(MetalError::new(
+                "grid bounds",
+                format!("expected 1 to {MAX_GRID_WORDS} resident compute words"),
+            ));
+        }
+        validate_source(source, &[entry])?;
+        let required_bytes = word_count
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| MetalError::new("buffer bounds", "word count byte size overflow"))?;
+        if input.length() < required_bytes || output.length() < required_bytes {
+            return Err(MetalError::new(
+                "buffer bounds",
+                "resident input or output buffer is smaller than the dispatched word count",
+            ));
+        }
+        let (pipeline, _, _) = self.prepare_compute_pipeline(source, entry)?;
+        let width_limit = self.pipeline_group_width_limit(&pipeline);
+        let group_width = MAX_THREADS_PER_GROUP.min(width_limit).max(1);
+        let group_count = word_count.div_ceil(group_width);
+
+        autoreleasepool(|_| {
+            let command = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| MetalError::new("commandBuffer", "failed to create buffer"))?;
+            if !command.respondsToSelector(sel!(useResidencySet:)) {
+                return Err(MetalError::new(
+                    MetalError::RESIDENCY_UNAVAILABLE,
+                    "MTLCommandBuffer lacks useResidencySet:",
+                ));
+            }
+            command.useResidencySet(residency_set);
+
+            let encoder = command.computeCommandEncoder().ok_or_else(|| {
+                MetalError::new("computeCommandEncoder", "failed to create compute encoder")
+            })?;
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: Input and output buffers stay retained on this thread until
+            // complete_command waits for GPU completion; indices 0 and 1 match the
+            // trusted MSL fixture ABI and neither slice aliases.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
+            }
+            encoder
+                .dispatchThreadgroups_threadsPerThreadgroup(size(group_count), size(group_width));
+            encoder.endEncoding();
+            complete_command(&command)
+        })
     }
 
     fn new_buffer(
@@ -2167,7 +2466,9 @@ fn find_function(
         .ok_or_else(|| MetalError::new("newFunctionWithName", format!("missing entry {entry}")))
 }
 
-fn complete_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError> {
+pub(crate) fn complete_command(
+    command: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<(), MetalError> {
     command.commit();
     wait_command(command)
 }
@@ -2178,14 +2479,14 @@ fn wait_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), Me
     check_command_status(command, command.status())
 }
 
-fn is_terminal(status: MTLCommandBufferStatus) -> bool {
+pub(crate) fn is_terminal(status: MTLCommandBufferStatus) -> bool {
     matches!(
         status,
         MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
     )
 }
 
-fn check_command_status(
+pub(crate) fn check_command_status(
     command: &ProtocolObject<dyn MTLCommandBuffer>,
     status: MTLCommandBufferStatus,
 ) -> Result<(), MetalError> {

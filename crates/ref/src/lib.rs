@@ -33,6 +33,102 @@ pub enum Source {
     Immediate(u32),
 }
 
+/// Width and extension behavior of a MUBUF load in the synthetic lane-word ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferLoadWidth {
+    /// Low byte, zero-extended.
+    U8,
+    /// Low byte, sign-extended.
+    S8,
+    /// Low halfword, zero-extended.
+    U16,
+    /// Low halfword, sign-extended.
+    S16,
+    /// Whole dword.
+    Dword,
+    /// Two consecutive dwords into consecutive VGPRs.
+    Dwordx2,
+    /// Four consecutive dwords into consecutive VGPRs.
+    Dwordx4,
+}
+
+/// Width of a MUBUF store in the synthetic lane-word ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferStoreWidth {
+    /// Low byte only.
+    Byte,
+    /// Low halfword only.
+    Short,
+    /// Whole dword.
+    Dword,
+    /// Two consecutive lane output words.
+    Dwordx2,
+    /// Four consecutive lane output words.
+    Dwordx4,
+}
+
+const OUTPUT_POISON: u32 = 0xa5a5_a5a5;
+
+fn load_subword(width: BufferLoadWidth, word: u32) -> u32 {
+    match width {
+        BufferLoadWidth::U8 => word & 0xff,
+        BufferLoadWidth::S8 => {
+            let value = word & 0xff;
+            if value & 0x80 != 0 {
+                value | 0xffff_ff00
+            } else {
+                value
+            }
+        }
+        BufferLoadWidth::U16 => word & 0xffff,
+        BufferLoadWidth::S16 => {
+            let value = word & 0xffff;
+            if value & 0x8000 != 0 {
+                value | 0xffff_0000
+            } else {
+                value
+            }
+        }
+        BufferLoadWidth::Dword | BufferLoadWidth::Dwordx2 | BufferLoadWidth::Dwordx4 => word,
+    }
+}
+
+fn load_dword_span(width: BufferLoadWidth) -> u8 {
+    match width {
+        BufferLoadWidth::Dwordx2 => 2,
+        BufferLoadWidth::Dwordx4 => 4,
+        _ => 1,
+    }
+}
+
+fn store_subword(width: BufferStoreWidth, old: u32, value: u32) -> u32 {
+    match width {
+        BufferStoreWidth::Byte => (old & 0xffff_ff00) | (value & 0xff),
+        BufferStoreWidth::Short => (old & 0xffff_0000) | (value & 0xffff),
+        BufferStoreWidth::Dword | BufferStoreWidth::Dwordx2 | BufferStoreWidth::Dwordx4 => value,
+    }
+}
+
+fn store_dword_span(width: BufferStoreWidth) -> u8 {
+    match width {
+        BufferStoreWidth::Dwordx2 => 2,
+        BufferStoreWidth::Dwordx4 => 4,
+        _ => 1,
+    }
+}
+
+/// VOP3P per-half source selection and clamp fields (guide 13.3.6 Table 86),
+/// decoded independently of the production decoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PackedSelect {
+    /// Low-result-half source selectors: bit 0 SRC0, bit 1 SRC1, bit 2 SRC2.
+    pub low: u8,
+    /// High-result-half source selectors: bit 0 SRC0, bit 1 SRC1, bit 2 SRC2.
+    pub high: u8,
+    /// Saturate integer lanes, or clamp binary16 lanes to [0.0, 1.0].
+    pub clamp: bool,
+}
+
 /// Operations decoded independently by the reference interpreter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Op {
@@ -40,11 +136,39 @@ pub enum Op {
         data: u8,
         index: u8,
         resource: u8,
+        width: BufferLoadWidth,
     },
     Store {
         data: u8,
         index: u8,
         resource: u8,
+        width: BufferStoreWidth,
+    },
+    AtomicAdd {
+        data: u8,
+        index: u8,
+        resource: u8,
+        returning: bool,
+    },
+    AtomicCmpSwap {
+        data: u8,
+        index: u8,
+        resource: u8,
+        returning: bool,
+    },
+    /// FLAT or GLOBAL read of `dwords` consecutive dwords through the per-lane
+    /// 64-bit address pair `addr` into consecutive VGPRs from `data`.
+    FlatLoad {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
+    /// FLAT or GLOBAL write of `dwords` consecutive dwords through the
+    /// per-lane 64-bit address pair `addr` from consecutive VGPRs.
+    FlatStore {
+        data: u8,
+        addr: u8,
+        dwords: u8,
     },
     WaitRead,
     WaitWrite,
@@ -89,6 +213,19 @@ pub enum Op {
     /// The other SOPC 32-bit integer compares (opcodes 1-5 and 7-11), writing
     /// only SCC: LG, GT, GE, LT, LE, signed for 1-5, unsigned for 7-11.
     ScalarCompare(Comparison, Source, Source),
+    /// SOPC 64-bit unsigned equality compares (`s_cmp_{eq,lg}_u64`).
+    ScalarCompare64 {
+        not_equal: bool,
+        src0: u8,
+        src1: u8,
+    },
+    /// SOPC 32- or 64-bit bit tests (`s_bitcmp{0,1}_b{32,64}`).
+    ScalarBitTest {
+        expected_bit: bool,
+        wide: bool,
+        src0: u8,
+        src1: u8,
+    },
     /// SOPK operation on SGPR `SDST` (s0-s105) and the raw SIMM16.
     ScalarImmediate(ScalarImmediate, u8, u16),
     Branch {
@@ -96,22 +233,95 @@ pub enum Op {
         condition: BranchCondition,
     },
     Vector(VectorAlu, u8, u8, u8),
+    /// Native VOP3 three-input integer form: VDST and three VGPR sources.
+    VectorIntegerTernary(VectorIntegerTernary, u8, u8, u8, u8),
     /// VOP2 32-bit integer form: VDST, SRC0 (VGPR, SGPR, `vcc_lo`, inline
     /// integer or literal) and VSRC1, with implicit VCC for select/carry forms.
     VectorInteger(VectorInteger, u8, CompareSource, u8),
     /// VOP2 binary32 form: VDST, SRC0 (VGPR, SGPR, `vcc_lo` or literal; no
     /// integer inline constant) and VSRC1. Writes neither VCC nor SCC.
     VectorFloat(VectorFloat, u8, CompareSource, u8),
+    /// A VOP2 binary16 form: destination, general SRC0 and VSRC1.
+    VectorF16(VectorF16, u8, CompareSource, u8),
+    /// A VOP3 binary16 form with default modifiers: destination, SRC0, SRC1.
+    VectorF16Vop3(VectorF16, u8, CompareSource, CompareSource),
+    /// A VOP3 three-source binary16 reduction.
+    VectorF16TernaryVop3(
+        VectorF16Triple,
+        u8,
+        CompareSource,
+        CompareSource,
+        CompareSource,
+    ),
+    /// A VOP3 bitwise pack of two binary16 low halves into one dword.
+    VectorPackF16Vop3(u8, CompareSource, CompareSource),
+    /// A VOP3 binary16 multiply by a power-of-two exponent.
+    VectorLdexpF16Vop3(u8, CompareSource, CompareSource),
     /// VOP3 binary32 form: VDST, two narrowed float sources (VGPR, SGPR,
     /// `vcc_lo` or literal) and per-source ABS/NEG modifiers.
     VectorFloatVop3(VectorFloat, u8, CompareSource, CompareSource, u8, u8),
     /// VOP3 three-input binary32 form with per-source ABS/NEG modifiers.
     VectorTernaryVop3(u8, CompareSource, CompareSource, CompareSource, u8, u8),
+    /// VOP3P packed 16-bit form on two VGPR sources.
+    Packed(PackedAlu, u8, u8, u8, PackedSelect),
+    /// VOP3P packed 16-bit multiply-add on three VGPR sources. The signed and
+    /// unsigned forms produce the same dword bits, so one variant covers both.
+    PackedMad(PackedAlu, u8, u8, u8, u8, PackedSelect),
+    /// VOP3P integer dot product: pairwise lane products of two dwords summed
+    /// with the 32-bit accumulator in the third (guide 12.10, pages 164-165).
+    PackedDot(PackedDot, u8, u8, u8, u8),
+    /// VOP3P packed binary16 form on two VGPR sources, with the low-half and
+    /// high-half negate masks.
+    PackedF16(PackedF16, u8, u8, u8, u8, u8, PackedSelect),
+    /// VOP3P packed binary16 fused multiply-add on three VGPR sources.
+    PackedF16Fma(u8, u8, u8, u8, u8, u8, PackedSelect),
     /// VOP1 32-bit integer or bit form: VDST and SRC0 (VGPR, SGPR, `vcc_lo`,
     /// inline integer or literal). Writes neither VCC nor SCC.
     VectorUnary(VectorUnary, u8, CompareSource),
     /// VOP1 `v_swap_b32` (opcode 101): exchanges VDST and the SRC0 VGPR.
     Swap(u8, u8),
+    /// DS indexed dword write. `offset` is the combined byte offset.
+    DataShareWrite {
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
+    /// DS indexed pair of dword writes at two byte offsets scaled by four.
+    DataShareWrite2 {
+        addr: u8,
+        data0: u8,
+        data1: u8,
+        offset0: u8,
+        offset1: u8,
+    },
+    /// DS indexed dword read.
+    DataShareRead {
+        dst: u8,
+        addr: u8,
+        offset: u16,
+    },
+    /// DS indexed pair of dword reads into consecutive VGPRs.
+    DataShareRead2 {
+        dst: u8,
+        addr: u8,
+        offset0: u8,
+        offset1: u8,
+    },
+    /// DS indexed wrapping unsigned add without a return value.
+    DataShareAtomicAdd {
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
+    /// DS indexed wrapping unsigned add returning the previous memory value.
+    DataShareAtomicAddReturn {
+        dst: u8,
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
+    /// Threadgroup barrier; a no-op in the production one-wave workgroup model.
+    Barrier,
     /// MIMG 2D image sample (IMAGE_SAMPLE_LZ or IMAGE_SAMPLE_L) writing one
     /// VGPR per DMASK-selected component; `explicit_lod` reads the LOD from
     /// `coord + 2` instead of level zero.
@@ -216,6 +426,542 @@ impl Comparison {
     }
 }
 
+/// Packed 16-bit operation of the VOP3P first batch (guide 12.10, printed
+/// pages 162-164). Each variant works on the two 16-bit halves of a dword.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackedAlu {
+    AddU16,
+    AddI16,
+    SubU16,
+    SubI16,
+    MultiplyLowU16,
+    MultiplyAddI16,
+    MultiplyAddU16,
+    MinU16,
+    MinI16,
+    MaxU16,
+    MaxI16,
+    ShiftLeftB16,
+    ShiftRightB16,
+    ArithmeticShiftRightI16,
+}
+
+impl PackedAlu {
+    /// One 16-bit lane of a dword, selected by the VOP3P OP_SEL bit.
+    fn selected_half(value: u32, high: bool) -> u16 {
+        if high {
+            (value >> 16) as u16
+        } else {
+            value as u16
+        }
+    }
+
+    /// Packs the low and high half results back into a dword.
+    fn pack(halves: [u16; 2]) -> u32 {
+        u32::from(halves[0]) | (u32::from(halves[1]) << 16)
+    }
+
+    /// Signed 16-bit saturation for CLAMP.
+    fn saturate_i16(value: i32) -> u16 {
+        value.clamp(-32768, 32767) as i16 as u16
+    }
+
+    /// Unsigned 16-bit saturation for CLAMP.
+    fn saturate_u16(value: i64) -> u16 {
+        value.clamp(0, 65535) as u16
+    }
+
+    /// One selected lane result, including the CLAMP saturation the forms that
+    /// accept it declare (guide 6.5, printed page 48).
+    fn lane(self, a: u16, b: u16, clamp: bool) -> u16 {
+        match (self, clamp) {
+            (Self::AddI16, true) => Self::saturate_i16(i32::from(a as i16) + i32::from(b as i16)),
+            (Self::AddU16, true) => Self::saturate_u16(i64::from(a) + i64::from(b)),
+            (Self::SubI16, true) => Self::saturate_i16(i32::from(a as i16) - i32::from(b as i16)),
+            (Self::SubU16, true) => Self::saturate_u16(i64::from(a) - i64::from(b)),
+            (Self::AddI16, false) => a.wrapping_add(b),
+            (Self::AddU16, false) => a.wrapping_add(b),
+            (Self::SubI16, false) => a.wrapping_sub(b),
+            (Self::SubU16, false) => a.wrapping_sub(b),
+            (Self::MultiplyLowU16, _) => a.wrapping_mul(b),
+            (Self::MinU16, _) => a.min(b),
+            (Self::MaxU16, _) => a.max(b),
+            (Self::MinI16, _) => {
+                if (a as i16) < (b as i16) {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Self::MaxI16, _) => {
+                if (a as i16) >= (b as i16) {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Self::ShiftLeftB16, _) => (u32::from(b).wrapping_shl(u32::from(a & 0xf))) as u16,
+            (Self::ShiftRightB16, _) => b >> (a & 0xf),
+            (Self::ArithmeticShiftRightI16, _) => (i32::from(b as i16) >> (a & 0xf)) as u16,
+            (Self::MultiplyAddI16 | Self::MultiplyAddU16, _) => {
+                unreachable!("the multiply-add forms have a third source")
+            }
+        }
+    }
+
+    /// The per-half result of a two-source form, honouring OP_SEL/OP_SEL_HI.
+    fn apply(self, first: u32, second: u32, select: PackedSelect) -> u32 {
+        let at = |half: usize| {
+            let mask = if half == 0 { select.low } else { select.high };
+            let a = Self::selected_half(first, mask & 1 != 0);
+            let b = Self::selected_half(second, (mask >> 1) & 1 != 0);
+            self.lane(a, b, select.clamp)
+        };
+        Self::pack([at(0), at(1)])
+    }
+
+    /// The per-half signed or unsigned multiply-add, honouring OP_SEL.
+    fn multiply_add(
+        first: u32,
+        second: u32,
+        third: u32,
+        signed: bool,
+        select: PackedSelect,
+    ) -> u32 {
+        let at = |half: usize| {
+            let mask = if half == 0 { select.low } else { select.high };
+            let a = Self::selected_half(first, mask & 1 != 0);
+            let b = Self::selected_half(second, (mask >> 1) & 1 != 0);
+            let c = Self::selected_half(third, (mask >> 2) & 1 != 0);
+            if select.clamp {
+                if signed {
+                    Self::saturate_i16(
+                        i32::from(a as i16) * i32::from(b as i16) + i32::from(c as i16),
+                    )
+                } else {
+                    Self::saturate_u16(i64::from(a) * i64::from(b) + i64::from(c))
+                }
+            } else {
+                a.wrapping_mul(b).wrapping_add(c)
+            }
+        };
+        Self::pack([at(0), at(1)])
+    }
+}
+
+/// Integer dot product of the VOP3P family (guide 12.10, printed pages
+/// 164-165): two, four or eight lane products summed with a 32-bit accumulator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackedDot {
+    Dot2I16,
+    Dot2U16,
+    Dot4I8,
+    Dot4U8,
+    Dot8I4,
+    Dot8U4,
+}
+
+impl PackedDot {
+    /// The per-lane width, lane count and signedness of the product terms.
+    fn lanes(self) -> (u32, u32, bool) {
+        match self {
+            Self::Dot2I16 => (16, 2, true),
+            Self::Dot2U16 => (16, 2, false),
+            Self::Dot4I8 => (8, 4, true),
+            Self::Dot4U8 => (8, 4, false),
+            Self::Dot8I4 => (4, 8, true),
+            Self::Dot8U4 => (4, 8, false),
+        }
+    }
+
+    /// Two's-complement sign extension of the low `bits` of a lane.
+    fn sign_extend(value: u32, bits: u32) -> u32 {
+        let shift = 32 - bits;
+        ((value << shift) as i32 >> shift) as u32
+    }
+
+    /// The exact dot product, reduced modulo 2^32: the lane products are
+    /// multiplied and added as wrapping `u32` values, which keeps the low 32
+    /// bits of every signed or unsigned sum (two's-complement arithmetic).
+    fn apply(self, first: u32, second: u32, third: u32) -> u32 {
+        let (bits, lanes, signed) = self.lanes();
+        let mask = (1u32 << bits) - 1;
+        let mut sum = third;
+        for lane in 0..lanes {
+            let shift = bits * lane;
+            let mut a = (first >> shift) & mask;
+            let mut b = (second >> shift) & mask;
+            if signed {
+                a = Self::sign_extend(a, bits);
+                b = Self::sign_extend(b, bits);
+            }
+            sum = sum.wrapping_add(a.wrapping_mul(b));
+        }
+        sum
+    }
+}
+
+/// Packed binary16 operation of the VOP3P family (guide 12.10, printed page
+/// 164). The pinned mode is round-to-nearest-even with input and output
+/// denormals allowed (guide 6.4, printed page 47).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackedF16 {
+    Add,
+    Mul,
+    Min,
+    Max,
+    Fma,
+}
+
+/// One binary16 operand: sign, exact magnitude and the exponent of the
+/// magnitude's least significant bit.
+#[derive(Clone, Copy, Debug)]
+struct Half {
+    sign: bool,
+    mag: u64,
+    exp: i32,
+    class: HalfClass,
+    bits: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HalfClass {
+    Zero,
+    Finite,
+    Inf,
+    Nan,
+}
+
+impl Half {
+    fn parse(bits: u16) -> Self {
+        let sign = bits & 0x8000 != 0;
+        let raw_exp = i32::from((bits >> 10) & 0x1f);
+        let fraction = u64::from(bits & 0x3ff);
+        let (mag, exp, class) = match (raw_exp, fraction) {
+            (31, 0) => (0, 0, HalfClass::Inf),
+            (31, _) => (0, 0, HalfClass::Nan),
+            (0, 0) => (0, 0, HalfClass::Zero),
+            (0, _) => (fraction, -24, HalfClass::Finite),
+            _ => (1024 + fraction, raw_exp - 25, HalfClass::Finite),
+        };
+        Self {
+            sign,
+            mag,
+            exp,
+            class,
+            bits,
+        }
+    }
+}
+
+fn f16_msb(mag: u64) -> i32 {
+    63 - mag.leading_zeros() as i32
+}
+
+/// Rounds `sign * mag * 2^exp` to binary16 with round-to-nearest-even.
+fn f16_round(sign: bool, mag: u64, exp: i32) -> u16 {
+    let s = if sign { 0x8000u16 } else { 0 };
+    if mag == 0 {
+        return s;
+    }
+    let h = f16_msb(mag);
+    let mut e = exp + h;
+    if e > 15 {
+        return s | 0x7c00;
+    }
+    if e >= -14 {
+        let drop = h - 10;
+        let mut mant;
+        if drop > 0 {
+            let d = drop as u32;
+            mant = mag >> d;
+            let rem = mag & ((1u64 << d) - 1);
+            let half = 1u64 << (d - 1);
+            if rem > half || (rem == half && mant & 1 == 1) {
+                mant += 1;
+            }
+        } else {
+            mant = mag << ((-drop) as u32);
+        }
+        if mant == 0x800 {
+            mant = 0x400;
+            e += 1;
+        }
+        if e > 15 {
+            return s | 0x7c00;
+        }
+        return s | (((e + 15) as u16) << 10) | ((mant & 0x3ff) as u16);
+    }
+    let shift = exp + 24;
+    let value;
+    if shift >= 0 {
+        value = mag << (shift as u32);
+    } else {
+        let d = (-shift) as u32;
+        if d >= 64 {
+            value = 0;
+        } else {
+            let mut v = mag >> d;
+            let rem = mag & ((1u64 << d) - 1);
+            let half = 1u64 << (d - 1);
+            if rem > half || (rem == half && v & 1 == 1) {
+                v += 1;
+            }
+            value = v;
+        }
+    }
+    if value > 1023 {
+        return s | 0x0400;
+    }
+    s | (value as u16)
+}
+
+fn f16_add_parts(a: Half, b: Half) -> Option<u16> {
+    if a.class == HalfClass::Nan
+        || b.class == HalfClass::Nan
+        || a.class == HalfClass::Inf && b.class == HalfClass::Inf && a.sign != b.sign
+    {
+        return None;
+    }
+    if a.class == HalfClass::Inf {
+        return Some(if a.sign { 0xfc00 } else { 0x7c00 });
+    }
+    if b.class == HalfClass::Inf {
+        return Some(if b.sign { 0xfc00 } else { 0x7c00 });
+    }
+    if a.class == HalfClass::Zero && b.class == HalfClass::Zero {
+        return Some(if a.sign && b.sign { 0x8000 } else { 0 });
+    }
+    if a.class == HalfClass::Zero {
+        return Some(b.bits);
+    }
+    if b.class == HalfClass::Zero {
+        return Some(a.bits);
+    }
+    let e = a.exp.min(b.exp);
+    let ma = a.mag << (a.exp - e) as u32;
+    let mb = b.mag << (b.exp - e) as u32;
+    if a.sign == b.sign {
+        Some(f16_round(a.sign, ma + mb, e))
+    } else if ma == mb {
+        Some(0)
+    } else if ma > mb {
+        Some(f16_round(a.sign, ma - mb, e))
+    } else {
+        Some(f16_round(b.sign, mb - ma, e))
+    }
+}
+
+fn f16_mul_parts(a: Half, b: Half) -> Option<u16> {
+    if a.class == HalfClass::Nan || b.class == HalfClass::Nan {
+        return None;
+    }
+    let sign = a.sign != b.sign;
+    if a.class == HalfClass::Inf || b.class == HalfClass::Inf {
+        if a.class == HalfClass::Zero || b.class == HalfClass::Zero {
+            return None;
+        }
+        return Some(if sign { 0xfc00 } else { 0x7c00 });
+    }
+    if a.class == HalfClass::Zero || b.class == HalfClass::Zero {
+        return Some(if sign { 0x8000 } else { 0 });
+    }
+    Some(f16_round(sign, a.mag * b.mag, a.exp + b.exp))
+}
+
+fn f16_fma_parts(a: Half, b: Half, c: Half) -> Option<u16> {
+    if a.class == HalfClass::Nan || b.class == HalfClass::Nan || c.class == HalfClass::Nan {
+        return None;
+    }
+    let product_sign = a.sign != b.sign;
+    if a.class == HalfClass::Inf || b.class == HalfClass::Inf {
+        if a.class == HalfClass::Zero || b.class == HalfClass::Zero {
+            return None;
+        }
+        if c.class == HalfClass::Inf && c.sign != product_sign {
+            return None;
+        }
+        return Some(if product_sign { 0xfc00 } else { 0x7c00 });
+    }
+    if c.class == HalfClass::Inf {
+        return Some(if c.sign { 0xfc00 } else { 0x7c00 });
+    }
+    if a.class == HalfClass::Zero || b.class == HalfClass::Zero {
+        let product_zero = Half {
+            sign: product_sign,
+            mag: 0,
+            exp: 0,
+            class: HalfClass::Zero,
+            bits: if product_sign { 0x8000 } else { 0 },
+        };
+        return f16_add_parts(product_zero, c);
+    }
+    let product_mag = a.mag * b.mag;
+    let product_exp = a.exp + b.exp;
+    if c.class == HalfClass::Zero {
+        return Some(f16_round(product_sign, product_mag, product_exp));
+    }
+    let e = product_exp.min(c.exp);
+    let pm = product_mag << (product_exp - e) as u32;
+    let cm = c.mag << (c.exp - e) as u32;
+    if product_sign == c.sign {
+        Some(f16_round(product_sign, pm + cm, e))
+    } else if pm == cm {
+        Some(0)
+    } else if pm > cm {
+        Some(f16_round(product_sign, pm - cm, e))
+    } else {
+        Some(f16_round(c.sign, cm - pm, e))
+    }
+}
+
+/// Magnitude ordering of two non-NaN binary16 values.
+fn f16_mag_less(a: &Half, b: &Half) -> bool {
+    if a.class == HalfClass::Inf {
+        return false;
+    }
+    if b.class == HalfClass::Inf {
+        return true;
+    }
+    if a.class == HalfClass::Zero || b.class == HalfClass::Zero {
+        return a.mag < b.mag;
+    }
+    if a.exp == b.exp {
+        return a.mag < b.mag;
+    }
+    if a.exp > b.exp {
+        (a.mag << (a.exp - b.exp) as u32) < b.mag
+    } else {
+        a.mag < (b.mag << (b.exp - a.exp) as u32)
+    }
+}
+
+fn f16_less(a: &Half, b: &Half) -> bool {
+    if a.class == HalfClass::Zero && b.class == HalfClass::Zero {
+        return false;
+    }
+    if a.sign != b.sign {
+        return a.sign;
+    }
+    if a.sign {
+        f16_mag_less(b, a)
+    } else {
+        f16_mag_less(a, b)
+    }
+}
+
+fn f16_min_parts(a: Half, b: Half) -> Option<u16> {
+    if a.class == HalfClass::Nan || b.class == HalfClass::Nan {
+        return None;
+    }
+    if a.class == HalfClass::Zero && b.class == HalfClass::Zero {
+        return Some(a.bits | b.bits);
+    }
+    Some(if f16_less(&a, &b) { a.bits } else { b.bits })
+}
+
+fn f16_max_parts(a: Half, b: Half) -> Option<u16> {
+    if a.class == HalfClass::Nan || b.class == HalfClass::Nan {
+        return None;
+    }
+    if a.class == HalfClass::Zero && b.class == HalfClass::Zero {
+        return Some(a.bits & b.bits);
+    }
+    Some(if f16_less(&a, &b) { b.bits } else { a.bits })
+}
+
+fn f16_negate(bits: u16, negate: bool) -> u16 {
+    if negate { bits ^ 0x8000 } else { bits }
+}
+
+impl PackedF16 {
+    /// Clamp a binary16 result to [0.0, 1.0] through the guide MIN/MAX rules
+    /// (guide 6.5, printed page 48), which also canonicalize a -0 result to +0
+    /// at the lower bound.
+    fn clamp01(bits: u16) -> Option<u16> {
+        let raised = f16_max_parts(Half::parse(0x0000), Half::parse(bits))?;
+        f16_min_parts(Half::parse(0x3c00), Half::parse(raised))
+    }
+
+    fn selected_half(value: u32, high: bool) -> u16 {
+        if high {
+            (value >> 16) as u16
+        } else {
+            value as u16
+        }
+    }
+
+    /// The exact binary16 result of both lanes, with OP_SEL/OP_SEL_HI selection,
+    /// the per-half negate masks and the [0.0, 1.0] CLAMP when set. `None` when
+    /// a NaN operand or a NaN result is outside the verified domain.
+    fn apply(
+        self,
+        first: u32,
+        second: u32,
+        low_neg: u8,
+        high_neg: u8,
+        select: PackedSelect,
+    ) -> Option<u32> {
+        let mut result = 0u32;
+        for half in 0..2u32 {
+            let shift = 16 * half;
+            let mask = if half == 0 { select.low } else { select.high };
+            let neg = if half == 0 { low_neg } else { high_neg };
+            let a = f16_negate(Self::selected_half(first, mask & 1 != 0), neg & 1 != 0);
+            let b = f16_negate(
+                Self::selected_half(second, (mask >> 1) & 1 != 0),
+                neg & 2 != 0,
+            );
+            let (a, b) = (Half::parse(a), Half::parse(b));
+            let mut value = match self {
+                Self::Add => f16_add_parts(a, b),
+                Self::Mul => f16_mul_parts(a, b),
+                Self::Min => f16_min_parts(a, b),
+                Self::Max => f16_max_parts(a, b),
+                Self::Fma => unreachable!("the fused multiply-add has three sources"),
+            }?;
+            if select.clamp {
+                value = Self::clamp01(value)?;
+            }
+            result |= u32::from(value) << shift;
+        }
+        Some(result)
+    }
+
+    /// The exact fused multiply-add result of both lanes with selection,
+    /// negation and clamp.
+    fn apply_fma(
+        first: u32,
+        second: u32,
+        third: u32,
+        low_neg: u8,
+        high_neg: u8,
+        select: PackedSelect,
+    ) -> Option<u32> {
+        let mut result = 0u32;
+        for half in 0..2u32 {
+            let shift = 16 * half;
+            let mask = if half == 0 { select.low } else { select.high };
+            let neg = if half == 0 { low_neg } else { high_neg };
+            let a = f16_negate(Self::selected_half(first, mask & 1 != 0), neg & 1 != 0);
+            let b = f16_negate(
+                Self::selected_half(second, (mask >> 1) & 1 != 0),
+                neg & 2 != 0,
+            );
+            let c = f16_negate(
+                Self::selected_half(third, (mask >> 2) & 1 != 0),
+                neg & 4 != 0,
+            );
+            let mut value = f16_fma_parts(Half::parse(a), Half::parse(b), Half::parse(c))?;
+            if select.clamp {
+                value = Self::clamp01(value)?;
+            }
+            result |= u32::from(value) << shift;
+        }
+        Some(result)
+    }
+}
+
 /// Operand width of a VOPC integer compare (guide 6.2: the data size is the
 /// one named by the instruction).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -277,6 +1023,8 @@ pub enum BranchCondition {
     VccNonzero,
     /// Take the branch when the low half of EXEC is clear.
     ExecZero,
+    /// Take the branch when the low half of EXEC is nonzero.
+    ExecNonzero,
 }
 
 /// SOP2 operations decoded by the reference interpreter.
@@ -436,6 +1184,111 @@ pub enum ScalarImmediate {
     Multiply,
 }
 
+/// Native VOP3 three-input integer forms (guide 12.12). Arithmetic is modulo
+/// 2^32 and none of the forms writes SCC or VCC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorIntegerTernary {
+    /// 328: unsigned bit-field extract.
+    BfeU32,
+    /// 329: signed bit-field extract.
+    BfeI32,
+    /// 330: bit-field insert.
+    BfiB32,
+    /// 838: `(S0 << S1[4:0]) + S2`.
+    LshlAddU32,
+    /// 839: `(S0 + S1) << S2[4:0]`.
+    AddLshlU32,
+    /// 877: `S0 + S1 + S2`.
+    Add3U32,
+    /// 879: `(S0 << S1[4:0]) | S2`.
+    LshlOrB32,
+    /// 881: `(S0 & S1) | S2`.
+    AndOrB32,
+    /// 882: `S0 | S1 | S2`.
+    Or3B32,
+    /// 334: low 32 bits of `{S0, S1} >> S2[4:0]`.
+    AlignBitB32,
+    /// 335: low 32 bits of `{S0, S1} >> (8 * S2[4:0])`.
+    AlignByteB32,
+    /// 338: signed three-input minimum.
+    Min3I32,
+    /// 339: unsigned three-input minimum.
+    Min3U32,
+    /// 341: signed three-input maximum.
+    Max3I32,
+    /// 342: unsigned three-input maximum.
+    Max3U32,
+    /// 344: signed three-input median.
+    Med3I32,
+    /// 345: unsigned three-input median.
+    Med3U32,
+}
+
+impl VectorIntegerTernary {
+    fn from_opcode(opcode: u16) -> Option<Self> {
+        Some(match opcode {
+            328 => Self::BfeU32,
+            329 => Self::BfeI32,
+            330 => Self::BfiB32,
+            838 => Self::LshlAddU32,
+            839 => Self::AddLshlU32,
+            877 => Self::Add3U32,
+            879 => Self::LshlOrB32,
+            881 => Self::AndOrB32,
+            882 => Self::Or3B32,
+            334 => Self::AlignBitB32,
+            335 => Self::AlignByteB32,
+            338 => Self::Min3I32,
+            339 => Self::Min3U32,
+            341 => Self::Max3I32,
+            342 => Self::Max3U32,
+            344 => Self::Med3I32,
+            345 => Self::Med3U32,
+            _ => return None,
+        })
+    }
+
+    fn apply(self, a: u32, b: u32, c: u32) -> u32 {
+        match self {
+            Self::BfeU32 => (a >> (b & 31)) & ((1_u32 << (c & 31)) - 1),
+            Self::BfeI32 => {
+                let width = c & 31;
+                let field = (((a as i32) >> (b & 31)) as u32) & ((1_u32 << width) - 1);
+                let sign = 1_u32 << ((width + 31) & 31);
+                (field ^ sign).wrapping_sub(sign)
+            }
+            Self::BfiB32 => (a & b) | (!a & c),
+            Self::LshlAddU32 => (a << (b & 31)).wrapping_add(c),
+            Self::AddLshlU32 => a.wrapping_add(b) << (c & 31),
+            Self::Add3U32 => a.wrapping_add(b).wrapping_add(c),
+            Self::LshlOrB32 => (a << (b & 31)) | c,
+            Self::AndOrB32 => (a & b) | c,
+            Self::Or3B32 => a | b | c,
+            Self::AlignBitB32 => ((((a as u64) << 32) | u64::from(b)) >> (c & 31)) as u32,
+            Self::AlignByteB32 => {
+                let shift = 8 * (c & 31);
+                if shift >= 64 {
+                    0
+                } else {
+                    ((((a as u64) << 32) | u64::from(b)) >> shift) as u32
+                }
+            }
+            Self::Min3I32 => (a as i32).min(b as i32).min(c as i32) as u32,
+            Self::Min3U32 => a.min(b).min(c),
+            Self::Max3I32 => (a as i32).max(b as i32).max(c as i32) as u32,
+            Self::Max3U32 => a.max(b).max(c),
+            Self::Med3I32 => {
+                let (x, y) = ((a as i32).min(b as i32), (a as i32).max(b as i32));
+                x.max(y.min(c as i32)) as u32
+            }
+            Self::Med3U32 => {
+                let (x, y) = (a.min(b), a.max(b));
+                x.max(y.min(c))
+            }
+        }
+    }
+}
+
 /// VOP2 operations decoded by the reference interpreter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorAlu {
@@ -462,6 +1315,10 @@ pub enum VectorInteger {
     Multiply24 { signed: bool },
     /// 10 / 12: D = bits 63:32 of the same 48-bit product.
     MultiplyHigh24 { signed: bool },
+    /// VOP3 361: D = low 32 bits of S0 * S1.
+    Multiply,
+    /// VOP3 362 / 364: D = bits 63:32 of S0 * S1 (signed when `signed`).
+    MultiplyHigh { signed: bool },
     /// 17 / 19: D = S0 < S1 ? S0 : S1.
     Minimum { signed: bool },
     /// 18 / 20: D = S0 >= S1 ? S0 : S1.
@@ -489,6 +1346,10 @@ impl VectorInteger {
             10 => Self::MultiplyHigh24 { signed: true },
             11 => Self::Multiply24 { signed: false },
             12 => Self::MultiplyHigh24 { signed: false },
+            // VOP3 361..=364 mapped to `op - 256` (105..=108).
+            105 => Self::Multiply,
+            106 => Self::MultiplyHigh { signed: false },
+            108 => Self::MultiplyHigh { signed: true },
             17 => Self::Minimum { signed: true },
             18 => Self::Maximum { signed: true },
             19 => Self::Minimum { signed: false },
@@ -548,6 +1409,11 @@ impl VectorInteger {
         match self {
             Self::Multiply24 { signed } => (field(a, signed) * field(b, signed)) as u32,
             Self::MultiplyHigh24 { signed } => ((field(a, signed) * field(b, signed)) >> 32) as u32,
+            Self::Multiply => a.wrapping_mul(b),
+            Self::MultiplyHigh { signed: false } => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+            Self::MultiplyHigh { signed: true } => {
+                ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32
+            }
             Self::Minimum { signed } => {
                 if widen(a, signed) < widen(b, signed) {
                     a
@@ -573,6 +1439,70 @@ impl VectorInteger {
     }
 }
 
+/// Three-source binary16 reduction selected by a VOP3 form.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorF16Triple {
+    /// 843: fused multiply-add `a * b + c`.
+    Fma,
+    /// 849: minimum of three values.
+    Min3,
+    /// 852: maximum of three values.
+    Max3,
+    /// 855: median of three values.
+    Med3,
+}
+
+/// VOP2 binary16 arithmetic forms (guide 12.7, printed page 135).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorF16 {
+    /// 50: D = S0 + S1 on the low halves.
+    Add,
+    /// 51: D = S0 - S1 on the low halves.
+    Subtract,
+    /// 52: D = S1 - S0 on the low halves.
+    SubtractReverse,
+    /// 53: D = S0 * S1 on the low halves.
+    Multiply,
+    /// 58: binary16 minimum.
+    Minimum,
+    /// 57: binary16 maximum.
+    Maximum,
+    /// 54: fused multiply-add accumulating into the old destination.
+    MultiplyAdd,
+}
+
+impl VectorF16 {
+    fn from_opcode(opcode: u8) -> Option<Self> {
+        Some(match opcode {
+            50 => Self::Add,
+            51 => Self::Subtract,
+            52 => Self::SubtractReverse,
+            53 => Self::Multiply,
+            58 => Self::Minimum,
+            57 => Self::Maximum,
+            54 => Self::MultiplyAdd,
+            _ => return None,
+        })
+    }
+
+    fn apply(self, first: u16, second: u16) -> Option<u16> {
+        let (a, b) = match self {
+            Self::Subtract => (first, second ^ 0x8000),
+            Self::SubtractReverse => (second, first ^ 0x8000),
+            _ => (first, second),
+        };
+        match self {
+            Self::Add | Self::Subtract | Self::SubtractReverse => {
+                f16_add_parts(Half::parse(a), Half::parse(b))
+            }
+            Self::Multiply => f16_mul_parts(Half::parse(a), Half::parse(b)),
+            Self::Minimum => f16_min_parts(Half::parse(a), Half::parse(b)),
+            Self::Maximum => f16_max_parts(Half::parse(a), Half::parse(b)),
+            Self::MultiplyAdd => unreachable!("the accumulator is read by the caller"),
+        }
+    }
+}
+
 /// VOP2 binary32 arithmetic (AMD RDNA 2 ISA guide section 12.7: ADD, SUB,
 /// SUBREV and MUL on page 131, MIN on page 132, MAX on page 133).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -591,6 +1521,8 @@ pub enum VectorFloat {
     Minimum,
     /// 16: the page 133 maximum.
     Maximum,
+    /// 47: convert both sources to packed binary16 with round toward zero.
+    PackedConvert,
 }
 
 impl VectorFloat {
@@ -604,6 +1536,7 @@ impl VectorFloat {
             8 => Self::Multiply,
             15 => Self::Minimum,
             16 => Self::Maximum,
+            47 => Self::PackedConvert,
             _ => return None,
         })
     }
@@ -614,6 +1547,11 @@ impl VectorFloat {
     /// an arithmetic result that is NaN or whose exact value is nonzero and
     /// below 2^-126 in magnitude.
     fn apply(self, a: u32, b: u32) -> Option<u32> {
+        if self == Self::PackedConvert {
+            return Some(
+                u32::from(f32_to_f16_rtz_bits(a)?) | (u32::from(f32_to_f16_rtz_bits(b)?) << 16),
+            );
+        }
         const SIGN: u32 = 0x8000_0000;
         // The DX9 zero rule is tested before the arithmetic denormal domain:
         // an exact zero operand wins even when the other input is subnormal.
@@ -633,6 +1571,7 @@ impl VectorFloat {
             Self::Subtract => f32_add(a, b ^ SIGN),
             Self::SubtractReverse => f32_add(b, a ^ SIGN),
             Self::Multiply => f32_multiply(a, b),
+            Self::PackedConvert => unreachable!("packed conversion returned before the domain"),
         }
     }
 }
@@ -852,6 +1791,51 @@ pub enum VectorUnary {
     ConvertU32ToF32,
     /// 17-20: D.f = (float)S0.u[8n+7:8n] for byte n.
     ConvertUbyteToF32(u8),
+    /// 11: D.f = (float)S0.f16 (exact, denormal inputs accepted).
+    ConvertF16ToF32,
+    /// 10: D.f16 = flt32_to_flt16(S0.f) with round-to-nearest-even and
+    /// denormals created when appropriate.
+    ConvertF32ToF16,
+    /// 80: D.f16 = (half)S0.u16 with round-to-nearest-even.
+    ConvertU16ToF16,
+    /// 81: D.f16 = (half)S0.i16 with round-to-nearest-even.
+    ConvertI16ToF16,
+    /// 82: D.u16 = (unsigned short)S0.f16, truncation and saturation.
+    ConvertF16ToU16,
+    /// 83: D.i16 = (short)S0.f16, truncation and saturation.
+    ConvertF16ToI16,
+    /// 7: D.u = (unsigned)S0.f, truncation with saturation, NaN to zero.
+    ConvertF32ToU32,
+    /// 8: D.i = (int)S0.f, truncation with saturation, NaN to zero.
+    ConvertF32ToI32,
+    /// 12: D.i = floor(S0.f + 0.5), ties toward positive infinity.
+    ConvertRpiF32ToI32,
+    /// 13: D.i = (int)floor(S0.f), saturation, NaN to zero.
+    ConvertFlrF32ToI32,
+    /// 14: D.f = the exact 4-bit signed offset of S0[3:0].
+    ConvertI4ToF32,
+    /// 93: D.f16 = trunc(S0.f16), toward zero.
+    TruncateF16,
+    /// 91: D.f16 = floor(S0.f16), toward -infinity.
+    FloorF16,
+    /// 92: D.f16 = ceil(S0.f16), toward +infinity.
+    CeilingF16,
+    /// 94: D.f16 = round-to-nearest-even integral value.
+    RoundNearestEvenF16,
+    /// 98: D.u32 = {16'b0, sat8(S0[31:16]), sat8(S0[15:0])}.
+    SatPackU8I16,
+    /// 95: D.f16 = S0.f16 + -floor(S0.f16), the DX fractional part.
+    FractF16,
+    /// 89: D.f16 = Mantissa(S0.f16), the binary significant.
+    FrexpMantF16,
+    /// 90: D.i16 = free exponent of S0.f16, zero for infinity and NaN.
+    FrexpExpI16F16,
+    /// 32: D.f = S0.f + -floor(S0.f), the DX fractional part.
+    FractF32,
+    /// 64: D.f = Mantissa(S0.f), the binary significant.
+    FrexpMantF32,
+    /// 63: D.i = free exponent of S0.f, zero for infinity and NaN.
+    FrexpExpI32F32,
 }
 
 impl VectorUnary {
@@ -870,24 +1854,114 @@ impl VectorUnary {
             5 => Self::ConvertI32ToF32,
             6 => Self::ConvertU32ToF32,
             17..=20 => Self::ConvertUbyteToF32(opcode - 17),
+            10 => Self::ConvertF32ToF16,
+            11 => Self::ConvertF16ToF32,
+            80 => Self::ConvertU16ToF16,
+            81 => Self::ConvertI16ToF16,
+            82 => Self::ConvertF16ToU16,
+            83 => Self::ConvertF16ToI16,
+            7 => Self::ConvertF32ToU32,
+            8 => Self::ConvertF32ToI32,
+            12 => Self::ConvertRpiF32ToI32,
+            13 => Self::ConvertFlrF32ToI32,
+            14 => Self::ConvertI4ToF32,
+            93 => Self::TruncateF16,
+            91 => Self::FloorF16,
+            92 => Self::CeilingF16,
+            94 => Self::RoundNearestEvenF16,
+            98 => Self::SatPackU8I16,
+            95 => Self::FractF16,
+            89 => Self::FrexpMantF16,
+            90 => Self::FrexpExpI16F16,
+            32 => Self::FractF32,
+            64 => Self::FrexpMantF32,
+            63 => Self::FrexpExpI32F32,
             _ => return None,
         })
     }
 
-    /// The binary32 rounding forms, which refuse integer inline constants.
+    /// The forms with a narrowed float or half source domain, which refuse
+    /// integer inline constants.
     fn is_float(self) -> bool {
         matches!(
             self,
-            Self::Truncate | Self::Ceiling | Self::RoundNearestEven | Self::Floor
+            Self::Truncate
+                | Self::Ceiling
+                | Self::RoundNearestEven
+                | Self::Floor
+                | Self::ConvertF16ToF32
+                | Self::ConvertF32ToF16
+                | Self::ConvertF16ToU16
+                | Self::ConvertF16ToI16
+                | Self::ConvertF32ToU32
+                | Self::ConvertF32ToI32
+                | Self::ConvertRpiF32ToI32
+                | Self::ConvertFlrF32ToI32
+                | Self::TruncateF16
+                | Self::FloorF16
+                | Self::CeilingF16
+                | Self::RoundNearestEvenF16
+                | Self::FractF16
+                | Self::FrexpMantF16
+                | Self::FrexpExpI16F16
+                | Self::FractF32
+                | Self::FrexpMantF32
+                | Self::FrexpExpI32F32
         )
     }
 
     /// D for S0, or `None` for an input outside the modeled domain.
     fn apply(self, s0: u32) -> Option<u32> {
-        if self.is_float() {
-            return round_f32(self, s0);
+        match self {
+            Self::ConvertF16ToF32 => {
+                let half = (s0 & 0xffff) as u16;
+                if half & 0x7c00 == 0x7c00 && half & 0x03ff != 0 {
+                    return None;
+                }
+                Some(f16_to_f32_bits(half))
+            }
+            Self::ConvertF32ToF16 => f32_to_f16_bits(s0).map(u32::from),
+            Self::ConvertU16ToF16 => Some(u32::from(u16_to_f16_bits((s0 & 0xffff) as u16))),
+            Self::ConvertI16ToF16 => Some(u32::from(i16_to_f16_bits((s0 & 0xffff) as i16))),
+            Self::ConvertF16ToU16 => f16_to_u16_bits((s0 & 0xffff) as u16).map(u32::from),
+            Self::ConvertF16ToI16 => f16_to_i16_bits((s0 & 0xffff) as u16).map(u32::from),
+            // Guide 12.8 (page 138): truncate toward zero, saturate out-of-range
+            // values and infinity, convert NaN to zero. Host casts implement
+            // exactly that contract on IEEE hardware.
+            Self::ConvertF32ToU32 => Some(f32::from_bits(s0) as u32),
+            Self::ConvertF32ToI32 => Some(f32::from_bits(s0) as i32 as u32),
+            Self::ConvertRpiF32ToI32 => {
+                // Guide 12.8: nearest integer, with ties toward +infinity.
+                // Compare the exact fractional part instead of adding 0.5
+                // in binary32, which could round at large integral inputs.
+                let value = f32::from_bits(s0);
+                let integral = value.trunc() as i32;
+                let fraction = value.fract();
+                let rounded = if fraction >= 0.5 {
+                    integral.saturating_add(1)
+                } else if fraction < -0.5 {
+                    integral.saturating_sub(1)
+                } else {
+                    integral
+                };
+                Some(rounded as u32)
+            }
+            Self::ConvertFlrF32ToI32 => Some(f32::from_bits(s0).floor() as i32 as u32),
+            Self::ConvertI4ToF32 => Some(i4_to_f32_bits(s0)),
+            Self::TruncateF16 => f16_integral((s0 & 0xffff) as u16, 0).map(u32::from),
+            Self::FloorF16 => f16_integral((s0 & 0xffff) as u16, 1).map(u32::from),
+            Self::CeilingF16 => f16_integral((s0 & 0xffff) as u16, 2).map(u32::from),
+            Self::RoundNearestEvenF16 => f16_integral((s0 & 0xffff) as u16, 3).map(u32::from),
+            Self::SatPackU8I16 => Some(sat_pack_u8_i16(s0)),
+            Self::FractF16 => f16_fract((s0 & 0xffff) as u16).map(u32::from),
+            Self::FrexpMantF16 => f16_frexp_mant((s0 & 0xffff) as u16).map(u32::from),
+            Self::FrexpExpI16F16 => Some(f16_frexp_exp((s0 & 0xffff) as u16)),
+            Self::FractF32 => f32_fract(s0),
+            Self::FrexpMantF32 => f32_frexp_mant(s0),
+            Self::FrexpExpI32F32 => Some(f32_frexp_exp(s0)),
+            _ if self.is_float() => round_f32(self, s0),
+            _ => Some(self.apply_integer(s0)),
         }
-        Some(self.apply_integer(s0))
     }
 
     fn apply_integer(self, s0: u32) -> u32 {
@@ -913,6 +1987,543 @@ impl VectorUnary {
             _ => unreachable!("binary32 rounding is handled by round_f32"),
         }
     }
+}
+
+/// Exact binary16 to binary32 conversion of the low 16 bits (guide 12.8).
+/// Exact binary32 to binary16 conversion with round-toward-zero (guide 12.7,
+/// printed page 135). NaN is outside the verified domain.
+fn f32_to_f16_rtz_bits(bits: u32) -> Option<u16> {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let raw_exp = (bits >> 23) & 0xff;
+    let fraction = bits & 0x7f_ffff;
+    if raw_exp == 0xff {
+        return (fraction == 0).then_some(sign | 0x7c00);
+    }
+    if raw_exp == 0 {
+        return Some(sign);
+    }
+    let exponent = raw_exp as i32 - 127;
+    if exponent > 15 {
+        return Some(sign | 0x7c00);
+    }
+    let significand = fraction | 0x80_0000;
+    if exponent >= -14 {
+        let e16 = (exponent + 15) as u16;
+        let mantissa = ((significand >> 13) & 0x3ff) as u16;
+        return Some(sign | (e16 << 10) | mantissa);
+    }
+    let shift = (-exponent - 1) as u32;
+    let value = if shift >= 32 { 0 } else { significand >> shift };
+    Some(sign | (value & 0xffff) as u16)
+}
+
+/// Exact binary16 scaling by `2^exponent` (guide 12.7), with round-to-nearest-
+/// even only when a subnormal result loses bits. `None` for a NaN input.
+fn f16_ldexp(bits: u16, exponent_bits: u16) -> Option<u16> {
+    let sign = bits & 0x8000;
+    let raw = (bits >> 10) & 0x1f;
+    let fraction = bits & 0x3ff;
+    if raw == 31 {
+        return ((bits & 0x3ff) == 0).then_some(bits);
+    }
+    if raw == 0 && fraction == 0 {
+        return Some(sign);
+    }
+    let mut mag = u32::from(if raw == 0 { fraction } else { 1024 + fraction });
+    let mut exp =
+        if raw == 0 { -24 } else { i32::from(raw) - 25 } + i32::from(exponent_bits as i16);
+    if exp > 5 {
+        return Some(sign | 0x7c00);
+    }
+    while mag < 1024 && exp > -24 {
+        mag <<= 1;
+        exp -= 1;
+    }
+    if mag >= 1024 && exp >= -24 {
+        return Some(sign | (((exp + 25) as u16) << 10) | ((mag - 1024) as u16));
+    }
+    let shift = -(exp + 24);
+    let mut q = 0u32;
+    if shift == 0 {
+        q = mag;
+    } else if shift < 32 {
+        q = mag >> shift as u32;
+        let mask = (1u32 << shift as u32) - 1;
+        let remainder = mag & mask;
+        let halfway = 1u32 << (shift - 1) as u32;
+        if remainder > halfway || (remainder == halfway && q & 1 != 0) {
+            q += 1;
+        }
+    }
+    Some(sign | if q >= 1024 { 0x0400 } else { q as u16 })
+}
+
+fn f16_to_f32_bits(half: u16) -> u32 {
+    let sign = u32::from(half & 0x8000) << 16;
+    let raw_exp = u32::from((half >> 10) & 0x1f);
+    let fraction = u32::from(half & 0x3ff);
+    if raw_exp == 0 {
+        if fraction == 0 {
+            return sign;
+        }
+        // Normalize the subnormal significand into a binary32 fraction.
+        let mut fraction = fraction;
+        let mut exponent: i32 = -14;
+        while fraction & 0x400 == 0 {
+            fraction <<= 1;
+            exponent -= 1;
+        }
+        return sign | (((exponent + 127) as u32) << 23) | ((fraction & 0x3ff) << 13);
+    }
+    if raw_exp == 31 {
+        return sign | 0x7f80_0000 | (fraction << 13);
+    }
+    sign | ((raw_exp + 127 - 15) << 23) | (fraction << 13)
+}
+
+/// Round binary32 bits to binary16 with round-to-nearest-even on the pinned
+/// allow-denormals mode, or `None` for a NaN input (outside the domain).
+fn f32_to_f16_bits(bits: u32) -> Option<u16> {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let raw_exp = (bits >> 23) & 0xff;
+    let fraction = bits & 0x7f_ffff;
+    if raw_exp == 0xff {
+        return if fraction != 0 {
+            None
+        } else {
+            Some(sign | 0x7c00)
+        };
+    }
+    if raw_exp == 0 {
+        return Some(sign);
+    }
+    let exponent = raw_exp as i32 - 127;
+    let significand = fraction | 0x80_0000;
+    if exponent > 15 {
+        return Some(sign | 0x7c00);
+    }
+    if exponent >= -14 {
+        let mut e16 = (exponent + 15) as u32;
+        let mut mant = (significand >> 13) & 0x3ff;
+        let round = significand & 0x1fff;
+        if round > 0x1000 || (round == 0x1000 && mant & 1 == 1) {
+            mant += 1;
+        }
+        if mant == 0x400 {
+            mant = 0;
+            e16 += 1;
+        }
+        if e16 >= 31 {
+            return Some(sign | 0x7c00);
+        }
+        return Some(sign | ((e16 as u16) << 10) | (mant as u16));
+    }
+    let shift = -exponent - 1;
+    let mut value = if shift >= 32 {
+        0
+    } else {
+        significand >> (shift as u32)
+    };
+    let (guard, sticky) = if shift >= 32 {
+        (false, significand != 0)
+    } else {
+        let sh = shift as u32;
+        if sh == 0 {
+            (false, false)
+        } else {
+            (
+                (significand >> (sh - 1)) & 1 == 1,
+                significand & ((1u32 << (sh - 1)) - 1) != 0,
+            )
+        }
+    };
+    if guard && (sticky || value & 1 == 1) {
+        value += 1;
+    }
+    Some(sign | (value & 0xffff) as u16)
+}
+
+/// Truncating binary16 to unsigned 16-bit conversion with saturation (guide
+/// 12.8, printed page 146). NaN is outside the verified domain.
+fn f16_to_u16_bits(half: u16) -> Option<u16> {
+    let negative = half & 0x8000 != 0;
+    let raw_exp = (half >> 10) & 0x1f;
+    let fraction = u32::from(half & 0x3ff);
+    if raw_exp == 0x1f {
+        return if fraction != 0 {
+            None
+        } else if negative {
+            Some(0)
+        } else {
+            Some(u16::MAX)
+        };
+    }
+    if negative || raw_exp == 0 {
+        return Some(0);
+    }
+    let exponent = i32::from(raw_exp) - 15;
+    let magnitude = u64::from(fraction | 0x400);
+    let shift = 10 - exponent;
+    let value = if shift > 0 {
+        magnitude >> shift as u32
+    } else {
+        magnitude << (-shift) as u32
+    };
+    Some(value.min(u64::from(u16::MAX)) as u16)
+}
+
+/// Truncating binary16 to signed 16-bit conversion with saturation (guide
+/// 12.8, printed page 146). The result is the low 16 two's-complement bits.
+fn f16_to_i16_bits(half: u16) -> Option<u16> {
+    let negative = half & 0x8000 != 0;
+    let raw_exp = (half >> 10) & 0x1f;
+    let fraction = u32::from(half & 0x3ff);
+    if raw_exp == 0x1f {
+        return if fraction != 0 {
+            None
+        } else if negative {
+            Some(0x8000)
+        } else {
+            Some(0x7fff)
+        };
+    }
+    if raw_exp == 0 {
+        return Some(0);
+    }
+    let exponent = i32::from(raw_exp) - 15;
+    let magnitude = i64::from(fraction | 0x400);
+    let shift = 10 - exponent;
+    let value = if shift > 0 {
+        magnitude >> shift as u32
+    } else {
+        magnitude << (-shift) as u32
+    };
+    let value = if negative { -value } else { value };
+    Some(value.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16 as u16)
+}
+
+/// The guide's exact 4-bit signed offset table (page 139): the signed low
+/// nibble scaled by 1/16.
+/// Guide 12.8 rounding of a binary16 value to an integral binary16 value
+/// (printed page 148). Mode 0 truncates, 1 floors, 2 ceilings and 3 rounds to
+/// nearest even on the printed pseudocode. NaN is outside the domain.
+fn f16_integral(half: u16, mode: u8) -> Option<u16> {
+    let sign = half & 0x8000;
+    let raw_exp = (half >> 10) & 0x1f;
+    let fraction = u32::from(half & 0x3ff);
+    if raw_exp == 0x1f {
+        return if fraction != 0 { None } else { Some(half) };
+    }
+    if raw_exp == 0 {
+        if fraction == 0 {
+            return Some(half);
+        }
+        return Some(match mode {
+            0 => sign,
+            1 if sign != 0 => 0xbc00,
+            1 => 0x0000,
+            2 if sign != 0 => 0x8000,
+            2 => 0x3c00,
+            _ => sign,
+        });
+    }
+    let exponent = i32::from(raw_exp) - 15;
+    if exponent >= 11 {
+        return Some(half);
+    }
+    let drop = (10 - exponent) as u32;
+    let magnitude = fraction | 0x400;
+    let whole = magnitude >> drop;
+    let remainder = magnitude & ((1 << drop) - 1);
+    if remainder == 0 {
+        return Some(half);
+    }
+    let negative = sign != 0;
+    let magnitude = match mode {
+        0 => whole,
+        1 if negative => whole + 1,
+        1 => whole,
+        2 if negative => whole,
+        2 => whole + 1,
+        _ => {
+            let half = 1u32 << (drop - 1);
+            whole + u32::from(remainder > half || (remainder == half && whole & 1 == 1))
+        }
+    };
+    Some(f16_from_integer(negative, magnitude))
+}
+
+/// Encode a sign and an integral magnitude as binary16, preserving a negative
+/// zero result. The magnitude is at most 2049.
+fn f16_from_integer(negative: bool, magnitude: u32) -> u16 {
+    let sign = if negative { 0x8000u16 } else { 0 };
+    if magnitude == 0 {
+        return sign;
+    }
+    let top = 31 - magnitude.leading_zeros();
+    let fraction = if top <= 10 {
+        (magnitude << (10 - top)) & 0x3ff
+    } else {
+        0
+    };
+    sign | (((top as u16) + 15) << 10) | fraction as u16
+}
+
+/// Guide 12.8 packed saturation: each signed 16-bit lane clamped to
+/// [-128, 127] and stored as a byte, with the upper destination half zero.
+fn sat_pack_u8_i16(source: u32) -> u32 {
+    let saturate = |lane: u32| -> u32 {
+        let value = i32::from(lane as u16 as i16).clamp(-128, 127) as i8 as u8;
+        u32::from(value)
+    };
+    saturate(source & 0xffff) | (saturate(source >> 16) << 8)
+}
+
+/// Guide 12.8 binary16 fractional part (printed page 149): the exact residual
+/// `S0 - floor(S0)` rounded once to binary16, so negative inputs give a positive
+/// fraction. NaN and infinity produce a NaN result and are outside the domain.
+fn f16_fract(half: u16) -> Option<u16> {
+    let sign = half & 0x8000;
+    let raw_exp = (half >> 10) & 0x1f;
+    let fraction = u32::from(half & 0x3ff);
+    if raw_exp == 0x1f {
+        return None;
+    }
+    if raw_exp == 0 {
+        if fraction == 0 {
+            return Some(0);
+        }
+        return if sign == 0 {
+            Some(half)
+        } else {
+            Some(f16_round(false, u64::from((1u32 << 24) - fraction), -24))
+        };
+    }
+    let exponent = i32::from(raw_exp) - 15;
+    if exponent >= 11 {
+        return Some(0);
+    }
+    let drop = (10 - exponent) as u32;
+    let magnitude = u64::from(fraction | 0x400);
+    let remainder = magnitude & ((1u64 << drop) - 1);
+    if remainder == 0 {
+        return Some(0);
+    }
+    Some(if sign == 0 {
+        f16_round(false, remainder, exponent - 10)
+    } else {
+        f16_round(false, (1u64 << drop) - remainder, exponent - 10)
+    })
+}
+
+/// Guide 12.8 binary16 binary significant (printed page 148): the value
+/// normalized into [0.5, 1). Infinities pass through and zeros keep their sign.
+fn f16_frexp_mant(half: u16) -> Option<u16> {
+    let sign = half & 0x8000;
+    let raw_exp = (half >> 10) & 0x1f;
+    let fraction = half & 0x3ff;
+    if raw_exp == 0x1f {
+        return (fraction == 0).then_some(half);
+    }
+    if raw_exp == 0 {
+        if fraction == 0 {
+            return Some(half);
+        }
+        let mut significand = fraction;
+        while significand & 0x400 == 0 {
+            significand <<= 1;
+        }
+        return Some(sign | (14 << 10) | (significand & 0x3ff));
+    }
+    Some(sign | (14 << 10) | fraction)
+}
+
+/// Guide 12.8 binary16 free exponent (printed page 148): the exponent of the
+/// normalized value, zero for zero, infinity and NaN, as the low 16
+/// two's-complement bits.
+fn f16_frexp_exp(half: u16) -> u32 {
+    let raw_exp = (half >> 10) & 0x1f;
+    let fraction = half & 0x3ff;
+    if raw_exp == 0x1f {
+        return 0;
+    }
+    if raw_exp == 0 {
+        if fraction == 0 {
+            return 0;
+        }
+        let mut significand = fraction;
+        let mut shift = 0i32;
+        while significand & 0x400 == 0 {
+            significand <<= 1;
+            shift += 1;
+        }
+        return u32::from((-13 - shift) as i16 as u16);
+    }
+    u32::from((i32::from(raw_exp) - 14) as i16 as u16)
+}
+
+/// Round `magnitude * 2^exponent` to binary32 with round-to-nearest-even and a
+/// positive sign; the caller passes an exact integer-scaled residual.
+fn f32_from_parts(magnitude: u64, exponent: i32) -> u32 {
+    if magnitude == 0 {
+        return 0;
+    }
+    let top = 63 - magnitude.leading_zeros() as i32;
+    let mut value_exp = exponent + top;
+    if value_exp > 127 {
+        return 0x7f80_0000;
+    }
+    if value_exp >= -126 {
+        let drop = top - 23;
+        let mut mantissa = if drop > 0 {
+            let divisor = 1u64 << drop as u32;
+            let quotient = magnitude / divisor;
+            let remainder = magnitude % divisor;
+            let twice = remainder * 2;
+            quotient + u64::from(twice > divisor || (twice == divisor && quotient % 2 == 1))
+        } else {
+            magnitude << (-drop) as u32
+        };
+        if mantissa == 1 << 24 {
+            mantissa >>= 1;
+            value_exp += 1;
+        }
+        if value_exp > 127 {
+            return 0x7f80_0000;
+        }
+        return ((value_exp + 127) as u32) << 23 | (mantissa as u32 & 0x7f_ffff);
+    }
+    let shift = exponent + 149;
+    if !(0..64).contains(&shift) {
+        return 0;
+    }
+    let mut value = magnitude >> shift as u32;
+    if shift > 0 {
+        let divisor = 1u64 << shift as u32;
+        let remainder = magnitude % divisor;
+        let twice = remainder * 2;
+        if twice > divisor || (twice == divisor && value % 2 == 1) {
+            value += 1;
+        }
+    }
+    value as u32
+}
+
+/// Guide 12.8 binary32 fractional part (printed page 148), the DX rule. NaN and
+/// infinity produce a NaN result and are outside the domain.
+fn f32_fract(bits: u32) -> Option<u32> {
+    let sign = bits >> 31 == 1;
+    let raw_exp = (bits >> 23) & 0xff;
+    let fraction = bits & 0x7f_ffff;
+    if raw_exp == 0xff {
+        return None;
+    }
+    if raw_exp == 0 {
+        if fraction == 0 {
+            return Some(0);
+        }
+        return if sign { Some(0x3f80_0000) } else { Some(bits) };
+    }
+    let exponent = raw_exp as i32 - 127;
+    if exponent >= 23 {
+        return Some(0);
+    }
+    let magnitude = u64::from(fraction | 0x80_0000);
+    if !sign {
+        if exponent < 0 {
+            return Some(bits);
+        }
+        let drop = (23 - exponent) as u32;
+        let remainder = magnitude & ((1u64 << drop) - 1);
+        if remainder == 0 {
+            return Some(0);
+        }
+        return Some(f32_from_parts(remainder, exponent - 23));
+    }
+    if exponent <= -26 {
+        return Some(0x3f80_0000);
+    }
+    let drop = (23 - exponent) as u32;
+    let remainder = magnitude & ((1u64 << drop) - 1);
+    if remainder == 0 {
+        return Some(0);
+    }
+    Some(f32_from_parts((1u64 << drop) - remainder, exponent - 23))
+}
+
+/// Guide 12.8 binary32 binary significant (printed page 148). Infinities pass
+/// through; zeros keep their sign; NaN is outside the domain.
+fn f32_frexp_mant(bits: u32) -> Option<u32> {
+    let sign = bits & 0x8000_0000;
+    let raw_exp = (bits >> 23) & 0xff;
+    let fraction = bits & 0x7f_ffff;
+    if raw_exp == 0xff {
+        return (fraction == 0).then_some(bits);
+    }
+    if raw_exp == 0 {
+        if fraction == 0 {
+            return Some(bits);
+        }
+        let mut significand = fraction;
+        while significand & 0x80_0000 == 0 {
+            significand <<= 1;
+        }
+        return Some(sign | (126 << 23) | (significand & 0x7f_ffff));
+    }
+    Some(sign | (126 << 23) | fraction)
+}
+
+/// Guide 12.8 binary32 free exponent (printed page 148), zero for zero,
+/// infinity and NaN.
+fn f32_frexp_exp(bits: u32) -> u32 {
+    let raw_exp = (bits >> 23) & 0xff;
+    let fraction = bits & 0x7f_ffff;
+    if raw_exp == 0xff {
+        return 0;
+    }
+    if raw_exp == 0 {
+        if fraction == 0 {
+            return 0;
+        }
+        let mut significand = fraction;
+        let mut shift = 0i32;
+        while significand & 0x80_0000 == 0 {
+            significand <<= 1;
+            shift += 1;
+        }
+        return (-125 - shift) as u32;
+    }
+    (raw_exp as i32 - 126) as u32
+}
+
+fn i4_to_f32_bits(value: u32) -> u32 {
+    const TABLE: [u32; 16] = [
+        0x0000_0000,
+        0x3d80_0000,
+        0x3e00_0000,
+        0x3e40_0000,
+        0x3e80_0000,
+        0x3ea0_0000,
+        0x3ec0_0000,
+        0x3ee0_0000,
+        0xbf00_0000,
+        0xbee0_0000,
+        0xbec0_0000,
+        0xbea0_0000,
+        0xbe80_0000,
+        0xbe40_0000,
+        0xbe00_0000,
+        0xbd80_0000,
+    ];
+    TABLE[(value & 0xf) as usize]
+}
+
+fn u16_to_f16_bits(value: u16) -> u16 {
+    f32_to_f16_bits(f32::from(value).to_bits()).expect("a 16-bit integer is not NaN")
+}
+
+fn i16_to_f16_bits(value: i16) -> u16 {
+    f32_to_f16_bits(f32::from(value).to_bits()).expect("a 16-bit integer is not NaN")
 }
 
 /// Guide 12.8 binary32 rounding of S0 to an integral value.
@@ -963,8 +2574,8 @@ fn round_f32(kind: VectorUnary, s0: u32) -> Option<u32> {
 
 /// Execute original little-endian gfx1030 bytes with the synthetic binding ABI.
 ///
-/// Each dispatched lane reads the corresponding input word and may write only
-/// its own output word. Integer operations are exact modulo 2^32.
+/// Lanes share a zero-initialized output image for bounded indexed memory
+/// operations. Integer operations are exact modulo 2^32.
 pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
     if input.is_empty() || input.len() > MAX_INPUT_WORDS {
         return Err(error(0, "input word count outside reference limits"));
@@ -982,16 +2593,41 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
                 ));
             }
             Op::Load {
-                index, resource, ..
-            } if (index, resource) != (0, 0) => {
+                resource,
+                index,
+                width,
+                ..
+            } if resource != 0
+                || (index != 0
+                    && !matches!(
+                        width,
+                        BufferLoadWidth::Dword
+                            | BufferLoadWidth::Dwordx2
+                            | BufferLoadWidth::Dwordx4
+                    )) =>
+            {
                 return Err(error(
                     instruction.offset,
                     "load outside synthetic binding ABI",
                 ));
             }
             Op::Store {
-                index, resource, ..
-            } if (index, resource) != (0, 4) => {
+                resource,
+                index,
+                width,
+                ..
+            } if resource != 4
+                || (index != 0
+                    && matches!(width, BufferStoreWidth::Byte | BufferStoreWidth::Short)) =>
+            {
+                return Err(error(
+                    instruction.offset,
+                    "store outside synthetic binding ABI",
+                ));
+            }
+            Op::AtomicAdd { resource, .. } | Op::AtomicCmpSwap { resource, .. }
+                if resource != 4 =>
+            {
                 return Err(error(
                     instruction.offset,
                     "store outside synthetic binding ABI",
@@ -1013,12 +2649,60 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
         return Err(error(code.len(), "missing s_endpgm"));
     }
     // Waves are consecutive groups of 32 dispatch indices; a final partial
-    // wave has absent lanes, which contribute 0 to compare masks.
-    let mut output = Vec::with_capacity(input.len());
-    for wave in input.chunks(32) {
-        output.extend(execute_wave(&program, wave, input)?);
+    // wave has absent lanes, which contribute 0 to compare masks. The output
+    // buffer is one dispatch-wide memory image shared by every wave.
+    let uses_flat = program
+        .iter()
+        .any(|instruction| matches!(instruction.op, Op::FlatLoad { .. } | Op::FlatStore { .. }));
+    let uses_mubuf = program.iter().any(|instruction| {
+        matches!(
+            instruction.op,
+            Op::Load { .. } | Op::Store { .. } | Op::AtomicAdd { .. } | Op::AtomicCmpSwap { .. }
+        )
+    });
+    if uses_flat
+        && program
+            .iter()
+            .any(|instruction| matches!(instruction.op, Op::ImageSample { .. }))
+    {
+        return Err(error(0, "flat and image memory cannot be mixed"));
     }
-    Ok(output)
+    if uses_flat && uses_mubuf {
+        return Err(error(0, "flat and buffer vector memory cannot be mixed"));
+    }
+    if program
+        .iter()
+        .filter(|instruction| matches!(instruction.op, Op::FlatStore { .. }))
+        .count()
+        > 1
+    {
+        return Err(error(0, "multiple flat store instructions"));
+    }
+    let initial_output = if uses_flat || uses_indexed_buffer_memory(&program) {
+        0
+    } else {
+        OUTPUT_POISON
+    };
+    let words = if uses_flat {
+        4 * input.len()
+    } else {
+        input.len()
+    };
+    let mut memory = vec![initial_output; words];
+    let mut normal_writes = vec![false; words];
+    let mut atomic_writes = vec![false; words];
+    for (wave_start, wave) in input.chunks(32).enumerate().map(|(n, wave)| (n * 32, wave)) {
+        execute_wave(
+            &program,
+            wave,
+            input,
+            wave_start,
+            &mut memory,
+            &mut normal_writes,
+            &mut atomic_writes,
+        )?;
+    }
+    Ok(memory)
 }
 
 fn error(offset: usize, detail: &'static str) -> ReferenceError {
@@ -1117,11 +2801,28 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
     let mut program = Vec::new();
     let mut offset = 0;
     while let Some(bytes) = code.get(offset..).filter(|bytes| !bytes.is_empty()) {
+        if bytes.len() < 8
+            && bytes.len() >= 4
+            && matches!(
+                u32::from_le_bytes(bytes[..4].try_into().unwrap()) & 0xfffc_0000,
+                0xe020_0000
+                    | 0xe024_0000
+                    | 0xe028_0000
+                    | 0xe02c_0000
+                    | 0xe030_0000
+                    | 0xe060_0000
+                    | 0xe068_0000
+                    | 0xe070_0000
+            )
+        {
+            return Err(error(offset, "truncated buffer instruction"));
+        }
         let (op, length) = match bytes {
             [
                 0,
-                0x20,
-                opcode @ (0x30 | 0x70),
+                flags @ (0x20 | 0x60),
+                opcode @ (0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 | 0x38 | 0x60 | 0x68 | 0x70
+                | 0x74 | 0x78 | 0xc4 | 0xc8),
                 0xe0,
                 index,
                 data,
@@ -1130,17 +2831,135 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 ..,
             ] => {
                 let (data, index, resource) = (*data, *index, *group * 4);
-                let op = if *opcode == 0x30 {
-                    Op::Load {
+                let glc = *flags == 0x60;
+                let op = match *opcode {
+                    0x20 if !glc => Op::Load {
                         data,
                         index,
                         resource,
+                        width: BufferLoadWidth::U8,
+                    },
+                    0x24 if !glc => Op::Load {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::S8,
+                    },
+                    0x28 if !glc => Op::Load {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::U16,
+                    },
+                    0x2c if !glc => Op::Load {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::S16,
+                    },
+                    0x30 if !glc => Op::Load {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::Dword,
+                    },
+                    0x34 if !glc && data.is_multiple_of(2) => Op::Load {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::Dwordx2,
+                    },
+                    0x38 if !glc && data.is_multiple_of(4) => Op::Load {
+                        data,
+                        index,
+                        resource,
+                        width: BufferLoadWidth::Dwordx4,
+                    },
+                    0x60 if !glc => Op::Store {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Byte,
+                    },
+                    0x68 if !glc => Op::Store {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Short,
+                    },
+                    0x70 if !glc => Op::Store {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Dword,
+                    },
+                    0x74 if !glc && data.is_multiple_of(2) => Op::Store {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Dwordx2,
+                    },
+                    0x78 if !glc && data.is_multiple_of(4) => Op::Store {
+                        data,
+                        index,
+                        resource,
+                        width: BufferStoreWidth::Dwordx4,
+                    },
+                    0xc4 if data.is_multiple_of(2) => Op::AtomicCmpSwap {
+                        data,
+                        index,
+                        resource,
+                        returning: glc,
+                    },
+                    0xc8 => Op::AtomicAdd {
+                        data,
+                        index,
+                        resource,
+                        returning: glc,
+                    },
+                    _ => {
+                        return Err(error(
+                            offset,
+                            "unsupported MUBUF operand alignment or cache bits",
+                        ));
+                    }
+                };
+                (op, 8)
+            }
+            // FLAT/GLOBAL loads and stores (guide 13.1.x): zero immediate
+            // offset, null SADDR 0x7d, no cache-control or LDS bits. SEG=0 is
+            // flat and SEG=2 global; both share the synthetic flat space.
+            [
+                0,
+                0x00 | 0x80,
+                opcode @ (0x30 | 0x38 | 0x70 | 0x78),
+                0xdc,
+                addr,
+                data,
+                0x7d,
+                vdst,
+                ..,
+            ] => {
+                let load = matches!(opcode, 0x30 | 0x38);
+                let dwords = if matches!(opcode, 0x38 | 0x78) { 4 } else { 1 };
+                if load && *data != 0 || !load && *vdst != 0 {
+                    return Err(error(offset, "malformed flat memory operands"));
+                }
+                let data = if load { *vdst } else { *data };
+                if usize::from(data) + dwords > 256 || *addr == u8::MAX {
+                    return Err(error(offset, "flat register range exceeds the file"));
+                }
+                let op = if load {
+                    Op::FlatLoad {
+                        data,
+                        addr: *addr,
+                        dwords: dwords as u8,
                     }
                 } else {
-                    Op::Store {
+                    Op::FlatStore {
                         data,
-                        index,
-                        resource,
+                        addr: *addr,
+                        dwords: dwords as u8,
                     }
                 };
                 (op, 8)
@@ -1256,6 +3075,38 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 };
                 (op, left_length.max(right_length))
             }
+            // SOPC bit tests (guide §12.4): opcodes 12-13 B32, 14-15 B64.
+            [left, right, op @ 12..=15, 0xbf, ..]
+                if (*op < 14 && *left <= 105
+                    || *op >= 14 && *left <= 104 && left.is_multiple_of(2))
+                    && *right <= 105 =>
+            {
+                (
+                    Op::ScalarBitTest {
+                        expected_bit: !op.is_multiple_of(2),
+                        wide: *op >= 14,
+                        src0: *left,
+                        src1: *right,
+                    },
+                    4,
+                )
+            }
+            // SOPC 64-bit unsigned equality compares (guide §12.4): opcodes 18-19.
+            [left, right, op @ 18..=19, 0xbf, ..]
+                if *left <= 104
+                    && left.is_multiple_of(2)
+                    && *right <= 104
+                    && right.is_multiple_of(2) =>
+            {
+                (
+                    Op::ScalarCompare64 {
+                        not_equal: *op == 19,
+                        src0: *left,
+                        src1: *right,
+                    },
+                    4,
+                )
+            }
             // SOPK (guide 13.1.2): ENCODING 0b1011 in bits 28-31, OP 23-27,
             // SDST 16-22 (s0-s105 only), SIMM16 0-15. The format never takes
             // a literal dword (guide 12.2), so the word is always 4 bytes.
@@ -1328,20 +3179,22 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             [
                 lo,
                 hi,
-                opcode @ (0x82 | 0x84 | 0x86 | 0x87 | 0x88),
+                opcode @ (0x82 | 0x84 | 0x86 | 0x87 | 0x88 | 0x89),
                 0xbf,
                 ..,
             ] => {
                 let words = i16::from_le_bytes([*lo, *hi]);
-                let words = usize::try_from(words).map_err(|_| error(offset, "backward branch"))?;
+                let target = usize::try_from(offset as i64 + 4 + i64::from(words) * 4)
+                    .map_err(|_| error(offset, "branch target is outside the stream"))?;
                 (
                     Op::Branch {
-                        target: offset + 4 + words * 4,
+                        target,
                         condition: match opcode {
                             0x84 => BranchCondition::SccZero,
                             0x86 => BranchCondition::VccZero,
                             0x87 => BranchCondition::VccNonzero,
                             0x88 => BranchCondition::ExecZero,
+                            0x89 => BranchCondition::ExecNonzero,
                             _ => BranchCondition::Always,
                         },
                     },
@@ -1486,6 +3339,221 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     if literals == 0 { 8 } else { 12 },
                 )
             }
+            // VOP3 binary16 arithmetic (opcodes 306-309): default modifier
+            // fields only, narrowed float sources and SRC2 inline zero.
+            [
+                dst,
+                modifier_byte,
+                op_low @ (0x32..=0x3a),
+                0xd5,
+                lo,
+                middle,
+                hi,
+                flags,
+                tail @ ..,
+            ] => {
+                if *modifier_byte != 0 || flags & 0xf8 != 0 || hi & 0xfc != 0 || flags & 7 != 2 {
+                    return Err(error(offset, "unsupported VOP3 binary16 modifiers"));
+                }
+                let kind = match op_low {
+                    0x32 => VectorF16::Add,
+                    0x33 => VectorF16::Subtract,
+                    0x34 => VectorF16::SubtractReverse,
+                    0x35 => VectorF16::Multiply,
+                    0x36 => VectorF16::MultiplyAdd,
+                    0x39 => VectorF16::Maximum,
+                    0x3a => VectorF16::Minimum,
+                    _ => return Err(error(offset, "unsupported VOP3 binary16 opcode")),
+                };
+                let selectors = [
+                    u16::from(*lo) | (u16::from(middle & 1) << 8),
+                    u16::from(middle >> 1) | (u16::from(hi & 3) << 7),
+                ];
+                let mut sources = [None, None];
+                let mut literals = 0;
+                for (index, selector) in selectors.into_iter().enumerate() {
+                    sources[index] = match selector {
+                        0..=106 => Some(CompareSource::Scalar(selector as u8)),
+                        256..=511 => Some(CompareSource::Vector(selector as u8)),
+                        255 => {
+                            literals += 1;
+                            let Some(bits) = tail
+                                .get(..4)
+                                .and_then(|word| <[u8; 4]>::try_from(word).ok())
+                            else {
+                                return Err(error(offset, "truncated VOP3 literal"));
+                            };
+                            Some(CompareSource::Immediate(u32::from_le_bytes(bits)))
+                        }
+                        _ => None,
+                    };
+                }
+                if literals > 1 || sources.iter().any(Option::is_none) {
+                    return Err(error(offset, "unsupported VOP3 binary16 source"));
+                }
+                (
+                    Op::VectorF16Vop3(kind, *dst, sources[0].unwrap(), sources[1].unwrap()),
+                    if literals == 0 { 8 } else { 12 },
+                )
+            }
+            // VOP3 three-source binary16 fused multiply-add (opcode 843):
+            // default modifier fields and the narrowed float source domain.
+            [
+                dst,
+                modifier_byte,
+                op_low @ (0x4b | 0x51 | 0x54 | 0x57),
+                0xd7,
+                lo,
+                middle,
+                hi,
+                flags,
+                tail @ ..,
+            ] => {
+                if *modifier_byte != 0 || flags & 0xf8 != 0 {
+                    return Err(error(offset, "unsupported VOP3 binary16 modifiers"));
+                }
+                let kind = match op_low {
+                    0x4b => VectorF16Triple::Fma,
+                    0x51 => VectorF16Triple::Min3,
+                    0x54 => VectorF16Triple::Max3,
+                    _ => VectorF16Triple::Med3,
+                };
+                let selectors = [
+                    u16::from(*lo) | (u16::from(middle & 1) << 8),
+                    u16::from(middle >> 1) | (u16::from(hi & 3) << 7),
+                    u16::from(hi >> 2) | (u16::from(flags & 7) << 6),
+                ];
+                let mut sources = [None, None, None];
+                let mut literals = 0;
+                for (index, selector) in selectors.into_iter().enumerate() {
+                    sources[index] = match selector {
+                        0..=106 => Some(CompareSource::Scalar(selector as u8)),
+                        256..=511 => Some(CompareSource::Vector(selector as u8)),
+                        255 => {
+                            literals += 1;
+                            let Some(bits) = tail
+                                .get(..4)
+                                .and_then(|word| <[u8; 4]>::try_from(word).ok())
+                            else {
+                                return Err(error(offset, "truncated VOP3 literal"));
+                            };
+                            Some(CompareSource::Immediate(u32::from_le_bytes(bits)))
+                        }
+                        _ => None,
+                    };
+                }
+                if literals > 1 || sources.iter().any(Option::is_none) {
+                    return Err(error(offset, "unsupported VOP3 binary16 source"));
+                }
+                (
+                    Op::VectorF16TernaryVop3(
+                        kind,
+                        *dst,
+                        sources[0].unwrap(),
+                        sources[1].unwrap(),
+                        sources[2].unwrap(),
+                    ),
+                    if literals == 0 { 8 } else { 12 },
+                )
+            }
+            // VOP3 binary16 bitwise pack (opcode 785): default modifier fields,
+            // narrowed float sources and SRC2 inline zero.
+            [
+                dst,
+                modifier_byte,
+                0x11,
+                0xd7,
+                lo,
+                middle,
+                hi,
+                flags,
+                tail @ ..,
+            ] => {
+                if *modifier_byte != 0 || flags & 0xf8 != 0 || hi & 0xfc != 0 || flags & 7 != 2 {
+                    return Err(error(offset, "unsupported VOP3 binary16 modifiers"));
+                }
+                let mut sources = [None, None];
+                let mut literals = 0;
+                for (index, selector) in [
+                    u16::from(*lo) | (u16::from(middle & 1) << 8),
+                    u16::from(middle >> 1) | (u16::from(hi & 3) << 7),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    sources[index] = match selector {
+                        0..=106 => Some(CompareSource::Scalar(selector as u8)),
+                        256..=511 => Some(CompareSource::Vector(selector as u8)),
+                        255 => {
+                            literals += 1;
+                            let Some(bits) = tail
+                                .get(..4)
+                                .and_then(|word| <[u8; 4]>::try_from(word).ok())
+                            else {
+                                return Err(error(offset, "truncated VOP3 literal"));
+                            };
+                            Some(CompareSource::Immediate(u32::from_le_bytes(bits)))
+                        }
+                        _ => None,
+                    };
+                }
+                if literals > 1 || sources.iter().any(Option::is_none) {
+                    return Err(error(offset, "unsupported VOP3 binary16 source"));
+                }
+                (
+                    Op::VectorPackF16Vop3(*dst, sources[0].unwrap(), sources[1].unwrap()),
+                    if literals == 0 { 8 } else { 12 },
+                )
+            }
+            // VOP3 binary16 multiply by a power of two (opcode 315): default
+            // modifier fields and the narrowed float source domain.
+            [
+                dst,
+                modifier_byte,
+                0x3b,
+                0xd5,
+                lo,
+                middle,
+                hi,
+                flags,
+                tail @ ..,
+            ] => {
+                if *modifier_byte != 0 || flags & 0xf8 != 0 || hi & 0xfc != 0 || flags & 7 != 2 {
+                    return Err(error(offset, "unsupported VOP3 binary16 modifiers"));
+                }
+                let mut sources = [None, None];
+                let mut literals = 0;
+                for (index, selector) in [
+                    u16::from(*lo) | (u16::from(middle & 1) << 8),
+                    u16::from(middle >> 1) | (u16::from(hi & 3) << 7),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    sources[index] = match selector {
+                        0..=106 => Some(CompareSource::Scalar(selector as u8)),
+                        256..=511 => Some(CompareSource::Vector(selector as u8)),
+                        255 => {
+                            literals += 1;
+                            let Some(bits) = tail
+                                .get(..4)
+                                .and_then(|word| <[u8; 4]>::try_from(word).ok())
+                            else {
+                                return Err(error(offset, "truncated VOP3 literal"));
+                            };
+                            Some(CompareSource::Immediate(u32::from_le_bytes(bits)))
+                        }
+                        _ => None,
+                    };
+                }
+                if literals > 1 || sources.iter().any(Option::is_none) {
+                    return Err(error(offset, "unsupported VOP3 binary16 source"));
+                }
+                (
+                    Op::VectorLdexpF16Vop3(*dst, sources[0].unwrap(), sources[1].unwrap()),
+                    if literals == 0 { 8 } else { 12 },
+                )
+            }
             // Guide §§12.7.1, 12.9.1, 12.12 and 13.3.4: VOP3A extends
             // VOP2 by 0x100 and preserves the VOPC opcode. This subset
             // fixes unused SRC2 to inline 0 and excludes FP ABS/NEG/OMOD,
@@ -1495,10 +3563,10 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 dst,
                 modifier_byte,
                 op,
-                tag @ (0xd4 | 0xd5),
+                tag @ 0xd4..=0xd7,
                 lo,
                 middle,
-                hi @ 2..=3,
+                hi,
                 flags,
                 ..,
             ] if middle & 1 != 0 => {
@@ -1506,28 +3574,75 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 let src1 = (middle >> 1) | ((hi & 1) << 7);
                 let abs = modifier_byte & 7;
                 let neg = flags >> 5;
-                let float = matches!(op, 1..=6);
+                let float = matches!(op, 0..=15);
+                let opcode = u16::from(*op) | (u16::from(*tag & 3) << 8);
+                let src2 = (hi >> 2) | ((flags & 3) << 6);
+                let int3_valid =
+                    *modifier_byte == 0 && flags >> 3 == 0 && hi & 2 != 0 && flags & 4 != 0;
                 // SRC2 is inline zero, OMOD/CLAMP/OP_SEL are clear, and the
                 // unused third input has neither ABS nor NEG. For integer
                 // compares every input modifier is clear as well.
                 let modifiers_valid = flags & 0x9f == 0x02
+                    && hi & 0xfc == 0
                     && modifier_byte & 0xf8 == 0
                     && abs & 4 == 0
                     && neg & 4 == 0
                     && (float || (abs == 0 && neg == 0));
                 match tag {
-                    0xd4 if modifiers_valid
-                        && matches!(op, 128..=135 | 192..=199)
-                        && *dst <= 106 =>
+                    0xd5 if opcode == 257
+                        && *modifier_byte == 0
+                        && flags >> 3 == 0
+                        && hi & 2 != 0
+                        && src2 == 106 =>
                     {
+                        (
+                            Op::VectorInteger(VectorInteger::Select, *dst, src0, src1),
+                            8,
+                        )
+                    }
+                    0xd5 if matches!(opcode, 296..=298)
+                        && *modifier_byte == 106
+                        && flags >> 3 == 0
+                        && hi & 2 != 0
+                        && src2 == 106 =>
+                    {
+                        (
+                            Op::VectorInteger(
+                                VectorInteger::from_opcode(*op)
+                                    .ok_or_else(|| error(offset, "unsupported VOP3SDST opcode"))?,
+                                *dst,
+                                src0,
+                                src1,
+                            ),
+                            8,
+                        )
+                    }
+                    0xd4 if modifiers_valid
+                        && hi & 2 != 0
+                        && matches!(
+                            op,
+                            128..=135 | 137..=142 | 160..=167 | 169..=174 | 192..=199 | 224..=231
+                        )
+                        && *dst <= 106
+                        && (!matches!(op, 160..=167 | 224..=231)
+                            || (*lo != 255 && src1 != 255)) =>
+                    {
+                        let (width, signed) = match op {
+                            128..=135 => (CompareWidth::Word, true),
+                            137..=142 => (CompareWidth::Half, true),
+                            160..=167 => (CompareWidth::Double, true),
+                            169..=174 => (CompareWidth::Half, false),
+                            224..=231 => (CompareWidth::Double, false),
+                            _ => (CompareWidth::Word, false),
+                        };
                         (
                             Op::CompareVop3 {
                                 dst: *dst,
                                 comparison: Comparison {
                                     offset: op & 7,
-                                    signed: *op < 192,
+                                    signed,
                                 },
-                                width: CompareWidth::Word,
+                                width,
                                 src0,
                                 src1,
                                 abs,
@@ -1536,7 +3651,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             8,
                         )
                     }
-                    0xd4 if modifiers_valid && float && *dst <= 106 => (
+                    0xd4 if modifiers_valid && hi & 2 != 0 && float && *dst <= 106 => (
                         Op::CompareVop3 {
                             dst: *dst,
                             comparison: Comparison {
@@ -1551,19 +3666,91 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         },
                         8,
                     ),
-                    0xd5 if modifiers_valid && abs == 0 && neg == 0 && *op == 37 => {
+                    0xd5..=0xd7
+                        if int3_valid && VectorIntegerTernary::from_opcode(opcode).is_some() =>
+                    {
+                        (
+                            Op::VectorIntegerTernary(
+                                VectorIntegerTernary::from_opcode(opcode).unwrap(),
+                                *dst,
+                                *lo,
+                                src1,
+                                src2,
+                            ),
+                            8,
+                        )
+                    }
+                    0xd5 if modifiers_valid
+                        && hi & 2 != 0
+                        && abs == 0
+                        && neg == 0
+                        && matches!(op, 3..=5 | 8 | 15 | 16) =>
+                    {
+                        let kind = VectorFloat::from_opcode(*op)
+                            .ok_or_else(|| error(offset, "unsupported VOP3 opcode"))?;
+                        (
+                            Op::VectorFloatVop3(
+                                kind,
+                                *dst,
+                                CompareSource::Vector(*lo),
+                                CompareSource::Vector(src1),
+                                0,
+                                0,
+                            ),
+                            8,
+                        )
+                    }
+                    0xd5 if modifiers_valid
+                        && abs == 0
+                        && neg == 0
+                        && matches!(
+                            op,
+                            133 | 134 | 138..=141 | 145..=148 | 161..=164 | 183..=187
+                                | 208..=211 | 217..=223
+                        )
+                        && middle >> 1 == 0
+                        && hi & 3 == 1 =>
+                    {
+                        let kind = VectorUnary::from_opcode(*op - 128)
+                            .ok_or_else(|| error(offset, "unsupported VOP3 opcode"))?;
+                        (Op::VectorUnary(kind, *dst, src0), 8)
+                    }
+                    0xd5 if modifiers_valid
+                        && hi & 2 != 0
+                        && abs == 0
+                        && neg == 0
+                        && matches!(op, 22 | 24 | 26..=29) =>
+                    {
+                        let operator = match op {
+                            22 => VectorAlu::ShiftRight,
+                            24 => VectorAlu::ArithmeticShiftRight,
+                            26 => VectorAlu::ShiftLeft,
+                            27 => VectorAlu::And,
+                            28 => VectorAlu::Or,
+                            _ => VectorAlu::Xor,
+                        };
+                        (Op::Vector(operator, *dst, *lo, src1), 8)
+                    }
+                    0xd5 if modifiers_valid && hi & 2 != 0 && abs == 0 && neg == 0 && *op == 37 => {
                         (Op::Add(*dst, *lo, src1), 8)
                     }
-                    0xd5 if modifiers_valid && abs == 0 && neg == 0 => (
-                        Op::VectorInteger(
-                            VectorInteger::from_opcode(*op)
-                                .ok_or_else(|| error(offset, "unsupported VOP3 opcode"))?,
-                            *dst,
-                            src0,
-                            src1,
-                        ),
-                        8,
-                    ),
+                    0xd5 if modifiers_valid
+                        && hi & 2 != 0
+                        && abs == 0
+                        && neg == 0
+                        && !matches!(opcode, 257 | 296..=298) =>
+                    {
+                        (
+                            Op::VectorInteger(
+                                VectorInteger::from_opcode(*op)
+                                    .ok_or_else(|| error(offset, "unsupported VOP3 opcode"))?,
+                                *dst,
+                                src0,
+                                src1,
+                            ),
+                            8,
+                        )
+                    }
                     _ => return Err(error(offset, "unsupported VOP3 opcode or destination")),
                 }
             }
@@ -1618,6 +3805,22 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 let (src0, length) =
                     decode_vector_source(*lo, *packed, tail, offset, "unsupported VOP2 source")?;
                 (Op::VectorFloat(kind, dst, src0, vsrc1), length)
+            }
+            // VOP2 binary16 forms: same fields; inline integer constants are
+            // refused for the float source.
+            [lo, packed, upper, tag @ 0x00..=0x7b, tail @ ..]
+                if VectorF16::from_opcode(tag >> 1).is_some() =>
+            {
+                let kind = VectorF16::from_opcode(tag >> 1).unwrap();
+                let dst = (upper >> 1) | ((tag & 1) << 7);
+                let vsrc1 = (packed >> 1) | ((upper & 1) << 7);
+                let selector = u16::from(*lo) | (u16::from(packed & 1) << 8);
+                if (128..=208).contains(&selector) {
+                    return Err(error(offset, "integer inline constant as binary16 source"));
+                }
+                let (src0, length) =
+                    decode_vector_source(*lo, *packed, tail, offset, "unsupported VOP2 source")?;
+                (Op::VectorF16(kind, dst, src0, vsrc1), length)
             }
             // VOP2 integer forms (bit 31 = 0): OP bits 25-30, VDST 17-24,
             // VSRC1 9-16, SRC0 0-8.
@@ -1688,6 +3891,183 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 };
                 (Op::Move(dst, src), length)
             }
+            // VOP3P (guide 13.3.6, printed pages 263-265): ENCODING 0b110011
+            // in byte 3, VDST in byte 0, the modifier byte 1 (OP_SEL_HI2
+            // default 1, NEG_HI/OP_SEL/CLAMP clear), OP[6:0] in byte 2 and the
+            // three 9-bit selectors, OP_SEL_HI and NEG in the second dword.
+            [dst, mods, op, 0xcc..=0xcf, lo, middle, high, flags, ..] => {
+                let f16 = matches!(op, 14..=18);
+                let dot = matches!(op, 20..=25);
+                // Byte 1 of the first word is bits 15:8: NEG_HI in 10:8,
+                // OP_SEL in 13:11 (bit 3-5), OP_SEL_HI2 in 14 (bit 6) and
+                // CLAMP in 15 (bit 7). The second word's flags byte carries
+                // OP_SEL_HI for SRC1 (bit 4) and SRC2 (bit 3) and NEG in 5-7.
+                let select_low = (*mods >> 3) & 7;
+                let select_high =
+                    ((*flags >> 3) & 1) | (((*flags >> 4) & 1) << 1) | (((*mods >> 6) & 1) << 2);
+                let clamp = *mods & 0x80 != 0;
+                let low_neg = (*flags >> 5) & 7;
+                let high_neg = *mods & 7;
+                if dot {
+                    if *mods != 0x40 || *flags >> 3 != 3 {
+                        return Err(error(offset, "unsupported VOP3P selection or clamp fields"));
+                    }
+                } else {
+                    if !f16 && (low_neg != 0 || high_neg != 0) {
+                        return Err(error(offset, "unsupported VOP3P negate modifiers"));
+                    }
+                    if clamp && !matches!(op, 0 | 2 | 3 | 9 | 10 | 11 | 14..=18) {
+                        return Err(error(offset, "unsupported VOP3P clamp"));
+                    }
+                }
+                let (select_low, select_high) = if !dot && !matches!(op, 0 | 9 | 14) {
+                    (select_low & 0b011, (select_high & 0b011) | 0b100)
+                } else {
+                    (select_low, select_high)
+                };
+                let select = PackedSelect {
+                    low: select_low,
+                    high: select_high,
+                    clamp,
+                };
+                let src0 = u16::from(*lo) | (u16::from(*middle & 1) << 8);
+                let src1 = u16::from(*middle >> 1) | (u16::from(*high & 3) << 7);
+                let src2 = u16::from(*high >> 2) | (u16::from(*flags & 7) << 6);
+                // The batches read VGPRs only; the two-source forms keep the
+                // unused SRC2 selector fields and source at their defaults.
+                if src0 < 256 || src1 < 256 {
+                    return Err(error(offset, "unsupported VOP3P source"));
+                }
+                if !dot && !matches!(op, 0 | 9 | 14) && src2 != 128 {
+                    return Err(error(offset, "unsupported VOP3P SRC2 source"));
+                }
+                if f16 {
+                    let kind = match op {
+                        14 => None,
+                        15 => Some(PackedF16::Add),
+                        16 => Some(PackedF16::Mul),
+                        17 => Some(PackedF16::Min),
+                        18 => Some(PackedF16::Max),
+                        _ => unreachable!("the VOP3P FP16 opcodes are 14-18"),
+                    };
+                    if let Some(kind) = kind {
+                        (
+                            Op::PackedF16(
+                                kind, *dst, src0 as u8, src1 as u8, low_neg, high_neg, select,
+                            ),
+                            8,
+                        )
+                    } else {
+                        if src2 < 256 {
+                            return Err(error(offset, "unsupported VOP3P source"));
+                        }
+                        (
+                            Op::PackedF16Fma(
+                                *dst, src0 as u8, src1 as u8, src2 as u8, low_neg, high_neg, select,
+                            ),
+                            8,
+                        )
+                    }
+                } else {
+                    let dot = match op {
+                        20 => Some(PackedDot::Dot2I16),
+                        21 => Some(PackedDot::Dot2U16),
+                        22 => Some(PackedDot::Dot4I8),
+                        23 => Some(PackedDot::Dot4U8),
+                        24 => Some(PackedDot::Dot8I4),
+                        25 => Some(PackedDot::Dot8U4),
+                        _ => None,
+                    };
+                    if let Some(dot) = dot {
+                        if src2 < 256 {
+                            return Err(error(offset, "unsupported VOP3P source"));
+                        }
+                        (
+                            Op::PackedDot(dot, *dst, src0 as u8, src1 as u8, src2 as u8),
+                            8,
+                        )
+                    } else {
+                        let mad = matches!(op, 0 | 9);
+                        let kind = match op {
+                            0 => PackedAlu::MultiplyAddI16,
+                            1 => PackedAlu::MultiplyLowU16,
+                            2 => PackedAlu::AddI16,
+                            3 => PackedAlu::SubI16,
+                            4 => PackedAlu::ShiftLeftB16,
+                            5 => PackedAlu::ShiftRightB16,
+                            6 => PackedAlu::ArithmeticShiftRightI16,
+                            7 => PackedAlu::MaxI16,
+                            8 => PackedAlu::MinI16,
+                            9 => PackedAlu::MultiplyAddU16,
+                            10 => PackedAlu::AddU16,
+                            11 => PackedAlu::SubU16,
+                            12 => PackedAlu::MaxU16,
+                            13 => PackedAlu::MinU16,
+                            _ => return Err(error(offset, "unsupported VOP3P opcode")),
+                        };
+                        if mad {
+                            if src2 < 256 {
+                                return Err(error(offset, "unsupported VOP3P source"));
+                            }
+                            (
+                                Op::PackedMad(
+                                    kind, *dst, src0 as u8, src1 as u8, src2 as u8, select,
+                                ),
+                                8,
+                            )
+                        } else {
+                            (Op::Packed(kind, *dst, src0 as u8, src1 as u8, select), 8)
+                        }
+                    }
+                }
+            }
+            // DS indexed forms (guide 13.5): bit 16 is reserved clear and bit
+            // 17 GDS is outside the LDS subset. The second word is byte-wise
+            // ADDR, DATA0, DATA1, VDST.
+            [offset0, offset1, op_lo, 0xd8, addr, data0, data1, vdst, ..] if op_lo & 3 == 0 => {
+                let opcode = op_lo >> 2;
+                let combined = u16::from_le_bytes([*offset0, *offset1]);
+                let op = match opcode {
+                    0 => Op::DataShareAtomicAdd {
+                        addr: *addr,
+                        data0: *data0,
+                        offset: combined,
+                    },
+                    13 => Op::DataShareWrite {
+                        addr: *addr,
+                        data0: *data0,
+                        offset: combined,
+                    },
+                    14 => Op::DataShareWrite2 {
+                        addr: *addr,
+                        data0: *data0,
+                        data1: *data1,
+                        offset0: *offset0,
+                        offset1: *offset1,
+                    },
+                    32 => Op::DataShareAtomicAddReturn {
+                        dst: *vdst,
+                        addr: *addr,
+                        data0: *data0,
+                        offset: combined,
+                    },
+                    54 => Op::DataShareRead {
+                        dst: *vdst,
+                        addr: *addr,
+                        offset: combined,
+                    },
+                    55 if *vdst != u8::MAX => Op::DataShareRead2 {
+                        dst: *vdst,
+                        addr: *addr,
+                        offset0: *offset0,
+                        offset1: *offset1,
+                    },
+                    _ => return Err(error(offset, "unsupported DS opcode or destination")),
+                };
+                (op, 8)
+            }
+            [_, _, _, 0xd8, ..] => return Err(error(offset, "unsupported DS encoding")),
+            [0, 0, 0x8a, 0xbf, ..] => (Op::Barrier, 4),
             // MIMG (guide 8.2 and 13.9 Table 100, printed page 277): byte 3
             // carries the ENCODING 0b111100 and the opcode's high bit; byte 2
             // its low six bits and byte 0 its low bit. Non-NSA is two dwords.
@@ -1767,7 +4147,7 @@ fn decode_scalar(
     offset: usize,
 ) -> Result<(Source, usize), ReferenceError> {
     match selector {
-        0..=105 => Ok((Source::Register(selector), 4)),
+        0..=107 => Ok((Source::Register(selector), 4)),
         128..=192 => Ok((Source::Immediate(u32::from(selector - 128)), 4)),
         193..=208 => Ok((
             Source::Immediate(0u32.wrapping_sub(u32::from(selector - 192))),
@@ -1826,17 +4206,343 @@ const VCC_LO: usize = 106;
 const VCC_HI: usize = 107;
 const EXEC_LO: usize = 126;
 
+/// Translates a byte address in the bounded 1024-byte LDS allocation. Guide
+/// 3.6.1: out-of-range writes are discarded and reads return zero. The bounded
+/// Xenora contract rejects a non-dword-aligned b32 access because the guide's
+/// trap behaviour for misaligned indexed DS access is outside this subset.
+type PendingDsReturn = Vec<Option<(u8, u32, Option<(u8, u32)>)>>;
+
+fn ds_index(address: u32, offset: usize) -> Result<Option<usize>, ReferenceError> {
+    if address & 3 != 0 {
+        return Err(error(offset, "misaligned data-share address"));
+    }
+    if address >= 1024 {
+        return Ok(None);
+    }
+    Ok(Some((address / 4) as usize))
+}
+
+fn ds_write(
+    lds: &mut [u32; 256],
+    writes: &mut [bool; 256],
+    address: u32,
+    value: u32,
+    offset: usize,
+) -> Result<(), ReferenceError> {
+    if let Some(index) = ds_index(address, offset)? {
+        if std::mem::replace(&mut writes[index], true) {
+            return Err(error(offset, "overlapping ordinary data-share writes"));
+        }
+        lds[index] = value;
+    }
+    Ok(())
+}
+
+fn ds_read(lds: &[u32; 256], address: u32, offset: usize) -> Result<u32, ReferenceError> {
+    Ok(ds_index(address, offset)?
+        .map(|index| lds[index])
+        .unwrap_or(0))
+}
+
 /// Runs one Wave32 wave in lockstep. Scalar state is shared by the lanes;
 /// VGPRs, transfers and outputs are per lane.
 /// `input` is the wave's words and `buffer` those of the whole dispatch, which a
 /// scalar load addresses.
+/// Values of one outstanding vector-memory read or returning atomic, completed
+/// by `s_waitcnt vmcnt(0)`. Values are captured when the instruction issues;
+/// the input buffer is immutable and atomically read memory cannot be changed
+/// by the same bounded program before the wait.
+struct PendingVmem {
+    writes: Vec<(usize, u8, u32)>,
+}
+
+fn pending_vmem_contains(pending: &Option<PendingVmem>, register: u8) -> bool {
+    pending
+        .as_ref()
+        .is_some_and(|pending| pending.writes.iter().any(|(_, dst, _)| *dst == register))
+}
+
+fn uses_indexed_buffer_memory(program: &[DecodedInstruction]) -> bool {
+    program.iter().any(|instruction| match instruction.op {
+        Op::Load { index, width, .. } if index != 0 || load_dword_span(width) != 1 => true,
+        Op::Store { index, width, .. } if index != 0 || store_dword_span(width) != 1 => true,
+        Op::AtomicAdd { .. } | Op::AtomicCmpSwap { .. } => true,
+        _ => false,
+    })
+}
+
+// A separate address proof uses the first and last of the 4096 possible
+// dispatch indices. For a nonnegative affine expression, checked addition
+// and constant scaling of both endpoints prove every intermediate lane.
+#[derive(Clone, Copy)]
+struct AddressRange {
+    first: u32,
+    last: u32,
+}
+
+impl AddressRange {
+    fn constant(value: u32) -> Self {
+        Self {
+            first: value,
+            last: value,
+        }
+    }
+
+    fn add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            first: self.first.checked_add(other.first)?,
+            last: self.last.checked_add(other.last)?,
+        })
+    }
+
+    fn scale(self, count: Self) -> Option<Self> {
+        if count.first != count.last {
+            return None;
+        }
+        let factor = 1_u32.checked_shl(count.first)?;
+        Some(Self {
+            first: self.first.checked_mul(factor)?,
+            last: self.last.checked_mul(factor)?,
+        })
+    }
+}
+
+struct OutputProof {
+    registers: [Option<AddressRange>; 256],
+    written: std::collections::HashSet<u64>,
+}
+
+impl OutputProof {
+    fn new() -> Self {
+        let mut registers = [None; 256];
+        registers[0] = Some(AddressRange {
+            first: 0,
+            last: (MAX_INPUT_WORDS - 1) as u32,
+        });
+        Self {
+            registers,
+            written: Default::default(),
+        }
+    }
+
+    fn write(&mut self, index: u8, width: u8, offset: usize) -> Result<(), ReferenceError> {
+        let range = self.registers[usize::from(index)].ok_or_else(|| {
+            error(
+                offset,
+                "output index is not a provably affine lane expression",
+            )
+        })?;
+        let step = u64::from(range.last - range.first) / (MAX_INPUT_WORDS as u64 - 1);
+        if step < u64::from(width) {
+            return Err(error(offset, "output lanes are not statically disjoint"));
+        }
+        for lane in 0..MAX_INPUT_WORDS as u64 {
+            let start = u64::from(range.first) + step * lane;
+            for component in 0..u64::from(width) {
+                if !self.written.insert(start + component) {
+                    return Err(error(offset, "overlapping output memory writes"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prove_flat(
+        &self,
+        addr: u8,
+        width: u8,
+        store: bool,
+        offset: usize,
+    ) -> Result<(), ReferenceError> {
+        let aperture = self.registers[usize::from(addr) + 1]
+            .ok_or_else(|| error(offset, "flat aperture selector is not a constant"))?;
+        let expected = u32::from(store);
+        if aperture.first != expected || aperture.last != expected {
+            return Err(error(
+                offset,
+                if store {
+                    "flat store outside the output aperture"
+                } else {
+                    "flat load outside the input aperture"
+                },
+            ));
+        }
+        let range = self.registers[usize::from(addr)].ok_or_else(|| {
+            error(
+                offset,
+                "flat address is not a provably affine lane expression",
+            )
+        })?;
+        let width = u64::from(width) * 4;
+        let start = u64::from(range.first);
+        let step = u64::from(range.last - range.first) / (MAX_INPUT_WORDS as u64 - 1);
+        if !start.is_multiple_of(width)
+            || !step.is_multiple_of(width)
+            || start + width > 16
+            || step > 16
+            || (store && step < width)
+        {
+            return Err(error(
+                offset,
+                "flat address is not provably aligned, in range and disjoint",
+            ));
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self, dst: u8, width: usize) {
+        let start = usize::from(dst);
+        self.registers[start..start + width].fill(None);
+    }
+
+    fn step(
+        &mut self,
+        op: Op,
+        exec: u32,
+        scalar: impl Fn(u8) -> Option<u32>,
+        offset: usize,
+    ) -> Result<(), ReferenceError> {
+        if exec != u32::MAX
+            && matches!(
+                op,
+                Op::Load { .. }
+                    | Op::Store { .. }
+                    | Op::FlatLoad { .. }
+                    | Op::FlatStore { .. }
+                    | Op::AtomicAdd { .. }
+                    | Op::AtomicCmpSwap { .. }
+            )
+        {
+            return Err(error(
+                offset,
+                "vector-memory operation requires statically full EXEC",
+            ));
+        }
+        if exec == 0 {
+            return Ok(());
+        }
+        let get = |slot: u8| self.registers[usize::from(slot)];
+        let (dst, proven) = match op {
+            Op::Store { index, width, .. } => {
+                return self.write(index, store_dword_span(width), offset);
+            }
+            Op::FlatLoad { data, addr, dwords } => {
+                self.prove_flat(addr, dwords, false, offset)?;
+                self.clear(data, usize::from(dwords));
+                return Ok(());
+            }
+            Op::FlatStore { addr, dwords, .. } => {
+                return self.prove_flat(addr, dwords, true, offset);
+            }
+            Op::AtomicAdd {
+                data,
+                index,
+                returning,
+                ..
+            }
+            | Op::AtomicCmpSwap {
+                data,
+                index,
+                returning,
+                ..
+            } => {
+                self.write(index, 1, offset)?;
+                if returning {
+                    self.clear(data, 1);
+                }
+                return Ok(());
+            }
+            Op::Load { data, width, .. } => {
+                self.clear(data, usize::from(load_dword_span(width)));
+                return Ok(());
+            }
+            Op::DataShareRead { dst, .. } | Op::DataShareAtomicAddReturn { dst, .. } => {
+                self.clear(dst, 1);
+                return Ok(());
+            }
+            Op::DataShareRead2 { dst, .. } => {
+                self.clear(dst, 2);
+                return Ok(());
+            }
+            Op::ImageSample { dst, dmask, .. } => {
+                self.clear(dst, dmask.count_ones() as usize);
+                return Ok(());
+            }
+            Op::Swap(dst, src) => {
+                if exec == u32::MAX {
+                    self.registers.swap(usize::from(dst), usize::from(src));
+                } else {
+                    self.clear(dst, 1);
+                    self.clear(src, 1);
+                }
+                return Ok(());
+            }
+            Op::Move(dst, Source::Immediate(bits)) => (dst, Some(AddressRange::constant(bits))),
+            Op::Move(dst, Source::Register(src)) => (dst, get(src)),
+            Op::MoveScalar(dst, src) => (dst, scalar(src).map(AddressRange::constant)),
+            Op::Add(dst, left, right) => (dst, get(left).and_then(|left| left.add(get(right)?))),
+            Op::VectorInteger(VectorInteger::Add, dst, source, right) => {
+                let left = match source {
+                    CompareSource::Vector(src) => get(src),
+                    CompareSource::Immediate(bits) => Some(AddressRange::constant(bits)),
+                    CompareSource::Scalar(src) => scalar(src).map(AddressRange::constant),
+                };
+                (dst, left.and_then(|left| left.add(get(right)?)))
+            }
+            Op::Vector(VectorAlu::ShiftLeft, dst, count, value) => {
+                (dst, get(value).and_then(|value| value.scale(get(count)?)))
+            }
+            Op::Vector(_, dst, ..)
+            | Op::VectorInteger(_, dst, ..)
+            | Op::VectorIntegerTernary(_, dst, ..)
+            | Op::VectorFloat(_, dst, ..)
+            | Op::VectorF16(_, dst, ..)
+            | Op::VectorF16Vop3(_, dst, ..)
+            | Op::VectorF16TernaryVop3(_, dst, ..)
+            | Op::VectorPackF16Vop3(dst, ..)
+            | Op::VectorLdexpF16Vop3(dst, ..)
+            | Op::VectorFloatVop3(_, dst, ..)
+            | Op::VectorTernaryVop3(dst, ..)
+            | Op::Packed(_, dst, ..)
+            | Op::PackedMad(_, dst, ..)
+            | Op::PackedDot(_, dst, ..)
+            | Op::PackedF16(_, dst, ..)
+            | Op::PackedF16Fma(dst, ..)
+            | Op::VectorUnary(_, dst, ..) => (dst, None),
+            _ => return Ok(()),
+        };
+        self.registers[usize::from(dst)] = if exec == u32::MAX { proven } else { None };
+        Ok(())
+    }
+}
+
 fn execute_wave(
     program: &[DecodedInstruction],
-    input: &[u32],
+    wave_input: &[u32],
     buffer: &[u32],
-) -> Result<Vec<u32>, ReferenceError> {
-    let lanes = input.len();
+    wave_start: usize,
+    memory: &mut [u32],
+    normal_writes: &mut [bool],
+    atomic_writes: &mut [bool],
+) -> Result<(), ReferenceError> {
+    let lanes = wave_input.len();
     let mut registers = vec![[None::<u32>; 256]; lanes];
+    let expose_index = uses_indexed_buffer_memory(program)
+        || program.iter().any(|instruction| {
+            matches!(instruction.op, Op::FlatLoad { .. } | Op::FlatStore { .. })
+        });
+    let mut output_proof = expose_index.then(OutputProof::new);
+    let mut scalar_dynamic = [false; 128];
+    let mut runtime_masks = [false; 128];
+    let mut mask_scc = false;
+    let mut proof_scc_dynamic = false;
+    let mut proof_region_end = 0;
+    let mut runtime_branches = Vec::new();
+    for (lane, lane_registers) in registers.iter_mut().enumerate() {
+        if expose_index {
+            lane_registers[0] = Some((wave_start + lane) as u32);
+        }
+    }
     let mut scalars = [None; 128];
     let mut exec = u32::MAX;
     scalars[EXEC_LO] = Some(exec);
@@ -1847,16 +4553,31 @@ fn execute_wave(
     let mut runtime_scc = false;
     // Whether VCC_LO was last written by a compare with nonzero EXEC.
     let mut lane_derived_vcc = false;
-    let mut target = 0;
-    let mut pending_read = None;
+    let mut pending_read: Option<PendingVmem> = None;
     // Destinations of scalar loads without a completed wait, and their values.
     let mut pending_scalars: Vec<(usize, u32)> = Vec::new();
-    let mut pending_write = vec![None; lanes];
-    let mut output = vec![None; lanes];
-    for (position, &DecodedInstruction { offset, op, .. }) in program.iter().enumerate() {
-        if offset < target {
-            continue;
-        }
+    let mut pending_write = vec![false; lanes];
+    let mut store_executed = vec![false; lanes];
+    // Per-lane values of one outstanding returning DS instruction, completed
+    // by `s_waitcnt lgkmcnt(0)`. The first tuple is the first destination.
+    let mut pending_ds_return: Option<PendingDsReturn> = None;
+    // The bounded synthetic workgroup has one 1024-byte LDS allocation,
+    // zero-initialized before the wave starts.
+    let mut lds = [0_u32; 256];
+    // Index-based control flow so backward branches can rewind the cursor;
+    // the fuel bound turns non-terminating loops into execution errors.
+    let mut fuel = 1_000_000usize;
+    let mut pc = 0;
+    while pc < program.len() {
+        fuel = fuel.checked_sub(1).ok_or_else(|| {
+            error(
+                program[pc].offset,
+                "loop does not terminate within the execution budget",
+            )
+        })?;
+        let position = pc;
+        let DecodedInstruction { offset, op, .. } = program[pc];
+        pc += 1;
         let read_scalar = |source| match source {
             Source::Register(register) => {
                 let index = usize::from(register);
@@ -1867,6 +4588,276 @@ fn execute_wave(
             }
             Source::Immediate(value) => Ok(value),
         };
+        let runtime_exec = scalar_dynamic[EXEC_LO];
+        let mask_source = scalar_sources(op).any(|slot| runtime_masks[slot]);
+        let reads_mask_scc = matches!(
+            op,
+            Op::Scalar(
+                ScalarAlu::Select | ScalarAlu::AddWithCarry | ScalarAlu::SubtractWithBorrow,
+                ..
+            ) | Op::ScalarImmediate(ScalarImmediate::ConditionalMove, ..)
+        );
+        let saveexec = matches!(
+            op,
+            Op::ScalarUnary(
+                ScalarUnary::AndSaveExec | ScalarUnary::OrSaveExec | ScalarUnary::XorSaveExec,
+                ..
+            )
+        );
+        let restore = matches!(op, Op::ScalarMove(dst, Source::Register(src))
+            if usize::from(dst) == EXEC_LO && usize::from(src) != VCC_LO && runtime_masks[usize::from(src)]);
+        if (mask_source && !saveexec && !restore) || (reads_mask_scc && mask_scc) {
+            return Err(error(
+                offset,
+                "scalar arithmetic on a run-time mask is unsupported",
+            ));
+        }
+        if let Op::ScalarMove(dst, Source::Register(src)) = op
+            && usize::from(dst) == EXEC_LO
+            && scalar_dynamic[usize::from(src)]
+            && !restore
+        {
+            return Err(error(offset, "EXEC restore requires a saved run-time mask"));
+        }
+        if saveexec && scalar_sources(op).any(|slot| scalar_dynamic[slot] && !runtime_masks[slot]) {
+            return Err(error(
+                offset,
+                "EXEC-writing form requires a known or run-time mask source",
+            ));
+        }
+        if runtime_exec
+            && matches!(
+                op,
+                Op::Load { .. }
+                    | Op::Store { .. }
+                    | Op::FlatLoad { .. }
+                    | Op::FlatStore { .. }
+                    | Op::AtomicAdd { .. }
+                    | Op::AtomicCmpSwap { .. }
+                    | Op::ScalarLoad { .. }
+                    | Op::WaitRead
+                    | Op::WaitWrite
+                    | Op::WaitScalar
+                    | Op::ImageSample { .. }
+                    | Op::DataShareWrite { .. }
+                    | Op::DataShareWrite2 { .. }
+                    | Op::DataShareRead { .. }
+                    | Op::DataShareRead2 { .. }
+                    | Op::DataShareAtomicAdd { .. }
+                    | Op::DataShareAtomicAddReturn { .. }
+                    | Op::Barrier
+            )
+        {
+            return Err(error(
+                offset,
+                "memory and waits require a compile-time EXEC mask",
+            ));
+        }
+        if runtime_exec
+            && matches!(
+                op,
+                Op::VectorFloat(..)
+                    | Op::VectorF16(..)
+                    | Op::VectorF16Vop3(..)
+                    | Op::VectorF16TernaryVop3(..)
+                    | Op::VectorPackF16Vop3(..)
+                    | Op::VectorLdexpF16Vop3(..)
+                    | Op::VectorFloatVop3(..)
+                    | Op::VectorTernaryVop3(..)
+                    | Op::Packed(..)
+                    | Op::PackedMad(..)
+                    | Op::PackedDot(..)
+                    | Op::PackedF16(..)
+                    | Op::PackedF16Fma(..)
+                    | Op::VectorUnary(..)
+                    | Op::Swap(..)
+                    | Op::VectorIntegerTernary(..)
+            )
+        {
+            return Err(error(
+                offset,
+                "instruction is outside the bounded run-time EXEC subset",
+            ));
+        }
+        if runtime_exec
+            && let Op::VectorInteger(kind, ..) = op
+            && !matches!(
+                kind,
+                VectorInteger::Add
+                    | VectorInteger::Select
+                    | VectorInteger::AddCarry
+                    | VectorInteger::SubtractBorrow { .. }
+            )
+        {
+            return Err(error(
+                offset,
+                "instruction is outside the bounded run-time EXEC subset",
+            ));
+        }
+        if let Op::ScalarUnary(kind, _, source) = op {
+            use ScalarUnary::*;
+            let saveexec = matches!(
+                kind,
+                AndSaveExec
+                    | OrSaveExec
+                    | XorSaveExec
+                    | Andn2SaveExec
+                    | Orn2SaveExec
+                    | NandSaveExec
+                    | NorSaveExec
+                    | XnorSaveExec
+                    | Andn1SaveExec
+                    | Orn1SaveExec
+                    | Andn1Wrexec
+                    | Andn2Wrexec
+            );
+            let dynamic_source =
+                matches!(source, Source::Register(src) if scalar_dynamic[usize::from(src)]);
+            if saveexec
+                && (runtime_exec || dynamic_source)
+                && !matches!(kind, AndSaveExec | OrSaveExec | XorSaveExec)
+            {
+                return Err(error(offset, "unsupported run-time EXEC-writing form"));
+            }
+        }
+        if let Some(proof) = &mut output_proof {
+            // An input-dependent branch cannot establish a known address for
+            // a destination written on only one runtime path.
+            let conditional_target = match op {
+                Op::Branch {
+                    target,
+                    condition: BranchCondition::SccZero,
+                } if proof_scc_dynamic => Some(target),
+                Op::Branch {
+                    target,
+                    condition: BranchCondition::VccZero | BranchCondition::VccNonzero,
+                } if scalar_dynamic[VCC_LO] => Some(target),
+                Op::Branch {
+                    target,
+                    condition: BranchCondition::ExecZero | BranchCondition::ExecNonzero,
+                } if scalar_dynamic[EXEC_LO] => Some(target),
+                _ => None,
+            };
+            if let Some(end) = conditional_target {
+                let following = &program[position + 1..];
+                proof_region_end = following
+                    .iter()
+                    .take_while(|insn| insn.offset < end)
+                    .filter_map(|insn| match insn.op {
+                        Op::Branch {
+                            target,
+                            condition: BranchCondition::Always,
+                        } => Some(target),
+                        _ => None,
+                    })
+                    .fold(end, usize::max);
+                for instruction in following
+                    .iter()
+                    .take_while(|insn| insn.offset < proof_region_end)
+                {
+                    proof.step(instruction.op, 1, |_| None, instruction.offset)?;
+                }
+            }
+            let proof_exec = if scalar_dynamic[EXEC_LO] || offset < proof_region_end {
+                1
+            } else {
+                exec
+            };
+            proof.step(
+                op,
+                proof_exec,
+                |src| {
+                    if scalar_dynamic[usize::from(src)] {
+                        None
+                    } else {
+                        scalars[usize::from(src)]
+                    }
+                },
+                offset,
+            )?;
+        }
+        let proof_exec = if runtime_exec { 1 } else { exec };
+        {
+            let source_dynamic = scalar_sources(op).any(|slot| scalar_dynamic[slot]);
+            let old_exec_dynamic = scalar_dynamic[EXEC_LO];
+            if let Some(destination) = scalar_destination(op) {
+                runtime_masks[destination] = match op {
+                    Op::CompareVop3 { dst, .. } => usize::from(dst) != VCC_LO || proof_exec != 0,
+                    _ => restore,
+                };
+                scalar_dynamic[destination] = source_dynamic || runtime_masks[destination];
+            }
+            match op {
+                Op::ScalarLoad { data, dwords, .. } => {
+                    let start = usize::from(data);
+                    scalar_dynamic[start..start + usize::from(dwords)].fill(true);
+                    runtime_masks[start..start + usize::from(dwords)].fill(false);
+                }
+                Op::ScalarUnary(kind, dst, _) => {
+                    use ScalarUnary::*;
+                    match kind {
+                        AndSaveExec | OrSaveExec | XorSaveExec | Andn2SaveExec | Orn2SaveExec
+                        | NandSaveExec | NorSaveExec | XnorSaveExec | Andn1SaveExec
+                        | Orn1SaveExec | Andn1Wrexec | Andn2Wrexec => {
+                            let dynamic = source_dynamic || old_exec_dynamic;
+                            scalar_dynamic[usize::from(dst)] =
+                                if matches!(kind, Andn1Wrexec | Andn2Wrexec) {
+                                    dynamic
+                                } else {
+                                    old_exec_dynamic
+                                };
+                            scalar_dynamic[EXEC_LO] = dynamic;
+                            runtime_masks[usize::from(dst)] = old_exec_dynamic;
+                            runtime_masks[EXEC_LO] = dynamic;
+                            mask_scc = dynamic;
+                            proof_scc_dynamic = dynamic;
+                        }
+                        Not | CountZeros | CountOnes | Absolute => {
+                            proof_scc_dynamic = source_dynamic;
+                            mask_scc = false;
+                        }
+                        _ => {}
+                    }
+                }
+                Op::Scalar(kind, dst, ..) => {
+                    use ScalarAlu::*;
+                    let reads_scc = matches!(kind, AddWithCarry | SubtractWithBorrow | Select);
+                    let dynamic = source_dynamic || (reads_scc && proof_scc_dynamic);
+                    scalar_dynamic[usize::from(dst)] = dynamic;
+                    if !matches!(kind, Select | Multiply | MultiplyHigh { .. } | BitfieldMask) {
+                        proof_scc_dynamic = dynamic;
+                        mask_scc = false;
+                    }
+                }
+                Op::ScalarImmediate(kind, dst, ..) => match kind {
+                    ScalarImmediate::ConditionalMove => {
+                        scalar_dynamic[usize::from(dst)] |= proof_scc_dynamic
+                    }
+                    ScalarImmediate::Compare(_) | ScalarImmediate::Add => {
+                        proof_scc_dynamic = source_dynamic;
+                        mask_scc = false;
+                    }
+                    _ => {}
+                },
+                Op::CompareEqual(..)
+                | Op::ScalarCompare(..)
+                | Op::ScalarCompare64 { .. }
+                | Op::ScalarBitTest { .. } => {
+                    proof_scc_dynamic = source_dynamic;
+                    mask_scc = false;
+                }
+                Op::Compare(..)
+                | Op::WideCompare(..)
+                | Op::VectorInteger(
+                    VectorInteger::AddCarry | VectorInteger::SubtractBorrow { .. },
+                    ..,
+                ) => {
+                    scalar_dynamic[VCC_LO] = proof_exec != 0;
+                    runtime_masks[VCC_LO] = proof_exec != 0;
+                }
+                _ => {}
+            }
+        }
         let runtime = scalar_sources(op).any(|slot| loaded[slot]);
         if let Some(destination) = scalar_destination(op) {
             if pending_scalars.iter().any(|(slot, _)| *slot == destination) {
@@ -1875,10 +4866,7 @@ fn execute_wave(
             loaded[destination] = runtime;
         }
         let read = |lane: usize, register: u8| {
-            if register == 0 {
-                return Err(error(offset, "v0 is reserved for the resource index"));
-            }
-            if pending_read == Some(register) {
+            if pending_vmem_contains(&pending_read, register) {
                 return Err(error(offset, "VGPR read before load wait"));
             }
             registers[lane][usize::from(register)]
@@ -1886,7 +4874,35 @@ fn execute_wave(
         };
         // Lanes that execute a vector ALU instruction under the current EXEC.
         let executes = |lane: usize| exec & (1 << lane) != 0;
-        if exec != u32::MAX {
+        let ds_returning = matches!(
+            op,
+            Op::DataShareRead { .. }
+                | Op::DataShareRead2 { .. }
+                | Op::DataShareAtomicAddReturn { .. }
+        );
+        if ds_returning {
+            let (dst, width) = match op {
+                Op::DataShareRead { dst, .. } | Op::DataShareAtomicAddReturn { dst, .. } => {
+                    (dst, 1)
+                }
+                Op::DataShareRead2 { dst, .. } => (dst, 2),
+                _ => unreachable!(),
+            };
+            if pending_ds_return.is_some() {
+                return Err(error(offset, "overlapping data-share return"));
+            }
+            for slot in usize::from(dst)..usize::from(dst) + width {
+                let register = u8::try_from(slot)
+                    .map_err(|_| error(offset, "data-share destination exceeds v255"))?;
+                if register == 0 || pending_vmem_contains(&pending_read, register) {
+                    return Err(error(
+                        offset,
+                        "data-share return writes immutable or pending VGPR",
+                    ));
+                }
+            }
+        }
+        if exec != u32::MAX || runtime_exec {
             match op {
                 Op::Move(dst, _)
                 | Op::MoveScalar(dst, _)
@@ -1895,8 +4911,13 @@ fn execute_wave(
                 | Op::VectorInteger(_, dst, ..)
                 | Op::VectorFloat(_, dst, ..)
                 | Op::VectorUnary(_, dst, _)
+                | Op::Packed(_, dst, ..)
+                | Op::PackedMad(_, dst, ..)
+                | Op::PackedDot(_, dst, ..)
+                | Op::PackedF16(_, dst, ..)
+                | Op::PackedF16Fma(dst, ..)
                 | Op::Swap(dst, _) => {
-                    if exec != 0
+                    if (exec != 0 || runtime_exec)
                         && registers
                             .iter()
                             .any(|lane| lane[usize::from(dst)].is_none())
@@ -1905,42 +4926,242 @@ fn execute_wave(
                     }
                     // As in translation, an SGPR source must be known even for an inactive lane.
                     if let Op::MoveScalar(_, src) = op
-                        && exec != 0
+                        && (exec != 0 || runtime_exec)
                     {
                         read_scalar(Source::Register(src))?;
                     }
                 }
-                Op::Load { .. } | Op::Store { .. } => {
+                Op::Load { .. }
+                | Op::Store { .. }
+                | Op::FlatLoad { .. }
+                | Op::FlatStore { .. }
+                | Op::AtomicAdd { .. }
+                | Op::AtomicCmpSwap { .. } => {
                     return Err(error(offset, "vector memory requires full Wave32 EXEC"));
+                }
+                Op::DataShareWrite { .. }
+                | Op::DataShareWrite2 { .. }
+                | Op::DataShareRead { .. }
+                | Op::DataShareRead2 { .. }
+                | Op::DataShareAtomicAdd { .. }
+                | Op::DataShareAtomicAddReturn { .. }
+                | Op::Barrier => {
+                    return Err(error(
+                        offset,
+                        "data-share memory or barrier requires full Wave32 EXEC",
+                    ));
                 }
                 _ => {}
             }
         }
+        if runtime_exec {
+            let vgprs = match op {
+                Op::Move(_, Source::Register(src)) => vec![src],
+                Op::Add(_, left, right) | Op::Vector(_, _, left, right) => vec![left, right],
+                Op::VectorInteger(_, _, source, right) => {
+                    let mut registers = vec![right];
+                    match source {
+                        CompareSource::Vector(src) => registers.push(src),
+                        CompareSource::Scalar(src) => {
+                            read_scalar(Source::Register(src))?;
+                        }
+                        CompareSource::Immediate(_) => {}
+                    }
+                    registers
+                }
+                Op::Compare(_, source, right) => {
+                    let mut registers = vec![right];
+                    match source {
+                        CompareSource::Vector(src) => registers.push(src),
+                        CompareSource::Scalar(src) => {
+                            read_scalar(Source::Register(src))?;
+                        }
+                        CompareSource::Immediate(_) => {}
+                    }
+                    registers
+                }
+                _ => Vec::new(),
+            };
+            for register in vgprs {
+                for lane in 0..lanes {
+                    read(lane, register)?;
+                }
+            }
+        }
         // Per-lane results of a vector ALU instruction, applied after all lanes read.
         let mut results: Vec<Option<(u8, u32)>> = vec![None; lanes];
+        // DS_READ2 writes a second consecutive VGPR in the same instruction.
+        let mut second_results: Vec<Option<(u8, u32)>> = vec![None; lanes];
         match op {
-            Op::Load { data: dst, .. } => {
+            Op::Load {
+                data: dst,
+                index,
+                width,
+                ..
+            } => {
+                let ds_pending = pending_ds_return.as_ref().is_some_and(|returned| {
+                    returned.iter().flatten().any(|(first, _, second)| {
+                        let span = usize::from(dst)
+                            ..usize::from(dst) + usize::from(load_dword_span(width));
+                        span.contains(&usize::from(*first))
+                            || second
+                                .is_some_and(|(register, _)| span.contains(&usize::from(register)))
+                    })
+                });
                 if dst == 0 || pending_read.is_some() {
                     return Err(error(
                         offset,
                         "invalid load destination or overlapping load",
                     ));
                 }
-                pending_read = Some(dst);
-            }
-            Op::Store { data: src, .. } => {
+                if ds_pending {
+                    return Err(error(
+                        offset,
+                        "load overlaps an outstanding data-share return",
+                    ));
+                }
+                let dwords = load_dword_span(width);
+                let mut writes = Vec::new();
                 for lane in 0..lanes {
-                    let value = read(lane, src)?;
-                    if pending_write[lane].is_some() || output[lane].is_some() {
+                    let index_value = if index == 0 {
+                        (wave_start + lane) as u32
+                    } else {
+                        read(lane, index)?
+                    };
+                    let word = usize::try_from(index_value).ok();
+                    for component in 0..dwords {
+                        let slot = word.and_then(|word| word.checked_add(usize::from(component)));
+                        let raw = slot.and_then(|slot| buffer.get(slot)).copied().unwrap_or(0);
+                        writes.push((lane, dst + component, load_subword(width, raw)));
+                    }
+                }
+                pending_read = Some(PendingVmem { writes });
+            }
+            Op::FlatLoad {
+                data: dst,
+                addr,
+                dwords,
+            } => {
+                if dst == 0 || pending_read.is_some() {
+                    return Err(error(
+                        offset,
+                        "invalid load destination or overlapping load",
+                    ));
+                }
+                for component in 0..dwords {
+                    if pending_ds_return.as_ref().is_some_and(|returned| {
+                        returned.iter().flatten().any(|(first, _, second)| {
+                            *first == dst + component
+                                || second.is_some_and(|(register, _)| register == dst + component)
+                        })
+                    }) {
+                        return Err(error(offset, "VGPR writes pending a data-share wait"));
+                    }
+                }
+                let width_bytes = u32::from(dwords) * 4;
+                let aperture_words = buffer.len() * 4;
+                let mut writes = Vec::new();
+                for lane in 0..lanes {
+                    let low = read(lane, addr)?;
+                    let high = read(lane, addr + 1)?;
+                    if high != 0 {
+                        return Err(error(offset, "flat load outside the input aperture"));
+                    }
+                    if !low.is_multiple_of(width_bytes) {
+                        return Err(error(offset, "misaligned flat address"));
+                    }
+                    let word = u64::from(low / 4);
+                    for component in 0..u64::from(dwords) {
+                        let slot = word + component;
+                        if slot >= aperture_words as u64 {
+                            return Err(error(offset, "flat address outside the aperture"));
+                        }
+                        let value = buffer.get(slot as usize).copied().unwrap_or(0);
+                        writes.push((lane, dst + component as u8, value));
+                    }
+                }
+                pending_read = Some(PendingVmem { writes });
+            }
+            Op::FlatStore {
+                data: src,
+                addr,
+                dwords,
+            } => {
+                let width_bytes = u32::from(dwords) * 4;
+                for (lane, lane_pending) in pending_write.iter_mut().enumerate() {
+                    let low = read(lane, addr)?;
+                    let high = read(lane, addr + 1)?;
+                    if high != 1 {
+                        return Err(error(offset, "flat store outside the output aperture"));
+                    }
+                    if !low.is_multiple_of(width_bytes) {
+                        return Err(error(offset, "misaligned flat address"));
+                    }
+                    let word = u64::from(low / 4);
+                    let mut values = Vec::new();
+                    for component in 0..dwords {
+                        values.push(read(lane, src + component)?);
+                    }
+                    for (component, value) in values.into_iter().enumerate() {
+                        let slot = word + component as u64;
+                        if slot >= memory.len() as u64 {
+                            return Err(error(offset, "flat address outside the aperture"));
+                        }
+                        let slot = slot as usize;
+                        if normal_writes[slot] {
+                            return Err(error(offset, "overlapping flat output writes"));
+                        }
+                        normal_writes[slot] = true;
+                        memory[slot] = value;
+                    }
+                    if *lane_pending {
                         return Err(error(offset, "multiple writes to the output"));
                     }
-                    pending_write[lane] = Some(value);
+                    *lane_pending = true;
+                    store_executed[lane] = true;
+                }
+            }
+            Op::Store {
+                data: src,
+                index,
+                width,
+                ..
+            } => {
+                for lane in 0..lanes {
+                    if store_executed[lane] {
+                        return Err(error(offset, "multiple writes to the output"));
+                    }
+                    let index_value = if index == 0 {
+                        (wave_start + lane) as u32
+                    } else {
+                        read(lane, index)?
+                    };
+                    let base = usize::try_from(index_value).ok();
+                    let dwords = store_dword_span(width);
+                    for component in 0..dwords {
+                        let value = read(lane, src + component)?;
+                        if let Some(word) =
+                            base.and_then(|base| base.checked_add(usize::from(component)))
+                            && word < memory.len()
+                        {
+                            if normal_writes[word] || atomic_writes[word] {
+                                return Err(error(offset, "overlapping output memory writes"));
+                            }
+                            normal_writes[word] = true;
+                            memory[word] = store_subword(width, memory[word], value);
+                        }
+                    }
+                    pending_write[lane] = true;
+                    store_executed[lane] = true;
                 }
             }
             Op::WaitRead => {
-                if let Some(dst) = pending_read.take() {
-                    for (lane, &word) in input.iter().enumerate() {
-                        results[lane] = Some((dst, word));
+                if let Some(pending) = pending_read.take() {
+                    for (lane, dst, value) in pending.writes {
+                        if dst == 0 {
+                            return Err(error(offset, "write to immutable or pending VGPR"));
+                        }
+                        registers[lane][usize::from(dst)] = Some(value);
                     }
                 }
             }
@@ -1976,14 +5197,171 @@ fn execute_wave(
                     scalars[slot] = Some(value);
                     loaded[slot] = true;
                 }
-            }
-            Op::WaitWrite => {
-                for lane in 0..lanes {
-                    if let Some(value) = pending_write[lane].take() {
-                        output[lane] = Some(value);
+                // LGKM_CNT also returns LDS read/atomic values (guide 4.4).
+                if let Some(returned) = pending_ds_return.take() {
+                    for (lane, entry) in returned.into_iter().enumerate() {
+                        if let Some((dst, value, second)) = entry {
+                            registers[lane][usize::from(dst)] = Some(value);
+                            if let Some((dst, value)) = second {
+                                registers[lane][usize::from(dst)] = Some(value);
+                            }
+                        }
                     }
                 }
             }
+            Op::WaitWrite => {
+                pending_write.fill(false);
+            }
+            Op::AtomicAdd {
+                data,
+                index,
+                returning,
+                ..
+            }
+            | Op::AtomicCmpSwap {
+                data,
+                index,
+                returning,
+                ..
+            } => {
+                let cmpswap = matches!(op, Op::AtomicCmpSwap { .. });
+                if returning && data == 0 {
+                    return Err(error(
+                        offset,
+                        "returning atomic writes immutable index VGPR",
+                    ));
+                }
+                if returning && pending_read.is_some() {
+                    return Err(error(offset, "overlapping vector-memory read"));
+                }
+                let mut writes = Vec::new();
+                for lane in 0..lanes {
+                    let index_value = if index == 0 {
+                        (wave_start + lane) as u32
+                    } else {
+                        read(lane, index)?
+                    };
+                    let word = usize::try_from(index_value).ok();
+                    let source = read(lane, data)?;
+                    let comparand = if cmpswap { read(lane, data + 1)? } else { 0 };
+                    let old = word.and_then(|word| memory.get(word)).copied().unwrap_or(0);
+                    let new = if cmpswap {
+                        if old == comparand { source } else { old }
+                    } else {
+                        old.wrapping_add(source)
+                    };
+                    if let Some(word) = word
+                        && word < memory.len()
+                    {
+                        if normal_writes[word] || atomic_writes[word] {
+                            return Err(error(offset, "overlapping output memory writes"));
+                        }
+                        atomic_writes[word] = true;
+                        memory[word] = new;
+                    }
+                    if returning {
+                        writes.push((lane, data, old));
+                    } else {
+                        *pending_write.get_mut(lane).expect("lane within the wave") = true;
+                    }
+                }
+                if returning {
+                    pending_read = Some(PendingVmem { writes });
+                }
+            }
+            Op::DataShareWrite {
+                addr,
+                data0,
+                offset: immediate,
+            } => {
+                let mut writes = [false; 256];
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let address = read(lane, addr)?.wrapping_add(u32::from(immediate));
+                    let value = read(lane, data0)?;
+                    ds_write(&mut lds, &mut writes, address, value, offset)?;
+                }
+            }
+            Op::DataShareWrite2 {
+                addr,
+                data0,
+                data1,
+                offset0,
+                offset1,
+            } => {
+                let mut writes = [false; 256];
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let base = read(lane, addr)?;
+                    let first = base.wrapping_add(u32::from(offset0) * 4);
+                    let second = base.wrapping_add(u32::from(offset1) * 4);
+                    ds_write(&mut lds, &mut writes, first, read(lane, data0)?, offset)?;
+                    // Guide 12.13: equal OFFSET0/OFFSET1 perform only the first access.
+                    if first != second {
+                        ds_write(&mut lds, &mut writes, second, read(lane, data1)?, offset)?;
+                    }
+                }
+            }
+            Op::DataShareRead {
+                dst,
+                addr,
+                offset: immediate,
+            } => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let address = read(lane, addr)?.wrapping_add(u32::from(immediate));
+                    results[lane] = Some((dst, ds_read(&lds, address, offset)?));
+                }
+            }
+            Op::DataShareRead2 {
+                dst,
+                addr,
+                offset0,
+                offset1,
+            } => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let base = read(lane, addr)?;
+                    let first = base.wrapping_add(u32::from(offset0) * 4);
+                    let second = base.wrapping_add(u32::from(offset1) * 4);
+                    let first_value = ds_read(&lds, first, offset)?;
+                    results[lane] = Some((dst, first_value));
+                    let second_value = if first == second {
+                        first_value
+                    } else {
+                        ds_read(&lds, second, offset)?
+                    };
+                    second_results[lane] = Some((dst + 1, second_value));
+                }
+            }
+            Op::DataShareAtomicAdd {
+                addr,
+                data0,
+                offset: immediate,
+            } => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let address = read(lane, addr)?.wrapping_add(u32::from(immediate));
+                    if let Some(index) = ds_index(address, offset)? {
+                        lds[index] = lds[index].wrapping_add(read(lane, data0)?);
+                    }
+                }
+            }
+            Op::DataShareAtomicAddReturn {
+                dst,
+                addr,
+                data0,
+                offset: immediate,
+            } => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let address = read(lane, addr)?.wrapping_add(u32::from(immediate));
+                    let addend = read(lane, data0)?;
+                    let old = if let Some(index) = ds_index(address, offset)? {
+                        let old = lds[index];
+                        lds[index] = old.wrapping_add(addend);
+                        old
+                    } else {
+                        0
+                    };
+                    results[lane] = Some((dst, old));
+                }
+            }
+            Op::Barrier => {}
             Op::Move(dst, source) => {
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = match source {
@@ -2007,6 +5385,17 @@ fn execute_wave(
             Op::Vector(operator, dst, lhs, rhs) => {
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = vector_alu(operator, read(lane, lhs)?, read(lane, rhs)?);
+                    results[lane] = Some((dst, value));
+                }
+            }
+            Op::VectorIntegerTernary(kind, dst, src0, src1, src2) => {
+                if exec != 0 {
+                    for register in [src0, src1, src2] {
+                        (0..lanes).try_for_each(|lane| read(lane, register).map(|_| ()))?;
+                    }
+                }
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let value = kind.apply(read(lane, src0)?, read(lane, src1)?, read(lane, src2)?);
                     results[lane] = Some((dst, value));
                 }
             }
@@ -2052,7 +5441,7 @@ fn execute_wave(
                 if kind.writes_vcc() {
                     scalars[VCC_LO] = Some(outgoing);
                     scalars[VCC_HI] = None;
-                    lane_derived_vcc = exec != 0;
+                    lane_derived_vcc = exec != 0 || runtime_exec;
                 }
             }
             Op::VectorFloat(kind, dst, src0, src1) => {
@@ -2079,6 +5468,138 @@ fn execute_wave(
                         error(offset, "binary32 operand or result outside domain")
                     })?;
                     results[lane] = Some((dst, value));
+                }
+            }
+            Op::VectorF16(kind, dst, src0, src1) => {
+                if exec != 0 {
+                    match src0 {
+                        CompareSource::Vector(register) => {
+                            (0..lanes).try_for_each(|lane| read(lane, register).map(|_| ()))?
+                        }
+                        CompareSource::Scalar(register) => {
+                            read_scalar(Source::Register(register))?;
+                        }
+                        CompareSource::Immediate(_) => {}
+                    }
+                    (0..lanes).try_for_each(|lane| read(lane, src1).map(|_| ()))?;
+                }
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let s0 = match src0 {
+                        CompareSource::Vector(register) => read(lane, register)?,
+                        CompareSource::Scalar(register) => read_scalar(Source::Register(register))?,
+                        CompareSource::Immediate(bits) => bits,
+                    };
+                    let second = (read(lane, src1)? & 0xffff) as u16;
+                    let value = if kind == VectorF16::MultiplyAdd {
+                        let accumulator = (read(lane, dst)? & 0xffff) as u16;
+                        f16_fma_parts(
+                            Half::parse((s0 & 0xffff) as u16),
+                            Half::parse(second),
+                            Half::parse(accumulator),
+                        )
+                    } else {
+                        kind.apply((s0 & 0xffff) as u16, second)
+                    }
+                    .ok_or_else(|| error(offset, "binary16 operand or result outside domain"))?;
+                    results[lane] = Some((dst, u32::from(value)));
+                }
+            }
+            Op::VectorF16Vop3(kind, dst, src0, src1) => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let read_source = |source: CompareSource| match source {
+                        CompareSource::Vector(register) => read(lane, register),
+                        CompareSource::Scalar(register) => read_scalar(Source::Register(register)),
+                        CompareSource::Immediate(bits) => Ok(bits),
+                    };
+                    let first = (read_source(src0)? & 0xffff) as u16;
+                    let second = (read_source(src1)? & 0xffff) as u16;
+                    let value = if kind == VectorF16::MultiplyAdd {
+                        let accumulator = (read(lane, dst)? & 0xffff) as u16;
+                        f16_fma_parts(
+                            Half::parse(first),
+                            Half::parse(second),
+                            Half::parse(accumulator),
+                        )
+                    } else {
+                        kind.apply(first, second)
+                    }
+                    .ok_or_else(|| error(offset, "binary16 operand or result outside domain"))?;
+                    results[lane] = Some((dst, u32::from(value)));
+                }
+            }
+            Op::VectorF16TernaryVop3(kind, dst, src0, src1, src2) => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let read_source = |source: CompareSource| match source {
+                        CompareSource::Vector(register) => read(lane, register),
+                        CompareSource::Scalar(register) => read_scalar(Source::Register(register)),
+                        CompareSource::Immediate(bits) => Ok(bits),
+                    };
+                    let first = Half::parse((read_source(src0)? & 0xffff) as u16);
+                    let second = Half::parse((read_source(src1)? & 0xffff) as u16);
+                    let third = Half::parse((read_source(src2)? & 0xffff) as u16);
+                    let value = match kind {
+                        VectorF16Triple::Fma => f16_fma_parts(first, second, third),
+                        VectorF16Triple::Min3 => f16_min_parts(
+                            Half::parse(
+                                f16_min_parts(first, second)
+                                    .ok_or_else(|| error(offset, "binary16 NaN outside domain"))?,
+                            ),
+                            third,
+                        ),
+                        VectorF16Triple::Max3 => f16_max_parts(
+                            Half::parse(
+                                f16_max_parts(first, second)
+                                    .ok_or_else(|| error(offset, "binary16 NaN outside domain"))?,
+                            ),
+                            third,
+                        ),
+                        VectorF16Triple::Med3 => {
+                            let high =
+                                f16_max_parts(
+                                    Half::parse(f16_max_parts(first, second).ok_or_else(|| {
+                                        error(offset, "binary16 NaN outside domain")
+                                    })?),
+                                    third,
+                                )
+                                .ok_or_else(|| error(offset, "binary16 NaN outside domain"))?;
+                            if high == first.bits {
+                                f16_max_parts(second, third)
+                            } else if high == second.bits {
+                                f16_max_parts(first, third)
+                            } else {
+                                f16_max_parts(first, second)
+                            }
+                        }
+                    }
+                    .ok_or_else(|| error(offset, "binary16 operand or result outside domain"))?;
+                    results[lane] = Some((dst, u32::from(value)));
+                }
+            }
+            Op::VectorPackF16Vop3(dst, src0, src1) => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let read_source = |source: CompareSource| match source {
+                        CompareSource::Vector(register) => read(lane, register),
+                        CompareSource::Scalar(register) => read_scalar(Source::Register(register)),
+                        CompareSource::Immediate(bits) => Ok(bits),
+                    };
+                    let first = read_source(src0)? & 0xffff;
+                    let second = read_source(src1)? & 0xffff;
+                    results[lane] = Some((dst, first | (second << 16)));
+                }
+            }
+            Op::VectorLdexpF16Vop3(dst, src0, src1) => {
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let read_source = |source: CompareSource| match source {
+                        CompareSource::Vector(register) => read(lane, register),
+                        CompareSource::Scalar(register) => read_scalar(Source::Register(register)),
+                        CompareSource::Immediate(bits) => Ok(bits),
+                    };
+                    let value = f16_ldexp(
+                        (read_source(src0)? & 0xffff) as u16,
+                        (read_source(src1)? & 0xffff) as u16,
+                    )
+                    .ok_or_else(|| error(offset, "binary16 NaN operand outside domain"))?;
+                    results[lane] = Some((dst, u32::from(value)));
                 }
             }
             Op::VectorFloatVop3(kind, dst, src0, src1, abs, neg) => {
@@ -2162,6 +5683,98 @@ fn execute_wave(
                     results[lane] = Some((dst, value));
                 }
             }
+            Op::Packed(kind, dst, src0, src1, select) => {
+                if exec != 0 {
+                    (0..lanes).try_for_each(|lane| {
+                        read(lane, src0)?;
+                        read(lane, src1)?;
+                        Ok::<(), ReferenceError>(())
+                    })?;
+                }
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let value = kind.apply(read(lane, src0)?, read(lane, src1)?, select);
+                    results[lane] = Some((dst, value));
+                }
+            }
+            Op::PackedMad(kind, dst, src0, src1, src2, select) => {
+                if exec != 0 {
+                    (0..lanes).try_for_each(|lane| {
+                        read(lane, src0)?;
+                        read(lane, src1)?;
+                        read(lane, src2)?;
+                        Ok::<(), ReferenceError>(())
+                    })?;
+                }
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let value = PackedAlu::multiply_add(
+                        read(lane, src0)?,
+                        read(lane, src1)?,
+                        read(lane, src2)?,
+                        kind == PackedAlu::MultiplyAddI16,
+                        select,
+                    );
+                    results[lane] = Some((dst, value));
+                }
+            }
+            Op::PackedDot(kind, dst, src0, src1, src2) => {
+                if exec != 0 {
+                    (0..lanes).try_for_each(|lane| {
+                        read(lane, src0)?;
+                        read(lane, src1)?;
+                        read(lane, src2)?;
+                        Ok::<(), ReferenceError>(())
+                    })?;
+                }
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let value = kind.apply(read(lane, src0)?, read(lane, src1)?, read(lane, src2)?);
+                    results[lane] = Some((dst, value));
+                }
+            }
+            Op::PackedF16(kind, dst, src0, src1, low_neg, high_neg, select) => {
+                if exec != 0 {
+                    (0..lanes).try_for_each(|lane| {
+                        read(lane, src0)?;
+                        read(lane, src1)?;
+                        Ok::<(), ReferenceError>(())
+                    })?;
+                }
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let value = kind
+                        .apply(
+                            read(lane, src0)?,
+                            read(lane, src1)?,
+                            low_neg,
+                            high_neg,
+                            select,
+                        )
+                        .ok_or_else(|| {
+                            error(offset, "binary16 operand or result outside domain")
+                        })?;
+                    results[lane] = Some((dst, value));
+                }
+            }
+            Op::PackedF16Fma(dst, src0, src1, src2, low_neg, high_neg, select) => {
+                if exec != 0 {
+                    (0..lanes).try_for_each(|lane| {
+                        read(lane, src0)?;
+                        read(lane, src1)?;
+                        read(lane, src2)?;
+                        Ok::<(), ReferenceError>(())
+                    })?;
+                }
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let value = PackedF16::apply_fma(
+                        read(lane, src0)?,
+                        read(lane, src1)?,
+                        read(lane, src2)?,
+                        low_neg,
+                        high_neg,
+                        select,
+                    )
+                    .ok_or_else(|| error(offset, "binary16 operand or result outside domain"))?;
+                    results[lane] = Some((dst, value));
+                }
+            }
             Op::VectorUnary(kind, dst, src0) => {
                 if exec != 0 {
                     // Sources are checked once for the wave, as for VOP2.
@@ -2199,7 +5812,10 @@ fn execute_wave(
                     swapped.push((lane, read(lane, dst)?, read(lane, src0)?));
                 }
                 if !swapped.is_empty()
-                    && pending_read.is_some_and(|register| register == dst || register == src0)
+                    && (dst == 0
+                        || src0 == 0
+                        || pending_vmem_contains(&pending_read, dst)
+                        || pending_vmem_contains(&pending_read, src0))
                 {
                     return Err(error(offset, "write to immutable or pending VGPR"));
                 }
@@ -2297,6 +5913,37 @@ fn execute_wave(
             Op::ScalarCompare(comparison, lhs, rhs) => {
                 runtime_scc = runtime;
                 scc = Some(comparison.holds(read_scalar(lhs)?, read_scalar(rhs)?));
+            }
+            Op::ScalarCompare64 {
+                not_equal,
+                src0,
+                src1,
+            } => {
+                runtime_scc = runtime;
+                let left_lo = read_scalar(Source::Register(src0))?;
+                let left_hi = read_scalar(Source::Register(src0 + 1))?;
+                let right_lo = read_scalar(Source::Register(src1))?;
+                let right_hi = read_scalar(Source::Register(src1 + 1))?;
+                let equal = left_lo == right_lo && left_hi == right_hi;
+                scc = Some(if not_equal { !equal } else { equal });
+            }
+            Op::ScalarBitTest {
+                expected_bit,
+                wide,
+                src0,
+                src1,
+            } => {
+                runtime_scc = runtime;
+                let lo = read_scalar(Source::Register(src0))?;
+                let hi = if wide {
+                    read_scalar(Source::Register(src0 + 1))?
+                } else {
+                    0
+                };
+                let index = read_scalar(Source::Register(src1))?;
+                let bit = if wide && index & 32 != 0 { hi } else { lo };
+                let bit_is_one = (bit >> (index & 31)) & 1 != 0;
+                scc = Some(bit_is_one == expected_bit);
             }
             // Guide 12.2: SDST is also the second source; SIMM16 is
             // sign-extended except by the unsigned compares.
@@ -2572,7 +6219,7 @@ fn execute_wave(
                 scalars[dst] = Some(mask);
                 if dst == VCC_LO {
                     scalars[VCC_HI] = None;
-                    lane_derived_vcc = exec != 0;
+                    lane_derived_vcc = exec != 0 || runtime_exec;
                 }
             }
             Op::Branch {
@@ -2586,15 +6233,28 @@ fn execute_wave(
                 if tests_vcc && scalars[VCC_LO].is_none() {
                     return Err(error(offset, "branch with uninitialized VCC_LO"));
                 }
-                let tests_runtime_scc = condition == BranchCondition::SccZero && runtime_scc;
-                if (tests_vcc && lane_derived_vcc) || tests_runtime_scc {
+                let tests_runtime_scc =
+                    condition == BranchCondition::SccZero && (runtime_scc || proof_scc_dynamic);
+                let tests_runtime_exec = matches!(
+                    condition,
+                    BranchCondition::ExecZero | BranchCondition::ExecNonzero
+                ) && runtime_exec;
+                let runtime_branch =
+                    (tests_vcc && lane_derived_vcc) || tests_runtime_scc || tests_runtime_exec;
+                if runtime_branch {
+                    if destination <= offset {
+                        return Err(error(offset, "a run-time branch requires a forward target"));
+                    }
+                    runtime_branches.push(offset);
                     check_runtime_region(
                         &program[position + 1..],
                         destination,
                         &registers,
                         &scalars,
-                        exec,
-                        pending_read.is_some() || !pending_scalars.is_empty(),
+                        if runtime_exec { u32::MAX } else { exec },
+                        pending_read.is_some()
+                            || !pending_scalars.is_empty()
+                            || pending_ds_return.is_some(),
                         tests_runtime_scc,
                         offset,
                     )?;
@@ -2607,24 +6267,41 @@ fn execute_wave(
                     BranchCondition::VccZero => scalars[VCC_LO] == Some(0),
                     BranchCondition::VccNonzero => scalars[VCC_LO] != Some(0),
                     BranchCondition::ExecZero => exec == 0,
+                    BranchCondition::ExecNonzero => exec != 0,
                 };
                 if take_branch {
-                    target = destination;
+                    if destination <= offset
+                        && runtime_branches
+                            .iter()
+                            .any(|branch| (destination..=offset).contains(branch))
+                    {
+                        return Err(error(
+                            offset,
+                            "a loop body may not contain a run-time branch region",
+                        ));
+                    }
+                    pc = program
+                        .binary_search_by_key(&destination, |instruction| instruction.offset)
+                        .map_err(|_| {
+                            error(offset, "branch target is not an instruction boundary")
+                        })?;
                 }
             }
             Op::End => {
                 if !pending_scalars.is_empty()
                     || pending_read.is_some()
-                    || pending_write.iter().any(Option::is_some)
+                    || pending_ds_return.is_some()
+                    || pending_write.iter().any(|pending| *pending)
                 {
                     return Err(error(offset, "outstanding transfer at termination"));
                 }
-                return output
-                    .iter()
-                    .map(|value| {
-                        value.ok_or_else(|| error(offset, "lane did not write its output"))
-                    })
-                    .collect();
+                return if memory.len() == 4 * buffer.len()
+                    || store_executed.iter().all(|stored| *stored)
+                {
+                    Ok(())
+                } else {
+                    Err(error(offset, "lane did not write its output"))
+                };
             }
             Op::ImageSample {
                 dst,
@@ -2661,7 +6338,7 @@ fn execute_wave(
                 // Active lanes sample and write one VGPR per DMASK component.
                 // All sources are read before any destination is written, so a
                 // destination may overlap a coordinate register.
-                let mut writes: Vec<(usize, usize, u32)> = Vec::new();
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let u = read(lane, coord)?;
                     let v = read(lane, coord + 1)?;
@@ -2679,7 +6356,7 @@ fn execute_wave(
                         f32::from_bits(v),
                     )
                     .map_err(|detail| error(offset, descriptor_detail(detail)))?;
-                    let mut slot = usize::from(dst);
+                    let mut slot = dst;
                     for component in 0..4u8 {
                         if dmask & (1 << component) == 0 {
                             continue;
@@ -2693,16 +6370,40 @@ fn execute_wave(
                     }
                 }
                 for (lane, dst, value) in writes {
-                    if dst == 0 || pending_read.map(usize::from) == Some(dst) {
+                    if dst == 0 || pending_vmem_contains(&pending_read, dst) {
                         return Err(error(offset, "write to immutable or pending VGPR"));
                     }
-                    registers[lane][dst] = Some(value);
+                    registers[lane][usize::from(dst)] = Some(value);
                 }
             }
         }
-        for (lane, result) in results.into_iter().enumerate() {
-            if let Some((dst, value)) = result {
-                if dst == 0 || pending_read == Some(dst) {
+        if ds_returning {
+            let mut returned = Vec::with_capacity(lanes);
+            for (lane, (result, second)) in results.into_iter().zip(second_results).enumerate() {
+                if let Some((dst, value)) = result {
+                    registers[lane][usize::from(dst)] = None;
+                    let second = second.map(|(register, value)| {
+                        registers[lane][usize::from(register)] = None;
+                        (register, value)
+                    });
+                    returned.push(Some((dst, value, second)));
+                } else {
+                    returned.push(None);
+                }
+            }
+            pending_ds_return = Some(returned);
+            continue;
+        }
+        for (lane, (result, second)) in results.into_iter().zip(second_results).enumerate() {
+            for (dst, value) in [result, second].into_iter().flatten() {
+                let ds_pending = pending_ds_return
+                    .as_ref()
+                    .and_then(|returned| returned.get(lane))
+                    .and_then(|entry| *entry)
+                    .is_some_and(|(first, _, second)| {
+                        first == dst || second.is_some_and(|(register, _)| register == dst)
+                    });
+                if dst == 0 || pending_vmem_contains(&pending_read, dst) || ds_pending {
                     return Err(error(offset, "write to immutable or pending VGPR"));
                 }
                 registers[lane][usize::from(dst)] = Some(value);
@@ -2732,15 +6433,29 @@ fn scalar_destination(op: Op) -> Option<usize> {
 
 /// The normal SGPRs a scalar operation reads, as far as their origin matters.
 fn scalar_sources(op: Op) -> impl Iterator<Item = usize> {
+    let reg = |r| Some(Source::Register(r));
     let sources = match op {
-        Op::ScalarMove(_, source) | Op::ScalarUnary(_, _, source) => [Some(source), None],
+        Op::ScalarMove(_, source) | Op::ScalarUnary(_, _, source) => {
+            [Some(source), None, None, None]
+        }
         Op::Scalar(_, _, left, right)
         | Op::CompareEqual(left, right)
-        | Op::ScalarCompare(_, left, right) => [Some(left), Some(right)],
-        Op::ScalarImmediate(kind, register, _) if kind != ScalarImmediate::Move => {
-            [Some(Source::Register(register)), None]
+        | Op::ScalarCompare(_, left, right) => [Some(left), Some(right), None, None],
+        Op::ScalarCompare64 { src0, src1, .. } => {
+            [reg(src0), reg(src0 + 1), reg(src1), reg(src1 + 1)]
         }
-        _ => [None, None],
+        Op::ScalarBitTest {
+            wide, src0, src1, ..
+        } => [
+            reg(src0),
+            wide.then_some(Source::Register(src0 + 1)),
+            reg(src1),
+            None,
+        ],
+        Op::ScalarImmediate(kind, register, _) if kind != ScalarImmediate::Move => {
+            [reg(register), None, None, None]
+        }
+        _ => [None, None, None, None],
     };
     sources
         .into_iter()
@@ -2770,10 +6485,9 @@ fn check_runtime_region(
     let mut end = end;
     let mut has_else = false;
     let ready = |register: u8| {
-        register != 0
-            && registers
-                .iter()
-                .all(|lane| lane[usize::from(register)].is_some())
+        registers
+            .iter()
+            .all(|lane| lane[usize::from(register)].is_some())
     };
     for instruction in following {
         let offset = instruction.offset;
@@ -2788,6 +6502,9 @@ fn check_runtime_region(
             && !has_else
             && offset + instruction.byte_len == end
         {
+            if target < end {
+                return Err(error(offset, "runtime else requires a forward target"));
+            }
             (end, has_else) = (target, true);
             continue;
         }
@@ -2804,7 +6521,7 @@ fn check_runtime_region(
                 ));
             }
         };
-        if !ready(dst) {
+        if dst == 0 || !ready(dst) {
             return Err(error(
                 offset,
                 "runtime branch skips a write to an uninitialized VGPR",
@@ -2861,11 +6578,27 @@ mod tests {
             execute(&invalid, &[0]).unwrap_err().detail,
             "branch target is not an instruction boundary"
         );
-        invalid[20..22].copy_from_slice(&(-1i16).to_le_bytes());
+    }
+
+    #[test]
+    fn rejects_a_non_terminating_backward_loop() {
+        let code = [0xbf82_ffff_u32, 0xbf81_0000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
         assert_eq!(
-            execute(&invalid, &[0]).unwrap_err().detail,
-            "backward branch"
+            execute(&code, &[0]).unwrap_err().detail,
+            "loop does not terminate within the execution budget"
         );
+    }
+
+    #[test]
+    fn accepts_untaken_backward_branch() {
+        let fixture = include_bytes!("../../../fixtures/rdna2/bitwise-branch.bin");
+        let mut equal = *fixture;
+        equal[17] = 0x87; // SCC set, so the backward s_cbranch_scc0 is not taken.
+        equal[20..22].copy_from_slice(&(-1i16).to_le_bytes());
+        assert_eq!(execute(&equal, &[0, 1]), Ok(vec![0, 0]));
     }
 
     #[test]

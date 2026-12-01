@@ -75,7 +75,7 @@ fn copy_view_to_backing(memory: &GuestMemory, base: u64, length: u64, backing: &
 
 /// Every live view belongs to the running process, since only one process
 /// executes at a time: copy them all out before a spawn suspends it.
-pub(super) fn sync_views_to_backings(state: &Arc<ServicesState>, memory: &GuestMemory) {
+pub(super) fn sync_views_to_backings(state: &ServicesState, memory: &GuestMemory) {
     let views: Vec<ViewEntry> = {
         let objects = state.objects.lock().expect("guest object state");
         objects
@@ -91,7 +91,7 @@ pub(super) fn sync_views_to_backings(state: &Arc<ServicesState>, memory: &GuestM
 
 /// The addresses of the live views, for a spawn to tell apart what the
 /// child creates from what the parent already held.
-pub(super) fn live_view_addresses(state: &Arc<ServicesState>) -> Vec<u64> {
+pub(super) fn live_view_addresses(state: &ServicesState) -> Vec<u64> {
     state
         .objects
         .lock()
@@ -106,7 +106,7 @@ pub(super) fn live_view_addresses(state: &Arc<ServicesState>) -> Vec<u64> {
 /// never unmaps cleanly - its shell memory is sticky - and its guest
 /// memory no longer exists, so its entries would only collide with the
 /// next process's allocations.
-pub(super) fn drop_views_except(state: &Arc<ServicesState>, keep: &[u64]) {
+pub(super) fn drop_views_except(state: &ServicesState, keep: &[u64]) {
     let mut objects = state.objects.lock().expect("guest object state");
     objects.mapping_views.retain(|base, _| keep.contains(base));
 }

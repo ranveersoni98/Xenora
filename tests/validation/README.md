@@ -33,7 +33,7 @@ guide provides class B semantics for the documented AMD target.
 
 | Instructions | Independent evidence |
 | --- | --- |
-| `buffer_load_dword`, `buffer_store_dword` | The synthetic descriptors select separate input and output lane words. High VGPR renaming preserves outputs. Skipped invalid bindings, overlapping input operations and a second store are rejected. |
+| `buffer_load_dword`, `buffer_store_dword`, narrowed sub-dword MUBUF forms | The synthetic descriptors select separate input and output lane words. High VGPR renaming preserves outputs. Sub-dword loads zero/sign extend the low lane subword; byte/halfword stores preserve unwritten poison bytes. Skipped invalid bindings, overlapping input operations and a second store are rejected. |
 | `s_waitcnt vmcnt(0)`, `s_waitcnt_vscnt null, 0`, `s_endpgm` | Pending loads and stores block premature reads and termination. An early end is rejected even when skipped by a branch. A completed store does not discharge a later load. |
 | `v_mov_b32_e32`, `v_add_nc_u32_e64` | Register moves preserve words, and a widened sum reduced modulo 2^32 supplies independent expected outputs. Coverage includes high VGPRs, in-place addition and wrap to zero. |
 | `s_mov_b32`, `s_cmp_eq_u32`, `s_cbranch_scc0`, `s_branch` | SGPR and literal values select independently known branch outputs for both SCC results. The descriptor/ordinary SGPR boundary and invalid branch targets have negative cases. |

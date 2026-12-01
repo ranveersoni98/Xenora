@@ -38,6 +38,16 @@ service ucrtbase.dll _read(fd: i32, buffer: ptr, count: u32) -> i32
 
 NO_BEFORE_SAMPLE = SAMPLE.replace("    before run_pending_writer_for_fd(fd)\n", "")
 
+CALLBACK_SAMPLE = """
+callback kernel32.dll FlsFree(index: u32) -> u32
+    handler fls_free
+    status partial
+    alias api-ms-win-core-fibers-l1-1-0.dll
+    fails invalid index
+    ref fibersapi.h FlsFree
+    test fls_frees_slots
+"""
+
 
 class RuntimeInventory(unittest.TestCase):
     def test_parse_separates_aliases(self):
@@ -48,15 +58,47 @@ class RuntimeInventory(unittest.TestCase):
         self.assertEqual(services[1].library, "ucrtbase.dll")
         self.assertEqual(services[2].before, "run_pending_writer_for_fd(fd)")
 
-    def test_parse_module_service_and_callback_records(self):
-        for kind in ("module_service", "callback"):
+    def test_parse_module_service_record(self):
+        services = parse_services_text(
+            SAMPLE.replace("service kernel32.dll", "module_service kernel32.dll")
+            + CALLBACK_SAMPLE
+        )
+        self.assertEqual(len(services), 4)
+        self.assertTrue(services[0].module_service)
+        self.assertFalse(services[0].callback)
+        self.assertEqual(services[0].key, "kernel32.dll!GetCurrentProcess")
+        self.assertEqual(services[0].aliases, ["api-ms-win-core-processthreads-l1-1-0.dll"])
+        self.assertTrue(services[-1].callback)
+        self.assertTrue(all(not service.module_service for service in services[1:]))
+
+    def test_parse_callback_task_record(self):
+        services = parse_services_text(SAMPLE + CALLBACK_SAMPLE)
+        self.assertEqual(len(services), 4)
+        self.assertTrue(all(not s.callback for s in services[:-1]))
+        task = services[-1]
+        self.assertTrue(task.callback)
+        self.assertEqual(task.key, "kernel32.dll!FlsFree")
+        self.assertEqual(task.signature, "(index: u32) -> u32")
+        self.assertEqual(task.handler, "fls_free")
+        self.assertEqual(task.status, "partial")
+        self.assertEqual(task.aliases, ["api-ms-win-core-fibers-l1-1-0.dll"])
+
+    def test_callback_task_dispatch_shape_is_enforced(self):
+        for kind in ("f32", "f64", "out<8>"):
             with self.subTest(kind=kind):
-                services = parse_services_text(
-                    SAMPLE.replace("service kernel32.dll", f"{kind} kernel32.dll")
-                )
-                self.assertEqual(len(services), 3)
-                self.assertEqual(services[0].key, "kernel32.dll!GetCurrentProcess")
-                self.assertEqual(services[0].aliases, ["api-ms-win-core-processthreads-l1-1-0.dll"])
+                with self.assertRaisesRegex(ValueError, "callback task does not carry"):
+                    parse_services_text(CALLBACK_SAMPLE.replace("index: u32", f"index: {kind}"))
+        with self.assertRaisesRegex(ValueError, "callback task has no before hook"):
+            parse_services_text(
+                CALLBACK_SAMPLE.replace("index: u32", "index: i32")
+                + "    before run_pending_writer_for_fd(index)\n"
+            )
+        with self.assertRaisesRegex(ValueError, "bad service header"):
+            parse_services_text(CALLBACK_SAMPLE.replace("(index: u32)", ""))
+        with self.assertRaisesRegex(ValueError, "invalid callback task parameter"):
+            parse_services_text(CALLBACK_SAMPLE.replace("index: u32", "index"))
+        with self.assertRaisesRegex(ValueError, "duplicate callback task parameter"):
+            parse_services_text(CALLBACK_SAMPLE.replace("index: u32", "index: u32, index: ptr"))
 
     def test_parse_data_export_record(self):
         services = parse_services_text(
@@ -70,6 +112,7 @@ data msvcrt.dll __argc
         )
         self.assertEqual(len(services), 1)
         self.assertEqual(services[0].signature, "variable")
+        self.assertFalse(services[0].callback)
         self.assertEqual(services[0].handler, "")
         self.assertEqual(services[0].provider, "argc_data")
         self.assertEqual(services[0].status, "partial")
@@ -114,6 +157,8 @@ data msvcrt.dll __argc
         self.assertEqual(data["service_count"], inv.service_count)
         self.assertEqual(len(data["services"]), inv.service_count)
         self.assertTrue(all("before" in service for service in data["services"]))
+        self.assertTrue(all(isinstance(service["callback"], bool) for service in data["services"]))
+        self.assertIn("FlsFree", [s["symbol"] for s in data["services"] if s["callback"]])
         self.assertEqual(
             [s["before"] for s in data["services"] if s["before"]],
             ["run_pending_writer_for_stream(stream)", "run_pending_writer_for_fd(fd)"],

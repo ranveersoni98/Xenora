@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1004 |
+| Services with a declared ABI | 1009 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 989 |
-| Unique handler implementations | 913 |
-| Implemented | 212 |
+| Generated adapters | 994 |
+| Unique handler implementations | 918 |
+| Implemented | 217 |
 | Partial | 785 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1004 |
+| Conformance-tested through guest dispatch | 1009 |
 | API-set aliases (not services) | 924 |
 | Independently accepted | 0 |
 
@@ -316,7 +316,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CoTaskMemAlloc` | `(size: u64) -> ptr` | partial | null when the task allocator cannot map the block; a zero size requests the smallest block |
 | `combase.dll!CoTaskMemFree` | `(address: ptr) -> void` | partial | never for the null pointer; Xenora faults the guest for a block the task allocator does not own |
 | `combase.dll!CoTaskMemRealloc` | `(address: ptr, size: u64) -> ptr` | partial | null with the original block unchanged when the grow fails, null after freeing for a zero size, and a guest fault for a block the task allocator does not own |
-| `combase.dll!CoCreateInstance` | `(clsid: ptr, outer: ptr, class_context: u32, iid: ptr, object: ptr) -> i32` | partial | E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; a synthetic class exists only with explicit fixture registration |
+| `combase.dll!CoCreateInstance` | `(clsid: ptr, outer: ptr, class_context: u32, iid: ptr, object: ptr) -> i32` | partial | E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; MMDeviceEnumerator supports local activation; a synthetic class exists only with explicit fixture registration |
 | `combase.dll!CoGetClassObject` | `(clsid: ptr, class_context: u32, server_info: ptr, iid: ptr, object: ptr) -> i32` | partial | uninitialized threads return CO_E_NOTINITIALIZED; ordinary runtime has no registered classes; remote activation is unsupported |
 | `combase.dll!CoCreateInstanceEx` | `(clsid: ptr, outer: ptr, class_context: u32, server_info: ptr, count: u32, results: ptr) -> i32` | partial | validates up to 64 MULTI_QI records; refuses remote or larger requests; ordinary runtime has no registered classes and output records remain unchanged on class lookup failure |
 | `combase.dll!PropVariantClear` | `(variant: ptr) -> i32` | partial | stops the guest for a null pointer, array, vector and by-reference forms, VT_BSTR, VT_UNKNOWN and VT_DISPATCH; their results or release paths are not modelled |
@@ -1011,6 +1011,11 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `libwinpthread-1.dll!pthread_mutex_lock` | `(mutex: ptr) -> u32` | partial | 36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest |
 | `libwinpthread-1.dll!pthread_mutex_unlock` | `(mutex: ptr) -> u32` | implemented | 1 (EPERM) when the calling thread does not own the mutex |
 | `libwinpthread-1.dll!pthread_mutex_destroy` | `(mutex: ptr) -> u32` | implemented | 16 (EBUSY) while the mutex is locked |
+| `xenora_fixture.dll!SubmitFixtureTask` | `(input: u64, deadline_ms: u64) -> u64` | implemented | zero with ERROR_NOT_ENOUGH_MEMORY when the queue is full |
+| `xenora_fixture.dll!CancelFixtureTask` | `(id: u64) -> u64` | implemented | never: cancelling an unknown task answers false |
+| `xenora_fixture.dll!DispatchFixtureWork` | `() -> u64` | implemented | never: dispatching answers how many ran, zero when none are due |
+| `xenora_fixture.dll!DispatchFixtureBackground` | `() -> u64` | implemented | zero with ERROR_NOT_ENOUGH_MEMORY when the workers cannot start |
+| `xenora_fixture.dll!DispatchFixtureCompletion` | `(output: ptr) -> u64` | implemented | zero with ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending |
 | `kernel32.dll!GetModuleHandleA` | `(name: ptr) -> handle` | partial | 0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault |
 | `kernel32.dll!GetModuleHandleW` | `(name: ptr) -> handle` | partial | 0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault |
 | `kernel32.dll!GetModuleFileNameA` | `(module: handle, buffer: ptr, capacity: u32) -> u32` | partial | 0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated; guest writes can fault |

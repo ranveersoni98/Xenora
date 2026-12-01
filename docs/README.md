@@ -35,11 +35,12 @@ retired prototype's fixture and coverage record is in
 - [Scalar buffer loads](shaders/scalar-memory.md) — SMEM loads, their bounds and wait rules, and where a loaded SGPR may be used.
 - [Run-time uniform branches](shaders/runtime-branches.md) — `s_cbranch_scc0` on a loaded value, if/else regions and their limits.
 - [VOP1 vector unary and swap](shaders/vector-unary.md) — Wave32 integer bit operations, register exchange, and operand limits.
+- [VOP3P packed 16-bit integer arithmetic](shaders/packed-math.md) — The fourteen packed signed and unsigned add, subtract, min, max, multiply-add and shift forms, their element-wise encoding and their wrapping results.
 - [Half-precision conversions](shaders/half-precision.md) — The six VOP1 binary16/binary32 and integer/binary16 conversions, their exact integer kernels, pinned modes and domain.
 - [Binary32 and integer conversions](shaders/float-integer-conversions.md) — The truncating binary32-to-integer forms and the exact 4-bit offset table.
 - [Binary16 rounding and packed saturation](shaders/half-rounding-and-packing.md) — The four integral-rounding forms and the packed 16-to-8-bit saturation.
 - [Binary32 fract and frexp](shaders/f32-fract-frexp.md) — The fractional part, binary significant and free exponent for binary32.
-- [VOP3P packed 16-bit integer arithmetic](shaders/packed-math.md) — The fourteen packed signed and unsigned add, subtract, min, max, multiply-add and shift forms, their element-wise encoding and their wrapping results.
+
 - [Wave32 binary32 vector arithmetic](shaders/vector-binary-f32.md) — VOP2 arithmetic, DX9 legacy multiply and VOP3 MED3, with their NaN, signed-zero and operand-modifier rules.
 - [VOP2 select and carry](shaders/vector-vcc.md) — Wave32 lane selection, carry and borrow through the vector condition code.
 - [VOPC integer compares](shaders/vector-compare.md) — Wave32 compare forms, the VCC/EXEC contract, runtime `s_cbranch_vccz` and the Metal mapping.

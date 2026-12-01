@@ -514,6 +514,133 @@ pub enum VectorTernary {
     Med3F16,
 }
 
+/// Per-lane packed 16-bit operation selected by the VOP3P registry forms.
+
+///
+
+/// Guide 12.10, printed pages 162-164: each variant operates on both 16-bit
+
+/// halves of the dword. The integer results wrap at 16 bits; CLAMP, which
+
+/// would saturate, is outside the first batch. The operand order matches the
+
+/// encoding fields: for the three shift variants S0 carries the per-half
+
+/// count (`S0.u[3:0]` for the low half, `S0.u[19:16]` for the high half) and
+
+/// S1 the shifted value, because the guide pseudocode is `D = S1 op S0`.
+
+pub enum VectorPacked {
+    /// Unsigned 16-bit addition of each half.
+    AddU16,
+    /// Signed 16-bit addition of each half, wrapping at 16 bits.
+    AddI16,
+    /// Unsigned 16-bit subtraction of each half.
+    SubU16,
+    /// Signed 16-bit subtraction of each half, wrapping at 16 bits.
+    SubI16,
+    /// Low 16 bits of each half's unsigned product.
+    MultiplyLowU16,
+    /// Signed 16-bit multiply-add of each half, wrapping at 16 bits.
+    MultiplyAddI16,
+    /// Unsigned 16-bit multiply-add of each half, wrapping at 16 bits.
+    MultiplyAddU16,
+    /// Unsigned 16-bit minimum of each half.
+    MinU16,
+    /// Signed 16-bit minimum of each half.
+    MinI16,
+    /// Unsigned 16-bit maximum of each half.
+    MaxU16,
+    /// Signed 16-bit maximum of each half.
+    MaxI16,
+    /// Each half of S1 shifted left by the matching count in S0, filling with zeros.
+    ShiftLeftB16,
+    /// Each half of S1 shifted right by the matching count in S0, filling with zeros.
+    ShiftRightB16,
+    /// Each half of S1 shifted right arithmetically by the matching count in S0.
+    ArithmeticShiftRightI16,
+    /// Signed two-lane dot product: `S0.i16[0]*S1.i16[0] + S0.i16[1]*S1.i16[1] + S2.i32`.
+    Dot2I16,
+    /// Unsigned two-lane dot product.
+    Dot2U16,
+    /// Signed four-lane dot product of 8-bit lanes plus the 32-bit accumulator.
+    Dot4I8,
+    /// Unsigned four-lane dot product of 8-bit lanes plus the 32-bit accumulator.
+    Dot4U8,
+    /// Signed eight-lane dot product of 4-bit lanes plus the 32-bit accumulator.
+    Dot8I4,
+    /// Unsigned eight-lane dot product of 4-bit lanes plus the 32-bit accumulator.
+    Dot8U4,
+    /// Packed binary16 addition of each half.
+    AddF16,
+    /// Packed binary16 multiplication of each half.
+    MulF16,
+    /// Packed binary16 minimum of each half (the guide's MIN rule).
+    MinF16,
+    /// Packed binary16 maximum of each half (the guide's MAX rule).
+    MaxF16,
+    /// Packed binary16 fused multiply-add of each half.
+    FmaF16,
+}
+
+impl VectorPacked {
+    /// Whether the operation reads a third source (`V_PK_MAD_*`).
+    pub const fn is_multiply_add(self) -> bool {
+        matches!(self, Self::MultiplyAddI16 | Self::MultiplyAddU16)
+    }
+
+    /// Whether the operation is one of the packed binary16 forms
+    /// (`V_PK_*_F16`), whose sources and results are half-precision lanes.
+    pub const fn is_f16(self) -> bool {
+        matches!(
+            self,
+            Self::AddF16 | Self::MulF16 | Self::MinF16 | Self::MaxF16 | Self::FmaF16
+        )
+    }
+
+    /// Whether the operation is the packed binary16 fused multiply-add, which
+    /// reads three sources.
+    pub const fn is_f16_fma(self) -> bool {
+        matches!(self, Self::FmaF16)
+    }
+
+    /// Whether the form accepts the VOP3P CLAMP field: the integer add,
+    /// subtract and multiply-add forms, whose 16-bit lane result saturates to
+    /// the signed or unsigned range (guide 6.5, printed page 48), and the
+    /// binary16 forms, whose result is clamped to [0.0, 1.0] on the same page.
+    pub const fn supports_clamp(self) -> bool {
+        matches!(
+            self,
+            Self::AddI16
+                | Self::AddU16
+                | Self::SubI16
+                | Self::SubU16
+                | Self::MultiplyAddI16
+                | Self::MultiplyAddU16
+                | Self::AddF16
+                | Self::MulF16
+                | Self::MinF16
+                | Self::MaxF16
+                | Self::FmaF16
+        )
+    }
+
+    /// Whether the operation is an integer dot product (`V_DOT*`), which also
+    /// reads three sources but writes one 32-bit result instead of per-half
+    /// results.
+    pub const fn is_dot(self) -> bool {
+        matches!(
+            self,
+            Self::Dot2I16
+                | Self::Dot2U16
+                | Self::Dot4I8
+                | Self::Dot4U8
+                | Self::Dot8I4
+                | Self::Dot8U4
+        )
+    }
+}
+
 /// How the operands are interpreted. `Bitwise` exactly when the operation is logical.
 
 pub enum Signedness {
@@ -730,7 +857,6 @@ pub enum OperandRule {
     /// integer source domain.
     Vop1HalfFromInt,
     /// VOP1 binary16-to-integer conversion: the 16-bit result is written to
-    /// the low half of VGPR VDST and zero-extended; SRC0 uses the narrowed
     /// binary16 source domain.
     Vop1HalfToInt,
     /// VOP1 binary16 rounding to an integral value: the 16-bit result is
@@ -837,131 +963,4 @@ pub struct FormSemantics {
     pub spec: &'static [SpecRef],
     /// Required evidence.
     pub verify: &'static [Evidence],
-}
-
-/// Per-lane packed 16-bit operation selected by the VOP3P registry forms.
-
-///
-
-/// Guide 12.10, printed pages 162-164: each variant operates on both 16-bit
-
-/// halves of the dword. The integer results wrap at 16 bits; CLAMP, which
-
-/// would saturate, is outside the first batch. The operand order matches the
-
-/// encoding fields: for the three shift variants S0 carries the per-half
-
-/// count (`S0.u[3:0]` for the low half, `S0.u[19:16]` for the high half) and
-
-/// S1 the shifted value, because the guide pseudocode is `D = S1 op S0`.
-
-pub enum VectorPacked {
-    /// Unsigned 16-bit addition of each half.
-    AddU16,
-    /// Signed 16-bit addition of each half, wrapping at 16 bits.
-    AddI16,
-    /// Unsigned 16-bit subtraction of each half.
-    SubU16,
-    /// Signed 16-bit subtraction of each half, wrapping at 16 bits.
-    SubI16,
-    /// Low 16 bits of each half's unsigned product.
-    MultiplyLowU16,
-    /// Signed 16-bit multiply-add of each half, wrapping at 16 bits.
-    MultiplyAddI16,
-    /// Unsigned 16-bit multiply-add of each half, wrapping at 16 bits.
-    MultiplyAddU16,
-    /// Unsigned 16-bit minimum of each half.
-    MinU16,
-    /// Signed 16-bit minimum of each half.
-    MinI16,
-    /// Unsigned 16-bit maximum of each half.
-    MaxU16,
-    /// Signed 16-bit maximum of each half.
-    MaxI16,
-    /// Each half of S1 shifted left by the matching count in S0, filling with zeros.
-    ShiftLeftB16,
-    /// Each half of S1 shifted right by the matching count in S0, filling with zeros.
-    ShiftRightB16,
-    /// Each half of S1 shifted right arithmetically by the matching count in S0.
-    ArithmeticShiftRightI16,
-    /// Signed two-lane dot product: `S0.i16[0]*S1.i16[0] + S0.i16[1]*S1.i16[1] + S2.i32`.
-    Dot2I16,
-    /// Unsigned two-lane dot product.
-    Dot2U16,
-    /// Signed four-lane dot product of 8-bit lanes plus the 32-bit accumulator.
-    Dot4I8,
-    /// Unsigned four-lane dot product of 8-bit lanes plus the 32-bit accumulator.
-    Dot4U8,
-    /// Signed eight-lane dot product of 4-bit lanes plus the 32-bit accumulator.
-    Dot8I4,
-    /// Unsigned eight-lane dot product of 4-bit lanes plus the 32-bit accumulator.
-    Dot8U4,
-    /// Packed binary16 addition of each half.
-    AddF16,
-    /// Packed binary16 multiplication of each half.
-    MulF16,
-    /// Packed binary16 minimum of each half (the guide's MIN rule).
-    MinF16,
-    /// Packed binary16 maximum of each half (the guide's MAX rule).
-    MaxF16,
-    /// Packed binary16 fused multiply-add of each half.
-    FmaF16,
-}
-
-impl VectorPacked {
-    /// Whether the operation reads a third source (`V_PK_MAD_*`).
-    pub const fn is_multiply_add(self) -> bool {
-        matches!(self, Self::MultiplyAddI16 | Self::MultiplyAddU16)
-    }
-
-    /// Whether the operation is one of the packed binary16 forms
-    /// (`V_PK_*_F16`), whose sources and results are half-precision lanes.
-    pub const fn is_f16(self) -> bool {
-        matches!(
-            self,
-            Self::AddF16 | Self::MulF16 | Self::MinF16 | Self::MaxF16 | Self::FmaF16
-        )
-    }
-
-    /// Whether the operation is the packed binary16 fused multiply-add, which
-    /// reads three sources.
-    pub const fn is_f16_fma(self) -> bool {
-        matches!(self, Self::FmaF16)
-    }
-
-    /// Whether the form accepts the VOP3P CLAMP field: the integer add,
-    /// subtract and multiply-add forms, whose 16-bit lane result saturates to
-    /// the signed or unsigned range (guide 6.5, printed page 48), and the
-    /// binary16 forms, whose result is clamped to [0.0, 1.0] on the same page.
-    pub const fn supports_clamp(self) -> bool {
-        matches!(
-            self,
-            Self::AddI16
-                | Self::AddU16
-                | Self::SubI16
-                | Self::SubU16
-                | Self::MultiplyAddI16
-                | Self::MultiplyAddU16
-                | Self::AddF16
-                | Self::MulF16
-                | Self::MinF16
-                | Self::MaxF16
-                | Self::FmaF16
-        )
-    }
-
-    /// Whether the operation is an integer dot product (`V_DOT*`), which also
-    /// reads three sources but writes one 32-bit result instead of per-half
-    /// results.
-    pub const fn is_dot(self) -> bool {
-        matches!(
-            self,
-            Self::Dot2I16
-                | Self::Dot2U16
-                | Self::Dot4I8
-                | Self::Dot4U8
-                | Self::Dot8I4
-                | Self::Dot8U4
-        )
-    }
 }

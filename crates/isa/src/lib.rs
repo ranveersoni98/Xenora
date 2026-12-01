@@ -187,9 +187,49 @@ pub enum InterpolationPhase {
     Second,
 }
 
-/// Instruction forms accepted by the gfx1030 decoder.
+/// VOP3P per-half source selection and clamp fields (guide 13.3.6 Table 86).
 
 ///
+
+/// The low-result-half selectors live in bits 11-13 and select the low or high
+
+/// 16-bit operand bits of SRC0, SRC1 and SRC2 respectively. The high-result-half
+
+/// selectors live in bit 14 (SRC0), bit 60 (SRC1) and bit 59 (SRC2). A set bit
+
+/// selects the high 16 bits. `clamp` is bit 15.
+
+pub struct PackedSelect {
+    /// Low-half source selectors: bit 0 = SRC0, bit 1 = SRC1, bit 2 = SRC2.
+    pub low: u8,
+    /// High-half source selectors: bit 0 = SRC0, bit 1 = SRC1, bit 2 = SRC2.
+    pub high: u8,
+    /// Clamp the result: saturate integers, or clamp binary16 to [0.0, 1.0].
+    pub clamp: bool,
+}
+
+impl PackedSelect {
+    /// The default element-wise pairing: low result half reads low source bits,
+    /// high result half reads high source bits, no clamp.
+    pub const DEFAULT: Self = Self {
+        low: 0,
+        high: 0b111,
+        clamp: false,
+    };
+
+    /// Whether `source` reads its high 16 bits for the low or high result half.
+    pub const fn selects(self, source: usize, high_half: bool) -> bool {
+        let mask = if high_half { self.high } else { self.low };
+        mask & (1 << source) != 0
+    }
+
+    /// Whether this is the default element-wise pairing without clamp.
+    pub const fn is_default(self) -> bool {
+        self.low == 0 && self.high == 0b111 && !self.clamp
+    }
+}
+
+/// Instruction forms accepted by the gfx1030 decoder.
 
 /// Vector operations use VGPR indices and scalar operations use SGPR indices.
 
@@ -546,6 +586,46 @@ impl fmt::Display for ScalarDestination {
             register => write!(formatter, "s{register}"),
         }
     }
+}
+
+/// Appends the LLVM-style VOP3P modifiers in their canonical order:
+
+/// `op_sel:[...] op_sel_hi:[...] neg_lo:[...] neg_hi:[...] clamp`.
+
+fn write_packed_modifiers(
+    formatter: &mut fmt::Formatter<'_>,
+    select: PackedSelect,
+    low_neg: u8,
+    high_neg: u8,
+    sources: usize,
+) -> fmt::Result {
+    let mask = (1u8 << sources) - 1;
+    let list = |mask: u8| {
+        let mut text = String::new();
+        for source in 0..sources {
+            if source > 0 {
+                text.push(',');
+            }
+            text.push(if mask & (1 << source) != 0 { '1' } else { '0' });
+        }
+        text
+    };
+    if select.low != 0 {
+        write!(formatter, " op_sel:[{}]", list(select.low))?;
+    }
+    if select.high & mask != mask {
+        write!(formatter, " op_sel_hi:[{}]", list(select.high))?;
+    }
+    if low_neg != 0 {
+        write!(formatter, " neg_lo:[{}]", list(low_neg))?;
+    }
+    if high_neg != 0 {
+        write!(formatter, " neg_hi:[{}]", list(high_neg))?;
+    }
+    if select.clamp {
+        formatter.write_str(" clamp")?;
+    }
+    Ok(())
 }
 
 impl Instruction {
@@ -1010,86 +1090,6 @@ impl fmt::Display for Instruction {
             Self::EndProgram => Ok(()),
         }
     }
-}
-
-/// VOP3P per-half source selection and clamp fields (guide 13.3.6 Table 86).
-
-/// The low-result-half selectors live in bits 11-13 and select the low or high
-
-/// 16-bit operand bits of SRC0, SRC1 and SRC2 respectively. The high-result-half
-
-/// selectors live in bit 14 (SRC0), bit 60 (SRC1) and bit 59 (SRC2). A set bit
-
-/// selects the high 16 bits. `clamp` is bit 15.
-
-pub struct PackedSelect {
-    /// Low-half source selectors: bit 0 = SRC0, bit 1 = SRC1, bit 2 = SRC2.
-    pub low: u8,
-    /// High-half source selectors: bit 0 = SRC0, bit 1 = SRC1, bit 2 = SRC2.
-    pub high: u8,
-    /// Clamp the result: saturate integers, or clamp binary16 to [0.0, 1.0].
-    pub clamp: bool,
-}
-
-impl PackedSelect {
-    /// The default element-wise pairing: low result half reads low source bits,
-    /// high result half reads high source bits, no clamp.
-    pub const DEFAULT: Self = Self {
-        low: 0,
-        high: 0b111,
-        clamp: false,
-    };
-
-    /// Whether `source` reads its high 16 bits for the low or high result half.
-    pub const fn selects(self, source: usize, high_half: bool) -> bool {
-        let mask = if high_half { self.high } else { self.low };
-        mask & (1 << source) != 0
-    }
-
-    /// Whether this is the default element-wise pairing without clamp.
-    pub const fn is_default(self) -> bool {
-        self.low == 0 && self.high == 0b111 && !self.clamp
-    }
-}
-
-/// Appends the LLVM-style VOP3P modifiers in their canonical order:
-
-/// `op_sel:[...] op_sel_hi:[...] neg_lo:[...] neg_hi:[...] clamp`.
-
-fn write_packed_modifiers(
-    formatter: &mut fmt::Formatter<'_>,
-    select: PackedSelect,
-    low_neg: u8,
-    high_neg: u8,
-    sources: usize,
-) -> fmt::Result {
-    let mask = (1u8 << sources) - 1;
-    let list = |mask: u8| {
-        let mut text = String::new();
-        for source in 0..sources {
-            if source > 0 {
-                text.push(',');
-            }
-            text.push(if mask & (1 << source) != 0 { '1' } else { '0' });
-        }
-        text
-    };
-    if select.low != 0 {
-        write!(formatter, " op_sel:[{}]", list(select.low))?;
-    }
-    if select.high & mask != mask {
-        write!(formatter, " op_sel_hi:[{}]", list(select.high))?;
-    }
-    if low_neg != 0 {
-        write!(formatter, " neg_lo:[{}]", list(low_neg))?;
-    }
-    if high_neg != 0 {
-        write!(formatter, " neg_hi:[{}]", list(high_neg))?;
-    }
-    if select.clamp {
-        formatter.write_str(" clamp")?;
-    }
-    Ok(())
 }
 
 /// Width and extension behavior of a MUBUF load in the narrowed synthetic ABI.

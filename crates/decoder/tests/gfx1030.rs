@@ -4,24 +4,28 @@ use std::process::{Command, Stdio};
 
 use xenora_decoder::{
     Architecture, CompareRelation, DecodeError, DecodeErrorKind, DecodedInstruction, Instruction,
-    ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op,
-    VectorCompareOp, VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorTernaryVop3Op,
-    VectorUnaryOp, decode, decode_at,
+    PackedSelect, ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp,
+    VectorAluVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorFloatAluVop3Op, VectorPackedOp,
+    VectorSource, VectorTernaryVop3Op, VectorUnaryOp, decode, decode_at,
 };
 use xenora_isa::semantics::Signedness;
 use xenora_ref::{
-    BranchCondition, CompareSource, CompareWidth, Comparison, Op, ScalarAlu, ScalarImmediate,
-    ScalarUnary, Source, VectorAlu, VectorFloat, VectorInteger, VectorUnary,
+    BranchCondition, CompareSource, CompareWidth, Comparison, Op, PackedAlu, PackedDot, PackedF16,
+    ScalarAlu, ScalarImmediate, ScalarUnary, Source, VectorAlu, VectorFloat, VectorInteger,
+    VectorUnary,
 };
 
-    PackedSelect, ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp,
     VectorAluVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op,
     VectorFloatAluVop3Op, VectorPackedOp, VectorSource, VectorTernaryVop3Op, VectorUnaryOp, decode,
     decode_at,
-    BranchCondition, CompareSource, CompareWidth, Comparison, Op, PackedAlu, PackedDot, PackedF16,
     ScalarAlu, ScalarImmediate, ScalarUnary, Source, VectorAlu, VectorF16, VectorF16Triple,
     VectorFloat, VectorInteger, VectorUnary,
 
+    ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op,
+    VectorCompareOp, VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorTernaryVop3Op,
+    VectorUnaryOp, decode, decode_at,
+    BranchCondition, CompareSource, CompareWidth, Comparison, Op, ScalarAlu, ScalarImmediate,
+    ScalarUnary, Source, VectorAlu, VectorFloat, VectorInteger, VectorUnary,
     Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DecodeError, DecodeErrorKind,
     DecodedInstruction, Instruction, PackedSelect, ScalarAluOp, ScalarImmediateOp, ScalarSource,
     ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCompareOp,
@@ -1457,6 +1461,67 @@ fn reference_op(instruction: Instruction) -> Op {
     }
 }
 
+/// The reference interpreter's selection type for a decoded VOP3P form.
+
+fn reference_select(select: PackedSelect) -> xenora_ref::PackedSelect {
+    xenora_ref::PackedSelect {
+        low: select.low,
+        high: select.high,
+        clamp: select.clamp,
+    }
+}
+
+/// The reference interpreter's binary16 operation for a decoded VOP3P form.
+
+fn reference_packed_f16(op: VectorPackedOp) -> PackedF16 {
+    use xenora_isa::semantics::VectorPacked;
+    match op.lowering() {
+        VectorPacked::AddF16 => PackedF16::Add,
+        VectorPacked::MulF16 => PackedF16::Mul,
+        VectorPacked::MinF16 => PackedF16::Min,
+        VectorPacked::MaxF16 => PackedF16::Max,
+        other => panic!("{other:?} is not a binary16 form"),
+    }
+}
+
+/// The reference interpreter's dot product for a decoded VOP3P form.
+
+fn reference_packed_dot(op: VectorPackedOp) -> PackedDot {
+    use xenora_isa::semantics::VectorPacked;
+    match op.lowering() {
+        VectorPacked::Dot2I16 => PackedDot::Dot2I16,
+        VectorPacked::Dot2U16 => PackedDot::Dot2U16,
+        VectorPacked::Dot4I8 => PackedDot::Dot4I8,
+        VectorPacked::Dot4U8 => PackedDot::Dot4U8,
+        VectorPacked::Dot8I4 => PackedDot::Dot8I4,
+        VectorPacked::Dot8U4 => PackedDot::Dot8U4,
+        other => panic!("{other:?} is not a dot product"),
+    }
+}
+
+/// The reference interpreter's packed operation for a decoded VOP3P form.
+
+fn reference_packed(op: VectorPackedOp) -> PackedAlu {
+    use xenora_isa::semantics::VectorPacked;
+    match op.lowering() {
+        VectorPacked::AddU16 => PackedAlu::AddU16,
+        VectorPacked::AddI16 => PackedAlu::AddI16,
+        VectorPacked::SubU16 => PackedAlu::SubU16,
+        VectorPacked::SubI16 => PackedAlu::SubI16,
+        VectorPacked::MultiplyLowU16 => PackedAlu::MultiplyLowU16,
+        VectorPacked::MultiplyAddI16 => PackedAlu::MultiplyAddI16,
+        VectorPacked::MultiplyAddU16 => PackedAlu::MultiplyAddU16,
+        VectorPacked::MinU16 => PackedAlu::MinU16,
+        VectorPacked::MinI16 => PackedAlu::MinI16,
+        VectorPacked::MaxU16 => PackedAlu::MaxU16,
+        VectorPacked::MaxI16 => PackedAlu::MaxI16,
+        VectorPacked::ShiftLeftB16 => PackedAlu::ShiftLeftB16,
+        VectorPacked::ShiftRightB16 => PackedAlu::ShiftRightB16,
+        VectorPacked::ArithmeticShiftRightI16 => PackedAlu::ArithmeticShiftRightI16,
+        other => panic!("{other:?} is not a two-source packed operation"),
+    }
+}
+
 /// RDNA 2 ISA guide 7.1, 7.5 and Table 73. Words from llvm-mc, then changed by
 
 /// hand where LLVM refuses the operand.
@@ -1621,8 +1686,9 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    assert_eq!(forms.len(), 222, "forms compared: {forms:?}");
+    assert_eq!(forms.len(), 241, "forms compared: {forms:?}");
     assert_eq!(forms.len(), 216, "forms compared: {forms:?}");
+    assert_eq!(forms.len(), 222, "forms compared: {forms:?}");
     assert_eq!(forms.len(), 282, "forms compared: {forms:?}");
     assert_eq!(forms.len(), 383, "forms compared: {forms:?}");
     eprintln!(
@@ -2424,67 +2490,6 @@ fn reference_vector_f16(op: VectorAluOp) -> VectorF16 {
         VectorAluOp::MaxF16 => VectorF16::Maximum,
         VectorAluOp::FmacF16 => VectorF16::MultiplyAdd,
         _ => panic!("{op:?} is not a VOP2 binary16 form"),
-    }
-}
-
-/// The reference interpreter's selection type for a decoded VOP3P form.
-
-fn reference_select(select: PackedSelect) -> xenora_ref::PackedSelect {
-    xenora_ref::PackedSelect {
-        low: select.low,
-        high: select.high,
-        clamp: select.clamp,
-    }
-}
-
-/// The reference interpreter's binary16 operation for a decoded VOP3P form.
-
-fn reference_packed_f16(op: VectorPackedOp) -> PackedF16 {
-    use xenora_isa::semantics::VectorPacked;
-    match op.lowering() {
-        VectorPacked::AddF16 => PackedF16::Add,
-        VectorPacked::MulF16 => PackedF16::Mul,
-        VectorPacked::MinF16 => PackedF16::Min,
-        VectorPacked::MaxF16 => PackedF16::Max,
-        other => panic!("{other:?} is not a binary16 form"),
-    }
-}
-
-/// The reference interpreter's dot product for a decoded VOP3P form.
-
-fn reference_packed_dot(op: VectorPackedOp) -> PackedDot {
-    use xenora_isa::semantics::VectorPacked;
-    match op.lowering() {
-        VectorPacked::Dot2I16 => PackedDot::Dot2I16,
-        VectorPacked::Dot2U16 => PackedDot::Dot2U16,
-        VectorPacked::Dot4I8 => PackedDot::Dot4I8,
-        VectorPacked::Dot4U8 => PackedDot::Dot4U8,
-        VectorPacked::Dot8I4 => PackedDot::Dot8I4,
-        VectorPacked::Dot8U4 => PackedDot::Dot8U4,
-        other => panic!("{other:?} is not a dot product"),
-    }
-}
-
-/// The reference interpreter's packed operation for a decoded VOP3P form.
-
-fn reference_packed(op: VectorPackedOp) -> PackedAlu {
-    use xenora_isa::semantics::VectorPacked;
-    match op.lowering() {
-        VectorPacked::AddU16 => PackedAlu::AddU16,
-        VectorPacked::AddI16 => PackedAlu::AddI16,
-        VectorPacked::SubU16 => PackedAlu::SubU16,
-        VectorPacked::SubI16 => PackedAlu::SubI16,
-        VectorPacked::MultiplyLowU16 => PackedAlu::MultiplyLowU16,
-        VectorPacked::MultiplyAddI16 => PackedAlu::MultiplyAddI16,
-        VectorPacked::MultiplyAddU16 => PackedAlu::MultiplyAddU16,
-        VectorPacked::MinU16 => PackedAlu::MinU16,
-        VectorPacked::MinI16 => PackedAlu::MinI16,
-        VectorPacked::MaxU16 => PackedAlu::MaxU16,
-        VectorPacked::MaxI16 => PackedAlu::MaxI16,
-        VectorPacked::ShiftLeftB16 => PackedAlu::ShiftLeftB16,
-        VectorPacked::ShiftRightB16 => PackedAlu::ShiftRightB16,
-        VectorPacked::ArithmeticShiftRightI16 => PackedAlu::ArithmeticShiftRightI16,
-        other => panic!("{other:?} is not a two-source packed operation"),
     }
 }
 

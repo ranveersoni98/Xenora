@@ -4,10 +4,10 @@ use std::fmt;
 
 pub use xenora_isa::{
     Architecture, CompareRelation, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase,
-    ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
+    PackedSelect, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
     ScalarSource, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
-    VectorUnaryOp,
+    VectorCompareVop3Op, VectorFloatAluVop3Op, VectorPackedOp, VectorSource, VectorSwapOp,
+    VectorTernaryVop3Op, VectorUnaryOp,
 };
 use xenora_isa::{
     BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
@@ -17,7 +17,7 @@ use xenora_isa::{
 use xenora_isa::meta::EncodingFamily;
 use xenora_isa::semantics::{FORM_IDS, OperandRule};
 pub use xenora_isa::semantics::{
-    Signedness, VectorBinary, VectorLowering, VectorTernary, VectorUnary, VectorVcc,
+    Signedness, VectorBinary, VectorLowering, VectorPacked, VectorTernary, VectorUnary, VectorVcc,
 };
 
 /// Metadata forms that [`decode`] turns into an [`Instruction`] for at least one
@@ -25,12 +25,13 @@ pub use xenora_isa::semantics::{
 /// the semantic registry ([`xenora_isa::semantics::FORM_IDS`]). Operand
 /// restrictions are listed in docs/status.toml; every other form in
 /// [`xenora_isa::meta::FORMS`] is rejected as unsupported.
-    PackedSelect, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
     VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
     VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp,
-    VectorTernaryVop3Op, VectorUnaryOp,
-    Signedness, VectorBinary, VectorLowering, VectorPacked, VectorTernary, VectorUnary, VectorVcc,
 
+    ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
+    VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
+    VectorUnaryOp,
+    Signedness, VectorBinary, VectorLowering, VectorTernary, VectorUnary, VectorVcc,
     Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, ExportTarget, ImageSampleOp,
     Instruction, InterpolationPhase, PackedSelect, ScalarAluOp, ScalarCompareOp,
     ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, SoppControlOp,
@@ -490,21 +491,13 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         return vop3p_packed(op, first, second);
     }
     if let Some(op) = VectorLdexpF16Vop3Op::from_word(first) {
-        let second = word(bytes, 8)?;
         return vop3_ldexp_f16(op, first, second, bytes);
-    }
     if let Some(op) = VectorPackF16Vop3Op::from_word(first) {
-        let second = word(bytes, 8)?;
         return vop3_pack_f16(op, first, second, bytes);
-    }
     if let Some(op) = VectorF16TernaryVop3Op::from_word(first) {
-        let second = word(bytes, 8)?;
         return vop3_f16_ternary(op, first, second, bytes);
-    }
     if let Some(op) = VectorF16Vop3Op::from_word(first) {
-        let second = word(bytes, 8)?;
         return vop3_f16(op, first, second, bytes);
-    }
     if let Some(op) = VectorFloatAluVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
         return vop3_f32_legacy(op, first, second, bytes);
@@ -1126,6 +1119,128 @@ fn vop3_f32_ternary(
     ))
 }
 
+/// VOP3P packed 16-bit operation (RDNA 2 ISA section 13.3.6, printed pages
+
+/// 263-265). VDST is the low byte of the first word. The first batch keeps the
+
+/// default element-wise pairing: OP_SEL is 0 for the low result half and
+
+/// OP_SEL_HI (with OP_SEL_HI2 for SRC2) is 1 for the high half, so every result
+
+/// half reads the same half of each source. CLAMP, NEG and NEG_HI are clear,
+
+/// every source is a VGPR, and a two-source form requires its unused SRC2 field
+
+/// to select inline integer zero.
+
+fn vop3p_packed(
+    op: VectorPackedOp,
+    first: u32,
+    second: u32,
+) -> Result<(Instruction, u8), DecodeErrorKind> {
+    let mnemonic = op.assembly_name();
+    let lowering = op.lowering();
+    let f16 = lowering.is_f16();
+    let dot = lowering.is_dot();
+    let low = ((first >> 11) & 7) as u8;
+    let high =
+        (((second >> 27) & 1) | (((second >> 28) & 1) << 1) | (((first >> 14) & 1) << 2)) as u8;
+    let clamp = first & 0x8000 != 0;
+    let low_neg = ((second >> 29) & 7) as u8;
+    let high_neg = ((first >> 8) & 7) as u8;
+    if dot {
+        // The dot products keep the default element-wise fields: no selection,
+        // no clamp, no negate modifiers, OP_SEL_HI2 default.
+        if first & 0xff00 != 0x4000 || second >> 27 != 3 {
+            return Err(unsupported(
+                mnemonic,
+                "expected the default selection, negate and clamp fields",
+            ));
+        }
+    } else {
+        if !f16 && (low_neg != 0 || high_neg != 0) {
+            return Err(unsupported(mnemonic, "negate modifiers are unsupported"));
+        }
+        if clamp && !lowering.supports_clamp() {
+            return Err(unsupported(mnemonic, "clamp is unsupported for this form"));
+        }
+    }
+    // The unused SRC2 selection bits of a two-source form are ignored and
+    // canonicalized to the default high-half value, so any producer encoding is
+    // accepted without changing the result.
+    let (low, high) = if !dot && op.source_operands() == 2 {
+        (low & 0b011, (high & 0b011) | 0b100)
+    } else {
+        (low, high)
+    };
+    let select = PackedSelect { low, high, clamp };
+    let src0 = second & 0x1ff;
+    let src1 = (second >> 9) & 0x1ff;
+    let src2 = (second >> 18) & 0x1ff;
+    if src0 < 256 || src1 < 256 {
+        return Err(unsupported(mnemonic, "expected two VGPR sources"));
+    }
+    let dst = first as u8;
+    if op.source_operands() == 3 {
+        if src2 < 256 {
+            return Err(unsupported(mnemonic, "expected a third VGPR source"));
+        }
+        let instruction = if dot {
+            Instruction::VectorPackedDotVop3 {
+                op,
+                dst,
+                src0: src0 as u8,
+                src1: src1 as u8,
+                src2: src2 as u8,
+            }
+        } else if f16 {
+            Instruction::VectorPackedFloatTernaryVop3 {
+                op,
+                dst,
+                src0: src0 as u8,
+                src1: src1 as u8,
+                src2: src2 as u8,
+                low_neg,
+                high_neg,
+                select,
+            }
+        } else {
+            Instruction::VectorPackedMadVop3 {
+                op,
+                dst,
+                src0: src0 as u8,
+                src1: src1 as u8,
+                src2: src2 as u8,
+                select,
+            }
+        };
+        return Ok((instruction, 8));
+    }
+    if src2 != 128 {
+        return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
+    }
+    let instruction = if f16 {
+        Instruction::VectorPackedFloatVop3 {
+            op,
+            dst,
+            src0: src0 as u8,
+            src1: src1 as u8,
+            low_neg,
+            high_neg,
+            select,
+        }
+    } else {
+        Instruction::VectorPackedVop3 {
+            op,
+            dst,
+            src0: src0 as u8,
+            src1: src1 as u8,
+            select,
+        }
+    };
+    Ok((instruction, 8))
+}
+
 /// VOP3 encoding of the DX9 legacy binary32 multiply. OP_SEL, CLAMP, OMOD
 
 /// and the unused SRC2 are refused; ABS/NEG are transported per source.
@@ -1270,128 +1385,6 @@ fn scalar_form(
     } else {
         Err(unsupported(instruction.mnemonic(), detail))
     }
-}
-
-/// VOP3P packed 16-bit operation (RDNA 2 ISA section 13.3.6, printed pages
-
-/// 263-265). VDST is the low byte of the first word. The first batch keeps the
-
-/// default element-wise pairing: OP_SEL is 0 for the low result half and
-
-/// OP_SEL_HI (with OP_SEL_HI2 for SRC2) is 1 for the high half, so every result
-
-/// half reads the same half of each source. CLAMP, NEG and NEG_HI are clear,
-
-/// every source is a VGPR, and a two-source form requires its unused SRC2 field
-
-/// to select inline integer zero.
-
-fn vop3p_packed(
-    op: VectorPackedOp,
-    first: u32,
-    second: u32,
-) -> Result<(Instruction, u8), DecodeErrorKind> {
-    let mnemonic = op.assembly_name();
-    let lowering = op.lowering();
-    let f16 = lowering.is_f16();
-    let dot = lowering.is_dot();
-    let low = ((first >> 11) & 7) as u8;
-    let high =
-        (((second >> 27) & 1) | (((second >> 28) & 1) << 1) | (((first >> 14) & 1) << 2)) as u8;
-    let clamp = first & 0x8000 != 0;
-    let low_neg = ((second >> 29) & 7) as u8;
-    let high_neg = ((first >> 8) & 7) as u8;
-    if dot {
-        // The dot products keep the default element-wise fields: no selection,
-        // no clamp, no negate modifiers, OP_SEL_HI2 default.
-        if first & 0xff00 != 0x4000 || second >> 27 != 3 {
-            return Err(unsupported(
-                mnemonic,
-                "expected the default selection, negate and clamp fields",
-            ));
-        }
-    } else {
-        if !f16 && (low_neg != 0 || high_neg != 0) {
-            return Err(unsupported(mnemonic, "negate modifiers are unsupported"));
-        }
-        if clamp && !lowering.supports_clamp() {
-            return Err(unsupported(mnemonic, "clamp is unsupported for this form"));
-        }
-    }
-    // The unused SRC2 selection bits of a two-source form are ignored and
-    // canonicalized to the default high-half value, so any producer encoding is
-    // accepted without changing the result.
-    let (low, high) = if !dot && op.source_operands() == 2 {
-        (low & 0b011, (high & 0b011) | 0b100)
-    } else {
-        (low, high)
-    };
-    let select = PackedSelect { low, high, clamp };
-    let src0 = second & 0x1ff;
-    let src1 = (second >> 9) & 0x1ff;
-    let src2 = (second >> 18) & 0x1ff;
-    if src0 < 256 || src1 < 256 {
-        return Err(unsupported(mnemonic, "expected two VGPR sources"));
-    }
-    let dst = first as u8;
-    if op.source_operands() == 3 {
-        if src2 < 256 {
-            return Err(unsupported(mnemonic, "expected a third VGPR source"));
-        }
-        let instruction = if dot {
-            Instruction::VectorPackedDotVop3 {
-                op,
-                dst,
-                src0: src0 as u8,
-                src1: src1 as u8,
-                src2: src2 as u8,
-            }
-        } else if f16 {
-            Instruction::VectorPackedFloatTernaryVop3 {
-                op,
-                dst,
-                src0: src0 as u8,
-                src1: src1 as u8,
-                src2: src2 as u8,
-                low_neg,
-                high_neg,
-                select,
-            }
-        } else {
-            Instruction::VectorPackedMadVop3 {
-                op,
-                dst,
-                src0: src0 as u8,
-                src1: src1 as u8,
-                src2: src2 as u8,
-                select,
-            }
-        };
-        return Ok((instruction, 8));
-    }
-    if src2 != 128 {
-        return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
-    }
-    let instruction = if f16 {
-        Instruction::VectorPackedFloatVop3 {
-            op,
-            dst,
-            src0: src0 as u8,
-            src1: src1 as u8,
-            low_neg,
-            high_neg,
-            select,
-        }
-    } else {
-        Instruction::VectorPackedVop3 {
-            op,
-            dst,
-            src0: src0 as u8,
-            src1: src1 as u8,
-            select,
-        }
-    };
-    Ok((instruction, 8))
 }
 
 fn vop3_f16(

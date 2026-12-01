@@ -1596,9 +1596,13 @@ def load_snapshot(path=SNAPSHOT):
     return {"source": source or {}, "encodings": encodings, "variants": variants}
 
 def _family_encoding(family):
+    return "ENC_" + family
+
     return "VOP3_SDST_ENC" if family == "VOP3SDST" else "ENC_" + family
 
 def _rust_family(family):
+    return family[0] + family[1:].lower()
+
     return "Vop3Sdst" if family == "VOP3SDST" else family[0] + family[1:].lower()
 
 def _check_rule(name, rule, errors):
@@ -1827,11 +1831,14 @@ def _check_xml(form, rule, snapshot, errors):
 
             else SOURCE_FORMATS_BY_OPERATION.get(form["operation"], set())
             if form["operation"] in SOURCE_FORMATS_BY_OPERATION
+
             else {DOT_ACCUMULATOR_FORMATS[form["signedness"]]}
             if _rule_kind(form) == "vector_packed"
             and form["operation"] in DOT_OPERATIONS
             and field == "SRC2"
             else PACKED_SOURCE_FORMATS.get(form["signedness"], ())
+            else SOURCE_FORMATS_BY_OPERATION.get(form["operation"], set())
+            if form["operation"] in SOURCE_FORMATS_BY_OPERATION
 
             else SOURCE_FORMATS.get(form["signedness"], ())
         ):

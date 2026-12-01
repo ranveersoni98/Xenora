@@ -13,17 +13,17 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1377 |
-| Typed registry services | 975 |
-| Manual code registrations | 402 |
+| Typed registry services | 985 |
+| Manual code registrations | 392 |
 | Canonical libraries | 31 |
-| Implemented | 293 |
-| Partial | 1077 |
+| Implemented | 292 |
+| Partial | 1078 |
 | Stub | 7 |
 | Data-import services | 20 |
 | Aliases of every kind | 1132 |
 | API-set aliases | 915 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 25 |
+| Statuses never explicitly set | 24 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 4 |
 
@@ -31,12 +31,12 @@ independent acceptance or compatibility claims.
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 16 | 8 | 0 | 1 | 23 | 0 | 0 |
+| <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 24 | 0 | 0 | 1 | 23 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 3 | 0 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 308 | 64 | 0 | 21 | 344 | 7 | 5 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 310 | 62 | 0 | 20 | 345 | 7 | 4 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -86,7 +86,6 @@ before analysis; structurally valid discrepancies remain visible here.
 
 | Service | Status | Source |
 | --- | --- | --- |
-| <code>kernel32.dll!CreateFileA (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |

@@ -1662,7 +1662,19 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 (0x20402000, 0x21, 4) | (0x20402000, 3, 0x801) => {
                     Ok(m.wave48_reserve_gpu_va(0, a.rdx).unwrap_or(0))
                 }
-                (0x20003000, 0x183, 0x22004) => Ok(m.wave49_commit_gpu_va(a.rdx).unwrap_or(0)),
+                (0x20003000, 0x183, 0x22004) | (0x20003000, 0x283, 0x2404) => {
+                    // Experimental CPU read/write interpretation only. Cache,
+                    // GPU visibility and physical page attributes are not modeled.
+                    let result = m.wave49_commit_gpu_va(a.rdx).unwrap_or(0);
+                    if std::env::var_os("XENORA_MEMORY_TRACE").is_some() {
+                        let (logical, resident) = m.wave50_xmem_usage();
+                        eprintln!(
+                            "[xmem-budget] result={:#x} logical_bytes={} resident_payload_bytes={}",
+                            result, logical, resident
+                        );
+                    }
+                    Ok(result)
+                }
                 _ => Err(ExitReason::IllegalInstruction(0xFE)),
             }
         },

@@ -127,7 +127,60 @@ enum AllocationKind {
 // absent backing pages read as zero. Clone owns independent page copies.
 const W49_PAGE: usize = 4096;
 const W49_ALIGN: u64 = 2 * 1024 * 1024;
-const W49_MAX_COMMITTED: u64 = 2 * 1024 * 1024 * 1024;
+const W49_MAX_COMMITTED: u64 = 16 * 1024 * 1024 * 1024;
+const W50_MIB: u64 = 1024 * 1024;
+
+/// Logical guest commitment is independent of host physical memory. Only
+/// materialized private software page payloads count toward the resident cap.
+#[derive(Clone, Copy)]
+struct Wave50Budget {
+    logical: u64,
+    resident: u64,
+}
+
+fn wave50_env_mib(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|v| (min..=max).contains(v))
+        .map(|v| v * W50_MIB)
+        .unwrap_or(default)
+}
+
+#[cfg(target_os = "macos")]
+fn wave50_host_ram() -> Option<u64> {
+    let mut bytes = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: the name is NUL terminated; output and length point to live
+    // writable values. No input buffer is provided for this read-only query.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<u64>() && bytes != 0).then_some(bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wave50_host_ram() -> Option<u64> {
+    None
+}
+
+impl Wave50Budget {
+    fn from_host() -> Self {
+        let logical = wave50_env_mib("XENORA_XMEM_LOGICAL_MIB", W49_MAX_COMMITTED, 64, 65536);
+        let default_resident = wave50_host_ram()
+            .map(|ram| (ram / 4).clamp(256 * W50_MIB, 8 * 1024 * W50_MIB))
+            .unwrap_or(1024 * W50_MIB);
+        let resident =
+            wave50_env_mib("XENORA_XMEM_RESIDENT_MIB", default_resident, 16, 32768).min(logical);
+        Self { logical, resident }
+    }
+}
 const W49_MAX_REGIONS: usize = 16;
 
 #[derive(Clone)]
@@ -206,6 +259,28 @@ impl RegionData {
         }
     }
 
+    /// Count backing pages that would need allocation. Zero writes to absent
+    /// pages are free. Conservatively do not credit pages reclaimed by this
+    /// same write until the write completes.
+    fn wave50_new_pages(&self, offset: usize, src: &[u8]) -> u64 {
+        let Self::Wave49 { pages, .. } = self else {
+            return 0;
+        };
+        let mut done = 0;
+        let mut new_pages = 0u64;
+        while done < src.len() {
+            let pos = offset + done;
+            let take = (W49_PAGE - pos % W49_PAGE).min(src.len() - done);
+            if !pages.contains_key(&(pos / W49_PAGE))
+                && src[done..done + take].iter().any(|&b| b != 0)
+            {
+                new_pages += 1;
+            }
+            done += take;
+        }
+        new_pages
+    }
+
     fn dense_mut(&mut self) -> &mut Vec<u8> {
         match self {
             Self::Dense(bytes) => bytes,
@@ -282,6 +357,7 @@ pub struct GuestMemory {
     module_reservations: Vec<(u64, u64)>,
     wave48_sparse: Vec<(u64, u64)>,
     wave48_gpu_count: Option<u32>,
+    wave50_limits: Option<Wave50Budget>,
     private_heaps: std::collections::BTreeSet<u64>,
     private_heap_serial: u64,
     // Stable errno pointers indexed by the guest thread's TEB address.
@@ -590,11 +666,49 @@ impl GuestMemory {
 
     /// Experimental reserve+commit subset. Guest-visible bytes are demand-backed
     /// by private 4 KiB software pages, not physical Xbox pages or Metal storage.
-    /// The entire logical allocation counts against a separate 2 GiB limit.
+    /// Limits are sampled once per address space and are independent of guest VA size.
+    fn wave50_budget(&mut self) -> Wave50Budget {
+        *self
+            .wave50_limits
+            .get_or_insert_with(Wave50Budget::from_host)
+    }
+
+    /// Logical bytes and materialized page payload bytes, not total process RSS.
+    pub(crate) fn wave50_xmem_usage(&self) -> (u64, u64) {
+        let mut logical = 0u64;
+        let mut resident = 0u64;
+        for region in &self.regions {
+            if let RegionData::Wave49 { len, pages } = &region.data {
+                logical += *len as u64;
+                resident += pages.len() as u64 * W49_PAGE as u64;
+            }
+        }
+        (logical, resident)
+    }
+
+    /// Preflight the entire write before any guest bytes change. A write
+    /// needing new pages over budget must fail atomically. This is a per-address
+    /// space payload cap; dense regions and cloned address spaces cost extra.
+    fn wave50_check_new_pages(&mut self, new_pages: u64) -> Result<(), MemoryError> {
+        if new_pages == 0 {
+            return Ok(());
+        }
+        let cap = self.wave50_budget().resident;
+        let (_, used) = self.wave50_xmem_usage();
+        let added = new_pages
+            .checked_mul(W49_PAGE as u64)
+            .ok_or(MemoryError::Overflow)?;
+        if added > cap.saturating_sub(used) {
+            return Err(MemoryError::AllocationFailed);
+        }
+        Ok(())
+    }
+
+    /// Reserve and commit a bounded guest-only span.
     pub(crate) fn wave49_commit_gpu_va(&mut self, size: u64) -> Result<u64, MemoryError> {
         const LOW: u64 = 0x10_0000_0000;
         const END: u64 = 0x20_0000_0000;
-        if self.wave48_gpu_count.is_none() || size == 0 || size % W49_ALIGN != 0 {
+        if self.wave48_gpu_count.is_none() || size == 0 || size % ALLOCATION_GRANULARITY != 0 {
             return Err(MemoryError::AllocationFailed);
         }
         let mut used = 0u64;
@@ -607,7 +721,8 @@ impl GuestMemory {
                 count += 1;
             }
         }
-        if count >= W49_MAX_REGIONS || size > W49_MAX_COMMITTED.saturating_sub(used) {
+        let cap = self.wave50_budget().logical;
+        if count >= W49_MAX_REGIONS || size > cap.saturating_sub(used) {
             return Err(MemoryError::AllocationFailed);
         }
         let mut base = LOW;
@@ -1307,8 +1422,22 @@ impl GuestMemory {
         src: &[u8],
         required: Option<&'static str>,
     ) -> Result<(), MemoryError> {
+        let pieces = self.resolve(address, src.len(), required)?;
         let mut done = 0;
-        for (index, offset, take) in self.resolve(address, src.len(), required)? {
+        let mut new_pages = 0u64;
+        for &(index, offset, take) in &pieces {
+            new_pages = new_pages
+                .checked_add(
+                    self.regions[index]
+                        .data
+                        .wave50_new_pages(offset, &src[done..done + take]),
+                )
+                .ok_or(MemoryError::Overflow)?;
+            done += take;
+        }
+        self.wave50_check_new_pages(new_pages)?;
+        done = 0;
+        for (index, offset, take) in pieces {
             self.regions[index]
                 .data
                 .write(offset, &src[done..done + take]);
@@ -1322,6 +1451,8 @@ impl GuestMemory {
         if let Some((index, range)) = self.contiguous_region(address, src.len())
             && self.regions[index].permissions.write
         {
+            let new_pages = self.regions[index].data.wave50_new_pages(range.start, src);
+            self.wave50_check_new_pages(new_pages)?;
             self.regions[index].data.write(range.start, src);
             return Ok(());
         }
@@ -1705,6 +1836,10 @@ mod tests {
     #[test]
     fn wave49_alignment_budget_and_zero_reclaim() {
         let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: W49_MAX_COMMITTED,
+            resident: W49_PAGE as u64,
+        });
         let (lo, _) = m.wave48_configure_gpu_va(4).unwrap();
         m.map_region(lo, 4096, MemoryPermissions::READ_WRITE)
             .unwrap();
@@ -1726,6 +1861,58 @@ mod tests {
         );
         assert!(m.wave49_release_gpu_va(c));
         assert_eq!(m.wave49_commit_gpu_va(W49_ALIGN), Ok(c));
+    }
+
+    #[test]
+    fn wave50_large_commits_and_resident_budget() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 16u64 << 30,
+            resident: W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let a = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let b = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let c = m.wave49_commit_gpu_va(0x4940_0000).unwrap();
+        let d = m.wave49_commit_gpu_va(0x8970_0000).unwrap();
+        assert_eq!(a + (24u64 << 30), b);
+        assert_eq!(b + (24u64 << 30), c);
+        assert_eq!(d, c + 0x4940_0000);
+        assert_eq!(d % W49_ALIGN, 0);
+        assert_eq!(m.wave50_xmem_usage(), (0xd2b0_0000, 0));
+        assert_eq!(m.read_u64(d + 0x8970_0000 - 8), Ok(0));
+        m.write_u8(c, 7).unwrap();
+        assert_eq!(m.wave50_xmem_usage().1, W49_PAGE as u64);
+        assert_eq!(m.write_u8(d, 1), Err(MemoryError::AllocationFailed));
+        assert_eq!(m.read_u8(d), Ok(0));
+        // A failing cross-page write may not modify its already-backed prefix.
+        assert_eq!(
+            m.write_u64(c + W49_PAGE as u64 - 4, u64::MAX),
+            Err(MemoryError::AllocationFailed)
+        );
+        assert_eq!(m.read_u64(c + W49_PAGE as u64 - 4), Ok(0));
+        m.write_bytes(c, &[0; W49_PAGE]).unwrap();
+        m.write_u8(d, 9).unwrap();
+        assert_eq!(m.read_u8(d), Ok(9));
+        assert!(m.wave49_release_gpu_va(d));
+        assert_eq!(m.wave50_xmem_usage(), (0x4940_0000, 0));
+    }
+
+    #[test]
+    fn wave50_configured_logical_budget_and_length_granularity() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 4 * W49_ALIGN,
+            resident: W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        assert!(m.wave49_commit_gpu_va(65535).is_err());
+        let p = m.wave49_commit_gpu_va(65536).unwrap();
+        let q = m.wave49_commit_gpu_va(3 * W49_ALIGN).unwrap();
+        assert_eq!(q, p + W49_ALIGN);
+        assert!(m.wave49_commit_gpu_va(W49_ALIGN).is_err());
+        assert!(m.wave49_release_gpu_va(q));
+        assert_eq!(m.wave49_commit_gpu_va(3 * W49_ALIGN), Ok(q));
     }
 
     #[test]

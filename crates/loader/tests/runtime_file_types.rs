@@ -4338,3 +4338,44 @@ fn wave49_xmem_commit_guest_read_write() {
     assert_eq!(g.call("ReleaseSparseReservation", &[a]), 1);
     assert_eq!(g.call("ReleaseSparseReservation", &[b]), 1);
 }
+
+#[test]
+fn wave50_two_committed_xmem_modes() {
+    const D: &str = "d3d12_xs.dll";
+    const X: &str = "xmem.dll";
+    const F: &str = "xenora_d3d12_xs_fixture.dll";
+    let mut g = Guest::new(
+        &[
+            (D, "D3D12ConfigureVirtualMemoryX"),
+            (X, "XMemVirtualAlloc"),
+            (F, "ReleaseSparseReservation"),
+        ],
+        &[],
+    );
+    let p = SCRATCH;
+    let mut cfg = [0u8; 32];
+    cfg[4..8].copy_from_slice(&4u32.to_le_bytes());
+    g.memory.write_bytes(p, &cfg).unwrap();
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[p]), 0);
+    let a = g.call("XMemVirtualAlloc", &[0, 24u64 << 30, 0x20402000, 0x21, 4]);
+    let b = g.call("XMemVirtualAlloc", &[0, 24u64 << 30, 0x20402000, 3, 0x801]);
+    let c = g.call(
+        "XMemVirtualAlloc",
+        &[0, 0x4940_0000, 0x20003000, 0x183, 0x22004],
+    );
+    let d = g.call(
+        "XMemVirtualAlloc",
+        &[0, 0x8970_0000, 0x20003000, 0x283, 0x2404],
+    );
+    assert_ne!(a, 0);
+    assert_eq!(b, a + (24u64 << 30));
+    assert_eq!(c, b + (24u64 << 30));
+    assert_eq!(d, c + 0x4940_0000);
+    assert_eq!(g.u64_at(d + 0x8970_0000 - 8), 0);
+    g.memory.write_u64(d + 4093, 0x1234567890abcdef).unwrap();
+    assert_eq!(g.u64_at(d + 4093), 0x1234567890abcdef);
+    assert_eq!(g.u64_at(c + 4093), 0);
+    for addr in [a, b, c, d] {
+        assert_eq!(g.call("ReleaseSparseReservation", &[addr]), 1);
+    }
+}

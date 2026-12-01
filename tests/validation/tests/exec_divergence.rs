@@ -14,15 +14,12 @@
 #[path = "operand_domains/harness.rs"]
 #[allow(dead_code)]
 mod harness;
+#[path = "../independent_ref.rs"]
+mod independent_ref;
 
 use harness::{Case, words};
-use xenora_shader::{Architecture, compile};
 
 const END: u32 = 0xbf81_0000;
-
-fn s_mov(dst: u32, value: u32) -> [u32; 2] {
-    [0xbe80_03ff | dst << 16, value]
-}
 
 /// v1 = the lane's input word, and v2, v3 and v4 = 2, 3 and 4.
 fn lanes() -> Vec<u32> {
@@ -99,4 +96,30 @@ fn cases() -> Vec<Case> {
 fn divergent_exec_matches_the_guide_on_cpu_references() {
     let failures = harness::check_reference(&cases());
     failures.assert_none("CPU reference disagrees with the guide");
+}
+
+#[test]
+fn divergent_exec_matches_the_guide_on_the_independent_reference() {
+    let mut failed = Vec::new();
+    for case in cases() {
+        let output = independent_ref::execute(&case.code, &case.input);
+        if output.as_deref().ok() != Some(case.expected.as_slice()) {
+            failed.push(format!("{}: {output:?}", case.label));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "independent reference disagrees: {failed:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a native Metal device with API and shader validation"]
+fn divergent_exec_matches_the_guide_on_native_metal() {
+    assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+    let cases = cases();
+    let (failures, programs) = harness::check_metal(&cases);
+    failures.assert_none("native Metal disagrees with the guide");
+    eprintln!("exec divergence: {} Metal cases in {programs} programs", cases.len());
 }

@@ -3419,7 +3419,7 @@ fn vector_source(selector: u32) -> Option<Src> {
 
 fn scalar_source(code: &[u8], offset: usize, selector: u8) -> Result<(Src, usize), String> {
     match selector {
-        0..=105 => Ok((Src::Reg(selector), 4)),
+        0..=107 => Ok((Src::Reg(selector), 4)),
         128..=192 => Ok((Src::Imm(u32::from(selector - 128)), 4)),
         193..=208 => Ok((Src::Imm(192u32.wrapping_sub(u32::from(selector))), 4)),
         255 => Ok((Src::Imm(word(code, offset + 4)?), 8)),

@@ -92,6 +92,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Temporary heap readback buffers no longer claim a synthetic guest address. A caller may use that address without breaking texture readback; temporary placements still consume the heap’s byte and resource limits (#2423).
+
 - Heap-backed RGBA8 textures now reserve guest addresses for every declared mip level, not just level zero. An overlapping buffer or an address range that wraps in a smaller mip is refused without changing heap accounting; Metal placement padding does not claim guest addresses (#2417).
 
 - Restore the wide MSVC ostream insertion registrations left outside the typed catalog, remove redundant registrations and stale imports from migrated services, and restore missing test annotations and exact LLVM oracle coverage, recognize both LLVM assembly comment styles in fixture metadata, include the checked-in RGB565 fixture in reproducibility checks, teach the QA inventory to read callback-task declarations, update the x86 mask/table tests to cover the admitted encodings, and repair formatting and generated semantic coverage reports affected by parallel catalog merges (#2346).

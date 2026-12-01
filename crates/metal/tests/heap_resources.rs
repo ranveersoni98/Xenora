@@ -374,3 +374,69 @@ fn resident_readback_selects_mips_and_keeps_staging_in_the_owning_arena() {
     assert_eq!(foreign.stats(), foreign_before);
     assert_eq!(arena.stats(), before);
 }
+
+#[test]
+fn readback_scratch_does_not_borrow_a_guest_address() {
+    let compute = context();
+    let arena = native(HeapArena::new(
+        &compute,
+        HeapConfig::native_shared(64 * 1024),
+    ));
+    let mut texture = native(arena.allocate_rgba8_texture(
+        GuestGpuAddress(0x8000),
+        MetalRgba8TextureDesc::new(1, 1, 1).unwrap(),
+    ));
+    let pixel = [3, 9, 17, 241];
+    native(texture.upload_mip(&Rgba8MipLevel::new_packed(0, 1, 1, &pixel)));
+    // With the first texture handle, the old implementation used this address
+    // for staging. It is a valid address for a caller-owned resource.
+    let mut guest = native(arena.allocate_buffer(GuestGpuAddress(0x7000_0000_1000_0000), 4));
+    native(guest.write_words(&[0xfeed_face]));
+    let before = arena.stats();
+    assert_eq!(
+        native(texture.read_level_zero_rgba8(&compute, &arena)),
+        pixel
+    );
+    assert_eq!(native(guest.read_words(1)), [0xfeed_face]);
+    assert_eq!(arena.stats(), before);
+}
+
+#[test]
+fn readback_staging_obeys_the_same_placement_budget_as_guest_buffers() {
+    let compute = context();
+    let arena = native(HeapArena::new(
+        &compute,
+        HeapConfig::native_shared(64 * 1024),
+    ));
+    let mut texture = native(arena.allocate_rgba8_texture(
+        GuestGpuAddress(0x2000),
+        MetalRgba8TextureDesc::new(4, 4, 1).unwrap(),
+    ));
+    let pixels = [17; 64];
+    native(texture.upload_mip(&Rgba8MipLevel::new_packed(0, 4, 4, &pixels)));
+    let mut held = Vec::new();
+    let exhausted = loop {
+        let addr = GuestGpuAddress(0x10000 + held.len() as u64 * 64);
+        match arena.allocate_buffer(addr, 64) {
+            Ok(buffer) => held.push(buffer),
+            Err(error) => break error.operation,
+        }
+    };
+    assert!(matches!(exhausted, "heap exhausted" | "allocation limit"));
+    let before = arena.stats();
+    assert_eq!(
+        texture
+            .read_level_zero_rgba8(&compute, &arena)
+            .unwrap_err()
+            .operation,
+        exhausted
+    );
+    assert_eq!(arena.stats(), before);
+    drop(held.pop().expect("one staging-sized placement"));
+    let before = arena.stats();
+    assert_eq!(
+        native(texture.read_level_zero_rgba8(&compute, &arena)),
+        pixels
+    );
+    assert_eq!(arena.stats(), before);
+}

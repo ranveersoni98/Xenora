@@ -898,3 +898,145 @@ mod tests {
         assert!(object.lock().unwrap().is_ready(0));
     }
 }
+
+pub(super) fn create_event_typed(
+    state: &ServicesState,
+    teb: u64,
+    attributes: u64,
+    manual_reset: u64,
+    signaled: u64,
+    name: u64,
+) -> Result<u64, ExitReason> {
+    if attributes != 0 || name != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    insert_waitable(
+        state,
+        teb,
+        Waitable::Event {
+            manual_reset: manual_reset as u32 != 0,
+            signaled: signaled as u32 != 0,
+        },
+        EVENT_ALL_ACCESS,
+    )
+}
+
+pub(super) fn create_event_ex_typed(
+    state: &ServicesState,
+    teb: u64,
+    attributes: u64,
+    name: u64,
+    flags: u64,
+    access: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    let access = access as u32;
+    if attributes != 0 || name != 0 || access & !EVENT_ALL_ACCESS != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    if flags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET) != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    insert_waitable(
+        state,
+        teb,
+        Waitable::Event {
+            manual_reset: flags & CREATE_EVENT_MANUAL_RESET != 0,
+            signaled: flags & CREATE_EVENT_INITIAL_SET != 0,
+        },
+        access,
+    )
+}
+
+pub(super) fn set_or_reset_event_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    signaled: bool,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: event,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let mut event = event.lock().expect("guest waitable state");
+    let Waitable::Event {
+        signaled: current, ..
+    } = &mut *event
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if access & EVENT_MODIFY_STATE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    *current = signaled;
+    if signaled {
+        state.hooks.signal();
+    }
+    Ok(1)
+}
+
+pub(super) fn create_mutex_ex_typed(
+    state: &ServicesState,
+    teb: u64,
+    attributes: u64,
+    name: u64,
+    flags: u64,
+    access: u64,
+) -> Result<u64, ExitReason> {
+    let flags = flags as u32;
+    let access = access as u32;
+    if attributes != 0 || name != 0 || access & !MUTEX_ALL_ACCESS != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    if flags & !CREATE_MUTEX_INITIAL_OWNER != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    insert_mutex(state, teb, flags & CREATE_MUTEX_INITIAL_OWNER != 0, access)
+}
+
+pub(super) fn release_mutex_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: waitable, ..
+    }) = objects.handles.get(&handle)
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let mut waitable = waitable.lock().expect("guest waitable state");
+    let Waitable::Mutex {
+        owner, recursion, ..
+    } = &mut *waitable
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if *owner != Some(teb) {
+        return state.fail(teb, ERROR_NOT_OWNER, 0);
+    }
+    *recursion -= 1;
+    if *recursion == 0 {
+        *owner = None;
+        state.hooks.signal();
+    }
+    Ok(1)
+}
+
+pub(super) fn create_mutex_typed(
+    state: &ServicesState,
+    teb: u64,
+    attributes: u64,
+    initial_owner: u64,
+    name: u64,
+) -> Result<u64, ExitReason> {
+    if attributes != 0 || name != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    insert_mutex(state, teb, initial_owner as u32 != 0, MUTEX_ALL_ACCESS)
+}

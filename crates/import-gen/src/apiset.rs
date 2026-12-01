@@ -37,6 +37,12 @@ pub fn resolve_api_set_canonical(module: &str) -> &'static str {
 pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
     match canonical {
         "kernel32.dll" => &[
+            // The heap sets carry the heapapi.h allocation services
+            // (HeapAlloc, HeapFree, GetProcessHeap and the obsolete
+            // Global/Local allocation family) and forward to kernel32 in the
+            // Windows API-set schema.
+            "api-ms-win-core-heap-l1-1-0.dll",
+            "api-ms-win-core-heap-obsolete-l1-1-0.dll",
             // The processthreads set versions l1-1-0 through l1-1-8 all ship
             // in the Windows API-set schema and forward to kernel32; the
             // handwritten registry aliased the full range for the startup
@@ -44,6 +50,7 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             // exactly.
             "api-ms-win-core-processthreads-l1-1-0.dll",
             "api-ms-win-core-processthreads-l1-1-1.dll",
+            "api-ms-win-core-processtopology-l1-1-0.dll",
             "api-ms-win-core-processthreads-l1-1-2.dll",
             "api-ms-win-core-processthreads-l1-1-3.dll",
             "api-ms-win-core-processthreads-l1-1-4.dll",
@@ -65,6 +72,7 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             "api-ms-win-core-synch-l1-1-0.dll",
             "api-ms-win-core-synch-l1-2-0.dll",
             "api-ms-win-core-synch-l1-2-1.dll",
+            "api-ms-win-core-synch-ansi-l1-1-0.dll",
             "api-ms-win-core-sysinfo-l1-1-0.dll",
             "api-ms-win-core-sysinfo-l1-2-0.dll",
             "api-ms-win-core-version-l1-1-0.dll",
@@ -84,6 +92,7 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             "api-ms-win-core-localization-l1-2-3.dll",
             "api-ms-win-core-console-l1-1-0.dll",
             "api-ms-win-core-console-l1-2-0.dll",
+            "api-ms-win-core-console-l2-1-0.dll",
             "api-ms-win-core-processenvironment-l1-1-0.dll",
             "api-ms-win-core-processenvironment-l1-2-0.dll",
             "api-ms-win-core-debug-l1-1-0.dll",

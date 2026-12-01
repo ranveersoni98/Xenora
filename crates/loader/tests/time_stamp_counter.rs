@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The guest time-stamp counter and RDTSC (issue #973).
+//! The guest time-stamp counter, RDTSC and RDTSCP (issues #973 and #2194).
 //!
 //! RDTSC loads the counter into EDX:EAX: EDX takes the high-order 32 bits and
 //! EAX the low-order 32, and the high-order 32 bits of RAX and RDX are cleared
-//! (Intel SDM Vol. 2B, "RDTSC"). The counter itself is Xenora's own, documented
+//! (Intel SDM Vol. 2B, "RDTSC" and "RDTSCP"). The counter itself is Xenora's own, documented
 //! in `docs/cpu/instruction-registry.md`: one per guest address space, 0 when
 //! that is created, one count per RDTSC, never a host timer. The expected
 //! values below are worked out by hand from those two statements. Encodings
@@ -18,13 +18,16 @@ use xenora_loader::x86_decode::decode;
 
 const ENTRY: u64 = 0x1000;
 const RAX: usize = 0;
+const RCX: usize = 1;
 const RDX: usize = 2;
 const R8: usize = 8;
 const R9: usize = 9;
 const R10: usize = 10;
 const R11: usize = 11;
+const R12: usize = 12;
 
 const RDTSC: [u8; 2] = [0x0F, 0x31];
+const RDTSCP: [u8; 3] = [0x0F, 0x01, 0xF9];
 
 //       rdtsc
 //       mov r8d, eax
@@ -37,6 +40,20 @@ const RDTSC: [u8; 2] = [0x0F, 0x31];
 const THREE_READS: [u8; 19] = [
     0x0F, 0x31, 0x41, 0x89, 0xC0, 0x41, 0x89, 0xD1, 0x0F, 0x31, 0x41, 0x89, 0xC2, 0x41, 0x89, 0xD3,
     0x0F, 0x31, 0xF4,
+];
+
+//       rdtsc
+//       mov r8d, eax
+//       mov r9d, edx
+//       rdtscp
+//       mov r10d, eax
+//       mov r11d, edx
+//       mov r12d, ecx
+//       rdtsc
+//       hlt
+const MIXED_READS: [u8; 23] = [
+    0x0F, 0x31, 0x41, 0x89, 0xC0, 0x41, 0x89, 0xD1, 0x0F, 0x01, 0xF9, 0x41, 0x89, 0xC2, 0x41, 0x89,
+    0xD3, 0x41, 0x89, 0xCC, 0x0F, 0x31, 0xF4,
 ];
 
 const SET: RFlags = RFlags {
@@ -116,6 +133,17 @@ fn three_reads_across_the_low_word() -> CpuState {
     expected
 }
 
+/// What [`MIXED_READS`] leaves when the counter starts at `0x7_FFFF_FFFE`.
+fn mixed_reads_across_the_low_word() -> CpuState {
+    let mut expected = three_reads_across_the_low_word();
+    // RDTSCP read the middle value, so its ECX result is Xenora's fixed
+    // zero TSC_AUX contract. Saving ECX in R12D also clears R12's upper half.
+    expected.gpr[RCX] = 0;
+    expected.gpr[R12] = 0;
+    expected.rip = ENTRY + MIXED_READS.len() as u64;
+    expected
+}
+
 #[test]
 fn rdtsc_crosses_the_low_word_rollover_in_both_engines() {
     let cpu = noisy_cpu();
@@ -129,6 +157,24 @@ fn rdtsc_crosses_the_low_word_rollover_in_both_engines() {
     // The DBT does not lower RDTSC: both engines run the same shared code.
     let insn = decode(ENTRY, |at| {
         RDTSC.get((at - ENTRY) as usize).copied().ok_or(())
+    })
+    .unwrap();
+    assert!(!is_native(&insn));
+}
+
+#[test]
+fn rdtscp_shares_the_counter_and_returns_zero_tsc_aux_in_both_engines() {
+    let cpu = noisy_cpu();
+    let expected = mixed_reads_across_the_low_word();
+    for (engine, state, exit, counter) in both(&cpu, &MIXED_READS, 0x7_FFFF_FFFE, 32) {
+        assert_eq!(exit, ExitReason::Halt, "{engine}");
+        assert_eq!(state, expected, "{engine}");
+        assert_eq!(counter, 0x8_0000_0001, "{engine}");
+    }
+    // The exact encoding is one register-only group form. The DBT does not
+    // lower it: like RDTSC, both engines run the same shared semantics.
+    let insn = decode(ENTRY, |at| {
+        RDTSCP.get((at - ENTRY) as usize).copied().ok_or(())
     })
     .unwrap();
     assert!(!is_native(&insn));

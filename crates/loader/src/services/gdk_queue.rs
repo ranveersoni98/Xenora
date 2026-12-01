@@ -797,117 +797,162 @@ fn guest_hresult(result: Result<(), u32>) -> u64 {
     }
 }
 
+use crate::runtime::ServiceContext;
+
+// Catalog handlers for the task-queue handle lifecycle. The submission,
+// termination and dispatch services stay handwritten below: they reach the
+// thread machinery, host time and the task-wait contracts the catalog does
+// not model.
+
+/// XTaskQueueCreate: open a queue whose port modes are dispatchable. The
+/// serialized-thread-pool and immediate modes are not supported honestly;
+/// a mode beyond the documented range is invalid; thread-pool mode needs
+/// the host thread attachment.
+pub fn xtask_queue_create(
+    context: &mut ServiceContext<'_>,
+    work_mode: u32,
+    completion_mode: u32,
+    output: u64,
+) -> Result<u32, ExitReason> {
+    let modes = [work_mode, completion_mode];
+    if modes
+        .iter()
+        .any(|mode| matches!(*mode, SERIALIZED_THREAD_POOL | IMMEDIATE))
+    {
+        return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)) as u32);
+    }
+    if modes.iter().any(|mode| *mode > IMMEDIATE) {
+        return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)) as u32);
+    }
+    if modes.contains(&THREAD_POOL) && !context.state.hooks.is_attached() {
+        return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)) as u32);
+    }
+    let mut queues = context
+        .state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table");
+    Ok(guest_hresult(queues.open(None, None, modes, output, context.memory)) as u32)
+}
+
+/// XTaskQueueDuplicateHandle: a second handle on the same queue object,
+/// with the object's own modes.
+pub fn xtask_queue_duplicate_handle(
+    context: &mut ServiceContext<'_>,
+    handle: u64,
+    output: u64,
+) -> Result<u32, ExitReason> {
+    let mut queues = context
+        .state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table");
+    let Some(&object) = queues.queues.get(&handle) else {
+        return Ok(guest_hresult(Err(ERROR_INVALID_HANDLE)) as u32);
+    };
+    Ok(guest_hresult(queues.open(Some(object), None, object.modes, output, context.memory)) as u32)
+}
+
+/// XTaskQueueCloseHandle: release one handle; waiters observe the change.
+pub fn xtask_queue_close_handle(
+    context: &mut ServiceContext<'_>,
+    handle: u64,
+) -> Result<(), ExitReason> {
+    context
+        .state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table")
+        .close(handle);
+    context.state.gdk_queue_changed.notify_all();
+    Ok(())
+}
+
+/// XTaskQueueGetPort: read one port value of a live queue.
+pub fn xtask_queue_get_port(
+    context: &mut ServiceContext<'_>,
+    handle: u64,
+    port_index: u32,
+    output: u64,
+) -> Result<u32, ExitReason> {
+    let result = (|| {
+        let queues = context
+            .state
+            .gdk_queues
+            .lock()
+            .expect("GDK queue handle table");
+        let ports = queues.queues.get(&handle).ok_or(ERROR_INVALID_HANDLE)?;
+        let port = ports
+            .ports
+            .get(port_index as usize)
+            .ok_or(ERROR_INVALID_PARAMETER)?;
+        if output == 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        context
+            .memory
+            .write_u64(output, *port)
+            .map_err(|_| ERROR_INVALID_PARAMETER)
+    })();
+    Ok(guest_hresult(result) as u32)
+}
+
+/// XTaskQueueCreateComposite: one queue forwarding onto two existing ports,
+/// both of which must belong to live queues.
+pub fn xtask_queue_create_composite(
+    context: &mut ServiceContext<'_>,
+    work_port: u64,
+    completion_port: u64,
+    output: u64,
+) -> Result<u32, ExitReason> {
+    let mut queues = context
+        .state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table");
+    let ports = [work_port, completion_port];
+    if ports
+        .iter()
+        .any(|port| !queues.queues.values().any(|live| live.ports.contains(port)))
+    {
+        return Ok(guest_hresult(Err(ERROR_INVALID_HANDLE)) as u32);
+    }
+    Ok(
+        guest_hresult(queues.open(None, Some(ports), [MANUAL, MANUAL], output, context.memory))
+            as u32,
+    )
+}
+
+/// XTaskQueueGetCurrentProcessTaskQueue: the machine-wide slot the blockless
+/// XAsync operations fall back to, zero when nothing was set.
+pub fn xtask_queue_get_current_process(
+    context: &mut ServiceContext<'_>,
+) -> Result<u64, ExitReason> {
+    let queues = context
+        .state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table");
+    Ok(queues.process_queue())
+}
+
+/// XTaskQueueSetCurrentProcessTaskQueue: store the handle as given; a dead
+/// one simply fails the operations that later resolve through it, as the
+/// void documentation validates nothing.
+pub fn xtask_queue_set_current_process(
+    context: &mut ServiceContext<'_>,
+    handle: u64,
+) -> Result<(), ExitReason> {
+    context
+        .state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table")
+        .set_process_queue(handle);
+    Ok(())
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let create = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "XTaskQueueCreate",
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            let modes = [args.rcx as u32, args.rdx as u32];
-            if modes
-                .iter()
-                .any(|mode| matches!(*mode, SERIALIZED_THREAD_POOL | IMMEDIATE))
-            {
-                return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)));
-            }
-            if modes.iter().any(|mode| *mode > IMMEDIATE) {
-                return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)));
-            }
-            if modes.contains(&THREAD_POOL) && !create.hooks.is_attached() {
-                return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)));
-            }
-            let mut queues = create.gdk_queues.lock().expect("GDK queue handle table");
-            Ok(guest_hresult(
-                queues.open(None, None, modes, args.r8, memory),
-            ))
-        },
-    );
-
-    let duplicate = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "XTaskQueueDuplicateHandle",
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            let mut queues = duplicate.gdk_queues.lock().expect("GDK queue handle table");
-            let Some(&object) = queues.queues.get(&args.rcx) else {
-                return Ok(guest_hresult(Err(ERROR_INVALID_HANDLE)));
-            };
-            Ok(guest_hresult(queues.open(
-                Some(object),
-                None,
-                object.modes,
-                args.rdx,
-                memory,
-            )))
-        },
-    );
-
-    let close = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "XTaskQueueCloseHandle",
-        ServiceStatus::Partial,
-        move |args, _, _| {
-            close
-                .gdk_queues
-                .lock()
-                .expect("GDK queue handle table")
-                .close(args.rcx);
-            close.gdk_queue_changed.notify_all();
-            Ok(0)
-        },
-    );
-
-    let get = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "XTaskQueueGetPort",
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            let result = (|| {
-                let queues = get.gdk_queues.lock().expect("GDK queue handle table");
-                let ports = queues.queues.get(&args.rcx).ok_or(ERROR_INVALID_HANDLE)?;
-                let port = ports
-                    .ports
-                    .get(args.rdx as u32 as usize)
-                    .ok_or(ERROR_INVALID_PARAMETER)?;
-                if args.r8 == 0 {
-                    return Err(ERROR_INVALID_PARAMETER);
-                }
-                memory
-                    .write_u64(args.r8, *port)
-                    .map_err(|_| ERROR_INVALID_PARAMETER)
-            })();
-            Ok(guest_hresult(result))
-        },
-    );
-
-    let composite = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "XTaskQueueCreateComposite",
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            let mut queues = composite.gdk_queues.lock().expect("GDK queue handle table");
-            let ports = [args.rcx, args.rdx];
-            if ports
-                .iter()
-                .any(|port| !queues.queues.values().any(|live| live.ports.contains(port)))
-            {
-                return Ok(guest_hresult(Err(ERROR_INVALID_HANDLE)));
-            }
-            Ok(guest_hresult(queues.open(
-                None,
-                Some(ports),
-                [MANUAL, MANUAL],
-                args.r8,
-                memory,
-            )))
-        },
-    );
-
     for (symbol, delayed) in [
         ("XTaskQueueSubmitCallback", false),
         ("XTaskQueueSubmitDelayedCallback", true),
@@ -1025,36 +1070,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // operations fall back to, exactly as the documentation describes the
     // arrangement. Set validates the handle is a live queue; Get answers
     // zero when nothing was set, as a null pointer answers there.
-    let get_process = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "XTaskQueueGetCurrentProcessTaskQueue",
-        ServiceStatus::Implemented,
-        move |_args, _cpu, _memory| {
-            let queues = get_process
-                .gdk_queues
-                .lock()
-                .expect("GDK queue handle table");
-            Ok(queues.process_queue())
-        },
-    );
-    let set_process = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "XTaskQueueSetCurrentProcessTaskQueue",
-        ServiceStatus::Implemented,
-        move |args, _cpu, _memory| {
-            // Void on Windows and validated by nothing: the handle is
-            // stored as given, and a dead one simply fails the operations
-            // that later resolve through it.
-            set_process
-                .gdk_queues
-                .lock()
-                .expect("GDK queue handle table")
-                .set_process_queue(args.rcx);
-            Ok(0)
-        },
-    );
     let terminate = Arc::clone(state);
     registry.register_with_status(
         MODULE,

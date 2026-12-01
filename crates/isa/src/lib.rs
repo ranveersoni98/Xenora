@@ -27,14 +27,11 @@ pub use rdna2::{
 
 pub use semantics_gen::{
     ImageSampleOp, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp,
-    ScalarImmediateOp, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp,
-    ImageSampleOp, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op,
-    VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op,
-    VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
-    VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp,
-    VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
+    ScalarImmediateOp, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op,
+    VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
+    VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op,
+    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op,
+    VectorPackedOp, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
 };
 
 impl VectorAluOp {
@@ -56,7 +53,6 @@ pub const VCC_LO: u8 = 106;
 /// Selects the instruction encoding independently of the container and execution ABI.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-
 pub enum Architecture {
     /// LLVM's gfx1030 target for AMD RDNA 2.
     Gfx1030,
@@ -64,6 +60,7 @@ pub enum Architecture {
 
 /// A generated first-word opcode pattern and its base length, before literal extensions.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Opcode {
     mask: u32,
     bits: u32,
@@ -84,6 +81,7 @@ impl Opcode {
 
 /// A 32-bit source for an unmodified vector move.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorSource {
     /// VGPR index.
     Register(u8),
@@ -106,6 +104,7 @@ impl fmt::Display for VectorSource {
 
 /// A scalar 32-bit source.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScalarSource {
     /// A normal SGPR index.
     Register(u8),
@@ -129,6 +128,7 @@ impl fmt::Display for ScalarSource {
 
 /// the left.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompareRelation {
     /// S0 < S1 (opcode offset 1).
     Less,
@@ -169,6 +169,7 @@ pub enum CompareRelation {
 
 /// Output targeted by a supported uncompressed four-component export.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportTarget {
     /// Vertex clip position.
     Position0,
@@ -180,6 +181,7 @@ pub enum ExportTarget {
 
 /// Phase of a pixel parameter interpolation.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InterpolationPhase {
     /// Initialize the destination with the base and I-coordinate terms.
     First,
@@ -199,6 +201,7 @@ pub enum InterpolationPhase {
 
 /// selects the high 16 bits. `clamp` is bit 15.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PackedSelect {
     /// Low-half source selectors: bit 0 = SRC0, bit 1 = SRC1, bit 2 = SRC2.
     pub low: u8,
@@ -235,8 +238,8 @@ impl PackedSelect {
 
 /// The buffer `resource` is the first SGPR of its four-word descriptor.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(missing_docs)]
-
 pub enum Instruction {
     /// Indexed buffer read into a VGPR, zero- or sign-extended for sub-dword widths.
     BufferLoad {
@@ -1094,6 +1097,7 @@ impl fmt::Display for Instruction {
 
 /// Width and extension behavior of a MUBUF load in the narrowed synthetic ABI.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BufferLoadWidth {
     /// Low byte, zero-extended into the destination dword.
     U8,
@@ -1109,6 +1113,7 @@ pub enum BufferLoadWidth {
 
 /// Width of a MUBUF store in the narrowed synthetic ABI.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BufferStoreWidth {
     /// Replace only the low byte of the lane output word.
     Byte,

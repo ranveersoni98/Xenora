@@ -255,6 +255,19 @@ enum Op {
         source: Value,
         compare: Value,
     },
+    /// One component of a flat input-aperture read: word
+    /// `(offset >> 2) + component`, zero where the input has no such word.
+    FlatLoad {
+        offset: Value,
+        component: u8,
+    },
+    /// One component of a flat output-aperture write at word
+    /// `(offset >> 2) + component`.
+    FlatStore {
+        offset: Value,
+        value: Value,
+        component: u8,
+    },
     /// One word of a scalar buffer load: `input[word]`, or the register's old
     /// value where the dispatch has no such word. Wave-uniform.
     ScalarLoad {
@@ -450,6 +463,8 @@ impl Op {
                 source,
                 compare,
             } => vec![address, source, compare],
+            Self::FlatLoad { offset, .. } => vec![offset],
+            Self::FlatStore { offset, value, .. } => vec![offset, value],
             Self::ScalarLoad { old, .. } => vec![old],
             Self::Binary(_, left, right) => vec![left, right],
             Self::Ternary(_, first, second, third) => vec![first, second, third],
@@ -558,6 +573,13 @@ impl Op {
             | Self::BufferAtomicAdd { .. }
             | Self::BufferAtomicCmpSwap { .. } => {
                 unreachable!("output memory writes have no pure expression")
+            }
+            Self::FlatLoad { offset, component } => {
+                let word = format!("(ulong({}) / 4ul + {component}ul)", name(offset));
+                format!("{word} < grid ? input[{word}] : 0u")
+            }
+            Self::FlatStore { .. } => {
+                unreachable!("flat memory writes have no pure expression")
             }
             Self::ScalarLoad { word, old } => {
                 format!("{word}u < grid ? input[{word}u] : {}", name(old))
@@ -1459,6 +1481,8 @@ pub fn compile_with(
                 | Op::BufferStore { .. }
                 | Op::BufferAtomicAdd { .. }
                 | Op::BufferAtomicCmpSwap { .. }
+                | Op::FlatLoad { .. }
+                | Op::FlatStore { .. }
         )
     });
     let grid = if reads_grid {
@@ -1713,6 +1737,8 @@ pub fn compile_with(
             | Op::BufferStore { .. }
             | Op::BufferAtomicAdd { .. }
             | Op::BufferAtomicCmpSwap { .. }
+            | Op::FlatLoad { .. }
+            | Op::FlatStore { .. }
             | Op::MergeLanes { .. }
             | Op::VccArithmetic { .. }
             | Op::DsRead { .. }
@@ -2079,6 +2105,26 @@ pub fn compile_with(
                 );
                 continue;
             }
+            Op::FlatLoad { offset, component } => {
+                let word = format!("w{dest}");
+                (
+                    format!("{dest} = flat.load.u32 input[({offset} >> 2) + {component}]"),
+                    format!(
+                        "uint {word} = (({offset}) >> 2) + {component}u;
+    uint {dest} = {word} < grid ? input[{word}] : 0u;"
+                    ),
+                )
+            }
+            Op::FlatStore {
+                offset,
+                value,
+                component,
+            } => (
+                format!("flat.store.u32 output[({offset} >> 2) + {component}], {value}"),
+                format!(
+                    "{{ uint flatw{dest} = (({offset}) >> 2) + {component}u; if (flatw{dest} < grid * 4u) {{ output[flatw{dest}] = {value}; }} }}"
+                ),
+            ),
             Op::Store { value, width } => {
                 let mnemonic = match width {
                     BufferStoreWidth::Byte => "store.u8",
@@ -3205,6 +3251,20 @@ fn verify_descriptor_provenance(
 
 type PendingDsReturn = Option<(usize, Value, Option<(usize, Value)>)>;
 
+/// Prove the flat access contract for one lane-affine byte offset:
+/// natural alignment, proportional in-range footprint
+/// `lane * coefficient + constant .. + width` inside `16 * grid` bytes for
+/// every `grid >= 1`, and lane-disjoint store footprints. The worst case is
+/// the highest lane `grid - 1`; the inequality reduces to
+/// `coefficient <= 16` and `constant + width <= 16`.
+fn prove_flat_offset(affine: AffineIndex, width_bytes: u64, store: bool) -> bool {
+    affine.coefficient.is_multiple_of(width_bytes)
+        && affine.constant.is_multiple_of(width_bytes)
+        && affine.coefficient <= 16
+        && affine.constant + width_bytes <= 16
+        && (!store || affine.coefficient >= width_bytes)
+}
+
 fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, Op)>, CompileError> {
     let mut operations = Vec::new();
     let mut registers = [None::<Value>; 256];
@@ -3230,21 +3290,73 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
     let mut lane_vcc: Option<Value> = None;
     let mut region: Option<Region> = None;
 
+    let flat_mode = decoded.iter().any(|instruction| {
+        matches!(
+            instruction.instruction,
+            Instruction::FlatLoadDword { .. }
+                | Instruction::FlatLoadDwordx4 { .. }
+                | Instruction::FlatStoreDword { .. }
+                | Instruction::FlatStoreDwordx4 { .. }
+                | Instruction::GlobalLoadDword { .. }
+                | Instruction::GlobalLoadDwordx4 { .. }
+                | Instruction::GlobalStoreDword { .. }
+                | Instruction::GlobalStoreDwordx4 { .. }
+        )
+    });
+    let mubuf_mode = decoded.iter().any(|instruction| {
+        matches!(
+            instruction.instruction,
+            Instruction::BufferLoad { .. }
+                | Instruction::BufferStore { .. }
+                | Instruction::BufferAtomicAdd { .. }
+                | Instruction::BufferAtomicCmpSwap { .. }
+        )
+    });
+    if flat_mode && mubuf_mode {
+        return Err(CompileError::Verify {
+            offset: 0,
+            reason: "flat and buffer vector memory cannot be mixed",
+        });
+    }
+    if decoded
+        .iter()
+        .filter(|instruction| {
+            matches!(
+                instruction.instruction,
+                Instruction::FlatStoreDword { .. }
+                    | Instruction::FlatStoreDwordx4 { .. }
+                    | Instruction::GlobalStoreDword { .. }
+                    | Instruction::GlobalStoreDwordx4 { .. }
+            )
+        })
+        .count()
+        > 1
+    {
+        return Err(CompileError::Verify {
+            offset: 0,
+            reason: "multiple flat store instructions",
+        });
+    }
     // Multi-word and atomic buffer forms use dynamic indexed addressing. Expose
     // the immutable initial value of v0 explicitly; single-word fixtures keep
     // their historical IR shape unless they use these forms.
-    if decoded
-        .iter()
-        .any(|instruction| match instruction.instruction {
-            Instruction::BufferLoad { index, width, .. } => {
-                index != 0 || matches!(width, BufferLoadWidth::Dwordx2 | BufferLoadWidth::Dwordx4)
-            }
-            Instruction::BufferStore { index, width, .. } => {
-                index != 0 || matches!(width, BufferStoreWidth::Dwordx2 | BufferStoreWidth::Dwordx4)
-            }
-            Instruction::BufferAtomicAdd { .. } | Instruction::BufferAtomicCmpSwap { .. } => true,
-            _ => false,
-        })
+    if flat_mode
+        || decoded
+            .iter()
+            .any(|instruction| match instruction.instruction {
+                Instruction::BufferLoad { index, width, .. } => {
+                    index != 0
+                        || matches!(width, BufferLoadWidth::Dwordx2 | BufferLoadWidth::Dwordx4)
+                }
+                Instruction::BufferStore { index, width, .. } => {
+                    index != 0
+                        || matches!(width, BufferStoreWidth::Dwordx2 | BufferStoreWidth::Dwordx4)
+                }
+                Instruction::BufferAtomicAdd { .. } | Instruction::BufferAtomicCmpSwap { .. } => {
+                    true
+                }
+                _ => false,
+            })
     {
         operations.push((0, Op::LaneIndex));
         facts.push(KnownBits::UNKNOWN);
@@ -3554,6 +3666,14 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     | Instruction::DataShareAtomicAdd { .. }
                     | Instruction::DataShareAtomicAddReturn { .. }
                     | Instruction::Barrier
+                    | Instruction::FlatLoadDword { .. }
+                    | Instruction::FlatLoadDwordx4 { .. }
+                    | Instruction::FlatStoreDword { .. }
+                    | Instruction::FlatStoreDwordx4 { .. }
+                    | Instruction::GlobalLoadDword { .. }
+                    | Instruction::GlobalLoadDwordx4 { .. }
+                    | Instruction::GlobalStoreDword { .. }
+                    | Instruction::GlobalStoreDwordx4 { .. }
             )
         {
             return Err(error(
@@ -3587,6 +3707,114 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         }
         let next = Value(operations.len());
         let (dest, operation) = match instruction.instruction {
+            Instruction::FlatLoadDword { data, addr, .. }
+            | Instruction::FlatLoadDwordx4 { data, addr, .. }
+            | Instruction::GlobalLoadDword { data, addr, .. }
+            | Instruction::GlobalLoadDwordx4 { data, addr, .. } => {
+                let dwords = if matches!(
+                    instruction.instruction,
+                    Instruction::FlatLoadDwordx4 { .. } | Instruction::GlobalLoadDwordx4 { .. }
+                ) {
+                    4_u8
+                } else {
+                    1
+                };
+                if data == 0 || pending_load.is_some() {
+                    return Err(error(
+                        "load writes the index register or another load is outstanding",
+                    ));
+                }
+                let low = read(addr)?;
+                let high = read(addr + 1)?;
+                let aperture = affine
+                    .get(&high.0)
+                    .and_then(|high| (high.coefficient == 0).then_some(high.constant))
+                    .ok_or_else(|| error("flat aperture selector is not a constant"))?;
+                if aperture != 0 {
+                    return Err(error("flat load outside the input aperture"));
+                }
+                let offset_affine = affine.get(&low.0).copied().ok_or_else(|| {
+                    error("flat address is not a provably affine lane expression")
+                })?;
+                if !prove_flat_offset(offset_affine, u64::from(dwords) * 4, false) {
+                    return Err(error(
+                        "flat load offset is not provably aligned and in range",
+                    ));
+                }
+                let mut writes = Vec::new();
+                for component in 0..dwords {
+                    let slot = usize::from(data) + usize::from(component);
+                    if pending_ds_contains(pending_ds_return, slot) {
+                        return Err(error("VGPR writes pending a data-share wait"));
+                    }
+                    let value = Value(operations.len());
+                    operations.push((
+                        offset,
+                        Op::FlatLoad {
+                            offset: low,
+                            component,
+                        },
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                    writes.push((slot, value));
+                }
+                for (slot, _) in &writes {
+                    registers[*slot] = None;
+                }
+                pending_load = Some(writes);
+                continue;
+            }
+            Instruction::FlatStoreDword { data, addr, .. }
+            | Instruction::FlatStoreDwordx4 { data, addr, .. }
+            | Instruction::GlobalStoreDword { data, addr, .. }
+            | Instruction::GlobalStoreDwordx4 { data, addr, .. } => {
+                let dwords = if matches!(
+                    instruction.instruction,
+                    Instruction::FlatStoreDwordx4 { .. } | Instruction::GlobalStoreDwordx4 { .. }
+                ) {
+                    4_u8
+                } else {
+                    1
+                };
+                if stored {
+                    return Err(error("only one output store is supported"));
+                }
+                let low = read(addr)?;
+                let high = read(addr + 1)?;
+                let aperture = affine
+                    .get(&high.0)
+                    .and_then(|high| (high.coefficient == 0).then_some(high.constant))
+                    .ok_or_else(|| error("flat aperture selector is not a constant"))?;
+                if aperture != 1 {
+                    return Err(error("flat store outside the output aperture"));
+                }
+                let offset_affine = affine.get(&low.0).copied().ok_or_else(|| {
+                    error("flat address is not a provably affine lane expression")
+                })?;
+                if !prove_flat_offset(offset_affine, u64::from(dwords) * 4, true) {
+                    return Err(error(
+                        "flat store offset is not provably aligned, in range and disjoint",
+                    ));
+                }
+                let mut values = Vec::new();
+                for component in 0..dwords {
+                    values.push(read(data + component)?);
+                }
+                for (component, value) in values.into_iter().enumerate() {
+                    operations.push((
+                        offset,
+                        Op::FlatStore {
+                            offset: low,
+                            value,
+                            component: component as u8,
+                        },
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                }
+                stored = true;
+                store_pending = true;
+                continue;
+            }
             Instruction::BufferLoad {
                 data,
                 index,
@@ -4801,7 +5029,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         continue;
                     }
                     SoppControlOp::EndProgram => {
-                        if !stored
+                        if (!stored && !flat_mode)
                             || store_pending
                             || pending_load.is_some()
                             || pending_ds_return.is_some()
@@ -5490,6 +5718,19 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             address: map(address),
             source: map(source),
             compare: map(compare),
+        },
+        Op::FlatLoad { offset, component } => Op::FlatLoad {
+            offset: map(offset),
+            component,
+        },
+        Op::FlatStore {
+            offset,
+            value,
+            component,
+        } => Op::FlatStore {
+            offset: map(offset),
+            value: map(value),
+            component,
         },
         Op::ScalarLoad { word, old } => Op::ScalarLoad {
             word,

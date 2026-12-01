@@ -1720,28 +1720,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(handle)
     });
 
-    let create = Arc::clone(state);
-
-    let create_a = Arc::clone(state);
-
-    let remove = Arc::clone(state);
-
-    let remove_a = Arc::clone(state);
-
-    let delete = Arc::clone(state);
-
-    let attributes = Arc::clone(state);
-
-    let attributes_a = Arc::clone(state);
-
-    let rename = Arc::clone(state);
-
-    let rename_a = Arc::clone(state);
-
-    let rename_ex = Arc::clone(state);
-
-    let rename_ex_w = Arc::clone(state);
-
     // The volume enumeration walks the machine's one volume, then ends.
     for (symbol, wide) in [("FindFirstVolumeW", true), ("FindFirstVolumeA", false)] {
         let first_volume = Arc::clone(state);
@@ -1780,8 +1758,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             next_volume.fail(cpu.gs_base, ERROR_NO_MORE_FILES, 0)
         });
     }
-
-    let volume_close = Arc::clone(state);
 
     // The volume information is fixed: one label, one serial, the hosted
     // filesystem's limits.
@@ -1908,10 +1884,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    let find_close = Arc::clone(state);
-
-    let size = Arc::clone(state);
-
     // Free space of the confined synthetic volume: the drive's byte budget
     // and the bytes its files hold, in clusters of one 4096-byte sector.
     // The volume is memory-backed, so the budget is the honest capacity.
@@ -1961,22 +1933,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             Ok(1)
         });
     }
-
-    let seek = Arc::clone(state);
-
-    let truncate = Arc::clone(state);
-
-    // SetFileAttributesW: only the normal/archive bit is modelled - the
-    // drive keeps no attribute state yet, so setting normal succeeds and
-    // anything else is refused rather than silently dropped.
-    let set_attributes = Arc::clone(state);
-
-    let set_attributes_a = Arc::clone(state);
-
-    // SetFilePointer: the 32-bit distance plus the high word in/out, the
-    // pre-Ex form. Its error answer is u32::MAX with NO_ERROR ambiguity the
-    // page documents; the guest reads GetLastError to disambiguate.
-    let pointer = Arc::clone(state);
 
     for (symbol, writing) in [("ReadFile", false), ("WriteFile", true)] {
         let state = Arc::clone(state);
@@ -2361,39 +2317,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.set_status(UCRT, symbol, ServiceStatus::Partial);
     }
 
-    let peek = Arc::clone(state);
-
-    // The drive the hosted machine has: one fixed disk, letter C, large and
-    // empty enough that the exact numbers do not matter to a correct program.
-
-    let size = Arc::clone(state);
-
-    let flush = Arc::clone(state);
-
-    // GetFileAttributesEx packs the attributes with the times and size.
-    // The drive tracks no times: they answer the Unix epoch, a fixed valid
-    // time rather than an invented one.
-
-    // SetFileTime writes the times the drive now tracks: each non-null
-    // FILETIME pointer replaces its slot of the file's creation, access and
-    // write times, exactly as Windows does. SetSystemTime would move the
-    // injected clock for the one process, machinery the machine does not
-    // have.
-    let set_file_time = Arc::clone(state);
-
-    let get_file_time = Arc::clone(state);
-
     registry.alias(FILE_API, KERNEL32, "GetFileTime");
-    let set_system_time = Arc::clone(state);
-
-    // DeviceIoControl needs device drivers the machine does not have -
-    // except the one control code the file system itself answers:
-    // FSCTL_GET_REPARSE_POINT on a handle opened through the reparse-point
-    // flag serializes the symlink exactly as the IO_REPARSE_TAG_SYMLINK
-    // buffer of Windows lays it out, which is the entire readlink chain of
-    // a mingw guest.
-    let device_control = Arc::clone(state);
-
     for symbol in [
         "CreateFileW",
         "GetFileSizeEx",
@@ -2904,343 +2828,6 @@ impl super::ObjectState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::ObjectState;
-    use super::{EPOCH_FILETIME3, read_guest_path, read_guest_path_a};
-    use crate::memory::GuestMemory;
-    use crate::services::Clock;
-
-    fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
-        memory.write_bytes(address, text.as_bytes()).expect("write");
-        memory
-            .write_u8(address + text.len() as u64, 0)
-            .expect("terminator");
-    }
-
-    fn mapped_memory() -> GuestMemory {
-        let mut memory = GuestMemory::new();
-        memory
-            .map_region(0x1000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
-            .expect("map");
-        memory
-    }
-
-    /// The write time moves with the clock on creation, writes and
-    /// truncation, exactly as Windows moves it: creation and access stay at
-    /// the birth, and a bare drive without a clock stamps the fixed epoch
-    /// as before. The freshness lattice of `find -newer` and make's
-    /// rebuild decisions reads exactly this.
-    #[test]
-    fn file_times_follow_the_drive_clock() {
-        use std::sync::Arc;
-        let clock = Arc::new(crate::services::MockClock::new(
-            EPOCH_FILETIME3[0] + 10_000_000,
-        ));
-        let mut objects = ObjectState {
-            clock: Some(Arc::clone(&clock) as Arc<dyn crate::services::Clock>),
-            ..ObjectState::default()
-        };
-        let born = clock.now_filetime();
-        assert!(objects.drive_create("timed.txt"));
-        assert_eq!(objects.file_times["timed.txt"], [born; 3]);
-        // A write later moves only the write time.
-        clock.advance(10_000_000);
-        let written = clock.now_filetime();
-        assert_eq!(objects.drive_write("timed.txt", 0, b"abc"), Some(true));
-        assert_eq!(objects.file_times["timed.txt"], [born, born, written]);
-        // Truncation is a write: the write time moves again.
-        clock.advance(10_000_000);
-        let truncated = clock.now_filetime();
-        assert!(objects.drive_truncate("timed.txt"));
-        assert_eq!(objects.file_times["timed.txt"], [born, born, truncated]);
-        // A bare drive stamps the fixed epoch exactly as before.
-        let mut bare = ObjectState::default();
-        assert!(bare.drive_create("plain.txt"));
-        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
-        assert_eq!(bare.drive_write("plain.txt", 0, b"x"), Some(true));
-        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
-    }
-
-    /// Unicode names are the names NTFS holds: the narrow path arrives as
-    /// the UTF-8 of the process code page, and the folding is the Unicode
-    /// lowercase, so `fünf.txt` and `FÜNF.TXT` name the one file exactly as
-    /// `plain.txt` and `PLAIN.TXT` do. Before the acceptance the CRT entry
-    /// point rejected every non-ASCII name outright (#1510).
-    #[test]
-    fn unicode_names_fold_like_the_ascii_ones() {
-        assert_eq!(
-            ObjectState::drive_path("fünf.txt".as_bytes()),
-            Some("fünf.txt".to_owned())
-        );
-        // The uppercase form folds onto the same key, accented letters
-        // included - pure ASCII folding would leave the Ü untouched.
-        assert_eq!(
-            ObjectState::drive_path("FÜNF.TXT".as_bytes()),
-            Some("fünf.txt".to_owned())
-        );
-        // ASCII folding is unchanged.
-        assert_eq!(
-            ObjectState::drive_path(b"PLAIN.TXT"),
-            Some("plain.txt".to_owned())
-        );
-        let mut objects = ObjectState::default();
-        assert!(objects.drive_create("fünf.txt"));
-        objects.drive_write("fünf.txt", 0, "données".as_bytes());
-        assert_eq!(objects.drive_file("fünf.txt"), Some("données".as_bytes()));
-    }
-
-    /// Hard links share the one file under several names, exactly as the
-    /// directory entries of Windows do: content written through either name
-    /// reads back through both, deleting one name keeps the file alive
-    /// through the other - with the first surviving alias taking over the
-    /// canonical entry when the canonical name goes - and renaming a link
-    /// moves only that name.
-    #[test]
-    fn hard_links_share_one_file_under_several_names() {
-        let mut objects = ObjectState::default();
-        objects.directories.insert("d".to_owned());
-        assert!(objects.drive_create("d\\orig"));
-        objects.drive_write("d\\orig", 0, b"one");
-
-        // The link is a second name of the same file, not a copy.
-        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
-        assert_eq!(objects.drive_file("d\\alias"), Some(b"one".as_slice()));
-        // A write through either name is visible through both.
-        objects.drive_write("d\\alias", 3, b"two");
-        assert_eq!(objects.drive_file("d\\orig"), Some(b"onetwo".as_slice()));
-        objects.drive_write("d\\orig", 6, b"three");
-        assert_eq!(
-            objects.drive_file("d\\alias"),
-            Some(b"onetwothree".as_slice())
-        );
-
-        // Linking a link links the file rather than chaining.
-        assert!(objects.drive_hardlink("d\\alias", "d\\second"));
-        assert_eq!(
-            objects.hardlinks.get("d\\second").map(String::as_str),
-            Some("d\\orig")
-        );
-
-        // Deleting an alias only drops that name.
-        assert!(objects.drive_remove("d\\second"));
-        assert_eq!(
-            objects.drive_file("d\\orig"),
-            Some(b"onetwothree".as_slice())
-        );
-
-        // Deleting the canonical name promotes a surviving alias, and the
-        // file lives on under it.
-        assert!(objects.drive_remove("d\\orig"));
-        assert_eq!(objects.drive_file("d\\orig"), None);
-        assert_eq!(
-            objects.drive_file("d\\alias"),
-            Some(b"onetwothree".as_slice())
-        );
-        assert!(!objects.hardlinks.contains_key("d\\alias"));
-
-        // A further write through the survivor keeps the file growing.
-        objects.drive_write("d\\alias", 11, b"!");
-        assert_eq!(
-            objects.drive_file("d\\alias"),
-            Some(b"onetwothree!".as_slice())
-        );
-        // The last name dying ends the file.
-        assert!(objects.drive_remove("d\\alias"));
-        assert_eq!(objects.drive_file("d\\alias"), None);
-    }
-
-    /// Hard link naming rules: the target must be a file, the link name
-    /// must be free, and chmod through either name marks the one file.
-    #[test]
-    fn hard_link_names_follow_the_one_file_rules() {
-        let mut objects = ObjectState::default();
-        objects.directories.insert("d".to_owned());
-        assert!(objects.drive_create("d\\orig"));
-        // A missing target cannot be linked, nor can a directory.
-        assert!(!objects.drive_hardlink("d\\missing", "d\\link"));
-        assert!(objects.drive_mkdir("d\\sub").is_ok());
-        assert!(!objects.drive_hardlink("d\\sub", "d\\link"));
-        // A taken name cannot become a link.
-        assert!(objects.drive_create("d\\taken"));
-        assert!(!objects.drive_hardlink("d\\orig", "d\\taken"));
-        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
-        // The alias name is taken now: nothing else may claim it.
-        assert!(!objects.drive_hardlink("d\\taken", "d\\alias"));
-        // chmod through the alias marks the one file behind both names.
-        assert!(objects.drive_chmod("d\\alias", true));
-        assert!(objects.drive_is_readonly("d\\orig"));
-        assert_eq!(objects.drive_write("d\\orig", 0, b"x"), Some(false));
-        assert_eq!(objects.drive_write("d\\alias", 0, b"x"), Some(false));
-        // A read-only file keeps its names, exactly as Windows refuses the
-        // deletion of the file rather than of one directory entry.
-        assert!(!objects.drive_remove("d\\orig"));
-        assert!(!objects.drive_remove("d\\alias"));
-        assert!(objects.drive_chmod("d\\orig", false));
-        assert!(!objects.drive_is_readonly("d\\alias"));
-    }
-
-    /// Symlinks resolve relatively to their own parent directory, anchor
-    /// absolute targets at the volume root, and answer their missing target
-    /// when dangling - while removal, renaming and cycles keep the shapes
-    /// Windows reparse points keep.
-    #[test]
-    fn symlinks_resolve_survive_and_terminate() {
-        let mut objects = ObjectState::default();
-        objects.directories.insert("dir".to_owned());
-        objects
-            .files
-            .insert("dir\\real.txt".to_owned(), b"content".to_vec());
-        // A link beside its target resolves relatively to its own parent.
-        assert!(objects.drive_symlink("real.txt", "dir\\link.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\link.txt", true).as_deref(),
-            Some("dir\\real.txt")
-        );
-        // An absolute target anchors at the volume root.
-        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\abs.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\abs.txt", true).as_deref(),
-            Some("dir\\real.txt")
-        );
-        // A dangling link still answers its missing target.
-        assert!(objects.drive_symlink("missing.txt", "dir\\dang.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\dang.txt", true).as_deref(),
-            Some("dir\\missing.txt")
-        );
-        // Removing the link itself leaves the target untouched.
-        assert!(objects.drive_remove("dir\\link.txt"));
-        assert!(objects.files.contains_key("dir\\real.txt"));
-        assert!(objects.symlinks.contains_key("dir\\dang.txt"));
-        // Cycles terminate at the reparse limit rather than looping.
-        assert!(objects.drive_symlink("b.txt", "dir\\a.txt"));
-        assert!(objects.drive_symlink("a.txt", "dir\\b.txt"));
-        assert_eq!(objects.drive_follow("dir\\a.txt", true), None);
-        // Renaming the link carries its target text with the name.
-        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\mv.txt"));
-        objects.drive_rename("dir\\mv.txt", "dir\\moved.txt");
-        assert_eq!(
-            objects.symlinks.get("dir\\moved.txt").map(String::as_str),
-            Some("\\dir\\real.txt")
-        );
-        // Dot segments inside the link text resolve lexically.
-        assert!(objects.drive_symlink("sub\\..\\real.txt", "dir\\dots.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\dots.txt", true).as_deref(),
-            Some("dir\\real.txt")
-        );
-        // A `..` climbing out of the link's parent resolves after the
-        // join: the target text alone cannot express the climb.
-        objects.directories.insert("dir\\sub".to_owned());
-        assert!(objects.drive_symlink("..\\real.txt", "dir\\sub\\up.txt"));
-        assert_eq!(
-            objects.drive_follow("dir\\sub\\up.txt", true).as_deref(),
-            Some("dir\\real.txt")
-        );
-    }
-
-    /// Renaming a hard link moves only that name; renaming the canonical
-    /// name carries the aliases along to the file's new home.
-    #[test]
-    fn hard_link_renames_move_names_not_files() {
-        let mut objects = ObjectState::default();
-        objects.directories.insert("d".to_owned());
-        assert!(objects.drive_create("d\\orig"));
-        objects.drive_write("d\\orig", 0, b"data");
-        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
-        // Moving the alias leaves the canonical name and content alone.
-        objects.drive_rename("d\\alias", "d\\renamed");
-        assert_eq!(objects.drive_file("d\\orig"), Some(b"data".as_slice()));
-        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
-        assert_eq!(objects.drive_file("d\\alias"), None);
-        // Moving the canonical name carries the alias along.
-        objects.drive_rename("d\\orig", "d\\moved");
-        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
-        assert_eq!(
-            objects.hardlinks.get("d\\renamed").map(String::as_str),
-            Some("d\\moved")
-        );
-    }
-
-    /// A drive-rooted path keeps its anchor through the kernel32 path
-    /// readers exactly as it does on Windows: `c:\f` is absolute, so it
-    /// reads as the rooted `\f` rather than the relative `f` - which would
-    /// resolve against the working directory and stop resolving the moment
-    /// the process leaves its start directory. busybox-w32 stats its own
-    /// executable through this very path before every spawn, and the spawn
-    /// broke after `cd` because the absolute answer of GetModuleFileName
-    /// lost its anchor here (#1342).
-    #[test]
-    fn drive_rooted_paths_keep_their_anchor_through_the_readers() {
-        let mut memory = mapped_memory();
-        narrow_at(&mut memory, 0x1000, "c:\\d\\f");
-        assert_eq!(
-            read_guest_path_a(&memory, 0x1000).expect("read"),
-            Some("\\d\\f".to_owned())
-        );
-        narrow_at(&mut memory, 0x1100, "C:/d/f");
-        assert_eq!(
-            read_guest_path_a(&memory, 0x1100).expect("read"),
-            Some("\\d\\f".to_owned())
-        );
-        // A relative name keeps no anchor, so the working directory still
-        // reaches it.
-        narrow_at(&mut memory, 0x1200, "d\\f");
-        assert_eq!(
-            read_guest_path_a(&memory, 0x1200).expect("read"),
-            Some("d\\f".to_owned())
-        );
-        // An already-rooted name is unchanged, as is a drive-relative one.
-        narrow_at(&mut memory, 0x1300, "\\d\\f");
-        assert_eq!(
-            read_guest_path_a(&memory, 0x1300).expect("read"),
-            Some("\\d\\f".to_owned())
-        );
-        // The wide reader canonicalises the same way.
-        let wide: Vec<u16> = "c:\\d\\f".encode_utf16().collect();
-        for (index, unit) in wide.iter().enumerate() {
-            memory
-                .write_u16(0x1400 + index as u64 * 2, *unit)
-                .expect("write");
-        }
-        memory
-            .write_u16(0x1400 + wide.len() as u64 * 2, 0)
-            .expect("terminator");
-        assert_eq!(
-            read_guest_path(&memory, 0x1400).expect("read"),
-            Some("\\d\\f".to_owned())
-        );
-    }
-
-    /// The trailing separator of the Windows path grammar: `dir/` names
-    /// `dir`, as the shell's mkdir -p idiom depends on when it creates
-    /// parents through the slashed form (#1270).
-    #[test]
-    fn drive_path_collapses_trailing_separators_to_the_directory_key() {
-        assert_eq!(
-            ObjectState::drive_path(b"u/").as_deref(),
-            ObjectState::drive_path(b"u").as_deref()
-        );
-        assert_eq!(
-            ObjectState::drive_path(b"a/b/").as_deref(),
-            ObjectState::drive_path(b"a\\b").as_deref()
-        );
-        // A bare separator resolves to the root rather than vanishing into
-        // an invalid key.
-        assert_eq!(ObjectState::drive_path(b"/").as_deref(), Some(""));
-    }
-
-    /// mkdir of an existing directory is EEXIST, as the CRT contract busybox
-    /// keys its -p continuation on (#1270).
-    #[test]
-    fn drive_mkdir_of_an_existing_directory_is_eexist() {
-        let mut drive = ObjectState::default();
-        drive.drive_mkdir("u").expect("first mkdir");
-        assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
-    }
-}
-
 pub(super) fn get_drive_type_typed() -> Result<u64, ExitReason> {
     Ok(3)
 }
@@ -3733,6 +3320,8 @@ pub(super) fn delete_file_typed(
     Ok(1)
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lock_file_ex_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -3787,6 +3376,8 @@ pub(super) fn unlock_file_ex_typed(
     }
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lock_file_plain_typed(
     state: &ServicesState,
     teb: u64,
@@ -3864,6 +3455,8 @@ pub(super) fn set_file_pointer_typed(
     Ok(new_position as u64 & 0xFFFF_FFFF)
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn peek_named_pipe_typed(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -4017,6 +3610,8 @@ pub(super) fn set_file_pointer_ex_typed(
     Ok(1)
 }
 
+// Keep the documented ABI arguments explicit in the typed service bridge.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn device_io_control_typed(
     state: &ServicesState,
     teb: u64,
@@ -4079,4 +3674,341 @@ pub(super) fn device_io_control_typed(
             .map_err(ExitReason::MemoryFault)?;
     }
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ObjectState;
+    use super::{EPOCH_FILETIME3, read_guest_path, read_guest_path_a};
+    use crate::memory::GuestMemory;
+    use crate::services::Clock;
+
+    fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
+        memory.write_bytes(address, text.as_bytes()).expect("write");
+        memory
+            .write_u8(address + text.len() as u64, 0)
+            .expect("terminator");
+    }
+
+    fn mapped_memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
+            .expect("map");
+        memory
+    }
+
+    /// The write time moves with the clock on creation, writes and
+    /// truncation, exactly as Windows moves it: creation and access stay at
+    /// the birth, and a bare drive without a clock stamps the fixed epoch
+    /// as before. The freshness lattice of `find -newer` and make's
+    /// rebuild decisions reads exactly this.
+    #[test]
+    fn file_times_follow_the_drive_clock() {
+        use std::sync::Arc;
+        let clock = Arc::new(crate::services::MockClock::new(
+            EPOCH_FILETIME3[0] + 10_000_000,
+        ));
+        let mut objects = ObjectState {
+            clock: Some(Arc::clone(&clock) as Arc<dyn crate::services::Clock>),
+            ..ObjectState::default()
+        };
+        let born = clock.now_filetime();
+        assert!(objects.drive_create("timed.txt"));
+        assert_eq!(objects.file_times["timed.txt"], [born; 3]);
+        // A write later moves only the write time.
+        clock.advance(10_000_000);
+        let written = clock.now_filetime();
+        assert_eq!(objects.drive_write("timed.txt", 0, b"abc"), Some(true));
+        assert_eq!(objects.file_times["timed.txt"], [born, born, written]);
+        // Truncation is a write: the write time moves again.
+        clock.advance(10_000_000);
+        let truncated = clock.now_filetime();
+        assert!(objects.drive_truncate("timed.txt"));
+        assert_eq!(objects.file_times["timed.txt"], [born, born, truncated]);
+        // A bare drive stamps the fixed epoch exactly as before.
+        let mut bare = ObjectState::default();
+        assert!(bare.drive_create("plain.txt"));
+        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
+        assert_eq!(bare.drive_write("plain.txt", 0, b"x"), Some(true));
+        assert_eq!(bare.file_times["plain.txt"], EPOCH_FILETIME3);
+    }
+
+    /// Unicode names are the names NTFS holds: the narrow path arrives as
+    /// the UTF-8 of the process code page, and the folding is the Unicode
+    /// lowercase, so `fünf.txt` and `FÜNF.TXT` name the one file exactly as
+    /// `plain.txt` and `PLAIN.TXT` do. Before the acceptance the CRT entry
+    /// point rejected every non-ASCII name outright (#1510).
+    #[test]
+    fn unicode_names_fold_like_the_ascii_ones() {
+        assert_eq!(
+            ObjectState::drive_path("fünf.txt".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // The uppercase form folds onto the same key, accented letters
+        // included - pure ASCII folding would leave the Ü untouched.
+        assert_eq!(
+            ObjectState::drive_path("FÜNF.TXT".as_bytes()),
+            Some("fünf.txt".to_owned())
+        );
+        // ASCII folding is unchanged.
+        assert_eq!(
+            ObjectState::drive_path(b"PLAIN.TXT"),
+            Some("plain.txt".to_owned())
+        );
+        let mut objects = ObjectState::default();
+        assert!(objects.drive_create("fünf.txt"));
+        objects.drive_write("fünf.txt", 0, "données".as_bytes());
+        assert_eq!(objects.drive_file("fünf.txt"), Some("données".as_bytes()));
+    }
+
+    /// Hard links share the one file under several names, exactly as the
+    /// directory entries of Windows do: content written through either name
+    /// reads back through both, deleting one name keeps the file alive
+    /// through the other - with the first surviving alias taking over the
+    /// canonical entry when the canonical name goes - and renaming a link
+    /// moves only that name.
+    #[test]
+    fn hard_links_share_one_file_under_several_names() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        objects.drive_write("d\\orig", 0, b"one");
+
+        // The link is a second name of the same file, not a copy.
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        assert_eq!(objects.drive_file("d\\alias"), Some(b"one".as_slice()));
+        // A write through either name is visible through both.
+        objects.drive_write("d\\alias", 3, b"two");
+        assert_eq!(objects.drive_file("d\\orig"), Some(b"onetwo".as_slice()));
+        objects.drive_write("d\\orig", 6, b"three");
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree".as_slice())
+        );
+
+        // Linking a link links the file rather than chaining.
+        assert!(objects.drive_hardlink("d\\alias", "d\\second"));
+        assert_eq!(
+            objects.hardlinks.get("d\\second").map(String::as_str),
+            Some("d\\orig")
+        );
+
+        // Deleting an alias only drops that name.
+        assert!(objects.drive_remove("d\\second"));
+        assert_eq!(
+            objects.drive_file("d\\orig"),
+            Some(b"onetwothree".as_slice())
+        );
+
+        // Deleting the canonical name promotes a surviving alias, and the
+        // file lives on under it.
+        assert!(objects.drive_remove("d\\orig"));
+        assert_eq!(objects.drive_file("d\\orig"), None);
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree".as_slice())
+        );
+        assert!(!objects.hardlinks.contains_key("d\\alias"));
+
+        // A further write through the survivor keeps the file growing.
+        objects.drive_write("d\\alias", 11, b"!");
+        assert_eq!(
+            objects.drive_file("d\\alias"),
+            Some(b"onetwothree!".as_slice())
+        );
+        // The last name dying ends the file.
+        assert!(objects.drive_remove("d\\alias"));
+        assert_eq!(objects.drive_file("d\\alias"), None);
+    }
+
+    /// Hard link naming rules: the target must be a file, the link name
+    /// must be free, and chmod through either name marks the one file.
+    #[test]
+    fn hard_link_names_follow_the_one_file_rules() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        // A missing target cannot be linked, nor can a directory.
+        assert!(!objects.drive_hardlink("d\\missing", "d\\link"));
+        assert!(objects.drive_mkdir("d\\sub").is_ok());
+        assert!(!objects.drive_hardlink("d\\sub", "d\\link"));
+        // A taken name cannot become a link.
+        assert!(objects.drive_create("d\\taken"));
+        assert!(!objects.drive_hardlink("d\\orig", "d\\taken"));
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        // The alias name is taken now: nothing else may claim it.
+        assert!(!objects.drive_hardlink("d\\taken", "d\\alias"));
+        // chmod through the alias marks the one file behind both names.
+        assert!(objects.drive_chmod("d\\alias", true));
+        assert!(objects.drive_is_readonly("d\\orig"));
+        assert_eq!(objects.drive_write("d\\orig", 0, b"x"), Some(false));
+        assert_eq!(objects.drive_write("d\\alias", 0, b"x"), Some(false));
+        // A read-only file keeps its names, exactly as Windows refuses the
+        // deletion of the file rather than of one directory entry.
+        assert!(!objects.drive_remove("d\\orig"));
+        assert!(!objects.drive_remove("d\\alias"));
+        assert!(objects.drive_chmod("d\\orig", false));
+        assert!(!objects.drive_is_readonly("d\\alias"));
+    }
+
+    /// Symlinks resolve relatively to their own parent directory, anchor
+    /// absolute targets at the volume root, and answer their missing target
+    /// when dangling - while removal, renaming and cycles keep the shapes
+    /// Windows reparse points keep.
+    #[test]
+    fn symlinks_resolve_survive_and_terminate() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("dir".to_owned());
+        objects
+            .files
+            .insert("dir\\real.txt".to_owned(), b"content".to_vec());
+        // A link beside its target resolves relatively to its own parent.
+        assert!(objects.drive_symlink("real.txt", "dir\\link.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\link.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // An absolute target anchors at the volume root.
+        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\abs.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\abs.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // A dangling link still answers its missing target.
+        assert!(objects.drive_symlink("missing.txt", "dir\\dang.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\dang.txt", true).as_deref(),
+            Some("dir\\missing.txt")
+        );
+        // Removing the link itself leaves the target untouched.
+        assert!(objects.drive_remove("dir\\link.txt"));
+        assert!(objects.files.contains_key("dir\\real.txt"));
+        assert!(objects.symlinks.contains_key("dir\\dang.txt"));
+        // Cycles terminate at the reparse limit rather than looping.
+        assert!(objects.drive_symlink("b.txt", "dir\\a.txt"));
+        assert!(objects.drive_symlink("a.txt", "dir\\b.txt"));
+        assert_eq!(objects.drive_follow("dir\\a.txt", true), None);
+        // Renaming the link carries its target text with the name.
+        assert!(objects.drive_symlink("\\dir\\real.txt", "dir\\mv.txt"));
+        objects.drive_rename("dir\\mv.txt", "dir\\moved.txt");
+        assert_eq!(
+            objects.symlinks.get("dir\\moved.txt").map(String::as_str),
+            Some("\\dir\\real.txt")
+        );
+        // Dot segments inside the link text resolve lexically.
+        assert!(objects.drive_symlink("sub\\..\\real.txt", "dir\\dots.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\dots.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+        // A `..` climbing out of the link's parent resolves after the
+        // join: the target text alone cannot express the climb.
+        objects.directories.insert("dir\\sub".to_owned());
+        assert!(objects.drive_symlink("..\\real.txt", "dir\\sub\\up.txt"));
+        assert_eq!(
+            objects.drive_follow("dir\\sub\\up.txt", true).as_deref(),
+            Some("dir\\real.txt")
+        );
+    }
+
+    /// Renaming a hard link moves only that name; renaming the canonical
+    /// name carries the aliases along to the file's new home.
+    #[test]
+    fn hard_link_renames_move_names_not_files() {
+        let mut objects = ObjectState::default();
+        objects.directories.insert("d".to_owned());
+        assert!(objects.drive_create("d\\orig"));
+        objects.drive_write("d\\orig", 0, b"data");
+        assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
+        // Moving the alias leaves the canonical name and content alone.
+        objects.drive_rename("d\\alias", "d\\renamed");
+        assert_eq!(objects.drive_file("d\\orig"), Some(b"data".as_slice()));
+        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
+        assert_eq!(objects.drive_file("d\\alias"), None);
+        // Moving the canonical name carries the alias along.
+        objects.drive_rename("d\\orig", "d\\moved");
+        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
+        assert_eq!(
+            objects.hardlinks.get("d\\renamed").map(String::as_str),
+            Some("d\\moved")
+        );
+    }
+
+    /// A drive-rooted path keeps its anchor through the kernel32 path
+    /// readers exactly as it does on Windows: `c:\f` is absolute, so it
+    /// reads as the rooted `\f` rather than the relative `f` - which would
+    /// resolve against the working directory and stop resolving the moment
+    /// the process leaves its start directory. busybox-w32 stats its own
+    /// executable through this very path before every spawn, and the spawn
+    /// broke after `cd` because the absolute answer of GetModuleFileName
+    /// lost its anchor here (#1342).
+    #[test]
+    fn drive_rooted_paths_keep_their_anchor_through_the_readers() {
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "c:\\d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1000).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        narrow_at(&mut memory, 0x1100, "C:/d/f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1100).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        // A relative name keeps no anchor, so the working directory still
+        // reaches it.
+        narrow_at(&mut memory, 0x1200, "d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1200).expect("read"),
+            Some("d\\f".to_owned())
+        );
+        // An already-rooted name is unchanged, as is a drive-relative one.
+        narrow_at(&mut memory, 0x1300, "\\d\\f");
+        assert_eq!(
+            read_guest_path_a(&memory, 0x1300).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+        // The wide reader canonicalises the same way.
+        let wide: Vec<u16> = "c:\\d\\f".encode_utf16().collect();
+        for (index, unit) in wide.iter().enumerate() {
+            memory
+                .write_u16(0x1400 + index as u64 * 2, *unit)
+                .expect("write");
+        }
+        memory
+            .write_u16(0x1400 + wide.len() as u64 * 2, 0)
+            .expect("terminator");
+        assert_eq!(
+            read_guest_path(&memory, 0x1400).expect("read"),
+            Some("\\d\\f".to_owned())
+        );
+    }
+
+    /// The trailing separator of the Windows path grammar: `dir/` names
+    /// `dir`, as the shell's mkdir -p idiom depends on when it creates
+    /// parents through the slashed form (#1270).
+    #[test]
+    fn drive_path_collapses_trailing_separators_to_the_directory_key() {
+        assert_eq!(
+            ObjectState::drive_path(b"u/").as_deref(),
+            ObjectState::drive_path(b"u").as_deref()
+        );
+        assert_eq!(
+            ObjectState::drive_path(b"a/b/").as_deref(),
+            ObjectState::drive_path(b"a\\b").as_deref()
+        );
+        // A bare separator resolves to the root rather than vanishing into
+        // an invalid key.
+        assert_eq!(ObjectState::drive_path(b"/").as_deref(), Some(""));
+    }
+
+    /// mkdir of an existing directory is EEXIST, as the CRT contract busybox
+    /// keys its -p continuation on (#1270).
+    #[test]
+    fn drive_mkdir_of_an_existing_directory_is_eexist() {
+        let mut drive = ObjectState::default();
+        drive.drive_mkdir("u").expect("first mkdir");
+        assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
+    }
 }

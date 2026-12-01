@@ -3,6 +3,7 @@
 //! Shared guest audio output between XAudio2 and WASAPI.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use xenora_audio::{AudioDiagnostics, RealtimeAudio};
 use xenora_xaudio2::{EngineId, Error, VoiceId, clock::ProcessingEvent};
@@ -13,6 +14,10 @@ use super::XAudio2;
 
 const FRAMES_PER_QUANTUM: usize = 480;
 const CAPTURE_SAMPLES: usize = 48_000 * 2 * 2;
+// The default native ring holds about 171ms of PCM. Allow a full second
+// for device scheduling delays before treating a stalled drain as failed.
+const NATIVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const NATIVE_STALL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Statistics of guest audio rendering and delivery to the optional device.
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,6 +39,10 @@ pub(crate) struct GuestAudioOutput {
     capture: VecDeque<f32>,
     native: Option<RealtimeAudio>,
     native_started: bool,
+    native_progress: Option<(u64, Instant)>,
+    drain_deadline: Option<Instant>,
+    native_failure: Option<&'static str>,
+    native_finishing: bool,
     device_state: Option<bool>,
     diagnostics: GuestAudioDiagnostics,
 }
@@ -56,27 +65,59 @@ impl GuestAudioOutput {
                 requested
             }
         };
-        if requested && self.native.is_none() {
-            self.native =
-                Some(RealtimeAudio::try_open_paused().map_err(|_| {
-                    Error::DeviceInvalidated("CoreAudio output could not be opened")
-                })?);
+        if requested {
+            self.reap_finished();
+            self.check_native_failure()?;
+            if self.native_finishing {
+                return Err(Error::DeviceInvalidated(
+                    "CoreAudio output is still closing",
+                ));
+            }
+            if self.native.is_none() {
+                match RealtimeAudio::try_open_paused() {
+                    Ok(native) => self.native = Some(native),
+                    Err(_) => {
+                        return Err(
+                            self.latch_native_failure("CoreAudio output could not be opened")
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     fn submit(&mut self, pcm: &[f32]) -> Result<(), Error> {
+        self.drain_deadline = None;
+        self.reap_finished();
+        self.check_native_failure()?;
+        if self.device_state == Some(true) && (self.native_finishing || self.native.is_none()) {
+            return Err(Error::DeviceInvalidated("CoreAudio output is unavailable"));
+        }
         if let Some(native) = self.native.as_mut() {
-            native
-                .push_interleaved(pcm)
-                .map_err(|_| Error::DeviceInvalidated("CoreAudio ring rejected audio"))?;
+            let queue_was_empty = native.queued_frames() == 0;
+            if native.push_interleaved(pcm).is_err() {
+                return Err(self.latch_native_failure("CoreAudio ring rejected audio"));
+            }
             if !self.native_started && native.queued_frames() >= FRAMES_PER_QUANTUM * 2 {
-                native
-                    .start()
-                    .map_err(|_| Error::DeviceInvalidated("CoreAudio output could not start"))?;
+                if native.start().is_err() {
+                    return Err(self.latch_native_failure("CoreAudio output could not start"));
+                }
                 self.native_started = true;
             }
-            self.diagnostics.native = Some(native.diagnostics());
+            let diagnostics = native.diagnostics();
+            self.diagnostics.native = Some(diagnostics);
+            if self.native_started
+                && self
+                    .observe_native_progress(
+                        diagnostics.rendered_frames,
+                        Instant::now(),
+                        queue_was_empty,
+                    )
+                    .is_err()
+            {
+                return Err(self.latch_native_failure("CoreAudio output stopped consuming audio"));
+            }
         }
         self.diagnostics.mixed_frames = self
             .diagnostics
@@ -89,6 +130,76 @@ impl GuestAudioOutput {
             .capture_dropped_frames
             .saturating_add((drop / 2) as u64);
         self.capture.extend(pcm.iter().copied());
+        Ok(())
+    }
+
+    fn check_native_failure(&self) -> Result<(), Error> {
+        match self.native_failure {
+            Some(reason) => Err(Error::DeviceInvalidated(reason)),
+            None => Ok(()),
+        }
+    }
+
+    fn latch_native_failure(&mut self, reason: &'static str) -> Error {
+        let reason = *self.native_failure.get_or_insert(reason);
+        self.finish_output();
+        Error::DeviceInvalidated(reason)
+    }
+
+    fn finish_output(&mut self) {
+        self.native_progress = None;
+        self.drain_deadline = None;
+        if self.native_finishing {
+            return;
+        }
+        if let Some(native) = self.native.as_mut() {
+            self.native_finishing = true;
+            if native.finish().is_err() {
+                self.native_failure
+                    .get_or_insert("CoreAudio output could not finish");
+                self.diagnostics.failures = self.diagnostics.failures.saturating_add(1);
+            }
+        }
+    }
+
+    fn reap_finished(&mut self) {
+        if self.native.as_ref().is_some_and(RealtimeAudio::is_finished) {
+            let native = self.native.take().expect("finished native driver");
+            self.diagnostics.native = Some(native.diagnostics());
+            if native.close().is_err() || !self.native_finishing {
+                self.native_failure
+                    .get_or_insert("CoreAudio output owner exited unexpectedly or failed to close");
+                self.diagnostics.failures = self.diagnostics.failures.saturating_add(1);
+            }
+            self.native_finishing = false;
+            self.native_started = false;
+            self.native_progress = None;
+            self.drain_deadline = None;
+        }
+    }
+
+    fn observe_native_progress(
+        &mut self,
+        rendered: u64,
+        now: Instant,
+        queue_was_empty: bool,
+    ) -> Result<(), Error> {
+        // A device cannot consume frames while the producer is idle. Time
+        // without queued frames is not evidence that playback has stalled.
+        if queue_was_empty {
+            self.native_progress = None;
+        }
+        if let Some((previous_frames, previous_time)) = self.native_progress
+            && rendered == previous_frames
+        {
+            if now.duration_since(previous_time) >= NATIVE_STALL_TIMEOUT {
+                return Err(Error::DeviceInvalidated(
+                    "CoreAudio output stopped consuming audio",
+                ));
+            }
+        } else {
+            self.native_progress = Some((rendered, now));
+        }
         Ok(())
     }
 
@@ -214,13 +325,12 @@ impl XAudio2 {
         &mut self,
         engines: &[EngineId],
         memory: &GuestMemory,
-        wasapi_pcm: &[f32],
+        mut pcm: Vec<f64>,
         frames: usize,
     ) -> Result<xenora_xaudio2::mixer::RenderedAudio<f32>, Error> {
-        if frames == 0 || frames > FRAMES_PER_QUANTUM || wasapi_pcm.len() != frames * 2 {
+        if frames == 0 || frames > FRAMES_PER_QUANTUM || pcm.len() != frames * 2 {
             return Err(Error::InvalidArg("invalid audio render segment"));
         }
-        let mut pcm: Vec<f64> = wasapi_pcm.iter().copied().map(f64::from).collect();
         let mut events = Vec::new();
         for &engine in engines {
             if !self.runtime.processing_pass_active(engine)
@@ -290,42 +400,130 @@ impl XAudio2 {
     }
 
     pub(crate) fn quiesce_output(&mut self) -> bool {
-        if let Some(native) = self.output.native.as_mut()
-            && native.queued_frames() > 0
-        {
-            if !self.output.native_started {
-                if native.start().is_err() {
-                    self.output.diagnostics.failures =
-                        self.output.diagnostics.failures.saturating_add(1);
-                    self.output.native.take();
-                    return false;
-                }
-                self.output.native_started = true;
-            }
-            return true;
+        self.output.reap_finished();
+        if self.output.native_finishing || self.output.native_failure.is_some() {
+            return false;
         }
-        if self.output.native.is_some() {
-            let native = self.output.native.take().expect("open native output");
-            self.output.native_started = false;
-            self.output.diagnostics.native = Some(native.diagnostics());
-            if native.close().is_err() {
+        if let Some(native) = self.output.native.as_mut() {
+            if native.queued_frames() > 0 {
+                self.output.native_progress = None;
+                let waiting = !drain_expired(&mut self.output.drain_deadline, Instant::now())
+                    && (self.output.native_started || native.start().is_ok());
+                if waiting {
+                    self.output.native_started = true;
+                    return true;
+                }
+                self.output
+                    .latch_native_failure("CoreAudio output failed to drain");
                 self.output.diagnostics.failures =
                     self.output.diagnostics.failures.saturating_add(1);
+                return false;
+            }
+            // Keep the idle unit available for a guest that starts another
+            // stream. Closing it here could race that stream's Start call.
+            if self.output.native_started {
+                if native.stop().is_err() {
+                    self.output
+                        .latch_native_failure("CoreAudio output could not pause");
+                    self.output.diagnostics.failures =
+                        self.output.diagnostics.failures.saturating_add(1);
+                    return false;
+                }
+                self.output.native_started = false;
             }
         }
+        self.output.drain_deadline = None;
+        self.output.native_progress = None;
         false
     }
+
+    pub(crate) fn finish_output(&mut self) {
+        self.output.reap_finished();
+        self.output.finish_output();
+    }
+}
+
+fn drain_expired(deadline: &mut Option<Instant>, now: Instant) -> bool {
+    now >= *deadline.get_or_insert_with(|| now + NATIVE_DRAIN_TIMEOUT)
 }
 
 impl ServicesState {
     /// Current guest render statistics and optional native ring diagnostics.
     pub fn guest_audio_diagnostics(&self) -> GuestAudioDiagnostics {
-        self.xaudio2().output.diagnostics()
+        let mut audio = self.xaudio2();
+        audio.output.reap_finished();
+        audio.output.diagnostics()
     }
 
     /// Returns and clears the bounded headless capture, in interleaved stereo
     /// at 48 kHz. The same samples are submitted to the opt-in device.
     pub fn take_guest_audio_samples(&self) -> Vec<f32> {
         self.xaudio2().output.capture.drain(..).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_device_drain_deadline_is_not_extended_by_polling() {
+        let mut deadline = None;
+        let start = Instant::now();
+        assert!(!drain_expired(&mut deadline, start));
+        assert!(!drain_expired(
+            &mut deadline,
+            start + NATIVE_DRAIN_TIMEOUT / 2
+        ));
+        assert!(drain_expired(&mut deadline, start + NATIVE_DRAIN_TIMEOUT));
+        assert!(drain_expired(
+            &mut deadline,
+            start + NATIVE_DRAIN_TIMEOUT * 2
+        ));
+    }
+
+    #[test]
+    fn native_failure_is_latched_until_a_new_output_session() {
+        let mut output = GuestAudioOutput {
+            device_state: Some(true),
+            ..Default::default()
+        };
+        output.latch_native_failure("first failure");
+        output.latch_native_failure("later failure");
+        assert!(matches!(
+            output.ensure_ready(),
+            Err(Error::DeviceInvalidated("first failure"))
+        ));
+        assert!(matches!(
+            output.ensure_ready(),
+            Err(Error::DeviceInvalidated("first failure"))
+        ));
+        assert!(output.native.is_none());
+    }
+
+    #[test]
+    fn native_progress_deadline_resets_only_when_frames_are_consumed() {
+        let mut output = GuestAudioOutput::default();
+        let start = Instant::now();
+        assert!(output.observe_native_progress(0, start, true).is_ok());
+        let half = start + NATIVE_STALL_TIMEOUT / 2;
+        assert!(output.observe_native_progress(0, half, false).is_ok());
+        assert!(output.observe_native_progress(1, half, false).is_ok());
+        assert!(
+            output
+                .observe_native_progress(1, start + NATIVE_STALL_TIMEOUT, false)
+                .is_ok()
+        );
+        assert!(matches!(
+            output.observe_native_progress(1, half + NATIVE_STALL_TIMEOUT, false),
+            Err(Error::DeviceInvalidated(_))
+        ));
+        let resumed = start + NATIVE_STALL_TIMEOUT * 3;
+        assert!(output.observe_native_progress(1, resumed, true).is_ok());
+        assert!(
+            output
+                .observe_native_progress(1, resumed + NATIVE_STALL_TIMEOUT / 2, false)
+                .is_ok()
+        );
     }
 }

@@ -222,11 +222,13 @@ impl ServicesState {
 
     /// Scheduler teardown reclaims queued workers even if a budget expired
     /// before their service started, so their reservations must be retired.
-    pub(crate) fn detach_audio_pump(&self) {
+    pub(crate) fn detach_audio_pump(&self, continues: bool) {
         let mut audio = self.xaudio2();
         audio.pump_worker = None;
         audio.pump_deadline = None;
-        audio.quiesce_output();
+        if !continues {
+            audio.finish_output();
+        }
     }
 }
 
@@ -510,11 +512,11 @@ impl VoiceCallbacks {
         // WASAPI has a separate state lock. Drain it before taking the XAudio2
         // lock. The mixer returns boundary events after this segment only;
         // those callbacks finish before the next segment can read memory.
-        let pcm = self.state.drain_wasapi_pcm(frames);
+        let pcm = self.state.drain_wasapi_pcm_wide(frames);
         let (mixed, events) =
             self.state
                 .xaudio2()
-                .render_segment(&self.pass_engines, memory, &pcm, frames)?;
+                .render_segment(&self.pass_engines, memory, pcm, frames)?;
         if mixed.len() != frames * 2 {
             return Err(Error::InvalidCall("audio render segment length mismatch"));
         }
@@ -531,13 +533,7 @@ impl VoiceCallbacks {
         loop {
             while let Some((voice, event)) = self.events.pop_front() {
                 let mut audio = self.state.xaudio2();
-                let Some(callback) = audio
-                    .objects
-                    .values()
-                    .find(|object| !object.destroyed && object.voice == Some(voice))
-                    .map(|object| object.callback)
-                    .filter(|callback| *callback != 0)
-                else {
+                let Some(&callback) = audio.source_callbacks.get(&voice) else {
                     continue;
                 };
                 let (slot, value, error) = match event {

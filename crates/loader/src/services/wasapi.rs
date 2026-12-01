@@ -174,7 +174,7 @@ impl Wasapi {
             .any(|object| object.stream.as_ref().is_some_and(|stream| stream.started))
     }
 
-    pub(super) fn drain(&mut self, frames: usize) -> Vec<f32> {
+    pub(super) fn drain(&mut self, frames: usize) -> Vec<f64> {
         let mut result = vec![0.0f64; frames * 2];
         for stream in self
             .objects
@@ -194,11 +194,27 @@ impl Wasapi {
             }
         }
         // The final shared device mixer clips after combining with XAudio2.
-        // Preserve finite intermediate headroom for that mixer.
         result
-            .into_iter()
-            .map(|sample| sample.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)
-            .collect()
+    }
+
+    pub(super) fn retire_thread(&mut self, memory: &mut GuestMemory, thread: u64) {
+        for stream in self
+            .objects
+            .values_mut()
+            .filter_map(|object| object.stream.as_mut())
+        {
+            if stream
+                .packet
+                .as_ref()
+                .is_some_and(|packet| packet.thread == thread)
+            {
+                let packet = stream.packet.take().expect("matching packet");
+                memory.release_heap_allocation(self.heap.expect("packet heap"), packet.address);
+            }
+            if stream.zero_packet_thread == Some(thread) {
+                stream.zero_packet_thread = None;
+            }
+        }
     }
 
     fn heap(&mut self, memory: &mut GuestMemory) -> Option<u64> {
@@ -750,5 +766,271 @@ impl ServicesState {
                 stream.started = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream() -> Stream {
+        Stream {
+            format: Format {
+                channels: 2,
+                float: true,
+            },
+            capacity: 480,
+            started: true,
+            queue: VecDeque::new(),
+            packet: None,
+            zero_packet_thread: None,
+        }
+    }
+
+    fn client(wasapi: &mut Wasapi, address: u64, stream: Stream) {
+        wasapi.objects.insert(
+            address,
+            Object {
+                kind: Kind::Client,
+                references: 1,
+                parent: None,
+                stream: Some(stream),
+            },
+        );
+    }
+
+    #[test]
+    fn exiting_thread_releases_its_packets_before_teb_reuse() {
+        use super::super::{MockClock, events::Waitable, threads::ThreadRequest};
+        use crate::cpu::{CpuState, Register};
+        use crate::memory::MemoryPermissions;
+
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        const OUTPUT: u64 = 0x10000;
+        memory
+            .map_region(OUTPUT, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        state
+            .attach_scheduler(&CpuState::new(0x1000, 0x2000))
+            .unwrap();
+        let create_worker = |memory: &mut GuestMemory| {
+            let request = ThreadRequest {
+                stack: 0,
+                start: 0x1000,
+                parameter: 0,
+                suspended: false,
+                reservation: false,
+                id_output: 0,
+            };
+            let handle = state.create_thread(0, memory, &request).unwrap();
+            let (object, _) = state.thread_handle(0, handle).unwrap();
+            let id = match *object.lock().unwrap() {
+                Waitable::Thread { id, .. } => id,
+                _ => panic!("expected guest thread"),
+            };
+            assert!(state.close_thread_waitable(handle));
+            let teb = state.threads.lock().unwrap().threads[&id]
+                .cpu
+                .as_ref()
+                .unwrap()
+                .gs_base;
+            (id, teb)
+        };
+        let (first, teb) = create_worker(&mut memory);
+        let (other, other_teb) = create_worker(&mut memory);
+        let render_call =
+            |wasapi: &mut Wasapi, memory: &mut GuestMemory, thread, slot, values: [u64; 3]| {
+                let mut cpu = CpuState::new(0, 0);
+                for (register, value) in [Register::Rcx, Register::Rdx, Register::R8]
+                    .into_iter()
+                    .zip(values)
+                {
+                    cpu.set(register, value);
+                }
+                wasapi.render(memory, &Win64Args::new(&cpu), thread, slot)
+            };
+        let (occupied, other_address) = {
+            let mut wasapi = state.wasapi.lock().unwrap();
+            wasapi.heap(&mut memory).unwrap();
+            let mut owned = stream();
+            owned.queue.push_back([0.25, 0.5]);
+            client(&mut wasapi, 1, owned);
+            client(&mut wasapi, 2, stream());
+            client(&mut wasapi, 3, stream());
+            for parent in 1..=3 {
+                wasapi.objects.insert(
+                    parent + 10,
+                    Object {
+                        kind: Kind::Render,
+                        references: 1,
+                        parent: Some(parent),
+                        stream: None,
+                    },
+                );
+            }
+            assert_eq!(
+                render_call(&mut wasapi, &mut memory, teb, 3, [11, 1, OUTPUT]),
+                Ok(S_OK)
+            );
+            let occupied = memory.read_u64(OUTPUT).unwrap();
+            assert_eq!(
+                render_call(&mut wasapi, &mut memory, teb, 3, [12, 0, OUTPUT]),
+                Ok(S_OK)
+            );
+            assert_eq!(
+                render_call(&mut wasapi, &mut memory, other_teb, 3, [13, 1, OUTPUT]),
+                Ok(S_OK)
+            );
+            let other_address = memory.read_u64(OUTPUT).unwrap();
+            (occupied, other_address)
+        };
+
+        state.end_thread(first, 0, &mut memory);
+        let (replacement, replacement_teb) = create_worker(&mut memory);
+        assert_ne!(first, replacement);
+        assert_eq!(teb, replacement_teb);
+        {
+            let mut wasapi = state.wasapi.lock().unwrap();
+            let owned = wasapi.objects[&1].stream.as_ref().unwrap();
+            assert!(owned.packet.is_none());
+            assert_eq!(owned.queue.front(), Some(&[0.25, 0.5]));
+            assert!(memory.read_u64(occupied).is_err());
+            assert!(
+                wasapi.objects[&2]
+                    .stream
+                    .as_ref()
+                    .unwrap()
+                    .zero_packet_thread
+                    .is_none()
+            );
+            assert_eq!(
+                wasapi.objects[&3]
+                    .stream
+                    .as_ref()
+                    .unwrap()
+                    .packet
+                    .as_ref()
+                    .unwrap()
+                    .address,
+                other_address
+            );
+            assert!(memory.read_u64(other_address).is_ok());
+            assert_eq!(
+                render_call(&mut wasapi, &mut memory, replacement_teb, 4, [11, 1, 2]),
+                Err(OUT_OF_ORDER)
+            );
+            assert_eq!(
+                render_call(&mut wasapi, &mut memory, replacement_teb, 4, [12, 0, 0]),
+                Err(OUT_OF_ORDER)
+            );
+            assert_eq!(
+                render_call(
+                    &mut wasapi,
+                    &mut memory,
+                    replacement_teb,
+                    3,
+                    [11, 1, OUTPUT]
+                ),
+                Ok(S_OK)
+            );
+            assert_eq!(
+                render_call(&mut wasapi, &mut memory, replacement_teb, 4, [11, 1, 2]),
+                Ok(S_OK)
+            );
+            assert_eq!(
+                wasapi.objects[&1]
+                    .stream
+                    .as_ref()
+                    .unwrap()
+                    .queue
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                [[0.25, 0.5], [0.0, 0.0]]
+            );
+            assert_eq!(
+                render_call(&mut wasapi, &mut memory, other_teb, 4, [13, 1, 2]),
+                Ok(S_OK)
+            );
+        }
+        state.end_thread(replacement, 0, &mut memory);
+        state.end_thread(other, 0, &mut memory);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn shared_accumulator_preserves_headroom_until_final_mix() {
+        use super::super::MockClock;
+        use crate::memory::MemoryPermissions;
+        use xenora_xaudio2::{BufferDesc, WaveFormat};
+
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        {
+            let mut wasapi = state.wasapi.lock().unwrap();
+            for address in [1, 2] {
+                let mut stream = stream();
+                stream.queue.push_back([f32::MAX, -f32::MAX]);
+                client(&mut wasapi, address, stream);
+            }
+        }
+        let pcm = state.drain_wasapi_pcm_wide(1);
+        let sum = f64::from(f32::MAX) * 2.0;
+        assert_eq!(pcm, [sum, -sum]);
+
+        let mut memory = GuestMemory::new();
+        let buffer = 0x10000;
+        memory
+            .map_region(buffer, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u32(buffer, (-f32::MAX).to_bits()).unwrap();
+        memory.write_u32(buffer + 4, f32::MAX.to_bits()).unwrap();
+
+        let mut audio = state.xaudio2();
+        let engine = audio.runtime.create_engine(0, 1).unwrap();
+        audio
+            .runtime
+            .create_mastering_voice(engine, 2, 48_000, 0, 0, 0, 6)
+            .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend(3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(384_000u32.to_le_bytes());
+        bytes.extend(8u16.to_le_bytes());
+        bytes.extend(32u16.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        let format = WaveFormat::parse(&bytes).unwrap();
+        for _ in 0..2 {
+            let voice = audio
+                .runtime
+                .create_source_voice(engine, &format, 0, 2.0, 0, 0, 0)
+                .unwrap();
+            audio
+                .runtime
+                .submit_source_buffer(
+                    voice,
+                    &BufferDesc {
+                        flags: 0,
+                        audio_bytes: 8,
+                        audio_data: buffer,
+                        play_begin: 0,
+                        play_length: 0,
+                        loop_begin: 0,
+                        loop_length: 0,
+                        loop_count: 0,
+                        context: 0,
+                    },
+                    0,
+                )
+                .unwrap();
+            audio.runtime.start(voice, 0, 0).unwrap();
+        }
+        let engines = audio.begin_processing_passes().unwrap();
+        assert_eq!(engines, [engine]);
+        audio.prepare_render_events(&engines).unwrap();
+        let (mixed, _) = audio.render_segment(&engines, &memory, pcm, 1).unwrap();
+        assert_eq!(mixed, [0.0, 0.0]);
+        audio.end_processing_passes(engines);
     }
 }

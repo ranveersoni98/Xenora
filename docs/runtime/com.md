@@ -12,8 +12,9 @@ independently verified by this change.
 
 `CoInitialize` and `CoInitializeEx` record a calling thread's selected apartment
 model and count successful initializations; `CoUninitialize` balances them.
-The scheduler discards that state on thread retirement. Message dispatch,
-object teardown and other apartment effects are not modeled.
+The scheduler discards that state on thread retirement. For WASAPI, it also
+releases an outstanding render packet owned by the retiring thread. Message
+dispatch, general object teardown and other apartment effects are not modeled.
 
 `CoCreateInstance` activates the bounded WASAPI endpoint enumerator or returns the uninitialized-thread or class-not-registered error as applicable. Local `CoGetClassObject` remains bounded to its existing fixture support. `CoCreateInstanceEx`
 accepts at most 64 local `MULTI_QI` entries and also reports an unregistered

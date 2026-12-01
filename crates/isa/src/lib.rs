@@ -11,7 +11,6 @@ mod rdna2;
 pub mod semantics;
 
 #[rustfmt::skip]
-
 mod rdna2_meta;
 
 #[rustfmt::skip]
@@ -50,11 +49,9 @@ impl VectorAluOp {
 }
 
 /// SGPR index of `vcc_lo`, the Wave32 vector condition code.
-
 pub const VCC_LO: u8 = 106;
 
 /// Selects the instruction encoding independently of the container and execution ABI.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Architecture {
     /// LLVM's gfx1030 target for AMD RDNA 2.
@@ -62,7 +59,6 @@ pub enum Architecture {
 }
 
 /// A generated first-word opcode pattern and its base length, before literal extensions.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Opcode {
     mask: u32,
@@ -254,7 +250,6 @@ impl fmt::Display for DppSource {
 }
 
 /// A 32-bit source for an unmodified vector move.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorSource {
     /// VGPR index.
@@ -280,7 +275,6 @@ impl fmt::Display for VectorSource {
 }
 
 /// A scalar 32-bit source.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScalarSource {
     /// A normal SGPR index.
@@ -302,9 +296,7 @@ impl fmt::Display for ScalarSource {
 }
 
 /// Relation tested by a SOPC or VOPC compare; S0 (SSRC0 or SRC0) is on
-
 /// the left.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompareRelation {
     /// S0 < S1 (opcode offset 1).
@@ -345,7 +337,6 @@ pub enum CompareRelation {
 }
 
 /// Output targeted by a supported uncompressed four-component export.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportTarget {
     /// Vertex clip position.
@@ -357,7 +348,6 @@ pub enum ExportTarget {
 }
 
 /// Phase of a pixel parameter interpolation.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InterpolationPhase {
     /// Initialize the destination with the base and I-coordinate terms.
@@ -367,17 +357,11 @@ pub enum InterpolationPhase {
 }
 
 /// VOP3P per-half source selection and clamp fields (guide 13.3.6 Table 86).
-
 ///
-
 /// The low-result-half selectors live in bits 11-13 and select the low or high
-
 /// 16-bit operand bits of SRC0, SRC1 and SRC2 respectively. The high-result-half
-
 /// selectors live in bit 14 (SRC0), bit 60 (SRC1) and bit 59 (SRC2). A set bit
-
 /// selects the high 16 bits. `clamp` is bit 15.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PackedSelect {
     /// Low-half source selectors: bit 0 = SRC0, bit 1 = SRC1, bit 2 = SRC2.
@@ -410,11 +394,8 @@ impl PackedSelect {
 }
 
 /// Instruction forms accepted by the gfx1030 decoder.
-
 /// Vector operations use VGPR indices and scalar operations use SGPR indices.
-
 /// The buffer `resource` is the first SGPR of its four-word descriptor.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(missing_docs)]
 pub enum Instruction {
@@ -799,7 +780,6 @@ pub enum Instruction {
 }
 
 /// Formats an SGPR destination with LLVM's names for the EXEC and VCC halves.
-
 struct ScalarDestination(u8);
 
 impl fmt::Display for ScalarDestination {
@@ -815,9 +795,7 @@ impl fmt::Display for ScalarDestination {
 }
 
 /// Appends the LLVM-style VOP3P modifiers in their canonical order:
-
 /// `op_sel:[...] op_sel_hi:[...] neg_lo:[...] neg_hi:[...] clamp`.
-
 fn write_packed_modifiers(
     formatter: &mut fmt::Formatter<'_>,
     select: PackedSelect,
@@ -943,12 +921,23 @@ impl fmt::Display for Instruction {
         let mnemonic = self.mnemonic();
         let dpp = matches!(
             self,
-            Self::MoveB32 { src: VectorSource::Dpp(_), .. }
-                | Self::VectorUnary { src: VectorSource::Dpp(_), .. }
-                | Self::VectorAlu { src0: VectorSource::Dpp(_), .. }
+            Self::MoveB32 {
+                src: VectorSource::Dpp(_),
+                ..
+            } | Self::VectorUnary {
+                src: VectorSource::Dpp(_),
+                ..
+            } | Self::VectorAlu {
+                src0: VectorSource::Dpp(_),
+                ..
+            }
         );
         if dpp {
-            write!(formatter, "{}_dpp", mnemonic.strip_suffix("_e32").unwrap_or(mnemonic))?;
+            write!(
+                formatter,
+                "{}_dpp",
+                mnemonic.strip_suffix("_e32").unwrap_or(mnemonic)
+            )?;
         } else {
             formatter.write_str(mnemonic)?;
         }
@@ -1401,7 +1390,9 @@ impl fmt::Display for Instruction {
                     write!(formatter, "vcc_lo, ")?;
                 }
                 match src0 {
-                    VectorSource::Dpp(source) => write!(formatter, "v{}, v{src1}", source.register)?,
+                    VectorSource::Dpp(source) => {
+                        write!(formatter, "v{}, v{src1}", source.register)?
+                    }
                     _ => write!(formatter, "{src0}, v{src1}")?,
                 }
                 if op.reads_vcc() {
@@ -1483,7 +1474,6 @@ impl fmt::Display for Instruction {
 }
 
 /// Width and extension behavior of a MUBUF load in the narrowed synthetic ABI.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BufferLoadWidth {
     /// Low byte, zero-extended into the destination dword.
@@ -1503,7 +1493,6 @@ pub enum BufferLoadWidth {
 }
 
 /// Width of a MUBUF store in the narrowed synthetic ABI.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BufferStoreWidth {
     /// Replace only the low byte of the lane output word.

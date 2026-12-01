@@ -310,8 +310,7 @@ pub(super) fn fill_console_output_typed(
 
 pub(super) fn register(registry: &mut crate::imports::ImportRegistry, state: &Arc<ServicesState>) {
     use super::{
-        ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
-        GuestObject, KERNEL32,
+        ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS, GuestObject, KERNEL32,
     };
     use crate::cpu::ExitReason;
 

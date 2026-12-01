@@ -302,3 +302,13 @@ retrieved = "2026-12-01"
 architecture = "Apple M1 Max, macOS 27.2.1, native ARM64 DBT and monotonic guest clock"
 test = "XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -p xenora-loader --test guest_audio_stream guest_sustains_both_audio_apis_on_native_output -- --ignored (actual device access)"
 uncertainty = "One local device and original synthetic guest. Mixed PCM and native ring consumption were observed; physical waveform, latency guarantees and Windows or Xbox behavior were not measured."
+
+[[claim]]
+id = "CLAIM-AUDIO-M1-NATIVE-DRAIN"
+class = "A"
+claim = "On a real default CoreAudio output unit, asynchronous finish drained 1,024 queued stereo frames from a paused producer, stopped accepting new frames, and completed owner-thread disposal."
+sources = ["crates/audio/tests/output.rs", "crates/audio/src/native.rs"]
+retrieved = "2026-12-01"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64"
+test = "cargo test --locked -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored (actual device access)"
+uncertainty = "One local default output device and a silent PCM test waveform. Ring consumption and successful owner cleanup were observed; physical waveform and other device behavior were not measured."

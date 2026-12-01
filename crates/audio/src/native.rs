@@ -5,9 +5,11 @@
 //! CoreAudioTypes headers. No input device or third-party runtime is involved.
 
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use super::{
     AudioConsumer, AudioDiagnostics, AudioError, AudioProducer, AudioRing, DEFAULT_CAPACITY_FRAMES,
@@ -94,6 +96,11 @@ const STREAM_FORMAT: u32 = 8;
 const SET_RENDER_CALLBACK: u32 = 23;
 const OUTPUT_IS_SILENCE: u32 = 1 << 4;
 const PARAM_ERROR: i32 = -50;
+// The guest scheduler must not wait indefinitely for a failed native device.
+// Initial device negotiation can be noticeably slower than a running device.
+const DRIVER_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const DRIVER_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn status(operation: &'static str, result: i32) -> Result<(), AudioError> {
     if result == 0 {
@@ -112,15 +119,19 @@ fn status(operation: &'static str, result: i32) -> Result<(), AudioError> {
 pub struct RealtimeAudio {
     producer: AudioProducer,
     commands: Option<Sender<DriverCommand>>,
-    driver: Option<JoinHandle<Result<(), AudioError>>>,
+    driver: Option<JoinHandle<()>>,
+    finished: Receiver<Result<(), AudioError>>,
 }
 
 /// Native audio output handle.
 pub type AudioOutput = RealtimeAudio;
 
-struct DriverCommand {
-    running: bool,
-    result: SyncSender<Result<(), AudioError>>,
+enum DriverCommand {
+    SetRunning {
+        running: bool,
+        result: SyncSender<Result<(), AudioError>>,
+    },
+    DrainAndStop,
 }
 
 impl RealtimeAudio {
@@ -138,56 +149,54 @@ impl RealtimeAudio {
         let (producer, consumer) = AudioRing::new(DEFAULT_CAPACITY_FRAMES)?.split();
         let (commands, receiver) = mpsc::channel::<DriverCommand>();
         let (ready, started) = mpsc::sync_channel(1);
+        let (complete, finished) = mpsc::sync_channel(1);
         let driver = thread::Builder::new()
             .name("xenora-audio".into())
             .spawn(move || {
-                let mut device = match NativeDevice::open(consumer) {
-                    Ok(device) => {
-                        let _ = ready.send(Ok(()));
-                        device
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return Err(error);
-                    }
-                };
-                while let Ok(command) = receiver.recv() {
-                    let result = if command.running {
-                        device.start()
-                    } else {
-                        device.stop()
-                    };
-                    let _ = command.result.send(result);
-                }
-                device.shutdown()
+                let result = run_driver(consumer, receiver, ready);
+                let _ = complete.send(result);
             })
             .map_err(|_| AudioError::DriverStopped)?;
-        match started.recv() {
-            Ok(Ok(())) => Ok(Self {
+        match wait_for_driver(&started, DRIVER_OPEN_TIMEOUT) {
+            Ok(()) => Ok(Self {
                 producer,
                 commands: Some(commands),
                 driver: Some(driver),
+                finished,
             }),
-            result => {
+            Err(error) => {
+                // If initialization is still inside CoreAudio, dropping the
+                // channel requests disposal as soon as that operation returns.
+                // The owner thread retains all callback state in the meantime.
                 drop(commands);
-                let _ = driver.join();
-                result.unwrap_or(Err(AudioError::DriverStopped))?;
-                Err(AudioError::DriverStopped)
+                drop(driver);
+                Err(error)
             }
         }
     }
 
-    fn set_running(&self, running: bool) -> Result<(), AudioError> {
+    fn set_running(&mut self, running: bool) -> Result<(), AudioError> {
         let (send, receive) = mpsc::sync_channel(1);
-        self.commands
-            .as_ref()
-            .ok_or(AudioError::DriverStopped)?
-            .send(DriverCommand {
+        let commands = self.commands.as_ref().ok_or(AudioError::DriverStopped)?;
+        if commands
+            .send(DriverCommand::SetRunning {
                 running,
                 result: send,
             })
-            .map_err(|_| AudioError::DriverStopped)?;
-        receive.recv().map_err(|_| AudioError::DriverStopped)?
+            .is_err()
+        {
+            self.commands.take();
+            return Err(AudioError::DriverStopped);
+        }
+        let result = wait_for_driver(&receive, DRIVER_CONTROL_TIMEOUT);
+        if matches!(
+            result,
+            Err(AudioError::DriverTimeout | AudioError::DriverStopped)
+        ) {
+            // Do not send additional commands behind a stalled operation.
+            self.commands.take();
+        }
+        result
     }
 
     /// Restart playback if stopped. Queued frames are preserved.
@@ -202,7 +211,28 @@ impl RealtimeAudio {
 
     /// Submit complete stereo frames, returning the accepted frame count.
     pub fn push_interleaved(&mut self, samples: &[f32]) -> Result<usize, AudioError> {
+        if self.commands.is_none() || self.is_finished() {
+            return Err(AudioError::DriverStopped);
+        }
         self.producer.push_interleaved(samples)
+    }
+
+    /// Close submission and asynchronously drain queued audio on the device
+    /// owner thread. The owner stops and disposes the output after a bounded
+    /// drain, even if the caller never polls it again. Use `close` to collect
+    /// the driver's final result once `is_finished` returns true.
+    pub fn finish(&mut self) -> Result<(), AudioError> {
+        self.commands
+            .take()
+            .ok_or(AudioError::DriverStopped)?
+            .send(DriverCommand::DrainAndStop)
+            .map_err(|_| AudioError::DriverStopped)
+    }
+
+    /// Whether the native owner has exited and can be joined without waiting
+    /// for a device operation.
+    pub fn is_finished(&self) -> bool {
+        self.driver.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Count queued frames.
@@ -220,19 +250,26 @@ impl RealtimeAudio {
         self.producer.diagnostics()
     }
 
-    /// Shut down the native driver and join its thread. Reports a stop or
-    /// driver error if one occurred.
+    /// Shut down the native driver and join its thread. Reports a stop,
+    /// driver error or timeout. After a timeout, the owner thread retains the
+    /// unit and disposes it when CoreAudio returns.
     pub fn close(mut self) -> Result<(), AudioError> {
         self.shutdown()
     }
 
     fn shutdown(&mut self) -> Result<(), AudioError> {
         self.commands.take();
-        if let Some(driver) = self.driver.take() {
-            driver.join().map_err(|_| AudioError::DriverStopped)?
-        } else {
-            Ok(())
+        let Some(driver) = self.driver.take() else {
+            return Ok(());
+        };
+        let result = wait_for_driver(&self.finished, DRIVER_CONTROL_TIMEOUT);
+        if result == Err(AudioError::DriverTimeout) {
+            // There is no portable safe way to cancel an Audio Unit call. A
+            // detached owner retains the callback context until it can stop.
+            return result;
         }
+        driver.join().map_err(|_| AudioError::DriverStopped)?;
+        result
     }
 }
 
@@ -240,6 +277,53 @@ impl Drop for RealtimeAudio {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
+}
+
+fn wait_for_driver(
+    receiver: &Receiver<Result<(), AudioError>>,
+    timeout: Duration,
+) -> Result<(), AudioError> {
+    receiver
+        .recv_timeout(timeout)
+        .map_err(|error| match error {
+            RecvTimeoutError::Timeout => AudioError::DriverTimeout,
+            RecvTimeoutError::Disconnected => AudioError::DriverStopped,
+        })?
+}
+
+fn run_driver(
+    consumer: AudioConsumer,
+    receiver: Receiver<DriverCommand>,
+    ready: SyncSender<Result<(), AudioError>>,
+) -> Result<(), AudioError> {
+    let mut device = match NativeDevice::open(consumer) {
+        Ok(device) => {
+            let _ = ready.send(Ok(()));
+            device
+        }
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return Err(error);
+        }
+    };
+    while let Ok(command) = receiver.recv() {
+        match command {
+            DriverCommand::SetRunning { running, result } => {
+                let operation = if running {
+                    device.start()
+                } else {
+                    device.stop()
+                };
+                let _ = result.send(operation);
+            }
+            DriverCommand::DrainAndStop => {
+                let drained = device.drain();
+                let closed = device.shutdown();
+                return drained.and(closed);
+            }
+        }
+    }
+    device.shutdown()
 }
 
 struct NativeDevice {
@@ -350,6 +434,26 @@ impl NativeDevice {
 }
 
 impl NativeDevice {
+    fn drain(&mut self) -> Result<(), AudioError> {
+        // SAFETY: self owns the callback context until disposal. AudioConsumer
+        // exposes only atomic counters here; the callback remains the sole
+        // queue reader. The producer closed submission before sending Finish.
+        let consumer = self.consumer;
+        let queued_frames = || unsafe { (*consumer).queued_frames() };
+        if queued_frames() == 0 {
+            return Ok(());
+        }
+        self.start()?;
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        while queued_frames() != 0 {
+            if Instant::now() >= deadline {
+                return Err(AudioError::DriverTimeout);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
     fn shutdown(&mut self) -> Result<(), AudioError> {
         if self.unit.is_null() {
             return Ok(());
@@ -415,16 +519,13 @@ unsafe extern "C" fn render(
     }
     // SAFETY: the buffer is provided exclusively to the render callback;
     // the complete sample count fits its byte size and matches the format.
-    // Initialize the output before creating a Rust slice.
-    let output = unsafe {
-        let data = buffer.data.cast::<f32>();
-        ptr::write_bytes(data, 0, samples);
-        std::slice::from_raw_parts_mut(data, samples)
-    };
+    // It may be uninitialized on entry. The consumer writes every sample.
+    let output =
+        unsafe { std::slice::from_raw_parts_mut(buffer.data.cast::<MaybeUninit<f32>>(), samples) };
     // SAFETY: callback context is retained until successful unit disposal.
     // A shared reference suffices; the output unit has one render consumer.
     let consumer = unsafe { &*context.cast::<AudioConsumer>() };
-    let copied = consumer.render(output);
+    let copied = consumer.render(output, MaybeUninit::new);
     if !flags.is_null() {
         // SAFETY: the callback's optional flag pointer is writable for this call.
         unsafe {
@@ -473,6 +574,55 @@ mod tests {
             assert_eq!(flags, 0x4);
             assert_eq!(data, [0.25, -0.5]);
         }
+    }
+
+    #[test]
+    fn render_callback_initializes_every_sample_including_underrun() {
+        let (mut producer, mut consumer) = AudioRing::new(2).unwrap().split();
+        producer.push_interleaved(&[0.25, -0.5]).unwrap();
+        let mut data = [MaybeUninit::<f32>::uninit(); 6];
+        let mut buffers = AudioBufferList {
+            count: 1,
+            first: AudioBuffer {
+                channels: 2,
+                bytes: 24,
+                data: data.as_mut_ptr().cast(),
+            },
+        };
+        // SAFETY: the callback receives six writable sample slots and a live
+        // context. It initializes all requested slots before returning success.
+        let actual = unsafe {
+            assert_eq!(
+                render(
+                    ptr::from_mut(&mut consumer).cast(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    0,
+                    3,
+                    &mut buffers
+                ),
+                0
+            );
+            data.map(|sample| sample.assume_init())
+        };
+        assert_eq!(actual, [0.25, -0.5, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(producer.diagnostics().underrun_frames, 2);
+    }
+
+    #[test]
+    fn a_stalled_or_disconnected_driver_is_reported_explicitly() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        assert_eq!(
+            wait_for_driver(&receiver, Duration::ZERO),
+            Err(AudioError::DriverTimeout)
+        );
+        sender.send(Ok(())).unwrap();
+        assert_eq!(wait_for_driver(&receiver, Duration::ZERO), Ok(()));
+        drop(sender);
+        assert_eq!(
+            wait_for_driver(&receiver, Duration::ZERO),
+            Err(AudioError::DriverStopped)
+        );
     }
 
     #[test]

@@ -2125,8 +2125,8 @@ fn displays_single_component_image_destination_like_llvm() {
     }
 }
 
-#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 #[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 fn compares_fixture_instructions_against_llvm() {
     let high_registers: &[u8] = &[
         0xfe, 0x03, 0xfe, 0x7f, 0xff, 0, 0x25, 0xd5, 0x80, 0xff, 0x03, 0x02, 0, 0, 0x81, 0xbf,
@@ -2204,6 +2204,10 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
+    // Independently disassembling the 64 checked-in fixtures, high-register
+    // probe and 758-row assembled matrix with LLVM gfx1030 yields these
+    // totals. Each mnemonic is checked against LLVM before it enters forms.
+    assert_eq!(count, 2387, "instructions compared");
     assert_eq!(forms.len(), 395, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
@@ -2550,6 +2554,8 @@ fn compare_against_llvm(
         assert_eq!(usize::from(decoded.byte_len), llvm_bytes.len());
         assert_eq!(reference.byte_len, llvm_bytes.len());
         assert_eq!(llvm_bytes, fixture[llvm_offset..llvm_end]);
+        let llvm_mnemonic = assembly.split_whitespace().next().expect("LLVM mnemonic");
+        assert_eq!(decoded.instruction.mnemonic(), llvm_mnemonic);
         let assembly = normalize_llvm_assembly(assembly.trim(), llvm_end);
         assert_eq!(
             decoded.instruction.to_string(),

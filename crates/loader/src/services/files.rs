@@ -829,7 +829,262 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
-// ---- typed find-files services, one per catalog handler ----
+// ---- typed file services ----
+
+/// Transfers file or pipe bytes, including the supported immediate IOCP form.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_write_file_typed(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    buffer: u64,
+    count: u32,
+    transferred_out: u64,
+    overlapped: u64,
+    writing: bool,
+) -> Result<u64, ExitReason> {
+    let count = count as usize;
+    if count > MAX_TRANSFER {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let pipe_end = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::Pipe {
+                state: pipe_state,
+                write,
+            }) => Some((Arc::clone(pipe_state), *write)),
+            _ => None,
+        }
+    };
+    if let Some((pipe_state, is_write_end)) = pipe_end {
+        if overlapped != 0 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        if writing != is_write_end {
+            return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+        }
+        // A pipe the deferred CreateProcess child feeds cannot
+        // answer until the child has run: the synchronous world
+        // runs it exactly here, as the CRT read path does.
+        if !writing {
+            super::crt::run_pending_writer_for_pipe(state, &pipe_state, memory);
+        }
+        if transferred_out == 0 || memory.check_write(transferred_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        let mut pipe = pipe_state.lock().expect("pipe state");
+        let transferred = if writing {
+            if count == 0 {
+                0
+            } else {
+                if !pipe.read_open {
+                    return state.fail(teb, 109, 0); // ERROR_BROKEN_PIPE
+                }
+                if pipe.buffer.len() + count > MAX_BYTES {
+                    return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+                }
+                let mut input = vec![0; count];
+                if buffer == 0 || memory.read_bytes(buffer, &mut input).is_err() {
+                    return state.fail(teb, ERROR_NOACCESS, 0);
+                }
+                pipe.buffer.extend(input);
+                count
+            }
+        } else if pipe.buffer.is_empty() {
+            if pipe.write_open {
+                // A blocking read cannot be served: the guest would have
+                // to run for the pipe to fill, and it is the one waiting.
+                return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+            }
+            0
+        } else {
+            let transferred = count.min(pipe.buffer.len());
+            let mut output = vec![0; transferred];
+            for byte in output.iter_mut() {
+                *byte = pipe.buffer.pop_front().expect("bounded length");
+            }
+            if buffer == 0 || memory.write_bytes(buffer, &output).is_err() {
+                return state.fail(teb, ERROR_NOACCESS, 0);
+            }
+            transferred
+        };
+        memory
+            .write_u32(transferred_out, transferred as u32)
+            .map_err(ExitReason::MemoryFault)?;
+        return Ok(1);
+    }
+    if !writing && handle == state.standard_input_handle() {
+        if overlapped != 0 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        // The standard input handle reads the captured input bytes,
+        // exactly as on Windows when input is redirected: the CRT
+        // streams and the handle layer name the same device.
+        if transferred_out == 0 || memory.check_write(transferred_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        let bytes = state.read_standard_input(count);
+        let transferred = bytes.len();
+        if transferred != 0 && (buffer == 0 || memory.write_bytes(buffer, &bytes).is_err()) {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        memory
+            .write_u32(transferred_out, transferred as u32)
+            .map_err(ExitReason::MemoryFault)?;
+        return Ok(1);
+    }
+    let now = {
+        let objects = state.objects.lock().expect("guest object state");
+        objects.stamp_now()
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState {
+        handles,
+        files,
+        file_times,
+        hardlinks,
+        ..
+    } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let required = if writing { WRITE } else { READ };
+    if file.access & required == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if file.directory {
+        // A directory handle supports no transfer, exactly as on
+        // Windows: the open exists to prove the entry and to close
+        // again, never to read or write through.
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let overlapped_transfer = if overlapped == 0 {
+        if file.overlapped {
+            // An overlapped file object needs a unique OVERLAPPED for
+            // every transfer: the explicit offset is the operation's
+            // only position.
+            return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+        }
+        None
+    } else {
+        if !file.overlapped {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        let Some(completion) = file.completion.clone() else {
+            // This first layer has no pending operation table, event
+            // signaling or GetOverlappedResult. IOCP association is
+            // therefore required before an overlapped transfer starts.
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        };
+        let offsets = overlapped
+            .checked_add(16)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        let event = overlapped
+            .checked_add(24)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        if memory.read_u64(event).map_err(ExitReason::MemoryFault)? != 0 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        if !super::iocp::completion_has_capacity(&completion.port) {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+        }
+        Some((
+            memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?,
+            completion,
+        ))
+    };
+    if (transferred_out == 0 && overlapped_transfer.is_none())
+        || (transferred_out != 0 && memory.check_write(transferred_out, 4).is_err())
+    {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+
+    if is_nul_path(&file.path) {
+        // The NUL device: a write discards and reports the count, a
+        // read is end of file, and neither touches the drive or even
+        // the guest buffer - the device has no backing store.
+        let transferred = if writing { count } else { 0 };
+        memory
+            .write_u32(transferred_out, transferred as u32)
+            .map_err(ExitReason::MemoryFault)?;
+        return Ok(1);
+    }
+    let used = if writing {
+        files.values().map(Vec::len).sum::<usize>()
+    } else {
+        0
+    };
+    let data = files.get_mut(&file.path).expect("open file exists");
+    let position = overlapped_transfer.as_ref().map_or_else(
+        || file.position.load(Ordering::Relaxed),
+        |(offset, _)| *offset,
+    );
+    let transferred = if writing {
+        if count == 0 {
+            0
+        } else {
+            let Some(end) = position
+                .checked_add(count as u64)
+                .filter(|end| *end <= MAX_BYTES as u64)
+            else {
+                return state.fail(teb, DISK_FULL, 0);
+            };
+            let end = end as usize;
+            let growth = end.saturating_sub(data.len());
+            if growth > MAX_BYTES - used {
+                return state.fail(teb, DISK_FULL, 0);
+            }
+            let mut input = vec![0; count];
+            if buffer == 0 || memory.read_bytes(buffer, &mut input).is_err() {
+                return state.fail(teb, ERROR_NOACCESS, 0);
+            }
+            if growth != 0 {
+                data.try_reserve_exact(growth)
+                    .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
+                data.resize(end, 0);
+            }
+            data[position as usize..end].copy_from_slice(&input);
+            let canonical = hardlinks
+                .get(&file.path)
+                .map_or(file.path.as_str(), String::as_str);
+            let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
+            times[2] = now;
+            count
+        }
+    } else {
+        let start = position.min(data.len() as u64) as usize;
+        let transferred = count.min(data.len() - start);
+        if transferred != 0
+            && (buffer == 0
+                || memory
+                    .write_bytes(buffer, &data[start..start + transferred])
+                    .is_err())
+        {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        transferred
+    };
+    if transferred_out != 0 {
+        memory
+            .write_u32(transferred_out, transferred as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if let Some((_, completion)) = overlapped_transfer {
+        super::iocp::queue_file_completion(
+            state,
+            &completion.port,
+            transferred as u32,
+            completion.key,
+            overlapped,
+        );
+    } else {
+        file.position
+            .store(position + transferred as u64, Ordering::Relaxed);
+    }
+    Ok(1)
+}
 
 /// `_fullpath` is GetFullPathName of the narrow form with the CRT
 /// contract: a null buffer means the caller wants a heap copy it frees, an
@@ -2111,255 +2366,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // page documents; the guest reads GetLastError to disambiguate.
     let pointer = Arc::clone(state);
 
-    for (symbol, writing) in [("ReadFile", false), ("WriteFile", true)] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let overlapped = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let count = args.r8 as u32 as usize;
-            if count > MAX_TRANSFER {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            let pipe_end = {
-                let objects = state.objects.lock().expect("guest object state");
-                match objects.handles.get(&args.rcx) {
-                    Some(GuestObject::Pipe {
-                        state: pipe_state,
-                        write,
-                    }) => Some((Arc::clone(pipe_state), *write)),
-                    _ => None,
-                }
-            };
-            if let Some((pipe_state, is_write_end)) = pipe_end {
-                if overlapped != 0 {
-                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-                }
-                if writing != is_write_end {
-                    return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-                }
-                // A pipe the deferred CreateProcess child feeds cannot
-                // answer until the child has run: the synchronous world
-                // runs it exactly here, as the CRT read path does.
-                if !writing {
-                    super::crt::run_pending_writer_for_pipe(&state, &pipe_state, memory);
-                }
-                if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
-                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                let mut pipe = pipe_state.lock().expect("pipe state");
-                let transferred = if writing {
-                    if count == 0 {
-                        0
-                    } else {
-                        if !pipe.read_open {
-                            return state.fail(cpu.gs_base, 109, 0); // ERROR_BROKEN_PIPE
-                        }
-                        if pipe.buffer.len() + count > MAX_BYTES {
-                            return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-                        }
-                        let mut input = vec![0; count];
-                        if args.rdx == 0 || memory.read_bytes(args.rdx, &mut input).is_err() {
-                            return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                        }
-                        pipe.buffer.extend(input);
-                        count
-                    }
-                } else if pipe.buffer.is_empty() {
-                    if pipe.write_open {
-                        // A blocking read cannot be served: the guest would have
-                        // to run for the pipe to fill, and it is the one waiting.
-                        return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-                    }
-                    0
-                } else {
-                    let transferred = count.min(pipe.buffer.len());
-                    let mut output = vec![0; transferred];
-                    for byte in output.iter_mut() {
-                        *byte = pipe.buffer.pop_front().expect("bounded length");
-                    }
-                    if args.rdx == 0 || memory.write_bytes(args.rdx, &output).is_err() {
-                        return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                    }
-                    transferred
-                };
-                memory
-                    .write_u32(args.r9, transferred as u32)
-                    .map_err(ExitReason::MemoryFault)?;
-                return Ok(1);
-            }
-            if !writing && args.rcx == state.standard_input_handle() {
-                if overlapped != 0 {
-                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-                }
-                // The standard input handle reads the captured input bytes,
-                // exactly as on Windows when input is redirected: the CRT
-                // streams and the handle layer name the same device.
-                if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
-                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                let bytes = state.read_standard_input(count);
-                let transferred = bytes.len();
-                if transferred != 0
-                    && (args.rdx == 0 || memory.write_bytes(args.rdx, &bytes).is_err())
-                {
-                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                memory
-                    .write_u32(args.r9, transferred as u32)
-                    .map_err(ExitReason::MemoryFault)?;
-                return Ok(1);
-            }
-            let now = {
-                let objects = state.objects.lock().expect("guest object state");
-                objects.stamp_now()
-            };
-            let mut objects = state.objects.lock().expect("guest object state");
-            let super::ObjectState {
-                handles,
-                files,
-                file_times,
-                hardlinks,
-                ..
-            } = &mut *objects;
-            let Some(GuestObject::File(file)) = handles.get_mut(&args.rcx) else {
-                return state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            let required = if writing { WRITE } else { READ };
-            if file.access & required == 0 {
-                return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-            }
-            if file.directory {
-                // A directory handle supports no transfer, exactly as on
-                // Windows: the open exists to prove the entry and to close
-                // again, never to read or write through.
-                return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-            }
-            let overlapped_transfer = if overlapped == 0 {
-                if file.overlapped {
-                    // An overlapped file object needs a unique OVERLAPPED for
-                    // every transfer: the explicit offset is the operation's
-                    // only position.
-                    return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-                }
-                None
-            } else {
-                if !file.overlapped {
-                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-                }
-                let Some(completion) = file.completion.clone() else {
-                    // This first layer has no pending operation table, event
-                    // signaling or GetOverlappedResult. IOCP association is
-                    // therefore required before an overlapped transfer starts.
-                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-                };
-                let offsets = overlapped
-                    .checked_add(16)
-                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-                let event = overlapped
-                    .checked_add(24)
-                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-                if memory.read_u64(event).map_err(ExitReason::MemoryFault)? != 0 {
-                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-                }
-                if !super::iocp::completion_has_capacity(&completion.port) {
-                    return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-                }
-                Some((
-                    memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?,
-                    completion,
-                ))
-            };
-            if (args.r9 == 0 && overlapped_transfer.is_none())
-                || (args.r9 != 0 && memory.check_write(args.r9, 4).is_err())
-            {
-                return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-
-            if is_nul_path(&file.path) {
-                // The NUL device: a write discards and reports the count, a
-                // read is end of file, and neither touches the drive or even
-                // the guest buffer - the device has no backing store.
-                let transferred = if writing { count } else { 0 };
-                memory
-                    .write_u32(args.r9, transferred as u32)
-                    .map_err(ExitReason::MemoryFault)?;
-                return Ok(1);
-            }
-            let used = if writing {
-                files.values().map(Vec::len).sum::<usize>()
-            } else {
-                0
-            };
-            let data = files.get_mut(&file.path).expect("open file exists");
-            let position = overlapped_transfer.as_ref().map_or_else(
-                || file.position.load(Ordering::Relaxed),
-                |(offset, _)| *offset,
-            );
-            let transferred = if writing {
-                if count == 0 {
-                    0
-                } else {
-                    let Some(end) = position
-                        .checked_add(count as u64)
-                        .filter(|end| *end <= MAX_BYTES as u64)
-                    else {
-                        return state.fail(cpu.gs_base, DISK_FULL, 0);
-                    };
-                    let end = end as usize;
-                    let growth = end.saturating_sub(data.len());
-                    if growth > MAX_BYTES - used {
-                        return state.fail(cpu.gs_base, DISK_FULL, 0);
-                    }
-                    let mut input = vec![0; count];
-                    if args.rdx == 0 || memory.read_bytes(args.rdx, &mut input).is_err() {
-                        return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                    }
-                    if growth != 0 {
-                        data.try_reserve_exact(growth)
-                            .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
-                        data.resize(end, 0);
-                    }
-                    data[position as usize..end].copy_from_slice(&input);
-                    let canonical = hardlinks
-                        .get(&file.path)
-                        .map_or(file.path.as_str(), String::as_str);
-                    let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
-                    times[2] = now;
-                    count
-                }
-            } else {
-                let start = position.min(data.len() as u64) as usize;
-                let transferred = count.min(data.len() - start);
-                if transferred != 0
-                    && (args.rdx == 0
-                        || memory
-                            .write_bytes(args.rdx, &data[start..start + transferred])
-                            .is_err())
-                {
-                    return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                transferred
-            };
-            if args.r9 != 0 {
-                memory
-                    .write_u32(args.r9, transferred as u32)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            if let Some((_, completion)) = overlapped_transfer {
-                super::iocp::queue_file_completion(
-                    &state,
-                    &completion.port,
-                    transferred as u32,
-                    completion.key,
-                    overlapped,
-                );
-            } else {
-                file.position
-                    .store(position + transferred as u64, Ordering::Relaxed);
-            }
-            Ok(1)
-        });
-    }
-
     // The Ex forms take their 64-bit offset from the two DWORDs after
     // the Internal fields of the x64 OVERLAPPED. UnlockFileEx has no flags,
     // so its length and pointer arguments appear one place earlier.
@@ -2400,8 +2406,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     for symbol in [
         "CreateFileW",
         "GetFileSizeEx",
-        "ReadFile",
-        "WriteFile",
         "SetFilePointerEx",
         "SetEndOfFile",
         "CreateDirectoryW",

@@ -76,6 +76,22 @@ impl VersionInfo<'_> {
         self.root.end
     }
 
+    /// Enumerate localized UTF-16 values in on-disk order. This lets guest
+    /// version services append deterministic narrow-encoding copies to the
+    /// caller-owned buffer while preserving all original offsets.
+    pub fn string_values(&self) -> Result<Vec<VersionValue>, VersionError> {
+        let mut values = Vec::new();
+        if let Some(strings) = self.root.child(self.bytes, "StringFileInfo")? {
+            strings.each_child(self.bytes, |table| {
+                table.each_child(self.bytes, |entry| {
+                    values.push(entry.value);
+                    Ok(())
+                })
+            })?;
+        }
+        Ok(values)
+    }
+
     /// Resolve the documented VerQueryValue sub-block paths, case-insensitively
     /// for ASCII keys. The returned value length is always in bytes, including
     /// the terminating UTF-16 NUL for strings. Unknown paths return `None`.

@@ -87,6 +87,14 @@ exact revision and known limitations.
   mapped EXE and rebased provisioned DLL. Local tests pass. Independent
   acceptance and guest Win32 integration remain pending (#2371, #2372).
 
+- Dedicated, explicitly registered PE resource services now implement
+  Find/Load/Lock/SizeofResource, A/W string and resource enumeration,
+  version.dll queries, and bounded per-thread manifest activation contexts.
+  Original x64 import calls and five-argument language callbacks run through
+  native ARM64 DBT with exact guest payload, handle and lifetime checks.
+  Automatic registry and loader lifecycle integration remain pending
+  (#2376, #2372).
+
 ### Fixed
 
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).

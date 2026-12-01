@@ -16,6 +16,7 @@ mod bink_allocator;
 mod bink_container;
 mod bink_playback_fixture;
 mod bink_workers;
+mod bvh_fixture_bridge;
 mod codepages;
 mod com;
 pub mod com_fixture;
@@ -1401,6 +1402,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     bink_workers::register(registry);
     audio_hal_fixture::register(registry);
     apu_memory::register(registry);
+    bvh_fixture_bridge::register(registry);
     ffx_loader_public::register(registry);
     d3d_root_blob::register(registry);
     if registry

@@ -3649,3 +3649,53 @@ fn wave39_native_apu_memory() {
     assert_ne!(g.call("ApuMapVirtualAddress", &[second]), dev);
     g.call("ApuFree", &[second]);
 }
+
+#[test]
+fn wave40_bvh_fixture_bridge() {
+    const N: &str = "XboxBvhBuilder.dll";
+    const F: &str = "xenora_bvh_fixture.dll";
+    const C: &str = "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z";
+    const D: &str = "??1XboxBvhBuilder@@QEAA@XZ";
+    const W: &str = "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z";
+    let mut g = Guest::new(
+        &[
+            (N, C),
+            (N, D),
+            (N, W),
+            (F, "Reserve"),
+            (F, "Release"),
+            (F, "Prebuild"),
+            (F, "Build"),
+            (F, "ValidateCopy"),
+        ],
+        &[],
+    );
+    let o = SCRATCH;
+    let input = o + 64;
+    let blob = o + 128;
+    let copy = o + 256;
+    assert_eq!(g.call("Reserve", &[o]), 0);
+    let h = g.u64_at(o);
+    assert_ne!(h, 0);
+    assert_eq!(g.call(C, &[h, 0, 0]), h);
+    assert_eq!(g.call("Release", &[h]), 0x800700aa);
+    g.call(W, &[h, 1]);
+    assert_eq!(g.call("Prebuild", &[1, o]), 0);
+    assert_eq!(g.u64_at(o), 1);
+    assert_eq!(g.u64_at(o + 8), 44);
+    let mut bytes = [0; 28];
+    bytes[..4].copy_from_slice(&7u32.to_le_bytes());
+    g.memory.write_bytes(input, &bytes).unwrap();
+    assert_eq!(g.call("Build", &[h, input, 1, blob, 43]), 0x8007007a);
+    assert_eq!(g.call("Build", &[h, input, 1, blob, 44]), 0);
+    assert_eq!(g.u64_at(blob + 8), 1 | (1u64 << 32));
+    assert_eq!(g.call("ValidateCopy", &[blob, 44, copy, 44]), 0);
+    let mut a = [0; 44];
+    let mut b = [0; 44];
+    g.memory.read_bytes(blob, &mut a).unwrap();
+    g.memory.read_bytes(copy, &mut b).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(&a[..4], b"XBVH");
+    g.call(D, &[h]);
+    assert_eq!(g.call("Release", &[h]), 0);
+}

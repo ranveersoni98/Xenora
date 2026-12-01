@@ -25410,6 +25410,36 @@
       "data_import": false,
       "family": "other",
       "kind": "name",
+      "library": "xboxbvhbuilder.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "xboxbvhbuilder.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1XboxBvhBuilder@@QEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "xboxbvhbuilder.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
       "library": "xcrdapi.dll",
       "source": "manual",
       "status": "partial",
@@ -25855,6 +25885,56 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitPacketJob"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_bvh_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Build"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_bvh_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Prebuild"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_bvh_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_bvh_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Reserve"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_bvh_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ValidateCopy"
     },
     {
       "data_import": false,
@@ -29400,15 +29480,15 @@
   "summary": {
     "aliases": 1117,
     "api_set_aliases": 901,
-    "canonical_services": 1755,
+    "canonical_services": 1763,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 326,
     "implicit_status_services": 78,
-    "libraries": 60,
-    "manual_services": 1394,
+    "libraries": 62,
+    "manual_services": 1402,
     "ordinal_aliases": 35,
-    "partial": 1356,
+    "partial": 1364,
     "structural_consistency_findings": 16,
     "stub": 73,
     "typed_registry_entries": 361,

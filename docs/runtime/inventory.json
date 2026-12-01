@@ -11363,13 +11363,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "CreateFileA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetTickCount"
       },
       {
@@ -11656,7 +11649,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegCloseKey"
@@ -11666,7 +11659,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegCreateKeyExW"
@@ -11676,7 +11669,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyExA"
@@ -11686,7 +11679,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyExW"
@@ -11696,7 +11689,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyW"
@@ -11706,7 +11699,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExA"
@@ -11716,7 +11709,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExW"
@@ -11726,7 +11719,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegSetValueExW"
@@ -12176,9 +12169,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateFileA"
     },
     {
@@ -12206,7 +12199,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateFileW"
@@ -25808,16 +25801,16 @@
     "canonical_services": 1426,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 293,
-    "implicit_status_services": 25,
+    "implemented": 292,
+    "implicit_status_services": 24,
     "libraries": 32,
-    "manual_services": 451,
+    "manual_services": 441,
     "ordinal_aliases": 35,
-    "partial": 1126,
+    "partial": 1127,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 975,
-    "typed_services": 975,
+    "typed_registry_entries": 985,
+    "typed_services": 985,
     "wanted_imports": null,
     "wanted_missing": null
   },

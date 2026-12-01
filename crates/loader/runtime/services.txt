@@ -8115,3 +8115,92 @@ service kernel32.dll ReadConsoleOutputA(console: handle, buffer: ptr, dimensions
     note The synthetic model copies the existing 16-bit cell character unchanged on either read width.
     alias api-ms-win-core-console-l2-1-0.dll
     test runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+service kernel32.dll CreateFileW(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64
+    handler create_file_w
+    status partial
+    alias api-ms-win-core-file-l1-1-0.dll
+    fails the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model
+    ref fileapi.h CreateFileW
+    test runtime_file_types::create_file_of_the_narrow_width_shares_the_drive
+    test runtime_file_types::create_file_opens_directories_only_with_backup_semantics
+    test crt_files::a_file_written_through_win32_is_read_through_a_c_stream
+    test runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp
+
+service kernel32.dll CreateFileA(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64
+    handler create_file_a
+    status partial
+    fails the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model
+    ref fileapi.h CreateFileA
+    test runtime_file_types::create_file_of_the_narrow_width_shares_the_drive
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+    test runtime_overlapped_io::narrow_open_preserves_overlapped_completion
+
+# The current-user registry of the guest machine: keys and values live
+# only in the guest's registry, the dword is the one supported value form,
+# and only the current-user hive carries data — the other predefined roots
+# answer their handles but no key behind them. The errors return as the
+# status value exactly as winreg.h documents, beside the last-error
+# channel.
+
+service advapi32.dll RegOpenKeyW(key: u64, subkey: ptr, output: ptr) -> u64
+    handler reg_open_key_w
+    status partial
+    fails ERROR_INVALID_PARAMETER for a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegOpenKeyW
+    test runtime_registry::reg_open_key_w_returns_the_predefined_handle_through_its_third_argument
+    test runtime_registry::reg_open_key_w_reports_synthetic_failures_without_writing_a_handle
+
+service advapi32.dll RegOpenKeyExW(key: u64, subkey: ptr, reserved: u64, sam: u64, output: u64) -> u64
+    handler reg_open_key_ex_w
+    status partial
+    fails ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegOpenKeyExW
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_registry::opening_a_predefined_key_returns_the_same_handle
+
+service advapi32.dll RegOpenKeyExA(key: u64, subkey: ptr, reserved: u64, sam: u64, output: u64) -> u64
+    handler reg_open_key_ex_a
+    status partial
+    fails ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegOpenKeyExA
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_registry::opening_a_predefined_key_returns_the_same_handle
+
+service advapi32.dll RegCreateKeyExW(key: u64, subkey: ptr, reserved: u64, class: u64, options: u64, access: u64, security: u64, output: u64, disposition: u64) -> u64
+    handler reg_create_key_ex_w
+    status partial
+    fails ERROR_INVALID_PARAMETER for a null subkey, a nonzero reserved argument or a null output, ERROR_ACCESS_DENIED outside the current-user hive, ERROR_NOT_SUPPORTED for security attributes or options beyond the volatile flag, and ERROR_NOT_ENOUGH_MEMORY at the machine's key or handle budget in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegCreateKeyExW
+    test runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions
+
+service advapi32.dll RegSetValueExW(key: u64, name: ptr, reserved: u64, value_type: u64, data: u64, size: u64) -> u64
+    handler reg_set_value_ex_w
+    status partial
+    fails ERROR_ACCESS_DENIED outside the current-user hive or without set access, ERROR_NOT_SUPPORTED for a type other than the dword, ERROR_INVALID_PARAMETER for a nonzero reserved argument, a null data pointer or a size other than four, and ERROR_NOT_ENOUGH_MEMORY at the machine's value budget in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegSetValueExW
+    test runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions
+
+service advapi32.dll RegQueryValueExW(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64
+    handler reg_query_value_ex_w
+    status partial
+    fails ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegQueryValueExW
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions
+
+service advapi32.dll RegQueryValueExA(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64
+    handler reg_query_value_ex_a
+    status partial
+    fails ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegQueryValueExA
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions
+
+service advapi32.dll RegCloseKey(key: u64) -> u64
+    handler reg_close_key
+    status partial
+    fails ERROR_INVALID_HANDLE for a handle that is neither a predefined root nor an open key, answered directly without modifying last error
+    ref winreg.h RegCloseKey
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_registry::registry_failures_return_the_selected_windows_status

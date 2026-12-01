@@ -2467,22 +2467,31 @@ must be closed before it is destroyed. A refusal is an explicit error.
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
 
-### Command list buffer copies
+### Command list resource copies
 
-A command list can copy bytes between two buffers. The copy runs in command
-order when the list executes, so the draws recorded around it observe the
-copied bytes: a draw recorded before the copy reads the old bytes and a draw
-recorded after it reads the new ones.
+A command list can copy bytes between two buffers, or copy a whole resource
+into another one. Every copy runs in command order when the list executes, so
+the draws recorded around it observe the copied contents: a draw recorded
+before the copy reads the old contents and a draw recorded after it reads the
+new ones.
 
 | Command | Effect |
 | --- | --- |
-| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Texture copies, copies into guest memory and a guest export are not provided. |
+| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Copies into guest memory and a guest export are not provided. |
+| `cmd_copy_resource` | Copies the whole contents of `src` into `dst`. Both must be distinct, nonempty buffers or single-subresource packed `R8G8B8A8_UNORM` 2D textures on the command list's device, with identical shape, storage size and format. The destination cannot have guest backing. A shape, byte-length or format mismatch returns `GraphicsError::CopyResourceMismatch`; unsupported resources, self-copies and cross-device copies return `GraphicsError::Unsupported`. A refused recording adds no command. At execution, the source must include `COPY_SOURCE` with only modeled read states and the destination must be in `COPY_DEST`, taking preceding barriers into account. Invalid execution state returns `ResourceLifetimeViolation` before writing the destination. A guest-backed source is read at execution and a failed read leaves the destination untouched. A copy into the bound RGBA8 render target replaces the reported frame; a subsequent draw composes over its texels. A recording list retains both resource handles. |
 
 The handles are checked again when the list executes, so a resource destroyed
 after the recording fails the copy with `GraphicsError::InvalidResourceHandle`.
-Only buffer-to-buffer copies exist: there are no texture copies and no copy
-into guest memory, and the command has no guest export yet, so it is not
-reachable from `xenora_graphics.dll`.
+`cmd_copy_buffer_region` copies between buffers only: there is no copy into
+guest memory, and the command has no guest export yet, so it is not reachable
+from `xenora_graphics.dll`.
+
+The source contract follows Microsoft's public
+[`CopyResource`](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copyresource)
+reference for whole-resource dimensions and copy states. The synthetic host
+API implements a bounded subset: no region copies, format reinterpretation,
+multisampling, additional mip or array slices, or guest export for this
+command. A guest-backed source acts as an upload source in this model.
 
 ### Guest texture binding (descriptor tables)
 

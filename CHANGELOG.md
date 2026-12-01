@@ -408,6 +408,15 @@ exact revision and known limitations.
   nothing, and an unknown handle is refused. Rectangles, depth and stencil
   clears and float colours are not supported, and the command has no guest
   export yet (#2071).
+- Command lists can copy a whole resource with `cmd_copy_resource`. The copy
+  runs in command order when the list executes, so the draws recorded around
+  it observe the copied contents, and a copy into the bound render target
+  replaces that target's contents. A copy between resources that differ in
+  type, size or format is refused with `GraphicsError::CopyResourceMismatch`,
+  and a copy within one resource, across devices, into a guest-backed resource
+  or involving an unsupported resource shape is refused. Execution requires
+  copy-source and copy-destination states after preceding barriers. The command is not exposed to guests yet
+  (#2076).
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - `advapi32.dll` now generates the security-token surface from the typed runtime-service catalog: `OpenProcessToken`, `DuplicateToken`, `GetTokenInformation`, `EqualSid`, `AccessCheck`, `CheckTokenMembership` and the honestly-refused `SetTokenInformation`, completing `register_tokens`. The fixed-identity answers are unchanged: one user, one logon session, one token, duplication yielding the same identity, the TokenUser record with its self-referencing header, byte-exact SID comparison, and the access grant that is machine truth on a machine without privilege separation. **New witness coverage written first**: `advapi_token_family.rs` pins the duplication, comparison, membership, access-check and refusal contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 

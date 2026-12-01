@@ -55,10 +55,89 @@ semantics. A witness must be replaced with a semantic test when promoted.
 | AVX reciprocal and reciprocal-square-root | VRCPPS and VRSQRTPS at both vector widths, VRCPSS and VRSQRTSS |
 
 This is a targeted inventory of 35 refused encodings, with exact bytes in
-`cpu_extensions.rs`. The distinct AVX2 integer logic, widening, alignment and
-blend coverage gap belongs to [issue #1602](https://github.com/ranveersoni98/Xenora/issues/1602)
-and its existing [PR #1964](https://github.com/ranveersoni98/Xenora/pull/1964).
-That candidate was still open during this run.
+`cpu_extensions.rs`. An independent comparison against the Intel SDM Vol. 1
+AVX/AVX2 instruction tables identifies four wholly absent AVX mnemonics (six
+canonical VEX width/form rows), and 20 absent AVX2 VEX.256 registry rows at
+`7dcd9317`.
+
+| AVX2 missing group | VEX.256 forms |
+| --- | --- |
+| Integer logic | VPAND, VPANDN, VPOR, VPXOR |
+| Packed alignment and blends | VPALIGNR, VPBLENDW, VMPSADBW |
+| Widening | VPMOVSXBW/BD/BQ/WD/WQ/DQ and VPMOVZXBW/BD/BQ/WD/WQ/DQ |
+| Non-temporal load | VMOVNTDQA ymm, m256 |
+
+The existing [issue #1602](https://github.com/ranveersoni98/Xenora/issues/1602)
+and [PR #1964](https://github.com/ranveersoni98/Xenora/pull/1964) covered the
+first 19 rows and merged at `9f91c6501`. VMOVNTDQA ymm, m256 remains refused.
+The open [PR #2069](https://github.com/ranveersoni98/Xenora/pull/2069) also
+proposes the four VEX reciprocal mnemonics in its registry at `f50b6d6d`.
+Those changes remain candidate-level until independently accepted. The other
+AVX and AVX2 instruction families are represented in the registry, but
+operand/prefix coverage and correct execution require separate verification.
+Reserved encodings are not evidence that legal instructions are missing.
+
+### Independent review of PR #1964
+
+Five original known-answer probes tested the exact proposed head `076658431`
+on Apple M1 Max. The instruction bytes were cross-assembled with native LLVM,
+and both engines were run before comparing results with independently derived
+Intel SDM expectations. All five tests failed, zero passed or ignored. The
+candidate branch and its production files were not modified.
+
+| Probe | Expected | Observed in both engines |
+| --- | --- | --- |
+| VPMOVZXBW ymm2, [rsi] (`c4 e2 7d 30 16`) | Widen all 16 memory bytes 0x78..0x87 into 16 words | Only the first 8 widened, upper half zero |
+| VPMOVSXBW ymm2, [rsi] (`c4 e2 7d 20 16`) | Sign-extend all 16 bytes, including negative 0x80..0x87 | Only the first 8 widened, upper half zero |
+| VPALIGNR ymm2, ymm0, [rsi], 0 (`c4 e3 7d 0f 16 00`) | Copy all 32 source bytes 1..32 | Bytes 1..16 followed by 16 zeros |
+| VPBLENDW ymm2, ymm0, [rsi], 255 (`c4 e3 7d 0e 16 ff`) | Select all 32 memory bytes | Bytes 1..16 followed by 16 zeros |
+| VMPSADBW ymm2, ymm0, ymm1, 0x38 (`c4 e3 7d 42 d1 38`) | Upper words [18, 14, 10, 6, 4, 4, 6, 10] | [6, 10, 14, 18, 22, 26, 30, 34] |
+
+For the VMPSADBW case, source1 upper bytes were 0..15, source2 upper bytes
+were zero except its final four bytes of value 10, and both lower halves
+were zero. The instruction's upper lane uses immediate bits 5:3. The
+observed result instead repeats the lower control bits. Static inspection
+also finds unchanged fixed memory widths for the remaining VPMOVSX/ZX
+forms and for VMPSADBW. The correct 256-bit widening memory sources are
+128 bits for BW/WD/DQ, 64 for BD/WQ, and 32 for BQ. These additional widths
+were not each exercised in the five-probe review. The owner subsequently
+corrected the registry source widths and separate VMPSADBW immediate control
+in `f7022b99f` and merged #1964. Repeating the exact five original probes on
+`9f91c6501` passed all five on both engines, with zero failures or ignored
+tests. This independently confirms those specific corrections.
+
+### Additional operand and fault gaps
+
+Seven independent known-answer probes ran against untouched archives of
+`7dcd9317` and, after #1964 merged, `9f91c6501`. On each base, all seven
+failed, zero passed or ignored, with both engines agreeing on the incorrect
+behavior. These are observed baseline defects,
+separate from the passing regression suite and the PR #1964 review.
+
+| Probe | Expected | Observed in both engines |
+| --- | --- | --- |
+| VMOVNTDQA ymm2,[rsi] (`c4 e2 7d 2a 16`), aligned 32 bytes at RSI | Read 32 bytes | IllegalInstruction |
+| VINSERTI128 ymm2,ymm0,[rsi],0 (`c4 e3 7d 38 16 00`), only 16 bytes mapped | Insert the 16-byte source, preserve upper source1 | UnmappedAddress at RSI + 16 |
+| VMOVUPS ymm2,[esi] (`67 c5 fc 10 16`), nonzero RSI high bits | Use zero-extended 32-bit effective address | IllegalInstruction |
+| FS VMASKMOVDQU (`64 c5 f9 f7 c1`), all mask signs set, FS=0x3000, RDI=0x2000 | Write 16 bytes at 0x5000 | Fault at 0x2000 |
+| FS VPGATHERDD (`64 c4 e2 69 90 04 8e`), one enabled lane, FS=0x3000, RSI=0x2000 | Read mapped dword at 0x5000 | Fault at 0x2000 |
+| VPGATHERDD with destination/mask, destination/index and mask/index aliases | IllegalInstruction for each reserved encoding | All three retired |
+| VPGATHERDD partial fault (`c4 e2 69 90 04 8e`) | First lane loaded, mask normalized to [0, ffffffff, 0, ffffffff] | First lane loaded, mask [0, ffffffff, 1, 80000000] |
+
+The partial-fault case uses indices [0, 1, 0, 2], mask lanes
+[80000001, ffffffff, 1, 80000000], and only the first dword mapped. Intel's
+gather operation requires distinct destination, mask and VSIB index registers
+and normalizes mask lanes before collecting data. The observed failures also
+show that decoding or executing a 256-bit form does not by itself establish
+correct full-width memory operands, address-size handling or restart state.
+The ordinary tests remain intact. Packed VRCPPS and VRSQRTPS have reserved
+VEX.vvvv and m128/m256 register or memory sources. Scalar VRCPSS and
+VRSQRTSS use the VEX.vvvv register as the upper 96-bit merge source and a
+register or m32 low source, clear YMM high bits, and ignore VEX.L/W. The
+Intel approximation contract ignores MXCSR rounding and does not raise SIMD
+floating-point exceptions. Integration ownership is being coordinated
+in #2377. The review code and run logs are retained locally under ignored
+`artifacts/cpu-extensions/review/`.
 
 The CPUID instruction is executed in both engines. The test compares
 Microsoft `IsProcessorFeaturePresent` answers with the returned leaf 1 and 7
@@ -67,7 +146,10 @@ engines. If OSXSAVE is advertised, the test requires an enabled XCR0 that is
 consistent with CPUID leaf `0xD`; AVX/AVX2 runtime availability also requires
 XCR0 bits 1 and 2. Today XSAVE, OSXSAVE, AVX, AVX2, x87 and MMX remain
 unadvertised, and SSE/SSE2 remain unadvertised despite implemented subsets.
-No feature bit is promoted by these tests. The system-information adapter
+No feature bit is promoted by these tests. Invalid gather encodings in the
+existing capability test cannot stand in for missing valid AVX2 forms. The
+verified legal-form and restart gaps above provide concrete reasons to
+withhold AVX/AVX2. The system-information adapter
 currently returns fixed answers for three reported features. Future promotion
 must derive those answers from the guest's actual capability policy.
 
@@ -176,22 +258,31 @@ fixtures/pe/cpu-extensions/build.sh --check
 CARGO_BUILD_JOBS=2 cargo test --locked --target aarch64-apple-darwin -p xenora-loader \
   --test cpu_extensions --test cpu_simd_state --test cpu_xstate_model --test cpu_x87_stack \
   --test cpu_features \
-  --test x86_avx --test x86_avx2 --test x86_avx_forms --test runtime_sysinfo
+  --test x86_avx --test x86_avx2 --test x86_avx_forms --test runtime_sysinfo \
+  --test guest_msvc_wide_ostream_insert
 ```
 
 On 2026-12-01, Apple M1 Max, macOS 27.2.1, Rust 1.100.0 and native Clang
 23.1.6, the initial run used `origin/main` at `b113b5bac`. After rebasing
 onto `7dcd9317`, the fixture rebuild compared all three guest images byte for
-byte and the focused test suite was repeated. `file`, `lipo -archs` and `otool -L`
+byte and the focused test suite was repeated. The final focused run rebased
+onto `9f91c6501`, where the prior wide-ostream regression also passed. `file`, `lipo -archs` and `otool -L`
 identified the compiler, linker and Rust tools as ARM64 host executables.
-The focused suite passed 84 tests, zero failures and zero ignored, including
-31 new tests. Eight exercise the isolated state-image model, and 14 exercise
+The earlier focused suite passed 84 tests and the final focused suite passed
+86 tests, both with zero failures and zero ignored. The final total includes
+the upstream-added AVX2 width test and the wide-ostream baseline control,
+plus 31 new tests. Eight exercise the isolated state-image model, and 14 exercise
 the x87 stack and conversion model. This is class A local execution evidence for these synthetic
 cases and this host. Independent feature acceptance and comparison with x86
 hardware remain pending. Xbox hardware and commercial game execution are
 unsupported.
 
-Workspace formatting reported pre-existing changes in `advapi.rs`,
-`events.rs` and `services.rs`, and strict workspace Clippy was blocked by
-pre-existing documentation and attribute spacing warnings in the ISA and
-texture crates. The new tests are formatted separately. GPU tests were not run.
+On the earlier base `7dcd9317`, full workspace testing reported 3,371 passed,
+one failed and 135 ignored. The one failure was the existing wide-ostream
+fixture unresolved import, reproduced on an untouched base archive. Workspace
+format and strict Clippy also failed on unchanged source warnings on that
+base. The rebased candidate at `9f91c6501` passed workspace format, strict
+workspace Clippy, generated x86/status/runtime inventory checks, claims and
+dependency audits, and both fixture reproduction checks. The wide-ostream
+control also passed locally. No ignored GPU test is counted as
+native GPU verification.

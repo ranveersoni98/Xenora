@@ -390,21 +390,6 @@ pub(super) fn register_conversions(registry: &mut ImportRegistry) {
     }
 }
 
-/// The console key input of the legacy CRT. `_getch` reads one key
-/// without echo and `_getche` with it, directly from the console rather
-/// than stdin. The machine's console input buffer is empty - no keyboard
-/// exists - so a read would block the one executor forever. Blocking is
-/// not modelled: the honest answer for a program that actually asks for a
-/// key is to stop, while a program that merely imports the forms - the
-/// common case, since the legacy CRT binds them transitively - runs
-/// undisturbed.
-/// The spawn family. A spawn creates another process, and the machine is
-/// one process: there is no loader for a child and no kernel to schedule it.
-/// The honest answer is the error the CRT documents for a failure, ENOSYS,
-/// not a pretend success nothing ever runs behind. busybox imports
-/// `_spawnve` for its applet spawning; programs that never spawn bind the
-/// import undisturbed.
-
 /// `_P_WAIT`: the parent suspends until the child exits, and the spawn
 /// returns the child's exit status. The other modes - nowait, overlay,
 /// detach - are process topologies the machine does not have, so they keep
@@ -496,6 +481,7 @@ fn flatten_command_line(argv: &[String]) -> String {
     argv.join(" ")
 }
 
+#[allow(clippy::too_many_arguments)] // the four spawn arguments plus the typed dispatch context
 pub(super) fn spawnve(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -674,7 +660,6 @@ pub(super) fn spawnve(
         // died abnormally, which the CRT reports as a spawn failure rather
         // than an exit status.
         _ => {
-            let cpu = &startup.execution.final_state;
             set_errno(memory, teb, EINVAL)?;
             Ok(u64::MAX)
         }

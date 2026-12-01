@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FILE_API: &str = "api-ms-win-core-file-l1-1-0.dll";
-const FILE_API_2: &str = "api-ms-win-core-file-l2-1-0.dll";
 const CRT_FILESYSTEM_API: &str = "api-ms-win-crt-filesystem-l1-1-0.dll";
 const INVALID_HANDLE: u64 = u64::MAX;
 const READ: u32 = 0x8000_0000;
@@ -2059,7 +2058,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // the Internal fields of the x64 OVERLAPPED. UnlockFileEx has no flags,
     // so its length and pointer arguments appear one place earlier.
 
-
     // The CRT file-system services the runtime library links against
     // `ucrtbase.dll`. `_fullpath` is GetFullPathName of the narrow form with
     // the CRT contract: a null buffer means the caller wants a heap copy it
@@ -2311,15 +2309,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "GetFileAttributesExW",
         "GetFileAttributesExA",
         "UnlockFile",
-        "IsDBCSLeadByteEx",
         "SetFileTime",
-        "SetSystemTime",
         "DeviceIoControl",
     ] {
         registry.alias(FILE_API, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
-    registry.alias(FILE_API_2, KERNEL32, "MoveFileExW");
 }
 
 /// The shared state of one anonymous pipe: the bytes written and not yet read,

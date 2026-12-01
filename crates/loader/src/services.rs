@@ -1198,12 +1198,21 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crate::runtime_table::register(registry, &state);
     xaudio2::register(registry, &state);
     registry.hooks = Some(Arc::clone(&state.hooks));
+    threads::register(registry, &state);
+    static_cxx::register(registry);
+    msvc_stl::register(registry, &state);
+    msvc_thread::register(registry, &state);
+    msvc_mutex::register(registry, &state);
+    msvc_condition::register(registry, &state);
+    msvc_thread_create::register(registry, &state);
+    msvc_xnotify::register(registry, &state);
     let locale_state = Arc::clone(&state.msvc_locale_shared);
     let ios_storage = Arc::clone(&state.msvc_ios_storage);
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
+    msvc_streambuf::register(registry, locale_state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
@@ -1333,22 +1342,39 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.alias(HANDLE_API, KERNEL32, "DuplicateHandle");
     registry.set_status(KERNEL32, "DuplicateHandle", ServiceStatus::Partial);
 
+    synch::register(registry, &state);
+    sysinfo::register(registry, &state);
+    console::register(registry, &state);
+    graphics::register(registry, &state);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
     crt::register_errno(registry);
     crt::register_conversions(registry);
+    crt_float::register(registry);
     crt::register_conio(registry);
 
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
     files::register(registry, &state);
+    crt_fpenv::register(registry);
     crt::register_directories(registry, &state);
+    crt_callbacks::register(registry, &state);
+    environment::register(registry, &state);
+    errors::register(registry, &state);
+    registry::register(registry, &state);
+    file_mapping::register(registry, &state);
+    user32::register(registry, &state);
+    xinput::register(registry, &state);
+    advapi::register(registry, &state);
     iocp::register(registry, &state);
     advapi::register_tokens(registry, &state);
     advapi::register_safer(registry, &state);
     // The legacy CRT's printf family, which the variadic calling convention
     // keeps out of the typed table (#459).
     crt_streams::register_legacy(registry, &state);
+    crt_legacy::register(registry, &state);
+    heap::register(registry, &state);
+    cxx::register(registry, &state);
 
     let s = state.clone();
     registry.register(
@@ -1670,6 +1696,13 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         "SubmitGuestDraw",
         ServiceStatus::Implemented,
     );
+    winsock::register(registry, &state);
+    winhttp::register(registry, &state);
+    task_fixture::register(registry, &state);
+    gdk_queue::register(registry, &state);
+    xasync::register(registry, &state);
+    process::register(registry, &state);
+    threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
     modules::register(registry, &state);
 }

@@ -785,6 +785,7 @@ fn access_check_grants_the_one_identity_and_validates_exactly() {
 
     let mut registry = ImportRegistry::new();
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    crate::runtime_table::register(&mut registry, &state);
     register(&mut registry, &state);
     register_tokens(&mut registry, &state);
     let mut memory = GuestMemory::new();

@@ -4398,6 +4398,7 @@ service kernel32.dll MoveFileA(source: ptr, target: ptr) -> u64
 service kernel32.dll MoveFileExW(source: ptr, target: ptr, flags: u64) -> u64
     handler move_file_ex_w
     status partial
+    alias api-ms-win-core-file-l2-1-0.dll
     fails 0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive
     ref fileapi.h MoveFileExW
     test runtime_file_types::move_file_ex_and_the_byte_range_locks
@@ -5923,6 +5924,7 @@ service kernel32.dll WerRegisterFile(file: ptr, kind: u32, flags: u32) -> i32
     alias api-ms-win-core-windowserrorreporting-l1-1-0.dll
     fails never: registration is accepted and forgotten, since no host WER integration exists
     ref werapi.h WerRegisterFile
+    test runtime_services::wer_register_file_accepts_and_forgets_the_registration
 
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
@@ -6094,6 +6096,13 @@ service advapi32.dll SaferCloseLevel(level: ptr) -> u64
     fails 0 with ERROR_INVALID_HANDLE for a handle this process never opened or already closed, exactly as documented
     ref winsafer.h SaferCloseLevel
     test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
+
+service xgameruntime.dll XTaskQueueCreate(work_mode: u32, completion_mode: u32, output: ptr) -> u32
+    handler xtask_queue_create
+    status partial
+    fails HRESULT 0x80070032 for unsupported dispatch modes and 0x80070057 for modes outside the documented range
+    ref Microsoft GameCore XTaskQueueCreate
+    test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
 
 service xgameruntime.dll XTaskQueueDuplicateHandle(handle: ptr, output: ptr) -> u32
     handler xtask_queue_duplicate_handle

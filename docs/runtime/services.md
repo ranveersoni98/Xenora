@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 881 |
+| Services with a declared ABI | 904 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 866 |
-| Unique handler implementations | 793 |
-| Implemented | 196 |
-| Partial | 681 |
+| Generated adapters | 889 |
+| Unique handler implementations | 816 |
+| Implemented | 208 |
+| Partial | 692 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 881 |
-| API-set aliases (not services) | 736 |
+| Conformance-tested through guest dispatch | 904 |
+| API-set aliases (not services) | 757 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -900,3 +900,26 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_errno` | `() -> u64` | partial | never of its own: the answer is the thread errno address exactly as documented |
 | `ucrtbase.dll!_set_errno` | `(value: u64) -> u64` | partial | never of its own: the value lands in the thread errno exactly as documented |
 | `ucrtbase.dll!_get_errno` | `(out: ptr) -> u64` | partial | EINVAL for a null out pointer and stores EINVAL in the thread errno, exactly as documented |
+| `ucrtbase.dll!_getcwd` | `(buffer: ptr, size: u64) -> u64` | partial | 0 with errno ERANGE when the caller buffer is too small, or ENOMEM when the fresh allocation cannot be satisfied, exactly as documented |
+| `ucrtbase.dll!_chdir` | `(path: ptr) -> u64` | partial | -1 with errno ENOENT for a directory the synthetic drive does not contain, exactly as documented |
+| `msvcrt.dll!_getch` | `() -> u64` | partial | never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever |
+| `msvcrt.dll!_getche` | `() -> u64` | partial | never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever |
+| `msvcrt.dll!rand` | `() -> u64` | implemented | never: the legacy CRT's recurrence always advances |
+| `msvcrt.dll!srand` | `(seed: u64) -> u64` | implemented | never: seeding cannot fail |
+| `ucrtbase.dll!rand` | `() -> u64` | implemented | never: the recurrence always advances; each thread starts at seed 1 |
+| `ucrtbase.dll!srand` | `(seed: u64) -> u64` | implemented | never: seeding cannot fail |
+| `msvcrt.dll!_umask` | `(mask: u64) -> u64` | partial | never: the mask is state without effect today, which is what makes this partial |
+| `ucrtbase.dll!_fdsign` | `(x: f32) -> u64` | implemented | never: extracting a sign bit cannot fail |
+| `ucrtbase.dll!_fdtest` | `(input: ptr) -> u64` | implemented | stops the guest for memory it cannot read |
+| `ucrtbase.dll!_dtest` | `(input: ptr) -> u64` | implemented | stops the guest for memory it cannot read |
+| `ucrtbase.dll!atanf` | `(x: f32) -> f32` | partial | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!cbrtf` | `(x: f32) -> f32` | partial | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!erff` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!exp2f` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!log10f` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!log2f` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!sinhf` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!acosf` | `(x: f32) -> f32` | partial | the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input |
+| `ucrtbase.dll!asinf` | `(x: f32) -> f32` | partial | the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input |
+| `kernel32.dll!Sleep` | `(millis: u32) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |
+| `kernel32.dll!SleepEx` | `(millis: u32, alertable: u64) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |

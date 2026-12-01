@@ -8,6 +8,14 @@ exact revision and known limitations.
 
 ### Added
 
+- `kernel32.dll` now generates `Sleep` and `SleepEx` from the typed runtime-service catalog with their documented synchronization API-set forwarders (`#2104`).
+
+- Moved the remaining single-precision CRT math primitives — `_fdsign`, `_fdtest`, `_dtest`, `atanf`, `cbrtf`, `erff`, `exp2f`, `log10f`, `log2f`, `sinhf`, `acosf` and `asinf` — from handwritten registrations into the typed runtime-service catalog (`#2189`).
+
+- Moved the CRT pseudo-random pair `rand`/`srand` of both CRT libraries and the legacy `_umask` creation mask into the typed runtime-service catalog (`#2186`). Each library's generator state now lives in `ServicesState`, keeping seeds independent per CRT instance and per thread.
+
+- `ucrtbase.dll` now generates the working-directory forms `_getcwd` and `_chdir` from the typed runtime-service catalog with their legacy `msvcrt.dll` aliases, and `msvcrt.dll` gains the console key inputs `_getch` and `_getche` as catalog services, with a new integration witness in `crates/loader/tests/crt_conio.rs` (#2083).
+
 - `ucrtbase.dll` now generates the three errno accessors from the typed runtime-service catalog: `_errno`, `_set_errno` and `_get_errno`, each resolving through the runtime API set and the legacy `msvcrt.dll` spelling (#2078).
 
 - `ucrtbase.dll` now generates the twelve integer parse services from the typed runtime-service catalog: `strtol`, `strtoul`, `wcstol`, `wcstoul`, `strtoll`, `strtoull`, `wcstoll`, `wcstoull` and the legacy underscore spellings `_strtoi64`, `_strtoui64`, `_wcstoi64`, `_wcstoui64`, each resolving through the convert API set and the legacy `msvcrt.dll` spelling (#2074).
@@ -40,6 +48,8 @@ exact revision and known limitations.
 - The ARM64 dynamic binary translator now lowers register-destination CMPXCHG directly for byte through qword widths. The lowering preserves exact comparison flags, high-byte access, partial-register rules, operand aliasing and the rule that equality does not write the accumulator; memory destinations and locked forms deliberately remain on the shared semantics pending a sound atomic guest-memory backing (#2324).
 
 ### Fixed
+
+- The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).
 
 - Restore the 31 handwritten service module registrations accidentally dropped during prior catalog merges (`threads`, `static_cxx`, `msvc_stl`, `crt_float`, `crt_fpenv`, `synch`, `sysinfo`, `console`, `graphics`, `crt_callbacks`, `environment`, `errors`, `registry`, `file_mapping`, `user32`, `xinput`, `advapi`, `crt_legacy`, `heap`, `cxx`, `winsock`, `winhttp`, `task_fixture`, `gdk_queue`, `xasync`, `process`, `threadpool`, and related C++ runtime hooks), remove the stale duplicate registrations remaining in `msvc_stl.rs`, `console.rs`, `sysinfo.rs`, and `files.rs`, declare `XTaskQueueCreate` and `MoveFileExW`'s `api-ms-win-core-file-l2-1-0.dll` alias in `services.txt`, expand the `runtime_services` synthetic PE section limits for the restored registry, and refresh `docs/runtime/inventory.*` and `docs/runtime/services.md`.
 

@@ -59,6 +59,7 @@ fn flag_and_byte_operations_match_llvm() {
             |a| a.bic_reg_32(12, 13, 14),
             0x0a2e01ac,
         ),
+        ("dmb ish", |a| a.dmb_ish(), 0xd5033bbf),
         ("mvn x11, x9", |a| a.mvn_64(11, 9), 0xaa2903eb),
         ("mvn x0, x30", |a| a.mvn_64(0, 30), 0xaa3e03e0),
         (

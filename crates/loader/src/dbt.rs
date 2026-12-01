@@ -1637,6 +1637,9 @@ pub fn is_native(insn: &Insn) -> bool {
         | Op::Prefetcht0
         | Op::Prefetcht1
         | Op::Prefetcht2
+        | Op::Lfence
+        | Op::Mfence
+        | Op::Sfence
         | Op::Hlt => true,
         Op::Movaps
         | Op::Movups
@@ -2389,6 +2392,12 @@ impl Emitter<'_> {
         let flags = live & insn.op.flags_written() != 0;
         match insn.op {
             Op::Nop | Op::Prefetchnta | Op::Prefetcht0 | Op::Prefetcht1 | Op::Prefetcht2 => {}
+            // x86 LFENCE/SFENCE differ in which access classes they order.
+            // A full inner-shareable ARM64 barrier is deliberately stronger
+            // than either and is the same barrier MFENCE needs. Keeping one
+            // conservative lowering avoids inventing per-instruction reordering
+            // rules before concurrent guest scheduling exists.
+            Op::Lfence | Op::Mfence | Op::Sfence => self.asm.dmb_ish(),
             _ if insn.op.is_vector() => self.vector(insn, completed),
             Op::Neg => {
                 self.load_rm(X10, insn, completed);
@@ -3851,6 +3860,35 @@ mod tests {
         assert_eq!(emitted[0], 0xa9bd7bfd); // stp x29, x30, [sp, #-48]!
         assert_eq!(emitted[emitted.len() - 2], 0xa8c37bfd); // ldp x29, x30, [sp], #48
         assert_eq!(*emitted.last().unwrap(), 0xd65f03c0); // ret
+    }
+
+    #[test]
+    fn fences_lower_to_inner_shareable_barriers_without_fallbacks() {
+        let code = [
+            0x0F, 0xAE, 0xF0, // mfence
+            0x0F, 0xAE, 0xE8, // lfence
+            0x0F, 0xAE, 0xF8, // sfence
+            0xF4, // hlt
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let before = cpu.clone();
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 4);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        let mut expected = before;
+        expected.rip = ENTRY + code.len() as u64;
+        assert_eq!(cpu, expected);
+        assert_eq!(
+            engine
+                .assembler
+                .instructions()
+                .iter()
+                .filter(|word| **word == 0xd5033bbf)
+                .count(),
+            3,
+            "each fence lowers to one DMB ISH"
+        );
     }
 
     #[test]

@@ -1057,6 +1057,8 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorUnaryOp::ConvertF16ToI16 => VectorUnary::ConvertF16ToI16,
                 VectorUnaryOp::ConvertF32ToU32 => VectorUnary::ConvertF32ToU32,
                 VectorUnaryOp::ConvertF32ToI32 => VectorUnary::ConvertF32ToI32,
+                VectorUnaryOp::ConvertRpiF32ToI32 => VectorUnary::ConvertRpiF32ToI32,
+                VectorUnaryOp::ConvertFlrF32ToI32 => VectorUnary::ConvertFlrF32ToI32,
                 VectorUnaryOp::ConvertI4ToF32 => VectorUnary::ConvertI4ToF32,
                 VectorUnaryOp::TruncateF16 => VectorUnary::TruncateF16,
                 VectorUnaryOp::FloorF16 => VectorUnary::FloorF16,
@@ -1097,6 +1099,21 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorUnaryVop3Op::FfbhU32 => VectorUnary::FindFirstOneFromMsb,
                 VectorUnaryVop3Op::FfblB32 => VectorUnary::FindFirstOneFromLsb,
                 VectorUnaryVop3Op::FfbhI32 => VectorUnary::FindSignChange,
+                VectorUnaryVop3Op::ConvertF16ToF32 => VectorUnary::ConvertF16ToF32,
+                VectorUnaryVop3Op::ConvertF32ToF16 => VectorUnary::ConvertF32ToF16,
+                VectorUnaryVop3Op::ConvertU16ToF16 => VectorUnary::ConvertU16ToF16,
+                VectorUnaryVop3Op::ConvertI16ToF16 => VectorUnary::ConvertI16ToF16,
+                VectorUnaryVop3Op::ConvertF16ToU16 => VectorUnary::ConvertF16ToU16,
+                VectorUnaryVop3Op::ConvertF16ToI16 => VectorUnary::ConvertF16ToI16,
+                VectorUnaryVop3Op::FrexpMantF16 => VectorUnary::FrexpMantF16,
+                VectorUnaryVop3Op::FrexpExpI16F16 => VectorUnary::FrexpExpI16F16,
+                VectorUnaryVop3Op::FloorF16 => VectorUnary::FloorF16,
+                VectorUnaryVop3Op::CeilingF16 => VectorUnary::CeilingF16,
+                VectorUnaryVop3Op::TruncateF16 => VectorUnary::TruncateF16,
+                VectorUnaryVop3Op::RoundNearestEvenF16 => VectorUnary::RoundNearestEvenF16,
+                VectorUnaryVop3Op::FractF16 => VectorUnary::FractF16,
+                VectorUnaryVop3Op::ConvertRpiF32ToI32 => VectorUnary::ConvertRpiF32ToI32,
+                VectorUnaryVop3Op::ConvertFlrF32ToI32 => VectorUnary::ConvertFlrF32ToI32,
             },
             dst,
             CompareSource::Vector(src),
@@ -2093,6 +2110,43 @@ fn vop3_f16_fixture_matches_llvm() {
     let mut forms = std::collections::BTreeSet::new();
     assert_eq!(compare_against_llvm(fixture, &mut forms), 34);
     assert_eq!(forms.len(), 20);
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn vop3_unary_expansion_matches_llvm() {
+    let mut forms = std::collections::BTreeSet::new();
+    for fixture in [
+        include_bytes!("../../../fixtures/rdna2/vop3-half-unary-coverage.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/vop3-half-conversion.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/vop1-floor-rpi.bin").as_slice(),
+    ] {
+        compare_against_llvm(fixture, &mut forms);
+    }
+    for expected in [
+        "v_cvt_f16_f32_e64",
+        "v_cvt_f32_f16_e64",
+        "v_cvt_f16_u16_e64",
+        "v_cvt_f16_i16_e64",
+        "v_cvt_u16_f16_e64",
+        "v_cvt_i16_f16_e64",
+        "v_frexp_mant_f16_e64",
+        "v_frexp_exp_i16_f16_e64",
+        "v_floor_f16_e64",
+        "v_ceil_f16_e64",
+        "v_trunc_f16_e64",
+        "v_rndne_f16_e64",
+        "v_fract_f16_e64",
+        "v_cvt_flr_i32_f32_e32",
+        "v_cvt_rpi_i32_f32_e32",
+        "v_cvt_flr_i32_f32_e64",
+        "v_cvt_rpi_i32_f32_e64",
+    ] {
+        assert!(
+            forms.contains(expected),
+            "missing LLVM comparison for {expected}"
+        );
+    }
 }
 
 fn assemble_matrix() -> Vec<u8> {

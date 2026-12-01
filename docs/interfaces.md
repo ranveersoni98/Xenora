@@ -19,6 +19,10 @@ code (VCC) test only their low halves. VCC must be initialized before use.
 
 The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. The output is poison-filled in that legacy path as a write-coverage diagnostic; `run_words_zeroed` instead zero-initializes it for trusted kernels implementing the shared MUBUF memory contract. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
 
+## Flat memory contract
+
+Compute fixtures using FLAT or GLOBAL memory forms address a synthetic flat space through the 64-bit per-lane VGPR pair. The high word selects an aperture: zero is the dispatch input, one is the output. The output aperture holds `4 * grid` words, zero-initialized before dispatch; input reads past the input words return zero. The low word must be a compile-time lane-affine byte offset proven aligned to the access width, in range for every dispatch size, and lane-disjoint for stores; anything else is rejected at compile time. Both CPU references fault explicitly on aperture, alignment, range and overlap violations, the Metal lowering carries the same bounds, v0 is the immutable dispatch lane index in these programs, and FLAT forms cannot be mixed with the lane-indexed MUBUF contract in one program.
+
 ## Synthetic guest experiment
 
 The retired X1–X4 prototype loaded fixed-base PE32+ fixtures, interpreted a

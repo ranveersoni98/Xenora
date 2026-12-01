@@ -1,0 +1,13 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = const.u32 0x3c01b2a1
+0014: t2 = const.u32 0x80017bff
+001c: t3 = packed.add.f16 t0, t1 neg_lo=1
+0024: t4 = packed.mul.f16 t0, t2 neg_hi=3
+002c: t5 = packed.min.f16 t3, t4 neg_lo=3 neg_hi=1
+0034: t6 = packed.max.f16 t5, t0 neg_hi=2
+003c: t7 = packed.fma.f16 t6, t1, t2 neg_lo=3 neg_hi=6
+0044: t8 = xor.b32 t3, t4
+0048: t9 = xor.b32 t5, t8
+004c: t10 = xor.b32 t6, t9
+0050: t11 = xor.b32 t7, t10
+0054: store.u32 output[index], t11

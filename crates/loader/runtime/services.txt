@@ -3905,3 +3905,87 @@ service kernel32.dll WakeByAddressAll(address: ptr) -> void
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
 # US region are modeled, as the module documentation bounds the contract.
+
+service kernel32.dll GetStartupInfoA(output: ptr) -> void
+    handler get_startup_info_a
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    alias api-ms-win-core-processthreads-l1-1-2.dll
+    alias api-ms-win-core-processthreads-l1-1-3.dll
+    alias api-ms-win-core-processthreads-l1-1-4.dll
+    alias api-ms-win-core-processthreads-l1-1-5.dll
+    alias api-ms-win-core-processthreads-l1-1-6.dll
+    alias api-ms-win-core-processthreads-l1-1-7.dll
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-0.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-1.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-2.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-3.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-4.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-5.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias api-ms-win-downlevel-kernel32-l2-1-0.dll
+    fails never; the structure that cannot be written stops the guest — no window, console or handle follows from it
+    ref Microsoft Learn, GetStartupInfoA and STARTUPINFOA
+    test startup_info::a_c_program_reads_the_startup_information_it_was_given
+
+service kernel32.dll GetStartupInfoW(output: ptr) -> void
+    handler get_startup_info_w
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    alias api-ms-win-core-processthreads-l1-1-2.dll
+    alias api-ms-win-core-processthreads-l1-1-3.dll
+    alias api-ms-win-core-processthreads-l1-1-4.dll
+    alias api-ms-win-core-processthreads-l1-1-5.dll
+    alias api-ms-win-core-processthreads-l1-1-6.dll
+    alias api-ms-win-core-processthreads-l1-1-7.dll
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-0.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-1.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-2.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-3.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-4.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-5.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias api-ms-win-downlevel-kernel32-l2-1-0.dll
+    fails never; the structure that cannot be written stops the guest — no window, console or handle follows from it
+    ref Microsoft Learn, GetStartupInfoW and STARTUPINFOW
+    test startup_info::a_c_program_reads_the_startup_information_it_was_given
+
+service kernel32.dll GetCommandLineA() -> ptr
+    handler get_command_line_a
+    status partial
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    alias api-ms-win-core-processenvironment-l1-2-0.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    fails never; the process code page is always UTF-8
+    ref Microsoft Learn, GetCommandLineA
+    test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service kernel32.dll GetCommandLineW() -> ptr
+    handler get_command_line_w
+    status partial
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    alias api-ms-win-core-processenvironment-l1-2-0.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    fails never
+    ref Microsoft Learn, GetCommandLineW
+    test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service ucrtbase.dll _get_narrow_winmain_command_line() -> ptr
+    handler get_narrow_winmain
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    fails never; the argument tail of the narrow command line, as the CRT winmain startup consumes it
+    ref Microsoft CRT startup source, _get_narrow_winmain_command_line
+    test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
+    handler get_wide_winmain
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    fails never; the argument tail of the wide command line
+    ref Microsoft CRT startup source, _get_wide_winmain_command_line
+    test startup_info::the_command_line_splits_into_the_programs_arguments

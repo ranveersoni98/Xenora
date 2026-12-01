@@ -1030,38 +1030,58 @@ pub(super) fn register_errno(registry: &mut ImportRegistry) {
     }
 }
 
-pub(super) fn register_heap(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    registry.register(UCRT, "malloc", |args, cpu, memory| {
-        let result = memory.map_heap_allocation(PROCESS_HEAP, args.rcx.max(1) as usize);
-        allocation_result(memory, cpu.gs_base, result)
-    });
-    registry.register(UCRT, "calloc", |args, cpu, memory| {
-        let result = args
-            .rcx
-            .checked_mul(args.rdx)
-            .ok_or(MemoryError::AllocationFailed)
-            .and_then(|size| memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize));
-        allocation_result(memory, cpu.gs_base, result)
-    });
-    registry.register(UCRT, "realloc", |args, cpu, memory| {
-        let address = args.rcx;
-        let size = args.rdx;
-        if address == 0 {
-            let result = memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize);
-            return allocation_result(memory, cpu.gs_base, result);
-        }
-        if size == 0 {
-            free(memory, address)?;
-            return Ok(0);
-        }
-        let result = memory.resize_heap_allocation(PROCESS_HEAP, address, size as usize, false);
-        allocation_result(memory, cpu.gs_base, result)
-    });
-    registry.register(UCRT, "free", |args, _, memory| {
-        free(memory, args.rcx)?;
-        Ok(0)
-    });
+// ---- typed heap allocation, one per catalog handler ----
 
+/// malloc answers a zeroed-length-sensitive heap allocation, or null with
+/// errno ENOMEM exactly as documented.
+pub(super) fn crt_malloc(memory: &mut GuestMemory, teb: u64, size: u64) -> Result<u64, ExitReason> {
+    let result = memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize);
+    allocation_result(memory, teb, result)
+}
+
+/// calloc answers the zeroed product-sized allocation; an overflowing product
+/// is the allocation failure exactly as documented.
+pub(super) fn crt_calloc(
+    memory: &mut GuestMemory,
+    teb: u64,
+    count: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    let result = count
+        .checked_mul(size)
+        .ok_or(MemoryError::AllocationFailed)
+        .and_then(|size| memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize));
+    allocation_result(memory, teb, result)
+}
+
+/// realloc resizes, allocating anew for a null address and freeing for a zero
+/// size exactly as documented.
+pub(super) fn crt_realloc(
+    memory: &mut GuestMemory,
+    teb: u64,
+    address: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    if address == 0 {
+        let result = memory.map_heap_allocation(PROCESS_HEAP, size.max(1) as usize);
+        return allocation_result(memory, teb, result);
+    }
+    if size == 0 {
+        free(memory, address)?;
+        return Ok(0);
+    }
+    let result = memory.resize_heap_allocation(PROCESS_HEAP, address, size as usize, false);
+    allocation_result(memory, teb, result)
+}
+
+/// free releases the allocation; a null address is a no-op exactly as
+/// documented.
+pub(super) fn crt_free(memory: &mut GuestMemory, address: u64) -> Result<u64, ExitReason> {
+    free(memory, address)?;
+    Ok(0)
+}
+
+pub(super) fn register_heap(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     // `_expand` never moves the block: growth that a live neighbour prevents
     // fails in place and leaves the allocation untouched. A null block runs
     // the invalid-parameter dispatch exactly like the documented CRT.
@@ -1086,12 +1106,10 @@ pub(super) fn register_heap(registry: &mut ImportRegistry, state: &Arc<ServicesS
             }
         },
     );
-    for symbol in ["malloc", "calloc", "realloc", "free", "_expand"] {
-        registry.alias("api-ms-win-crt-heap-l1-1-0.dll", UCRT, symbol);
-        // The legacy CRT exports the heap forms under the same names.
-        registry.alias(MSVCRT, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
-    }
+    // The legacy CRT exports the heap form under the same name.
+    registry.alias("api-ms-win-crt-heap-l1-1-0.dll", UCRT, "_expand");
+    registry.alias(MSVCRT, UCRT, "_expand");
+    registry.set_status(UCRT, "_expand", ServiceStatus::Partial);
 }
 
 fn free(memory: &mut GuestMemory, address: u64) -> Result<(), ExitReason> {
@@ -1307,10 +1325,9 @@ fn errno_isolated_by_guest_teb_on_one_host_thread() {
     use std::sync::Arc;
 
     let mut registry = ImportRegistry::new();
-    register_errno(&mut registry);
-    register_heap(
+    super::register_standard_services(
         &mut registry,
-        &Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
     );
     let mut memory = GuestMemory::new();
     let mut first = CpuState {

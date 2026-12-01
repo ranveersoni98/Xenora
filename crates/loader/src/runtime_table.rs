@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 973] = [
+pub static SERVICES: [ServiceMetadata; 975] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10679,6 +10679,28 @@ pub static SERVICES: [ServiceMetadata; 973] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
+        symbol: "ReadFile",
+        parameters: &[Parameter { name: "file", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "transferred", kind: "ptr" }, Parameter { name: "overlapped", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "zero for unsupported transfer sizes, unsupported overlapped/pipe shapes or a blocking pipe read, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unwritable output or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled",
+        reference: "fileapi.h ReadFile",
+        tests: &["runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file", "crt_files::a_file_written_through_a_c_stream_is_read_through_win32", "runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp", "runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WriteFile",
+        parameters: &[Parameter { name: "file", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "transferred", kind: "ptr" }, Parameter { name: "overlapped", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "zero for unsupported transfer sizes or overlapped/pipe shapes, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unreadable input or unwritable count, disk or pipe budget exhaustion, a closed pipe reader or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled",
+        reference: "fileapi.h WriteFile",
+        tests: &["runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file", "crt_files::a_file_written_through_win32_is_read_through_a_c_stream", "runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp", "runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
         symbol: "WriteConsoleOutputW",
         parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
         result: "u64",
@@ -19304,6 +19326,30 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_disk_free_space_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_file(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WriteFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::write_file(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

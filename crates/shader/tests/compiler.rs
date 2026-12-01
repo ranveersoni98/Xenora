@@ -897,7 +897,10 @@ fn vop1_floor_rpi_conversions_lower_to_bit_exact_templates() {
         include_str!("../../../fixtures/golden/vop1-floor-rpi.metal")
     );
     for snippet in ["cvt.flr.i32.f32", "cvt.rpi.i32.f32"] {
-        assert!(compiled.ir.contains(snippet), "missing IR mnemonic {snippet}");
+        assert!(
+            compiled.ir.contains(snippet),
+            "missing IR mnemonic {snippet}"
+        );
     }
 }
 

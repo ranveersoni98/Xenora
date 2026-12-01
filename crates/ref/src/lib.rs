@@ -931,6 +931,8 @@ pub enum BranchCondition {
     VccNonzero,
     /// Take the branch when the low half of EXEC is clear.
     ExecZero,
+    /// Take the branch when the low half of EXEC is nonzero.
+    ExecNonzero,
 }
 
 /// SOP2 operations decoded by the reference interpreter.
@@ -2919,6 +2921,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             0x86 => BranchCondition::VccZero,
                             0x87 => BranchCondition::VccNonzero,
                             0x88 => BranchCondition::ExecZero,
+                            0x89 => BranchCondition::ExecNonzero,
                             _ => BranchCondition::Always,
                         },
                     },
@@ -4947,6 +4950,7 @@ fn execute_wave(
                     BranchCondition::VccZero => scalars[VCC_LO] == Some(0),
                     BranchCondition::VccNonzero => scalars[VCC_LO] != Some(0),
                     BranchCondition::ExecZero => exec == 0,
+                    BranchCondition::ExecNonzero => exec != 0,
                 };
                 if take_branch && destination > offset {
                     target = destination;

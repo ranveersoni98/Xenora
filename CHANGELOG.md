@@ -453,7 +453,10 @@ exact revision and known limitations.
   shared-event signals and bounded terminal-command waits enforce three
   frames in flight, handle resize and surface drawable loss or command
   errors. `xenora present` exercises authored synthetic clear frames using
-  exact headless readback or a native AppKit window (#2181).
+  exact headless readback or a native AppKit window. Eight local native Metal
+  tests, a ten-frame exact headless readback and a three-frame window
+  submission passed with API and GPU validation enabled. Display-compositor
+  and independent-acceptance evidence remain absent (#2181).
 
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.

@@ -67,6 +67,7 @@ retired prototype's fixture and coverage record is in
 - [Bounded XAudio2 core](runtime/xaudio2.md) — Engine, mastering voice and source voice lifetimes, the source buffer queue, the sample clock and its events, the wave format rules, and what the model deliberately leaves out.
 - [Bounded XAudio2 core](runtime/xaudio2.md) — Engine, mastering voice and source voice lifetimes, the source buffer queue, the sample clock and its events, the wave format rules, the guest-visible objects of the `xaudio2_9.dll` module, and what the model deliberately leaves out.
 - [Guest CPU research](research/cpu-boundary.md) — Public specifications and unresolved console requirements.
+- [Runtime DLL process shutdown fixture](../fixtures/pe/runtime-process-detach/README.md) — Ordered termination notifications, shared and pinned dependencies, worker initiation and abrupt self-termination.
 - [Synthetic import fixtures](../tests/compat_fixtures/README.md) — Reproducible PE32+ builds and expected service behavior.
 
 ## Native media and middleware

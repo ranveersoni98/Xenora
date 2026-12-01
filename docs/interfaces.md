@@ -119,19 +119,22 @@ A guest ends its process through `kernel32.dll!ExitProcess`, also reachable as
 `api-ms-win-core-processthreads-l1-1-0.dll!ExitProcess`. Execution stops with
 `ExitReason::ProcessExit(status)`, where the status is the full 32-bit value
 the guest passed. Only the guest stops: the host process is not ended. A
-returning entry point does the same with EAX as the status, which matches
-Windows while the process has one thread. The exit closes every guest handle:
+returning executable entry point does the same with EAX as the status.
+Completed Win32 process shutdown closes the process service handle tables:
 kernel objects, WinHTTP objects, Winsock sockets and task-queue handles,
-which `ServicesState::open_handle_count` counts together. Files stay on the synthetic `C:` drive, guest memory stays mapped so the host
-can inspect it, and `atexit` functions are not run: that belongs to the C
-runtime's `exit`, described below. `ServicesState::exit_status`
-reports the status. After an exit the `DbtEngine` that ran the guest executes
-no further guest instruction and answers every later `run` with the same
+which `ServicesState::open_handle_count` counts together. Synthetic children
+retain their existing shared kernel object-table policy. Files stay on the
+synthetic `C:` drive and the main image remains available for inspection.
+Completed Win32 process shutdown releases runtime-loaded images and their TLS
+storage as described below. The Win32 process services do not run `atexit`
+functions. `ServicesState::exit_status` reports the committed status. After an
+exit the `DbtEngine` that ran the guest executes no further guest instruction and answers every later `run` with the same
 `ProcessExit`. A service callback that was in progress is never resumed.
 
 A C program ends through the C runtime instead. `ucrtbase.dll` and
 `api-ms-win-crt-runtime-l1-1-0.dll` provide three ways out, each ending the
-guest with the same `ProcessExit` and the same cleanup as `ExitProcess`:
+guest with `ProcessExit` and closing the same service handle tables. Those CRT
+paths still bypass runtime DLL detach and ownership release:
 
 | Service | Behaviour |
 | --- | --- |
@@ -374,7 +377,33 @@ inside `DllMain`. A nested operation that tries to acquire or release an
 owning reference to a module still initializing or unloading is refused.
 True loader-lock serialization remains outside this bounded cooperative
 executor, and circular import graphs are refused before mutation as
-documented above. Detach during process teardown, delay-load imports,
+documented above. `ExitProcess` and a returning executable entry stop other
+scheduled threads and call the completed runtime images in reverse
+initialization completion order. This deterministic Xenora order includes
+pinned modules and shared providers. An image whose own initialization has not
+completed or whose unload is already in progress receives no additional process
+detach. A completed dependency still in an initializing batch remains eligible.
+The TLS callbacks then `DllMain` order within each image is Xenora's deterministic
+policy. Each receives `DLL_PROCESS_DETACH`. The TLS reserved argument is zero
+as specified by PE/COFF, while `DllMain` receives a nonnull termination
+argument. During detach, loaded modules remain visible and callable while all
+new owning loads, pins and releases are refused. Completed shutdown releases
+the runtime ownership set (including unfinished loads, references, pins and TLS
+storage), signals the calling thread with the first requested status and closes
+process service state. The scheduler later reclaims an exiting worker's active
+stack, while retaining main startup memory for inspection.
+`TerminateProcess` on the current-process pseudo-handle and recursive calls to
+these Win32 exit services during detach release that ownership without further
+notifications. The first-status guarantee applies to these explicit Win32 paths
+and a returning entry. Shutdown callbacks consume the existing guest instruction
+budget. A callback fault or deadlock is reported by the execution engine and
+can leave normal shutdown incomplete. In the explicit ExitProcess fixture,
+an unhandled `RaiseException` inside detach reports `ProcessExit` with the
+exception code, leaves `exit_status`
+uncommitted and can retain handles and runtime ownership. CRT shutdown inside
+detach can close the handles and commit the reserved status without completing
+the runtime DLL cleanup. Static package and CRT shutdown remain separate.
+Delay-load imports,
 `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES` remain
 unsupported. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects

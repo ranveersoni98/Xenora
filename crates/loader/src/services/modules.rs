@@ -8,7 +8,8 @@
 //! image behind them. Kernel32 and KernelBase, like the program, are never
 //! unloaded; the UCRT is when its last reference is released. Prepared guest
 //! modules admitted through the crate-internal catalog hook use their image
-//! base as their handle and retain direct dependency references until unload.
+//! base as their handle and are process-resident because unloading does not
+//! exist yet.
 //!
 //! Documented (Microsoft Learn): the meaning of a null name, the appended `.dll`,
 //! case-insensitive comparison, the `GetModuleHandleEx` flags and the exclusion
@@ -220,6 +221,7 @@ struct DynamicModules {
     modules: Vec<DynamicModule>,
     by_name: BTreeMap<String, usize>,
     by_base: BTreeMap<u64, usize>,
+    initialization_order: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -516,9 +518,10 @@ impl Modules {
             detach: registration.detach,
             batch_members: registration.batch_members,
         });
-        // The first incoming dependency or explicit load owns this count.
-        // Further incoming edges are published by the runtime load service.
+        // One count is the batch's own reference, matching Windows per-load
+        // counting; batch modules are no longer pinned process-resident.
         references.counts.insert(base, 1);
+        dynamic.initialization_order.push(base);
         Ok(base)
     }
 
@@ -545,7 +548,47 @@ impl Modules {
         let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
         if let Some(&index) = dynamic.by_base.get(&base) {
             dynamic.modules[index].phase = phase;
+            if phase == ModulePhase::Initializing {
+                dynamic
+                    .initialization_order
+                    .retain(|&initialized| initialized != base);
+            }
         }
+    }
+
+    /// Record completed initialization when the final attach callback of a module returns.
+    pub(crate) fn record_initialization(&self, base: u64) {
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        if dynamic.by_base.contains_key(&base) && !dynamic.initialization_order.contains(&base) {
+            dynamic.initialization_order.push(base);
+        }
+    }
+
+    /// Every runtime image whose own attach completed, in reverse completion
+    /// order. An unfinished attach has no record; a completed dependency may
+    /// still belong to an initializing batch. Images already unloading are
+    /// excluded to avoid a duplicate detach.
+    pub(crate) fn process_detach_order(&self) -> Vec<u64> {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        dynamic
+            .initialization_order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|base| {
+                dynamic
+                    .by_base
+                    .get(base)
+                    .is_some_and(|&index| dynamic.modules[index].phase != ModulePhase::Unloading)
+            })
+            .collect()
+    }
+
+    /// All runtime-owned images, including those partway through initialization
+    /// or unloading when the process exits.
+    pub(crate) fn runtime_bases(&self) -> Vec<u64> {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        dynamic.modules.iter().map(|module| module.base).collect()
     }
 
     /// Direct dependency references owned by a module.
@@ -625,6 +668,9 @@ impl Modules {
         let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
         let index = dynamic.by_base.get(&base).copied()?;
         let removed = dynamic.modules.remove(index);
+        dynamic
+            .initialization_order
+            .retain(|&initialized| initialized != base);
         let entries: Vec<(u64, String)> = dynamic
             .modules
             .iter()
@@ -875,7 +921,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let Some(handle) = handle else {
                 return state.fail(cpu.gs_base, MODULE_NOT_FOUND, 0);
             };
-            if flags & UNCHANGED_REFCOUNT == 0 && !modules.can_acquire_dynamic_reference(handle) {
+            if flags & UNCHANGED_REFCOUNT == 0
+                && (state.process_shutdown_started()
+                    || !modules.can_acquire_dynamic_reference(handle))
+            {
                 return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
             }
             let mut references = modules.references.lock().expect("module references");
@@ -902,6 +951,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             move |args, teb, memory, _scratch| {
                 let catalog_handle = modules.clone();
                 let modules = modules.get().expect("built-in module catalog");
+                if state.process_shutdown_started() {
+                    return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
+                }
                 // Already-loaded built-in or dynamic module: count one more reference.
                 let existing = match args.rcx {
                     0 => None,
@@ -974,8 +1026,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     };
                 // Registration publishes each image in the catalog before its
                 // initializer runs, matching the visibility a `DllMain` expects
-                // of its own module. The initializing phase prevents new
-                // owning references until this entire fresh batch completes.
+                // of its own module. Ownership is reference-counted, but another
+                // load cannot acquire the image until initialization completes.
                 let bases: Vec<u64> = preparation
                     .registrations
                     .iter()
@@ -1041,9 +1093,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 // created afterwards initialize correct storage for the
                 // runtime-loaded modules through the shared template list.
                 state.append_static_tls_templates(preparation.tls_templates.clone());
-                // The fresh batch owns each direct incoming dependency edge.
-                // Unload releases a consumer's outgoing references only when
-                // its own last reference goes away.
+                // Batch modules carry no process-resident pin: one count is
+                // the batch's own reference, so the root unloads when the
+                // guest's count reaches zero and the cascade then drops the
+                // batch reference of every member in reverse order.
                 let mut calls: std::collections::VecDeque<_> = preparation.initializers.into();
                 match calls.pop_front() {
                     None => {
@@ -1087,6 +1140,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         let state = Arc::clone(state);
         let modules = catalog(&modules);
         registry.register(KERNEL32, symbol, move |args, cpu, memory| {
+            if state.process_shutdown_started() {
+                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+            }
             if args.rdx != 0 {
                 return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             }
@@ -1121,7 +1177,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, teb, memory, _scratch| {
             let catalog_handle = release.clone();
             let modules = release.get().expect("built-in module catalog");
-            if !modules.can_acquire_dynamic_reference(args.rcx) {
+            if release_state.process_shutdown_started()
+                || !modules.can_acquire_dynamic_reference(args.rcx)
+            {
                 return release_state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
             }
             let unload_dynamic = {

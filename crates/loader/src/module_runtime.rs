@@ -747,7 +747,7 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
                 .front()
                 .is_none_or(|call| call.args[0] != self.in_flight)
         {
-            self.initialized.push(self.in_flight);
+            self.mark_initialized();
         }
         if self.pending_dll_main {
             self.pending_dll_main = false;
@@ -760,17 +760,31 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
                 // module's attach callbacks have already finished. Detach it
                 // first, then all previously attached fresh modules in
                 // reverse initialization order.
+                if let Some(modules) = self.catalog.get() {
+                    modules.set_dynamic_phase(
+                        self.in_flight,
+                        crate::services::modules::ModulePhase::Unloading,
+                    );
+                }
                 let mut detaches = detach_calls(&self.catalog, self.in_flight);
                 for &base in self.initialized.iter().rev() {
                     detaches.extend(detach_calls(&self.catalog, base));
                 }
                 self.calls = detaches;
             } else {
-                self.initialized.push(self.in_flight);
+                self.mark_initialized();
             }
         }
         match self.calls.pop_front() {
             Some(call) => {
+                if self.unwinding
+                    && let Some(modules) = self.catalog.get()
+                {
+                    modules.set_dynamic_phase(
+                        call.args[0],
+                        crate::services::modules::ModulePhase::Unloading,
+                    );
+                }
                 if call.dll_main {
                     // Detach results are ignored, so a `DllMain` inside the
                     // unwind never re-enters the refusal path.
@@ -813,6 +827,13 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
 }
 
 impl RuntimeLoadTask {
+    fn mark_initialized(&mut self) {
+        self.initialized.push(self.in_flight);
+        if let Some(modules) = self.catalog.get() {
+            modules.record_initialization(self.in_flight);
+        }
+    }
+
     fn release_resident_references(
         &mut self,
         teb: u64,
@@ -889,11 +910,20 @@ fn detach_calls(
     catalog: &crate::services::modules::ModuleCatalog,
     base: u64,
 ) -> VecDeque<InitializerCall> {
+    detach_calls_with_reserved(catalog, base, 0)
+}
+
+fn detach_calls_with_reserved(
+    catalog: &crate::services::modules::ModuleCatalog,
+    base: u64,
+    dll_main_reserved: u64,
+) -> VecDeque<InitializerCall> {
     let mut calls = VecDeque::new();
     if let Some(init) = catalog.get().and_then(|modules| modules.detach_init(base)) {
         for entry in init.tls_callbacks {
             calls.push_back(InitializerCall {
                 entry,
+                // PE/COFF specifies the TLS callback Reserved argument as zero.
                 args: [base, 0, 0, 0],
                 dll_main: false,
             });
@@ -901,7 +931,7 @@ fn detach_calls(
         if init.dll_main != 0 {
             calls.push_back(InitializerCall {
                 entry: init.dll_main,
-                args: [base, 0, 0, 0],
+                args: [base, 0, dll_main_reserved, 0],
                 dll_main: true,
             });
         }
@@ -939,9 +969,10 @@ impl crate::imports::CallbackTask for RuntimeUnloadTask {
                 let _name = modules.remove_dynamic(self.base);
             }
             memory.release_module_image(self.base);
-            // Drop the next outgoing dependency reference. A surviving
-            // count or pin keeps that provider and its own dependencies
-            // resident. A provider
+            // Advance the cascade: drop the batch reference of the next
+            // member in reverse topological order. A surviving count means
+            // the guest separately loaded the member, so it stays resident
+            // and the cascade moves on without touching it. A member
             // reaching zero takes over as the active module; one without
             // detach initializers queues nothing, so the outer loop tears
             // it down on the next pass.
@@ -964,6 +995,80 @@ impl crate::imports::CallbackTask for RuntimeUnloadTask {
                 break;
             }
         }
+    }
+}
+
+/// Release the complete runtime ownership set without consulting individual
+/// reference counts. A process cannot retain a DLL through a pin after exit.
+pub(crate) fn release_process_modules(
+    catalog: &crate::services::modules::ModuleCatalog,
+    state: &crate::services::ServicesState,
+    memory: &mut GuestMemory,
+) {
+    // No callback from the terminated process can ever resume. Drop saved
+    // tasks as well as their image ownership, including a nested load task.
+    memory.callback_frames.clear();
+    if let Some(modules) = catalog.get() {
+        for base in modules.runtime_bases() {
+            state.remove_static_tls_templates_for(base);
+            modules.clean_references(base);
+            modules.remove_dynamic(base);
+            memory.release_module_image(base);
+        }
+    }
+}
+
+/// A normal process exit performs every completed runtime module's detach
+/// sequence before closing service state. All images remain mapped for the
+/// duration because detach code may still call another initialized module.
+pub(crate) struct RuntimeProcessExitTask {
+    calls: VecDeque<InitializerCall>,
+    catalog: crate::services::modules::ModuleCatalog,
+    state: std::sync::Arc<crate::services::ServicesState>,
+    status: u32,
+}
+
+impl RuntimeProcessExitTask {
+    pub(crate) fn new(
+        catalog: crate::services::modules::ModuleCatalog,
+        state: std::sync::Arc<crate::services::ServicesState>,
+        status: u32,
+    ) -> Self {
+        let mut calls = VecDeque::new();
+        if let Some(modules) = catalog.get() {
+            for base in modules.process_detach_order() {
+                // DllMain's reserved pointer is nonnull for process
+                // termination. It is an opaque token, never dereferenced.
+                calls.extend(detach_calls_with_reserved(&catalog, base, 1));
+            }
+        }
+        Self {
+            calls,
+            catalog,
+            state,
+            status,
+        }
+    }
+}
+
+impl CallbackTask for RuntimeProcessExitTask {
+    fn resume(
+        &mut self,
+        _result: u64,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        if let Some(call) = self.calls.pop_front() {
+            return Ok(CallbackStep::Call {
+                entry: call.entry,
+                args: call.args,
+            });
+        }
+        release_process_modules(&self.catalog, &self.state, memory);
+        self.state.signal_process_shutdown_caller(teb, self.status);
+        Err(ExitReason::ProcessExit(
+            self.state.exit_process(self.status),
+        ))
     }
 }
 
@@ -1036,6 +1141,62 @@ mod tests {
                 .expect("fresh registration");
         }
         (catalog, state, memory, root, dep)
+    }
+
+    #[test]
+    fn process_detach_keeps_images_until_the_last_callback_then_reclaims_tls() {
+        let (catalog, state, mut memory, root, dep) = unload_fixture();
+        let modules = catalog.get().unwrap();
+        let array = memory
+            .map_thread_region(0x30000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let storage = memory
+            .map_thread_region(0x40000, 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(array + 8, storage).unwrap();
+        memory.record_runtime_tls_slot(dep, array, 1, Some(storage));
+        let template = crate::module_tls::StaticTlsTemplate {
+            tls_index: 1,
+            template_start: dep,
+            template_len: 4,
+            total_size: 8,
+            owner_base: dep,
+        };
+        state.append_static_tls_templates(vec![template]);
+        let unrelated_template = crate::module_tls::StaticTlsTemplate {
+            owner_base: 0,
+            tls_index: 0,
+            ..template
+        };
+        state.append_static_tls_templates(vec![unrelated_template]);
+        assert!(modules.increment_count(dep));
+        assert_eq!(state.reserve_process_shutdown(41), (41, true));
+        let mut task = RuntimeProcessExitTask::new(catalog.clone(), state.clone(), 41);
+        for base in [root, dep] {
+            match task.resume(0, 0, &mut memory).unwrap() {
+                CallbackStep::Call { entry, args } => {
+                    assert_eq!(entry, base + 0x100);
+                    assert_eq!(args, [base, 0, 1, 0]);
+                }
+                CallbackStep::Return(_) => panic!("normal exit returned"),
+            }
+            assert_eq!(memory.read_u64(root), Ok(0));
+            assert_eq!(memory.read_u64(dep), Ok(0));
+            assert_eq!(memory.read_u64(array + 8), Ok(storage));
+            assert_eq!(state.exit_status(), None);
+        }
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Err(ExitReason::ProcessExit(41))
+        ));
+        assert_eq!(state.exit_process(42), 41);
+        assert!(modules.runtime_bases().is_empty());
+        assert!(memory.read_u64(root).is_err());
+        assert!(memory.read_u64(dep).is_err());
+        assert!(memory.read_u64(storage).is_err());
+        assert_eq!(memory.read_u64(array + 8), Ok(0));
+        assert!(!memory.runtime_tls_index_in_use(1));
+        assert_eq!(state.static_tls_templates(), vec![unrelated_template]);
     }
 
     #[test]

@@ -1023,6 +1023,8 @@ pub enum BranchCondition {
     VccNonzero,
     /// Take the branch when the low half of EXEC is clear.
     ExecZero,
+    /// Take the branch when the low half of EXEC is nonzero.
+    ExecNonzero,
 }
 
 /// SOP2 operations decoded by the reference interpreter.
@@ -3177,20 +3179,22 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             [
                 lo,
                 hi,
-                opcode @ (0x82 | 0x84 | 0x86 | 0x87 | 0x88),
+                opcode @ (0x82 | 0x84 | 0x86 | 0x87 | 0x88 | 0x89),
                 0xbf,
                 ..,
             ] => {
                 let words = i16::from_le_bytes([*lo, *hi]);
-                let words = usize::try_from(words).map_err(|_| error(offset, "backward branch"))?;
+                let target = usize::try_from(offset as i64 + 4 + i64::from(words) * 4)
+                    .map_err(|_| error(offset, "branch target is outside the stream"))?;
                 (
                     Op::Branch {
-                        target: offset + 4 + words * 4,
+                        target,
                         condition: match opcode {
                             0x84 => BranchCondition::SccZero,
                             0x86 => BranchCondition::VccZero,
                             0x87 => BranchCondition::VccNonzero,
                             0x88 => BranchCondition::ExecZero,
+                            0x89 => BranchCondition::ExecNonzero,
                             _ => BranchCondition::Always,
                         },
                     },
@@ -4143,7 +4147,7 @@ fn decode_scalar(
     offset: usize,
 ) -> Result<(Source, usize), ReferenceError> {
     match selector {
-        0..=105 => Ok((Source::Register(selector), 4)),
+        0..=107 => Ok((Source::Register(selector), 4)),
         128..=192 => Ok((Source::Immediate(u32::from(selector - 128)), 4)),
         193..=208 => Ok((
             Source::Immediate(0u32.wrapping_sub(u32::from(selector - 192))),
@@ -4529,8 +4533,11 @@ fn execute_wave(
         });
     let mut output_proof = expose_index.then(OutputProof::new);
     let mut scalar_dynamic = [false; 128];
+    let mut runtime_masks = [false; 128];
+    let mut mask_scc = false;
     let mut proof_scc_dynamic = false;
     let mut proof_region_end = 0;
+    let mut runtime_branches = Vec::new();
     for (lane, lane_registers) in registers.iter_mut().enumerate() {
         if expose_index {
             lane_registers[0] = Some((wave_start + lane) as u32);
@@ -4546,7 +4553,6 @@ fn execute_wave(
     let mut runtime_scc = false;
     // Whether VCC_LO was last written by a compare with nonzero EXEC.
     let mut lane_derived_vcc = false;
-    let mut target = 0;
     let mut pending_read: Option<PendingVmem> = None;
     // Destinations of scalar loads without a completed wait, and their values.
     let mut pending_scalars: Vec<(usize, u32)> = Vec::new();
@@ -4558,10 +4564,20 @@ fn execute_wave(
     // The bounded synthetic workgroup has one 1024-byte LDS allocation,
     // zero-initialized before the wave starts.
     let mut lds = [0_u32; 256];
-    for (position, &DecodedInstruction { offset, op, .. }) in program.iter().enumerate() {
-        if offset < target {
-            continue;
-        }
+    // Index-based control flow so backward branches can rewind the cursor;
+    // the fuel bound turns non-terminating loops into execution errors.
+    let mut fuel = 1_000_000usize;
+    let mut pc = 0;
+    while pc < program.len() {
+        fuel = fuel.checked_sub(1).ok_or_else(|| {
+            error(
+                program[pc].offset,
+                "loop does not terminate within the execution budget",
+            )
+        })?;
+        let position = pc;
+        let DecodedInstruction { offset, op, .. } = program[pc];
+        pc += 1;
         let read_scalar = |source| match source {
             Source::Register(register) => {
                 let index = usize::from(register);
@@ -4572,6 +4588,138 @@ fn execute_wave(
             }
             Source::Immediate(value) => Ok(value),
         };
+        let runtime_exec = scalar_dynamic[EXEC_LO];
+        let mask_source = scalar_sources(op).any(|slot| runtime_masks[slot]);
+        let reads_mask_scc = matches!(
+            op,
+            Op::Scalar(
+                ScalarAlu::Select | ScalarAlu::AddWithCarry | ScalarAlu::SubtractWithBorrow,
+                ..
+            ) | Op::ScalarImmediate(ScalarImmediate::ConditionalMove, ..)
+        );
+        let saveexec = matches!(
+            op,
+            Op::ScalarUnary(
+                ScalarUnary::AndSaveExec | ScalarUnary::OrSaveExec | ScalarUnary::XorSaveExec,
+                ..
+            )
+        );
+        let restore = matches!(op, Op::ScalarMove(dst, Source::Register(src))
+            if usize::from(dst) == EXEC_LO && usize::from(src) != VCC_LO && runtime_masks[usize::from(src)]);
+        if (mask_source && !saveexec && !restore) || (reads_mask_scc && mask_scc) {
+            return Err(error(
+                offset,
+                "scalar arithmetic on a run-time mask is unsupported",
+            ));
+        }
+        if let Op::ScalarMove(dst, Source::Register(src)) = op
+            && usize::from(dst) == EXEC_LO
+            && scalar_dynamic[usize::from(src)]
+            && !restore
+        {
+            return Err(error(offset, "EXEC restore requires a saved run-time mask"));
+        }
+        if saveexec && scalar_sources(op).any(|slot| scalar_dynamic[slot] && !runtime_masks[slot]) {
+            return Err(error(
+                offset,
+                "EXEC-writing form requires a known or run-time mask source",
+            ));
+        }
+        if runtime_exec
+            && matches!(
+                op,
+                Op::Load { .. }
+                    | Op::Store { .. }
+                    | Op::FlatLoad { .. }
+                    | Op::FlatStore { .. }
+                    | Op::AtomicAdd { .. }
+                    | Op::AtomicCmpSwap { .. }
+                    | Op::ScalarLoad { .. }
+                    | Op::WaitRead
+                    | Op::WaitWrite
+                    | Op::WaitScalar
+                    | Op::ImageSample { .. }
+                    | Op::DataShareWrite { .. }
+                    | Op::DataShareWrite2 { .. }
+                    | Op::DataShareRead { .. }
+                    | Op::DataShareRead2 { .. }
+                    | Op::DataShareAtomicAdd { .. }
+                    | Op::DataShareAtomicAddReturn { .. }
+                    | Op::Barrier
+            )
+        {
+            return Err(error(
+                offset,
+                "memory and waits require a compile-time EXEC mask",
+            ));
+        }
+        if runtime_exec
+            && matches!(
+                op,
+                Op::VectorFloat(..)
+                    | Op::VectorF16(..)
+                    | Op::VectorF16Vop3(..)
+                    | Op::VectorF16TernaryVop3(..)
+                    | Op::VectorPackF16Vop3(..)
+                    | Op::VectorLdexpF16Vop3(..)
+                    | Op::VectorFloatVop3(..)
+                    | Op::VectorTernaryVop3(..)
+                    | Op::Packed(..)
+                    | Op::PackedMad(..)
+                    | Op::PackedDot(..)
+                    | Op::PackedF16(..)
+                    | Op::PackedF16Fma(..)
+                    | Op::VectorUnary(..)
+                    | Op::Swap(..)
+                    | Op::VectorIntegerTernary(..)
+            )
+        {
+            return Err(error(
+                offset,
+                "instruction is outside the bounded run-time EXEC subset",
+            ));
+        }
+        if runtime_exec
+            && let Op::VectorInteger(kind, ..) = op
+            && !matches!(
+                kind,
+                VectorInteger::Add
+                    | VectorInteger::Select
+                    | VectorInteger::AddCarry
+                    | VectorInteger::SubtractBorrow { .. }
+            )
+        {
+            return Err(error(
+                offset,
+                "instruction is outside the bounded run-time EXEC subset",
+            ));
+        }
+        if let Op::ScalarUnary(kind, _, source) = op {
+            use ScalarUnary::*;
+            let saveexec = matches!(
+                kind,
+                AndSaveExec
+                    | OrSaveExec
+                    | XorSaveExec
+                    | Andn2SaveExec
+                    | Orn2SaveExec
+                    | NandSaveExec
+                    | NorSaveExec
+                    | XnorSaveExec
+                    | Andn1SaveExec
+                    | Orn1SaveExec
+                    | Andn1Wrexec
+                    | Andn2Wrexec
+            );
+            let dynamic_source =
+                matches!(source, Source::Register(src) if scalar_dynamic[usize::from(src)]);
+            if saveexec
+                && (runtime_exec || dynamic_source)
+                && !matches!(kind, AndSaveExec | OrSaveExec | XorSaveExec)
+            {
+                return Err(error(offset, "unsupported run-time EXEC-writing form"));
+            }
+        }
         if let Some(proof) = &mut output_proof {
             // An input-dependent branch cannot establish a known address for
             // a destination written on only one runtime path.
@@ -4586,7 +4734,7 @@ fn execute_wave(
                 } if scalar_dynamic[VCC_LO] => Some(target),
                 Op::Branch {
                     target,
-                    condition: BranchCondition::ExecZero,
+                    condition: BranchCondition::ExecZero | BranchCondition::ExecNonzero,
                 } if scalar_dynamic[EXEC_LO] => Some(target),
                 _ => None,
             };
@@ -4627,16 +4775,23 @@ fn execute_wave(
                 },
                 offset,
             )?;
+        }
+        let proof_exec = if runtime_exec { 1 } else { exec };
+        {
             let source_dynamic = scalar_sources(op).any(|slot| scalar_dynamic[slot]);
             let old_exec_dynamic = scalar_dynamic[EXEC_LO];
             if let Some(destination) = scalar_destination(op) {
-                scalar_dynamic[destination] =
-                    source_dynamic || (matches!(op, Op::CompareVop3 { .. }) && proof_exec != 0);
+                runtime_masks[destination] = match op {
+                    Op::CompareVop3 { dst, .. } => usize::from(dst) != VCC_LO || proof_exec != 0,
+                    _ => restore,
+                };
+                scalar_dynamic[destination] = source_dynamic || runtime_masks[destination];
             }
             match op {
                 Op::ScalarLoad { data, dwords, .. } => {
                     let start = usize::from(data);
                     scalar_dynamic[start..start + usize::from(dwords)].fill(true);
+                    runtime_masks[start..start + usize::from(dwords)].fill(false);
                 }
                 Op::ScalarUnary(kind, dst, _) => {
                     use ScalarUnary::*;
@@ -4645,12 +4800,21 @@ fn execute_wave(
                         | NandSaveExec | NorSaveExec | XnorSaveExec | Andn1SaveExec
                         | Orn1SaveExec | Andn1Wrexec | Andn2Wrexec => {
                             let dynamic = source_dynamic || old_exec_dynamic;
-                            scalar_dynamic[usize::from(dst)] = dynamic;
+                            scalar_dynamic[usize::from(dst)] =
+                                if matches!(kind, Andn1Wrexec | Andn2Wrexec) {
+                                    dynamic
+                                } else {
+                                    old_exec_dynamic
+                                };
                             scalar_dynamic[EXEC_LO] = dynamic;
+                            runtime_masks[usize::from(dst)] = old_exec_dynamic;
+                            runtime_masks[EXEC_LO] = dynamic;
+                            mask_scc = dynamic;
                             proof_scc_dynamic = dynamic;
                         }
                         Not | CountZeros | CountOnes | Absolute => {
-                            proof_scc_dynamic = source_dynamic
+                            proof_scc_dynamic = source_dynamic;
+                            mask_scc = false;
                         }
                         _ => {}
                     }
@@ -4662,6 +4826,7 @@ fn execute_wave(
                     scalar_dynamic[usize::from(dst)] = dynamic;
                     if !matches!(kind, Select | Multiply | MultiplyHigh { .. } | BitfieldMask) {
                         proof_scc_dynamic = dynamic;
+                        mask_scc = false;
                     }
                 }
                 Op::ScalarImmediate(kind, dst, ..) => match kind {
@@ -4669,20 +4834,27 @@ fn execute_wave(
                         scalar_dynamic[usize::from(dst)] |= proof_scc_dynamic
                     }
                     ScalarImmediate::Compare(_) | ScalarImmediate::Add => {
-                        proof_scc_dynamic = source_dynamic
+                        proof_scc_dynamic = source_dynamic;
+                        mask_scc = false;
                     }
                     _ => {}
                 },
                 Op::CompareEqual(..)
                 | Op::ScalarCompare(..)
                 | Op::ScalarCompare64 { .. }
-                | Op::ScalarBitTest { .. } => proof_scc_dynamic = source_dynamic,
+                | Op::ScalarBitTest { .. } => {
+                    proof_scc_dynamic = source_dynamic;
+                    mask_scc = false;
+                }
                 Op::Compare(..)
                 | Op::WideCompare(..)
                 | Op::VectorInteger(
                     VectorInteger::AddCarry | VectorInteger::SubtractBorrow { .. },
                     ..,
-                ) => scalar_dynamic[VCC_LO] = true,
+                ) => {
+                    scalar_dynamic[VCC_LO] = proof_exec != 0;
+                    runtime_masks[VCC_LO] = proof_exec != 0;
+                }
                 _ => {}
             }
         }
@@ -4730,7 +4902,7 @@ fn execute_wave(
                 }
             }
         }
-        if exec != u32::MAX {
+        if exec != u32::MAX || runtime_exec {
             match op {
                 Op::Move(dst, _)
                 | Op::MoveScalar(dst, _)
@@ -4745,7 +4917,7 @@ fn execute_wave(
                 | Op::PackedF16(_, dst, ..)
                 | Op::PackedF16Fma(dst, ..)
                 | Op::Swap(dst, _) => {
-                    if exec != 0
+                    if (exec != 0 || runtime_exec)
                         && registers
                             .iter()
                             .any(|lane| lane[usize::from(dst)].is_none())
@@ -4754,7 +4926,7 @@ fn execute_wave(
                     }
                     // As in translation, an SGPR source must be known even for an inactive lane.
                     if let Op::MoveScalar(_, src) = op
-                        && exec != 0
+                        && (exec != 0 || runtime_exec)
                     {
                         read_scalar(Source::Register(src))?;
                     }
@@ -4780,6 +4952,40 @@ fn execute_wave(
                     ));
                 }
                 _ => {}
+            }
+        }
+        if runtime_exec {
+            let vgprs = match op {
+                Op::Move(_, Source::Register(src)) => vec![src],
+                Op::Add(_, left, right) | Op::Vector(_, _, left, right) => vec![left, right],
+                Op::VectorInteger(_, _, source, right) => {
+                    let mut registers = vec![right];
+                    match source {
+                        CompareSource::Vector(src) => registers.push(src),
+                        CompareSource::Scalar(src) => {
+                            read_scalar(Source::Register(src))?;
+                        }
+                        CompareSource::Immediate(_) => {}
+                    }
+                    registers
+                }
+                Op::Compare(_, source, right) => {
+                    let mut registers = vec![right];
+                    match source {
+                        CompareSource::Vector(src) => registers.push(src),
+                        CompareSource::Scalar(src) => {
+                            read_scalar(Source::Register(src))?;
+                        }
+                        CompareSource::Immediate(_) => {}
+                    }
+                    registers
+                }
+                _ => Vec::new(),
+            };
+            for register in vgprs {
+                for lane in 0..lanes {
+                    read(lane, register)?;
+                }
             }
         }
         // Per-lane results of a vector ALU instruction, applied after all lanes read.
@@ -5235,7 +5441,7 @@ fn execute_wave(
                 if kind.writes_vcc() {
                     scalars[VCC_LO] = Some(outgoing);
                     scalars[VCC_HI] = None;
-                    lane_derived_vcc = exec != 0;
+                    lane_derived_vcc = exec != 0 || runtime_exec;
                 }
             }
             Op::VectorFloat(kind, dst, src0, src1) => {
@@ -6013,7 +6219,7 @@ fn execute_wave(
                 scalars[dst] = Some(mask);
                 if dst == VCC_LO {
                     scalars[VCC_HI] = None;
-                    lane_derived_vcc = exec != 0;
+                    lane_derived_vcc = exec != 0 || runtime_exec;
                 }
             }
             Op::Branch {
@@ -6027,14 +6233,25 @@ fn execute_wave(
                 if tests_vcc && scalars[VCC_LO].is_none() {
                     return Err(error(offset, "branch with uninitialized VCC_LO"));
                 }
-                let tests_runtime_scc = condition == BranchCondition::SccZero && runtime_scc;
-                if (tests_vcc && lane_derived_vcc) || tests_runtime_scc {
+                let tests_runtime_scc =
+                    condition == BranchCondition::SccZero && (runtime_scc || proof_scc_dynamic);
+                let tests_runtime_exec = matches!(
+                    condition,
+                    BranchCondition::ExecZero | BranchCondition::ExecNonzero
+                ) && runtime_exec;
+                let runtime_branch =
+                    (tests_vcc && lane_derived_vcc) || tests_runtime_scc || tests_runtime_exec;
+                if runtime_branch {
+                    if destination <= offset {
+                        return Err(error(offset, "a run-time branch requires a forward target"));
+                    }
+                    runtime_branches.push(offset);
                     check_runtime_region(
                         &program[position + 1..],
                         destination,
                         &registers,
                         &scalars,
-                        exec,
+                        if runtime_exec { u32::MAX } else { exec },
                         pending_read.is_some()
                             || !pending_scalars.is_empty()
                             || pending_ds_return.is_some(),
@@ -6050,9 +6267,24 @@ fn execute_wave(
                     BranchCondition::VccZero => scalars[VCC_LO] == Some(0),
                     BranchCondition::VccNonzero => scalars[VCC_LO] != Some(0),
                     BranchCondition::ExecZero => exec == 0,
+                    BranchCondition::ExecNonzero => exec != 0,
                 };
                 if take_branch {
-                    target = destination;
+                    if destination <= offset
+                        && runtime_branches
+                            .iter()
+                            .any(|branch| (destination..=offset).contains(branch))
+                    {
+                        return Err(error(
+                            offset,
+                            "a loop body may not contain a run-time branch region",
+                        ));
+                    }
+                    pc = program
+                        .binary_search_by_key(&destination, |instruction| instruction.offset)
+                        .map_err(|_| {
+                            error(offset, "branch target is not an instruction boundary")
+                        })?;
                 }
             }
             Op::End => {
@@ -6253,10 +6485,9 @@ fn check_runtime_region(
     let mut end = end;
     let mut has_else = false;
     let ready = |register: u8| {
-        register != 0
-            && registers
-                .iter()
-                .all(|lane| lane[usize::from(register)].is_some())
+        registers
+            .iter()
+            .all(|lane| lane[usize::from(register)].is_some())
     };
     for instruction in following {
         let offset = instruction.offset;
@@ -6271,6 +6502,9 @@ fn check_runtime_region(
             && !has_else
             && offset + instruction.byte_len == end
         {
+            if target < end {
+                return Err(error(offset, "runtime else requires a forward target"));
+            }
             (end, has_else) = (target, true);
             continue;
         }
@@ -6287,7 +6521,7 @@ fn check_runtime_region(
                 ));
             }
         };
-        if !ready(dst) {
+        if dst == 0 || !ready(dst) {
             return Err(error(
                 offset,
                 "runtime branch skips a write to an uninitialized VGPR",
@@ -6344,11 +6578,27 @@ mod tests {
             execute(&invalid, &[0]).unwrap_err().detail,
             "branch target is not an instruction boundary"
         );
-        invalid[20..22].copy_from_slice(&(-1i16).to_le_bytes());
+    }
+
+    #[test]
+    fn rejects_a_non_terminating_backward_loop() {
+        let code = [0xbf82_ffff_u32, 0xbf81_0000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
         assert_eq!(
-            execute(&invalid, &[0]).unwrap_err().detail,
-            "backward branch"
+            execute(&code, &[0]).unwrap_err().detail,
+            "loop does not terminate within the execution budget"
         );
+    }
+
+    #[test]
+    fn accepts_untaken_backward_branch() {
+        let fixture = include_bytes!("../../../fixtures/rdna2/bitwise-branch.bin");
+        let mut equal = *fixture;
+        equal[17] = 0x87; // SCC set, so the backward s_cbranch_scc0 is not taken.
+        equal[20..22].copy_from_slice(&(-1i16).to_le_bytes());
+        assert_eq!(execute(&equal, &[0, 1]), Ok(vec![0, 0]));
     }
 
     #[test]

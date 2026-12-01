@@ -1065,6 +1065,210 @@ pub(super) fn get_disk_free_space_typed(
 
 // ---- typed file services ----
 
+/// Shared CreateFile open or create logic with the existing A/W path widths.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    path_ptr: u64,
+    access: u32,
+    share: u32,
+    security: u64,
+    disposition: u32,
+    flags: u32,
+    template: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    // Backup semantics permits directory opens. Reparse and overlapped
+    // flags retain their existing bounded behavior.
+    let backup_semantics = flags & 0x0200_0000 != 0;
+    let open_reparse = flags & 0x0020_0000 != 0;
+    let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
+    if security != 0
+        // BACKUP_SEMANTICS and OPEN_REPARSE_POINT are accepted beside
+        // the zero and normal attribute flags: on a file the first is a
+        // no-op on Windows itself, the machine models no backup
+        // privilege, and directories refuse on their own path below.
+        || template != 0
+        || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
+        || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
+        || share & !3 != 0
+    {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
+    }
+    if !(1..=5).contains(&disposition) {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
+    if matches!(disposition, 2 | 5) && access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
+    }
+    let read = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = read(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    // Relative names resolve against the working directory exactly as
+    // the kernel32 paths of Windows do - the raw reparse chain of a
+    // mingw guest depends on it - while the NUL device keeps its
+    // literal name because it is no file of any directory.
+    let Some(path) = (if is_nul_path(&path) {
+        Some(path)
+    } else {
+        resolve_bare_path(state, &path)
+    }) else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if is_nul_path(&path) {
+        // The NUL device needs no directory behind it, exists under every
+        // disposition and takes no part in sharing or the drive's space:
+        // the open is the handle alone.
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::File(OpenFile {
+                path,
+                position: Arc::new(AtomicU64::new(0)),
+                open_access: access,
+                access,
+                share,
+                overlapped,
+                completion: None,
+                directory: false,
+                reparse: false,
+            }),
+        );
+        return Ok(handle);
+    }
+    // A symlink opens as itself only through the reparse-point flag;
+    // anything else follows the chain exactly as Windows does, with a
+    // dangling link naming its missing target so the ordinary
+    // disposition logic below can still create through it.
+    let mut path = path;
+    let mut reparse_open = false;
+    if objects.symlinks.contains_key(&path) {
+        if open_reparse {
+            reparse_open = true;
+        } else {
+            match objects.drive_follow(&path, true) {
+                Some(resolved) => path = resolved,
+                None => return state.fail(teb, 1921, INVALID_HANDLE),
+            }
+        }
+    }
+    if reparse_open {
+        if disposition != 3 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
+        }
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::File(OpenFile {
+                path,
+                position: Arc::new(AtomicU64::new(0)),
+                open_access: access,
+                access,
+                share,
+                overlapped,
+                completion: None,
+                directory: false,
+                reparse: true,
+            }),
+        );
+        return Ok(handle);
+    }
+    let parent = parent(&path);
+    if !parent.is_empty() && !objects.directories.contains(parent) {
+        return state.fail(teb, PATH_NOT_FOUND, INVALID_HANDLE);
+    }
+    if objects.directories.contains(&path) {
+        // CreateFile never creates or truncates a directory, so only the
+        // plain open of an existing one is meaningful, and the
+        // documentation gates even that behind the backup-semantics
+        // flag.
+        if !backup_semantics || disposition != 3 {
+            return state.fail(teb, ERROR_ACCESS_DENIED, INVALID_HANDLE);
+        }
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::File(OpenFile {
+                path,
+                position: Arc::new(AtomicU64::new(0)),
+                open_access: access,
+                access,
+                share,
+                overlapped,
+                completion: None,
+                directory: true,
+                reparse: false,
+            }),
+        );
+        return Ok(handle);
+    }
+    // Opening a hard link opens the one file: the path canonicalizes
+    // here, so the sharing checks compare the file rather than the
+    // name and the handle tracks the canonical name, exactly as the
+    // object of Windows belongs to the file rather than the link.
+    let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
+    let exists = objects.files.contains_key(&path);
+    if exists && disposition == 1 {
+        return state.fail(teb, FILE_EXISTS, INVALID_HANDLE);
+    }
+    if !exists && matches!(disposition, 3 | 5) {
+        return state.fail(teb, FILE_NOT_FOUND, INVALID_HANDLE);
+    }
+    for object in objects.handles.values() {
+        if let GuestObject::File(file) = object
+            && file.path == path
+            && (share_mask(access) & !file.share != 0 || share_mask(file.open_access) & !share != 0)
+        {
+            return state.fail(teb, SHARING_VIOLATION, INVALID_HANDLE);
+        }
+    }
+    let Some(handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
+    };
+    if !exists {
+        if objects.files.len() >= MAX_FILES {
+            return state.fail(teb, DISK_FULL, INVALID_HANDLE);
+        }
+        objects.files.insert(path.clone(), Vec::new());
+        let now = state.clock.now_filetime();
+        objects.file_times.insert(path.clone(), [now; 3]);
+    } else if matches!(disposition, 2 | 5) {
+        *objects.files.get_mut(&path).expect("existing file") = Vec::new();
+    }
+    if matches!(disposition, 2 | 4) {
+        state.fail(teb, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
+    }
+    objects.insert_handle(
+        handle,
+        GuestObject::File(OpenFile {
+            path,
+            position: Arc::new(AtomicU64::new(0)),
+            open_access: access,
+            access,
+            share,
+            overlapped,
+            completion: None,
+            directory: false,
+            reparse: false,
+        }),
+    );
+    Ok(handle)
+}
+
 /// Transfers file or pipe bytes, including the supported immediate IOCP form.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_write_file_typed(
@@ -1972,376 +2176,6 @@ pub(super) fn get_temp_file_name_typed(
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let open = Arc::clone(state);
-    registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
-        let access = args.rdx as u32;
-        let share = args.r8 as u32;
-        let disposition = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let flags = args.get(5, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let template = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-        // FILE_FLAG_BACKUP_SEMANTICS is a flag, no attribute: it is the only
-        // flag bit the machine models, and it matters only for directories.
-        let backup_semantics = flags & 0x0200_0000 != 0;
-        let open_reparse = flags & 0x0020_0000 != 0;
-        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
-        if args.r9 != 0
-            // BACKUP_SEMANTICS and OPEN_REPARSE_POINT are accepted beside
-            // the zero and normal attribute flags: on a file the first is a
-            // no-op on Windows itself, the machine models no backup
-            // privilege, and directories refuse on their own path below.
-            || template != 0
-            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
-            || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
-            || share & !3 != 0
-        {
-            return open.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
-        }
-        if !(1..=5).contains(&disposition) {
-            return open.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
-        }
-        if matches!(disposition, 2 | 5) && access & WRITE == 0 {
-            return open.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-        }
-        let Some(path) = read_guest_path(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-            return open.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        };
-        // Relative names resolve against the working directory exactly as
-        // the kernel32 paths of Windows do - the raw reparse chain of a
-        // mingw guest depends on it - while the NUL device keeps its
-        // literal name because it is no file of any directory.
-        let Some(path) = (if is_nul_path(&path) {
-            Some(path)
-        } else {
-            resolve_bare_path(&open, &path)
-        }) else {
-            return open.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        };
-        let mut objects = open.objects.lock().expect("guest object state");
-        if is_nul_path(&path) {
-            // The NUL device needs no directory behind it, exists under every
-            // disposition and takes no part in sharing or the drive's space:
-            // the open is the handle alone.
-            let Some(handle) = objects.next_handle() else {
-                return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: false,
-                    reparse: false,
-                }),
-            );
-            return Ok(handle);
-        }
-        // A symlink opens as itself only through the reparse-point flag;
-        // anything else follows the chain exactly as Windows does, with a
-        // dangling link naming its missing target so the ordinary
-        // disposition logic below can still create through it.
-        let mut path = path;
-        let mut reparse_open = false;
-        if objects.symlinks.contains_key(&path) {
-            if open_reparse {
-                reparse_open = true;
-            } else {
-                match objects.drive_follow(&path, true) {
-                    Some(resolved) => path = resolved,
-                    None => return open.fail(cpu.gs_base, 1921, INVALID_HANDLE),
-                }
-            }
-        }
-        if reparse_open {
-            if disposition != 3 {
-                return open.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
-            }
-            let Some(handle) = objects.next_handle() else {
-                return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: false,
-                    reparse: true,
-                }),
-            );
-            return Ok(handle);
-        }
-        let parent = parent(&path);
-        if !parent.is_empty() && !objects.directories.contains(parent) {
-            return open.fail(cpu.gs_base, PATH_NOT_FOUND, INVALID_HANDLE);
-        }
-        if objects.directories.contains(&path) {
-            // CreateFile never creates or truncates a directory, so only the
-            // plain open of an existing one is meaningful, and the
-            // documentation gates even that behind the backup-semantics
-            // flag.
-            if !backup_semantics || disposition != 3 {
-                return open.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-            }
-            let Some(handle) = objects.next_handle() else {
-                return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: true,
-                    reparse: false,
-                }),
-            );
-            return Ok(handle);
-        }
-        // Opening a hard link opens the one file: the path canonicalizes
-        // here, so the sharing checks compare the file rather than the
-        // name and the handle tracks the canonical name, exactly as the
-        // object of Windows belongs to the file rather than the link.
-        let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
-        let exists = objects.files.contains_key(&path);
-        if exists && disposition == 1 {
-            return open.fail(cpu.gs_base, FILE_EXISTS, INVALID_HANDLE);
-        }
-        if !exists && matches!(disposition, 3 | 5) {
-            return open.fail(cpu.gs_base, FILE_NOT_FOUND, INVALID_HANDLE);
-        }
-        for object in objects.handles.values() {
-            if let GuestObject::File(file) = object
-                && file.path == path
-                && (share_mask(access) & !file.share != 0
-                    || share_mask(file.open_access) & !share != 0)
-            {
-                return open.fail(cpu.gs_base, SHARING_VIOLATION, INVALID_HANDLE);
-            }
-        }
-        let Some(handle) = objects.next_handle() else {
-            return open.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-        };
-        if !exists {
-            if objects.files.len() >= MAX_FILES {
-                return open.fail(cpu.gs_base, DISK_FULL, INVALID_HANDLE);
-            }
-            objects.files.insert(path.clone(), Vec::new());
-            let now = open.clock.now_filetime();
-            objects.file_times.insert(path.clone(), [now; 3]);
-        } else if matches!(disposition, 2 | 5) {
-            *objects.files.get_mut(&path).expect("existing file") = Vec::new();
-        }
-        if matches!(disposition, 2 | 4) {
-            open.fail(cpu.gs_base, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
-        }
-        objects.insert_handle(
-            handle,
-            GuestObject::File(OpenFile {
-                path,
-                position: Arc::new(AtomicU64::new(0)),
-                open_access: access,
-                access,
-                share,
-                overlapped,
-                completion: None,
-                directory: false,
-                reparse: false,
-            }),
-        );
-        Ok(handle)
-    });
-
-    let open_a = Arc::clone(state);
-    registry.register(KERNEL32, "CreateFileA", move |args, cpu, memory| {
-        let access = args.rdx as u32;
-        let share = args.r8 as u32;
-        let disposition = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let flags = args.get(5, memory).map_err(ExitReason::MemoryFault)? as u32;
-        let template = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-        // FILE_FLAG_BACKUP_SEMANTICS is a flag, no attribute: it is the only
-        // flag bit the machine models, and it matters only for directories.
-        let backup_semantics = flags & 0x0200_0000 != 0;
-        let open_reparse = flags & 0x0020_0000 != 0;
-        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
-        if args.r9 != 0
-            || template != 0
-            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
-            || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
-            || share & !3 != 0
-        {
-            return open_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
-        }
-        if !(1..=5).contains(&disposition) {
-            return open_a.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
-        }
-        if matches!(disposition, 2 | 5) && access & WRITE == 0 {
-            return open_a.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-        }
-        let Some(path) = read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return open_a.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        };
-        // Relative names resolve against the working directory exactly as
-        // the kernel32 paths of Windows do, the NUL device excepted.
-        let Some(path) = (if is_nul_path(&path) {
-            Some(path)
-        } else {
-            resolve_bare_path(&open_a, &path)
-        }) else {
-            return open_a.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-        };
-        let mut objects = open_a.objects.lock().expect("guest object state");
-        if is_nul_path(&path) {
-            // The NUL device needs no directory behind it, exists under every
-            // disposition and takes no part in sharing or the drive's space:
-            // the open is the handle alone.
-            let Some(handle) = objects.next_handle() else {
-                return open_a.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: false,
-                    reparse: false,
-                }),
-            );
-            return Ok(handle);
-        }
-        // A symlink opens as itself only through the reparse-point flag;
-        // anything else follows the chain exactly as Windows does, with a
-        // dangling link naming its missing target so the ordinary
-        // disposition logic below can still create through it.
-        let mut path = path;
-        if objects.symlinks.contains_key(&path) {
-            if open_reparse {
-                if disposition != 3 {
-                    return open_a.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE);
-                }
-                let Some(handle) = objects.next_handle() else {
-                    return open_a.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-                };
-                objects.insert_handle(
-                    handle,
-                    GuestObject::File(OpenFile {
-                        path,
-                        position: Arc::new(AtomicU64::new(0)),
-                        open_access: access,
-                        access,
-                        share,
-                        overlapped,
-                        completion: None,
-                        directory: false,
-                        reparse: true,
-                    }),
-                );
-                return Ok(handle);
-            }
-            match objects.drive_follow(&path, true) {
-                Some(resolved) => path = resolved,
-                None => return open_a.fail(cpu.gs_base, 1921, INVALID_HANDLE),
-            }
-        }
-        let parent = parent(&path);
-        if !parent.is_empty() && !objects.directories.contains(parent) {
-            return open_a.fail(cpu.gs_base, PATH_NOT_FOUND, INVALID_HANDLE);
-        }
-        if objects.directories.contains(&path) {
-            if !backup_semantics || disposition != 3 {
-                return open_a.fail(cpu.gs_base, ERROR_ACCESS_DENIED, INVALID_HANDLE);
-            }
-            let Some(handle) = objects.next_handle() else {
-                return open_a.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::File(OpenFile {
-                    path,
-                    position: Arc::new(AtomicU64::new(0)),
-                    open_access: access,
-                    access,
-                    share,
-                    overlapped,
-                    completion: None,
-                    directory: true,
-                    reparse: false,
-                }),
-            );
-            return Ok(handle);
-        }
-        // Opening a hard link opens the one file: the path canonicalizes
-        // here, so the sharing checks compare the file rather than the
-        // name and the handle tracks the canonical name, exactly as the
-        // object of Windows belongs to the file rather than the link.
-        let path = objects.hardlinks.get(&path).cloned().unwrap_or(path);
-        let exists = objects.files.contains_key(&path);
-        if exists && disposition == 1 {
-            return open_a.fail(cpu.gs_base, FILE_EXISTS, INVALID_HANDLE);
-        }
-        if !exists && matches!(disposition, 3 | 5) {
-            return open_a.fail(cpu.gs_base, FILE_NOT_FOUND, INVALID_HANDLE);
-        }
-        for object in objects.handles.values() {
-            if let GuestObject::File(file) = object
-                && file.path == path
-                && (share_mask(access) & !file.share != 0
-                    || share_mask(file.open_access) & !share != 0)
-            {
-                return open_a.fail(cpu.gs_base, SHARING_VIOLATION, INVALID_HANDLE);
-            }
-        }
-        let Some(handle) = objects.next_handle() else {
-            return open_a.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE);
-        };
-        if !exists {
-            if objects.files.len() >= MAX_FILES {
-                return open_a.fail(cpu.gs_base, DISK_FULL, INVALID_HANDLE);
-            }
-            objects.files.insert(path.clone(), Vec::new());
-            let now = open_a.clock.now_filetime();
-            objects.file_times.insert(path.clone(), [now; 3]);
-        } else if matches!(disposition, 2 | 5) {
-            *objects.files.get_mut(&path).expect("existing file") = Vec::new();
-        }
-        if matches!(disposition, 2 | 4) {
-            open_a.fail(cpu.gs_base, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
-        }
-        objects.insert_handle(
-            handle,
-            GuestObject::File(OpenFile {
-                path,
-                position: Arc::new(AtomicU64::new(0)),
-                open_access: access,
-                access,
-                share,
-                overlapped,
-                completion: None,
-                directory: false,
-                reparse: false,
-            }),
-        );
-        Ok(handle)
-    });
-
     let create = Arc::clone(state);
 
     let create_a = Arc::clone(state);
@@ -2424,7 +2258,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let device_control = Arc::clone(state);
 
     for symbol in [
-        "CreateFileW",
         "GetFileSizeEx",
         "SetFilePointerEx",
         "SetEndOfFile",

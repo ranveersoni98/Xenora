@@ -35,6 +35,7 @@ retired prototype's fixture and coverage record is in
 - [Semantic registry](shaders/semantic-registry.md) — How to add an instruction form: registry fields, validation, generation and the independence rule.
 - [Scalar buffer loads](shaders/scalar-memory.md) — SMEM loads, their bounds and wait rules, and where a loaded SGPR may be used.
 - [Local Data Share](shaders/data-share.md) — Bounded per-wave LDS, DS reads/writes/atomics, wait rules and the threadgroup memory contract.
+- [Run-time EXEC divergence](shaders/exec-divergence.md) — Wave32 mask composition, predicated integer writes, structured branches and bounded loops.
 - [Run-time uniform branches](shaders/runtime-branches.md) — `s_cbranch_scc0` on a loaded value, if/else regions and their limits.
 - [VOP1 vector unary and swap](shaders/vector-unary.md) — Wave32 integer bit operations, register exchange, and operand limits.
 - [VOP3P packed 16-bit integer arithmetic](shaders/packed-math.md) — The fourteen packed signed and unsigned add, subtract, min, max, multiply-add and shift forms, their element-wise encoding and their wrapping results.

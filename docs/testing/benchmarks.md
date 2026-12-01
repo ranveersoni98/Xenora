@@ -78,8 +78,8 @@ MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 ./target/release/xenora-bench --reps 7
 
 ## Metal binary32 intrinsic precision probes
 
-On Apple Silicon with Xcode and Python 3.11 or later, run the four intrinsic
-variants with 4,096 cases each.
+On Apple Silicon with Xcode and Python 3.11 or later, run the six precision
+comparisons with 4,096 cases each.
 
 ```sh
 sh benchmarks/metal_intrinsics/run-precision.sh 4096
@@ -94,6 +94,11 @@ of the expected result's magnitude and reports it in units in the last place
 (ULP). The script prints the directory under `artifacts/` containing the
 corpora, raw GPU outputs, logs and per-kernel JSON reports.
 
+The reciprocal comparison fixes the numerator to `1.0` and uses both signs
+of normal binary32 denominators with unbiased exponents from −125 through 125.
+The results stay in the normal range. The reciprocal invocations produce
+separate readback and report files from the two-input division comparisons.
+
 The following precision measurements were recorded on an Apple M1 Max with
 Metal API and shader validation enabled. They are evidence class A for this
 device and these synthetic inputs.
@@ -104,6 +109,8 @@ device and these synthetic inputs.
 | `fast::divide` | 1.741412 | 174 |
 | `precise::pow` | 2.502769 | 1,147 |
 | `exp2(y * log2(x))` using precise functions | 7.361828 | 1,561 |
+| Reciprocal using safe division | 0.500000 | 0 |
+| Reciprocal using `fast::divide` | 0.745059 | 0 |
 
 Use the benchmark protocol above for throughput measurements. The precision
 run keeps validation enabled and uses the launcher only to capture results.

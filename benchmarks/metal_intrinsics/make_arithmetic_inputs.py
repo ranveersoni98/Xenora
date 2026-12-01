@@ -61,6 +61,48 @@ def write_power_inputs(count, input_bin_path, expected_txt_path):
                 txt_file.write(f"{result}\n")
 
 
+def write_reciprocal_inputs(count, input_bin_path, expected_txt_path):
+    """Generate reciprocal arithmetic inputs and decimal-expected output.
+
+    Numerator is always 1.0; denominator is a signed normal binary32 value
+    with unbiased exponents -125 through 125. Anchors cover both signs and
+    exponent/fraction extremes; remaining entries are RNG-generated.
+    """
+    # deterministic anchors (8 pairs): both signs, exponents -125 and 125,
+    # fraction bits 0 and all-1s (23 ones), matching the owned denominator
+    # generator fragment for issue 660.
+    anchor_specs = [
+        (0, -125, 0),       # +, exp=-125, frac=0
+        (0, -125, 0x7FFFFF), # +, exp=-125, frac=all_1s
+        (0, 125, 0),       # +, exp=125, frac=0
+        (0, 125, 0x7FFFFF), # +, exp=125, frac=all_1s
+        (1, -125, 0),      # -, exp=-125, frac=0
+        (1, -125, 0x7FFFFF), # -, exp=-125, frac=all_1s
+        (1, 125, 0),       # -, exp=125, frac=0
+        (1, 125, 0x7FFFFF), # -, exp=125, frac=all_1s
+    ]
+
+    with open(input_bin_path, 'wb') as bin_file, open(expected_txt_path, 'w') as txt_file:
+        for i in range(count):
+            if i < 8:
+                sign, exp, frac = anchor_specs[i]
+            else:
+                sign = random.getrandbits(1)
+                exp = random.randint(-125, 125)
+                frac = random.getrandbits(23)
+
+            biased_exp = exp + 127
+            bits = (sign << 31) | (biased_exp << 23) | frac
+            denominator = struct.unpack('<f', struct.pack('<I', bits))[0]
+
+            bin_file.write(struct.pack('<ff', 1.0, denominator))
+
+            with localcontext() as ctx:
+                ctx.prec = 80
+                result = Decimal.from_float(1.0) / Decimal.from_float(denominator)
+                txt_file.write(f"{result}\n")
+
+
 def validate_cli_arguments(count, input_bin, expected_txt):
     """Validate command-line arguments for the corpus generator."""
     if not (1 <= count <= 65536):
@@ -83,8 +125,8 @@ def validate_cli_arguments(count, input_bin, expected_txt):
 
 def main():
     parser = argparse.ArgumentParser(description='Generate arithmetic input corpus')
-    parser.add_argument('mode', choices=['divide', 'pow'],
-                        help='Arithmetic operation mode: divide or pow')
+    parser.add_argument('mode', choices=['divide', 'pow', 'reciprocal'],
+                        help='Arithmetic operation mode: divide, pow, or reciprocal')
     parser.add_argument('count', type=int,
                         help='Number of input entries (1 to 65536)')
     parser.add_argument('input_bin', help='Path to binary input file')
@@ -97,6 +139,8 @@ def main():
         write_division_inputs(args.count, args.input_bin, args.expected_txt)
     elif args.mode == 'pow':
         write_power_inputs(args.count, args.input_bin, args.expected_txt)
+    elif args.mode == 'reciprocal':
+        write_reciprocal_inputs(args.count, args.input_bin, args.expected_txt)
 
 
 if __name__ == '__main__':

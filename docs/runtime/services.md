@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 763 |
+| Services with a declared ABI | 769 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 748 |
-| Unique handler implementations | 678 |
-| Implemented | 171 |
-| Partial | 588 |
+| Generated adapters | 754 |
+| Unique handler implementations | 684 |
+| Implemented | 173 |
+| Partial | 592 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 762 |
-| API-set aliases (not services) | 632 |
+| Conformance-tested through guest dispatch | 768 |
+| API-set aliases (not services) | 645 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -782,3 +782,9 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!strtok` | `(text: ptr, delimiters: ptr) -> u64` | partial | never of its own: the scan position is the CRT-instance state shared by every thread exactly as documented, and the delimiter is overwritten with the terminator; an unmappable guest pointer stops the guest with the memory fault |
 | `ucrtbase.dll!_stricmp` | `(left: ptr, right: ptr) -> u64` | partial | never of its own: the ASCII case fold compares byte-wise; bytes outside ASCII compare as themselves; an unmappable guest pointer stops the guest with the memory fault |
 | `ucrtbase.dll!_strnicmp` | `(left: ptr, right: ptr, count: u64) -> u64` | partial | never of its own: the ASCII case fold compares byte-wise up to the count; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!memchr` | `(start: ptr, byte: u32, count: u64) -> ptr` | implemented | never; the byte absent within count answers zero |
+| `ucrtbase.dll!strchr` | `(start: ptr, character: u32) -> ptr` | implemented | never; the terminator itself matches, as the documentation requires |
+| `ucrtbase.dll!getenv` | `(name: ptr) -> ptr` | partial | never; undefined, empty and null names answer zero |
+| `ucrtbase.dll!_putenv` | `(text: ptr) -> u32` | partial | -1 with errno EINVAL for a missing equals sign or an empty name; insertion copies the string into CRT-owned memory and rebuilds the _environ table |
+| `ucrtbase.dll!getenv_s` | `(size_at: ptr, buffer: ptr, buffer_size: u64, name: ptr) -> u32` | partial | EINVAL for a null size or name pointer; ERANGE honestly when the buffer cannot hold the value; undefined is the documented empty answer |
+| `ucrtbase.dll!rand_s` | `(output: ptr) -> u32` | partial | EINVAL for a null pointer with errno set, as when the invalid-parameter handler returns; an entropy failure zeroes the output before reporting EIO |

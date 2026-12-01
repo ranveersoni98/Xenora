@@ -6361,3 +6361,65 @@ service ucrtbase.dll _strnicmp(left: ptr, right: ptr, count: u64) -> u64
     ref string.h strnicmp
     test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
 
+
+
+service ucrtbase.dll memchr(start: ptr, byte: u32, count: u64) -> ptr
+    handler memchr_impl
+    status implemented
+    alias api-ms-win-crt-private-l1-1-0.dll
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never; the byte absent within count answers zero
+    ref Microsoft Learn, memchr — the address of the first matching byte
+    test legacy_function_imports_run_the_same_services
+
+
+service ucrtbase.dll strchr(start: ptr, character: u32) -> ptr
+    handler strchr_impl
+    status implemented
+    alias api-ms-win-crt-private-l1-1-0.dll
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never; the terminator itself matches, as the documentation requires
+    ref Microsoft Learn, strchr — the address of the first matching character including the terminator
+    test legacy_function_imports_run_the_same_services
+
+
+service ucrtbase.dll getenv(name: ptr) -> ptr
+    handler getenv_impl
+    status partial
+    alias api-ms-win-crt-environment-l1-1-0.dll
+    alias msvcrt.dll
+    fails never; undefined, empty and null names answer zero
+    ref Microsoft Learn, getenv — the CRT keeps its own environment copy separate from the kernel32 block
+    test guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment
+
+
+service ucrtbase.dll _putenv(text: ptr) -> u32
+    handler putenv_impl
+    status partial
+    alias api-ms-win-crt-environment-l1-1-0.dll
+    alias msvcrt.dll
+    fails -1 with errno EINVAL for a missing equals sign or an empty name; insertion copies the string into CRT-owned memory and rebuilds the _environ table
+    ref Microsoft Learn, _putenv — NAME= removes; the CRT owns inserted strings
+    test guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment
+
+
+service ucrtbase.dll getenv_s(size_at: ptr, buffer: ptr, buffer_size: u64, name: ptr) -> u32
+    handler getenv_s_impl
+    status partial
+    alias api-ms-win-crt-environment-l1-1-0.dll
+    alias msvcrt.dll
+    fails EINVAL for a null size or name pointer; ERANGE honestly when the buffer cannot hold the value; undefined is the documented empty answer
+    ref Microsoft Learn, getenv_s — reports the needed size and copies while the buffer holds it
+    test runtime_crt_utils::getenv_s_answers_the_documented_empty
+
+
+service ucrtbase.dll rand_s(output: ptr) -> u32
+    handler rand_s_impl
+    status partial
+    alias api-ms-win-crt-utility-l1-1-0.dll
+    fails EINVAL for a null pointer with errno set, as when the invalid-parameter handler returns; an entropy failure zeroes the output before reporting EIO
+    ref Microsoft Learn, rand_s — operating-system cryptographic randomness independent of srand
+    test runtime_crt_utils::rand_s_draws_os_entropy_and_refuses_null
+

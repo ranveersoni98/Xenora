@@ -1646,6 +1646,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    pub(crate) use super::static_cxx::{
+        getenv_impl, getenv_s_impl, memchr_impl, putenv_impl, rand_s_impl, strchr_impl,
+    };
+
     /// strrchr finds the last occurrence.
     pub fn crt_strrchr(context: &mut ServiceContext<'_>, text: u64, wanted: u64) -> Outcome<u64> {
         super::crt::crt_strrchr(context.memory, text, wanted)

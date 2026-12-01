@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 936] = [
+pub static SERVICES: [ServiceMetadata; 939] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10312,6 +10312,39 @@ pub static SERVICES: [ServiceMetadata; 936] = [
         reference: "processthreadsapi.h SwitchToThread",
         tests: &["runtime_thread_queries::switch_to_thread_on_a_one_thread_machine_finds_no_other"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CopyFileW",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "fail_if_exists", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored",
+        reference: "winbase.h CopyFileW",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CopyFileA",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "fail_if_exists", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored",
+        reference: "winbase.h CopyFileA",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetTempFileNameA",
+        parameters: &[Parameter { name: "directory", kind: "ptr" }, Parameter { name: "prefix", kind: "ptr" }, Parameter { name: "unique", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "fileapi.h GetTempFileNameA",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -18557,6 +18590,37 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::switch_to_thread(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CopyFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::copy_file_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CopyFileA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::copy_file_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetTempFileNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_temp_file_name_a(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

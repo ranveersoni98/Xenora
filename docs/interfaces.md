@@ -363,7 +363,12 @@ registration order. Each member's batch reference drops once. Members reaching z
 their own detach sequence and unload in turn, and a member the guest
 separately loaded keeps its extra count and stays resident. Cross-cycle
 function calls during detach remain outside the verified scope because image
-memory releases after each member's detach. The closure is
+memory releases after each member's detach. Non-root members of a batch
+containing a circular component remain batch-owned. `LoadLibrary`, counting
+or pinning `GetModuleHandleEx`, and direct `FreeLibrary` on those members
+return `ERROR_NOT_SUPPORTED` without changing their counts. Noncounting
+module handle queries remain available. Reacquiring the root holds the
+entire batch until its last reference is released. The closure is
 batch-private because resident-dependency sharing is refused before
 mutation, so the cascade is exactly the batch list. Nested service calls
 from inside TLS callbacks and `DllMain` execute with correct Windows

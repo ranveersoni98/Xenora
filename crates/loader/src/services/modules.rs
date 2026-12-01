@@ -217,6 +217,9 @@ struct DynamicModules {
     modules: Vec<DynamicModule>,
     by_name: BTreeMap<String, usize>,
     by_base: BTreeMap<u64, usize>,
+    // Non-root members of batches with a circular component. Their only
+    // reference belongs to the batch; individual reference changes are refused.
+    cycle_batch_members: BTreeSet<u64>,
 }
 
 struct DynamicModule {
@@ -519,6 +522,22 @@ impl Modules {
             .contains_key(&base)
     }
 
+    fn restrict_cycle_batch_members(&self, bases: &[u64], root: u64) {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .cycle_batch_members
+            .extend(bases.iter().copied().filter(|base| *base != root));
+    }
+
+    fn is_cycle_batch_member(&self, base: u64) -> bool {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .cycle_batch_members
+            .contains(&base)
+    }
+
     /// Batch members recorded on a batch root, in registration order.
     pub(crate) fn batch_members(&self, base: u64) -> Vec<u64> {
         let dynamic = self.dynamic.lock().expect("dynamic module catalog");
@@ -577,6 +596,7 @@ impl Modules {
         let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
         let index = dynamic.by_base.get(&base).copied()?;
         let removed = dynamic.modules.remove(index);
+        dynamic.cycle_batch_members.remove(&base);
         let entries: Vec<(u64, String)> = dynamic
             .modules
             .iter()
@@ -864,6 +884,9 @@ fn module_handle_ex(
     let Some(handle) = handle else {
         return state.fail(teb, MODULE_NOT_FOUND, false);
     };
+    if flags & UNCHANGED_REFCOUNT == 0 && modules.is_cycle_batch_member(handle) {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, false);
+    }
     let mut references = modules.references.lock().expect("module references");
     if flags & PIN != 0 {
         references.pinned.insert(handle);
@@ -1032,6 +1055,9 @@ fn load_library_ex(
     let Some(handle) = handle else {
         return state.fail(teb, MODULE_NOT_FOUND, 0);
     };
+    if modules.is_cycle_batch_member(handle) {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
     let mut references = modules.references.lock().expect("module references");
     if !references.add(handle) {
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
@@ -1082,6 +1108,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         .map_err(ExitReason::MemoryFault)?,
                 };
                 if let Some(handle) = existing {
+                    if modules.is_cycle_batch_member(handle) {
+                        return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
+                    }
                     let mut references = modules.references.lock().expect("module references");
                     if !references.add(handle) {
                         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
@@ -1215,6 +1244,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
                     }
                 }
+                if preparation.cyclic_batch {
+                    modules.restrict_cycle_batch_members(&bases, preparation.root_handle);
+                }
                 // Static TLS replication publishes with the catalog: workers
                 // created afterwards initialize correct storage for the
                 // runtime-loaded modules through the shared template list.
@@ -1265,6 +1297,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, teb, memory, _scratch| {
             let catalog_handle = release.clone();
             let modules = release.get().expect("built-in module catalog");
+            if modules.is_cycle_batch_member(args.rcx) {
+                return release_state.fail(
+                    teb,
+                    ERROR_NOT_SUPPORTED,
+                    crate::imports::CallbackStart::Return(0),
+                );
+            }
             let unload_dynamic = {
                 let mut references = modules.references.lock().expect("module references");
                 let Some(count) = references.counts.get_mut(&args.rcx) else {

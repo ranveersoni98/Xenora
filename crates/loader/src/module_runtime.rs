@@ -197,6 +197,8 @@ pub(crate) struct InitializerCall {
 pub(crate) struct RuntimeLoadPreparation {
     /// Handle of the requested root module: its image base.
     pub root_handle: u64,
+    /// A circular component requires all non-root members to remain batch-owned.
+    pub cyclic_batch: bool,
     /// `(file name, base, size_of_image, parsed export table)` for every
     /// newly mapped module, in graph order.
     pub registrations: Vec<(String, u64, u32, Option<crate::export_table::ExportTable>)>,
@@ -488,6 +490,10 @@ pub(crate) fn prepare_runtime_module_load(
         }
     };
 
+    let cyclic_batch = init_plan
+        .components
+        .iter()
+        .any(|component| matches!(component, ModuleInitializationComponent::Circular(_)));
     let mut initializers = Vec::new();
     for component in &init_plan.components {
         // Circular strongly connected components initialize in package-index
@@ -535,6 +541,7 @@ pub(crate) fn prepare_runtime_module_load(
         .expect("root is in the selected graph");
     Ok(RuntimeLoadPreparation {
         root_handle: bases[root_position],
+        cyclic_batch,
         registrations,
         initializers,
         tls_templates: crate::module_tls::static_tls_templates_with_owners(&tls, &bases),

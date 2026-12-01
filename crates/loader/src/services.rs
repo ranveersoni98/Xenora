@@ -1379,7 +1379,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
     crt_float::register(registry);
-    crt::register_conio(registry);
 
     crt::register_utilities(registry);
     files::register(registry, &state);
@@ -2797,6 +2796,28 @@ pub(crate) mod handlers {
     pub fn crt_get_errno(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
         let teb = context.teb;
         super::crt::crt_get_errno_typed(context.memory, teb, out)
+    }
+
+    /// _getcwd answers the working directory.
+    pub fn crt_getcwd(context: &mut ServiceContext<'_>, buffer: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_getcwd(context.state, context.memory, teb, buffer, size)
+    }
+
+    /// _chdir changes the working directory.
+    pub fn crt_chdir(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_chdir(context.state, context.memory, teb, path)
+    }
+
+    /// _getch stops the guest honestly: no keyboard exists.
+    pub fn crt_getch(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt::crt_console_key()
+    }
+
+    /// _getche stops the guest honestly: no keyboard exists.
+    pub fn crt_getche(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt::crt_console_key()
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.

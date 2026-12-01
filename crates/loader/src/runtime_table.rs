@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 881] = [
+pub static SERVICES: [ServiceMetadata; 885] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -9707,6 +9707,50 @@ pub static SERVICES: [ServiceMetadata; 881] = [
         reference: "errno.h _get_errno",
         tests: &["runtime_x15::test_guest_crt_errno_through_iat"],
     },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_getcwd",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["msvcrt.dll"],
+        failure: "0 with errno ERANGE when the caller buffer is too small, or ENOMEM when the fresh allocation cannot be satisfied, exactly as documented",
+        reference: "direct.h _getcwd",
+        tests: &["runtime_file_types::crt_working_directory_resolution_and_validation"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_chdir",
+        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["msvcrt.dll"],
+        failure: "-1 with errno ENOENT for a directory the synthetic drive does not contain, exactly as documented",
+        reference: "direct.h _chdir",
+        tests: &["runtime_file_types::crt_working_directory_resolution_and_validation"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_getch",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever",
+        reference: "conio.h _getch",
+        tests: &["crt_conio::console_keys_bind_and_stop_the_guest_when_called"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_getche",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever",
+        reference: "conio.h _getche",
+        tests: &["crt_conio::console_keys_bind_and_stop_the_guest_when_called"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -17446,6 +17490,37 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::crt_get_errno(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_getcwd", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_getcwd(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_chdir", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_chdir(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_getch", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_getch(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_getche", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_getche(&mut context)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

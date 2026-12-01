@@ -44,6 +44,14 @@ fn source_mnemonics(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn source_mnemonics_ignores_both_llvm_comment_styles() {
+    let source = "# LLVM assembly comment\n.text\nentry:\n\
+                  v_mov_b32_e32 v0, 1 # inline comment\n\
+                  s_endpgm // another comment\n";
+    assert_eq!(source_mnemonics(source), ["V_MOV_B32", "S_ENDPGM"]);
+}
+
+#[test]
 fn llvm_fixtures_identify_with_exact_boundaries_and_mnemonics() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/rdna2");
     let mut checked = 0;

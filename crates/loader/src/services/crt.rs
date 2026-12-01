@@ -3,7 +3,9 @@
 //! C runtime services that operate on checked guest memory.
 
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
+#[cfg(test)]
+use crate::imports::Win64Args;
+use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use crate::runtime::ServiceContext;
 

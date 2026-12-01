@@ -6614,4 +6614,41 @@ pub(crate) mod handlers {
         let teb = context.teb;
         super::crt::crt_malloc(context.memory, teb, size)
     }
+
+    pub fn query_unbiased_interrupt_time(
+        context: &mut ServiceContext<'_>,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::sysinfo::query_unbiased_interrupt_time_typed(context.state, context.memory, out)
+    }
+
+    pub fn system_time_to_filetime(
+        context: &mut ServiceContext<'_>,
+        system_time: u64,
+        filetime: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::system_time_to_filetime_typed(
+            context.state,
+            context.memory,
+            teb,
+            system_time,
+            filetime,
+        )
+    }
+
+    pub fn filetime_to_system_time(
+        context: &mut ServiceContext<'_>,
+        filetime: u64,
+        system_time: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::filetime_to_system_time_typed(
+            context.state,
+            context.memory,
+            teb,
+            filetime,
+            system_time,
+        )
+    }
 }

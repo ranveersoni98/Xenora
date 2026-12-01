@@ -16,9 +16,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::{rc::autoreleasepool, runtime::ProtocolObject, sel};
@@ -31,11 +31,14 @@ use objc2_metal::{
     MTLIOStatus, MTLResourceOptions, MTLSharedEvent,
 };
 
+use crate::signal::{EventMode, StreamEvent};
+
 pub const MAX_METAL_IO_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_METAL_IO_REQUESTS: usize = 16;
 const MAX_PACK_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_COMMANDS: usize = 256;
 const COMPLETION_LIMIT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(1);
+static ACTIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ARTIFACT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +76,7 @@ impl MetalIoPriority {
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetalIoError {
     InvalidSize,
+    Busy,
     Unsupported(&'static str),
     Io(String),
     Compression(String),
@@ -84,6 +88,7 @@ impl std::fmt::Display for MetalIoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidSize => write!(f, "invalid asset size"),
+            Self::Busy => write!(f, "native Metal I/O request limit reached"),
             Self::Unsupported(reason) => write!(f, "Metal I/O unavailable: {reason}"),
             Self::Io(detail) => write!(f, "asset file: {detail}"),
             Self::Compression(detail) => write!(f, "Metal file compression: {detail}"),
@@ -103,6 +108,27 @@ pub struct MetalIoReadback {
     pub chunk_bytes: usize,
     pub commands: usize,
     pub event_value: u64,
+}
+
+// Keep an admission slot until native work reaches its completion handler,
+// including after a timed-out caller requests cancellation.
+struct RequestSlot;
+
+impl RequestSlot {
+    fn acquire() -> Result<Self, MetalIoError> {
+        ACTIVE_REQUESTS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                (active < MAX_METAL_IO_REQUESTS).then_some(active + 1)
+            })
+            .map_err(|_| MetalIoError::Busy)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RequestSlot {
+    fn drop(&mut self) {
+        ACTIVE_REQUESTS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct ArtifactDirectory(PathBuf);
@@ -177,8 +203,9 @@ fn write_compressed(
 /// load per chunk, then a barrier and a shared-event signal. The result is
 /// exposed only after Metal reports completion and the event is signaled.
 /// Runtime unavailability and command failures are returned explicitly. The
-/// ten-second limit bounds command-completion polling; native compression and
-/// resource-creation calls are synchronous.
+/// ten-second limit bounds the completion-handler wait. At most 16 native
+/// requests may be active, including requests still pending cancellation.
+/// Native compression and resource-creation calls are synchronous.
 pub fn roundtrip_compressed(
     payload: &[u8],
     codec: MetalIoCodec,
@@ -187,6 +214,7 @@ pub fn roundtrip_compressed(
     if payload.is_empty() || payload.len() > MAX_METAL_IO_BYTES {
         return Err(MetalIoError::InvalidSize);
     }
+    let slot = RequestSlot::acquire()?;
     autoreleasepool(|_| {
         let device =
             MTLCreateSystemDefaultDevice().ok_or(MetalIoError::Unsupported("no device"))?;
@@ -268,39 +296,37 @@ pub fn roundtrip_compressed(
         // call followed by unsuccessful cancellation keeps its source file
         // live until Metal actually completes the command. The block captures
         // only thread-safe state, and can be invoked on a Metal worker thread.
-        let pending_artifact = Mutex::new(Some(artifact));
+        let pending_resources = Mutex::new(Some((artifact, slot)));
+        let finished = Arc::new(StreamEvent::new(EventMode::ManualReset, false));
+        let completion_event = Arc::clone(&finished);
         let completion = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLIOCommandBuffer>>| {
-            let mut artifact = pending_artifact
+            let resources = pending_resources
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop(artifact.take());
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(resources);
+            completion_event.set();
         });
         // SAFETY: The block has the exact MTLIOCommandBufferHandler signature,
         // owned 'static state protected by a mutex, and can be called on any
         // thread. Metal retains the block as a completion handler.
         unsafe { command.addCompletedHandler(RcBlock::as_ptr(&completion)) };
         command.commit();
-        let start = Instant::now();
-        loop {
-            match command.status() {
-                MTLIOStatus::Complete => break,
-                MTLIOStatus::Pending if start.elapsed() < COMPLETION_LIMIT => {
-                    std::thread::sleep(POLL_INTERVAL);
-                }
-                MTLIOStatus::Pending => {
-                    command.tryCancel();
-                    // The ordinary command buffer retains its native resources;
-                    // the completion handler retains the source file until
-                    // asynchronous completion, even if cancellation is delayed.
-                    return Err(MetalIoError::Timeout);
-                }
-                status => {
-                    let detail = command
-                        .error()
-                        .map_or_else(|| format!("status {status:?}"), |error| error.to_string());
-                    return Err(MetalIoError::Metal(detail));
-                }
-            }
+        if !finished
+            .wait(COMPLETION_LIMIT)
+            .map_err(|error| MetalIoError::Metal(error.to_string()))?
+        {
+            command.tryCancel();
+            // The completion block retains both the private source file and
+            // its admission slot while asynchronous cancellation is pending.
+            return Err(MetalIoError::Timeout);
+        }
+        let status = command.status();
+        if status != MTLIOStatus::Complete {
+            let detail = command
+                .error()
+                .map_or_else(|| format!("status {status:?}"), |error| error.to_string());
+            return Err(MetalIoError::Metal(detail));
         }
         let event_value = event.signaledValue();
         if event_value != 1 {
@@ -324,4 +350,22 @@ pub fn roundtrip_compressed(
             event_value,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_slots_are_bounded_and_reusable() {
+        let mut slots: Vec<_> = (0..MAX_METAL_IO_REQUESTS)
+            .map(|_| RequestSlot::acquire().expect("available native I/O slot"))
+            .collect();
+        assert!(matches!(RequestSlot::acquire(), Err(MetalIoError::Busy)));
+        drop(slots.pop());
+        slots.push(RequestSlot::acquire().expect("released native I/O slot"));
+        assert!(matches!(RequestSlot::acquire(), Err(MetalIoError::Busy)));
+        drop(slots);
+        assert_eq!(ACTIVE_REQUESTS.load(Ordering::Relaxed), 0);
+    }
 }

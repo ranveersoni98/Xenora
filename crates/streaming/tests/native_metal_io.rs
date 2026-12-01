@@ -21,8 +21,14 @@ fn metal_io_reads_original_multimegabyte_assets_for_both_codecs() {
         (MetalIoCodec::Zlib, MetalIoPriority::High),
         (MetalIoCodec::Lz4, MetalIoPriority::Low),
     ] {
-        let output = roundtrip_compressed(&bytes, codec, priority)
-            .expect("native Metal I/O must complete successfully");
+        let start = std::time::Instant::now();
+        let output = roundtrip_compressed(&bytes, codec, priority).unwrap_or_else(|error| {
+            panic!("{codec:?} {priority:?} native Metal I/O did not complete: {error}")
+        });
+        eprintln!(
+            "{codec:?} {priority:?}: completed after {:?}",
+            start.elapsed()
+        );
         assert_eq!(output.bytes.len(), bytes.len());
         assert_eq!(output.bytes, bytes, "{codec:?} readback differed");
         assert!(output.compressed_bytes > 0);

@@ -18,7 +18,7 @@ exact revision and known limitations.
 
 - The kernel32 file-mapping and virtual-query services `CreateFileMappingA/W`, `MapViewOfFile/Ex`, `FlushViewOfFile`, `UnmapViewOfFile` and `VirtualQueryEx` now generate from the typed runtime-service catalog while preserving `PAGE_WRITECOPY`/`FILE_MAP_COPY` view semantics (`#2141`).
 
-- Prepared an isolated sparse guest virtual-memory metadata candidate (#2386). It tracks address reservations, committed page ranges, data protections, guard markers and commitment limits without allocating guest backing bytes. Synthetic tests cover large reservations, query boundaries, first-fit reuse, decommit and release, failure atomicity and serialized host callers. Eleven correctness tests and separate native macOS process-footprint probes passed locally. Production Win32 service integration and native Windows comparison remain pending.
+- Prepared an isolated sparse guest virtual-memory metadata candidate (#2386). It tracks address reservations, committed page ranges, data protections, guard markers, address requirements for the VirtualAlloc2 placement subset and commitment limits without allocating guest backing bytes. Synthetic tests cover large reservations, query boundaries, first-fit reuse, decommit and release, failure atomicity and serialized host callers. Fourteen correctness tests and separate native macOS process-footprint probes passed locally. Production Win32 service integration and native Windows comparison remain pending.
 
 - The kernel32 error-reporting tail `UnhandledExceptionFilter` now generates from the typed runtime-service catalog alongside `WerRegisterFile`, preserving the fail-safe zero of a machine with no host unhandled-filter or error-reporting integration (`#2140`).
 

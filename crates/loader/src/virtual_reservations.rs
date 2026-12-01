@@ -66,6 +66,15 @@ pub struct Limits {
     pub reservations: usize,
 }
 
+/// Data-only subset of the public `MEM_ADDRESS_REQUIREMENTS` structure.
+/// A zero field leaves that restriction unspecified; the upper address is inclusive.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AddressRequirements {
+    pub lowest: u64,
+    pub highest: u64,
+    pub alignment: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Run {
     start: u64,
@@ -173,6 +182,41 @@ impl Reservations {
             return Err(error);
         }
         Ok(base)
+    }
+
+    /// Reserve, or reserve and commit, with the address requirements of
+    /// VirtualAlloc2. Unlike VirtualAlloc, an explicit address and the size
+    /// must already satisfy the documented alignment rules. Other extended
+    /// parameters and placeholder operations are outside this candidate.
+    /// This table intersects the requested bounds with its managed window;
+    /// the service must also validate the process-wide maximum address.
+    pub fn reserve_with_requirements(
+        &mut self,
+        address: u64,
+        size: u64,
+        protection: Protection,
+        requirements: AddressRequirements,
+        commit: bool,
+    ) -> Result<u64, Error> {
+        if size == 0 || !size.is_multiple_of(PAGE) {
+            return Err(Error::InvalidRange);
+        }
+        let base = if address == 0 {
+            let (lower, upper, alignment) = self.requirement_bounds(requirements)?;
+            self.first_fit_aligned(size, lower, upper, alignment)?
+        } else {
+            if requirements != AddressRequirements::default()
+                || !address.is_multiple_of(GRANULARITY)
+            {
+                return Err(Error::InvalidRange);
+            }
+            address
+        };
+        if commit {
+            self.reserve_and_commit(base, size, protection)
+        } else {
+            self.reserve(base, size, protection)
+        }
     }
 
     /// Only previously reserved pages can be committed. Existing committed
@@ -310,18 +354,66 @@ impl Reservations {
         })
     }
 
+    fn requirement_bounds(
+        &self,
+        requirements: AddressRequirements,
+    ) -> Result<(u64, u64, u64), Error> {
+        if !requirements.lowest.is_multiple_of(GRANULARITY) {
+            return Err(Error::InvalidRange);
+        }
+        let upper = if requirements.highest == 0 {
+            self.upper
+        } else {
+            let end = requirements
+                .highest
+                .checked_add(1)
+                .ok_or(Error::InvalidRange)?;
+            if !end.is_multiple_of(GRANULARITY) {
+                return Err(Error::InvalidRange);
+            }
+            self.upper.min(end)
+        };
+        let alignment = if requirements.alignment == 0 {
+            GRANULARITY
+        } else {
+            requirements.alignment
+        };
+        if alignment < GRANULARITY || !alignment.is_power_of_two() {
+            return Err(Error::InvalidRange);
+        }
+        Ok((self.lower.max(requirements.lowest), upper, alignment))
+    }
+
     fn first_fit(&self, size: u64) -> Result<u64, Error> {
-        let mut start = self.lower;
+        self.first_fit_aligned(size, self.lower, self.upper, GRANULARITY)
+    }
+
+    fn first_fit_aligned(
+        &self,
+        size: u64,
+        lower: u64,
+        upper: u64,
+        alignment: u64,
+    ) -> Result<u64, Error> {
+        let mut start = lower
+            .checked_next_multiple_of(alignment)
+            .ok_or(Error::AddressUnavailable)?;
         for (&base, entry) in &self.entries {
+            if entry.end <= start {
+                continue;
+            }
+            if base >= upper {
+                break;
+            }
             if start <= base && size <= base - start {
                 return Ok(start);
             }
             start = entry
                 .end
-                .checked_next_multiple_of(GRANULARITY)
+                .checked_next_multiple_of(alignment)
                 .ok_or(Error::AddressUnavailable)?;
         }
-        if start <= self.upper && size <= self.upper - start {
+        if start <= upper && size <= upper - start {
             Ok(start)
         } else {
             Err(Error::AddressUnavailable)

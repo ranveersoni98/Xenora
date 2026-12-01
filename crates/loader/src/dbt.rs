@@ -7,7 +7,7 @@
 
 use crate::arm64::{
     Arm64Assembler, Condition, SP, X0, X1, X2, X3, X4, X5, X6, X9, X10, X11, X12, X13, X14, X15,
-    X16, X19, X20, X21, X29, X30, XZR,
+    X16, X17, X19, X20, X21, X29, X30, XZR,
 };
 use crate::cpu::{CpuState, ExecutionResult, ExitReason, RFlags, Register};
 use crate::dbt_cache::{
@@ -1644,6 +1644,12 @@ pub fn is_native(insn: &Insn) -> bool {
         Op::Adc | Op::Sbb => wide && insn.memory().is_none(),
         Op::Inc | Op::Dec | Op::Neg | Op::Not => wide,
         Op::Cmov => wide,
+        // Only register destinations are native. Memory destinations, even
+        // without LOCK, participate in the shared-memory design rather than a
+        // local register lowering.
+        Op::Cmpxchg => {
+            matches!(insn.size, 1 | 2 | 4 | 8) && matches!(insn.rm, Some(RmOperand::Reg(_)))
+        }
         Op::Crc32 => {
             crc32_native_available()
                 && insn.encoding == Encoding::RegRm
@@ -1893,7 +1899,8 @@ impl Emitter<'_> {
         match size {
             8 => {}
             4 => self.asm.mov_reg_32(xd, xd),
-            _ => self.asm.uxth_32(xd, xd),
+            2 => self.asm.uxth_32(xd, xd),
+            _ => self.asm.uxtb_32(xd, xd),
         }
     }
 
@@ -2209,6 +2216,102 @@ impl Emitter<'_> {
                 }
             }
         }
+    }
+
+    /// Store CMPXCHG comparison flags. Four- and eight-byte comparisons use
+    /// the host SUBS result directly. Byte and word comparisons need their
+    /// sign and overflow bits taken at the x86 operand width rather than at
+    /// bit 31 of the widened host subtraction.
+    fn store_cmpxchg_flags(&mut self, size: u8, live: u8) {
+        if matches!(size, 4 | 8) {
+            self.store_flags(Op::Sub, size == 8, live);
+            return;
+        }
+        let asm = &mut *self.asm;
+        if live & CF_BIT != 0 {
+            asm.cset_32(X12, Condition::Cc);
+            asm.strb_uoff(X12, X19, CF);
+        }
+        if live & ZF_BIT != 0 {
+            asm.cset_32(X12, Condition::Eq);
+            asm.strb_uoff(X12, X19, ZF);
+        }
+        let sign = 8 * size - 1;
+        if live & SF_BIT != 0 {
+            asm.ubfx_bit_32(X12, X11, sign);
+            asm.strb_uoff(X12, X19, SF);
+        }
+        if live & OF_BIT != 0 {
+            // Overflow of acc - destination: the input signs differ and the
+            // result sign differs from the accumulator sign.
+            asm.eor_reg_64(X12, X9, X10);
+            asm.eor_reg_64(X13, X9, X11);
+            asm.and_reg_64(X12, X12, X13);
+            asm.ubfx_bit_32(X12, X12, sign);
+            asm.strb_uoff(X12, X19, OF);
+        }
+        if live & AF_BIT != 0 {
+            asm.eor_lsr_32(X12, X9, X10, 0);
+            asm.eor_lsr_32(X12, X12, X11, 0);
+            asm.ubfx_bit_32(X12, X12, 4);
+            asm.strb_uoff(X12, X19, AF);
+        }
+        if live & PF_BIT != 0 {
+            asm.eor_lsr_32(X12, X11, X11, 4);
+            asm.eor_lsr_32(X12, X12, X12, 2);
+            asm.eor_lsr_32(X12, X12, X12, 1);
+            asm.load_imm_64(X13, 1);
+            asm.bic_reg_32(X12, X13, X12);
+            asm.strb_uoff(X12, X19, PF);
+        }
+    }
+
+    /// Lower register-destination CMPXCHG. The comparison is accumulator -
+    /// destination. Equality stores the source into the destination and does
+    /// not write the accumulator at all; inequality stores the old destination
+    /// into the accumulator. Both results are selected before either write, so
+    /// aliasing cannot expose an intermediate value.
+    fn cmpxchg(&mut self, insn: &Insn, completed: usize, live: u8) {
+        let accumulator = RegOperand {
+            index: 0,
+            high: false,
+        };
+        self.load_rm(X10, insn, completed);
+        self.zero_extend(X10, insn.size);
+        self.load_reg(X9, accumulator);
+        self.zero_extend(X9, insn.size);
+        self.load_reg(X21, insn.reg);
+        self.zero_extend(X21, insn.size);
+        self.compute(Op::Sub, insn.size == 8);
+        self.asm.cset_32(X16, Condition::Eq);
+        self.store_cmpxchg_flags(insn.size, live);
+
+        // Re-read the full accumulator after flag generation. On equality the
+        // exact untouched value is needed, including bits above a 32-bit
+        // accumulator; on inequality the width-truncated old destination is
+        // merged according to the accumulator width.
+        self.load_reg(X14, accumulator);
+        match insn.size {
+            1 | 2 => {
+                let mask = if insn.size == 1 { !0xFF } else { !0xFFFF };
+                self.asm.load_imm_64(X15, mask);
+                self.asm.and_reg_64(X17, X14, X15);
+                self.asm.orr_reg_64(X17, X17, X10);
+            }
+            _ => self.asm.mov_reg_64(X17, X10),
+        }
+        self.asm.tst_reg_32(X16, X16);
+        self.asm.csel_64(X11, X21, X10, Condition::Ne);
+        self.asm.csel_64(X12, X14, X17, Condition::Ne);
+        // X12 is already the complete accumulator image for both outcomes, so
+        // this must be a full-width state write rather than the partial-write
+        // helper: even a 32-bit CMPXCHG leaves RAX entirely unchanged when the
+        // comparison succeeds.
+        self.asm.str_uoff_64(X12, X19, reg_offset(0));
+        // If the destination is the accumulator itself equality is certain;
+        // writing the accumulator image first and the destination second
+        // therefore leaves the required source value in the shared register.
+        self.store_rm(insn, X11, completed);
     }
 
     /// Load a 16-byte memory operand into X0 (low) and X1 (high).
@@ -2876,6 +2979,7 @@ impl Emitter<'_> {
                 self.asm.mvn_64(X11, X9);
                 self.store_rm(insn, X11, completed);
             }
+            Op::Cmpxchg => self.cmpxchg(insn, completed, live),
             Op::Mov => match insn.encoding {
                 Encoding::RmReg => {
                     self.load_reg(X10, insn.reg);
@@ -5094,6 +5198,75 @@ mod tests {
             },
         );
         assert_eq!(state.get(Register::R10), 0xE998_6AA9);
+    }
+
+    #[test]
+    fn register_cmpxchg_widths_aliases_and_high_bytes_are_native() {
+        // cmpxchg ebx, ecx: mismatch loads the old destination into EAX.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x1000);
+            cpu.set(Register::Rbx, 0x2000);
+            cpu.set(Register::Rcx, 0xDEAD_BEEF);
+        });
+        assert_eq!(state.get(Register::Rax), 0x2000);
+        assert_eq!(state.get(Register::Rbx), 0x2000);
+        assert!(!state.flags.zf);
+
+        // cmpxchg ebx, ecx: equality stores the source and sets ZF.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x2000);
+            cpu.set(Register::Rbx, 0x2000);
+            cpu.set(Register::Rcx, 0xDEAD_BEEF);
+        });
+        assert_eq!(state.get(Register::Rax), 0x2000);
+        assert_eq!(state.get(Register::Rbx), 0xDEAD_BEEF);
+        assert!(state.flags.zf);
+
+        // cmpxchg rbx, rcx: a 64-bit boundary comparison exercises SF/OF.
+        let state = assert_native_bmi(&[0x48, 0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x8000_0000_0000_0000);
+            cpu.set(Register::Rbx, 1);
+            cpu.set(Register::Rcx, 0x1234_5678_9ABC_DEF0);
+        });
+        assert_eq!(state.get(Register::Rax), 1);
+        assert_eq!(state.get(Register::Rbx), 1);
+        assert!(!state.flags.sf);
+        assert!(state.flags.of);
+
+        // cmpxchg bx, cx: word sign/overflow come from bit 15, not bit 31.
+        assert_native_bmi(&[0x66, 0x0F, 0xB1, 0xCB, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x8000);
+            cpu.set(Register::Rbx, 1);
+            cpu.set(Register::Rcx, 0xBEEF);
+        });
+
+        // cmpxchg ah, bl: the accumulator is AL while the destination is the
+        // high byte of RAX. The comparison and partial writes must stay apart.
+        let state = assert_native_bmi(&[0x0F, 0xB0, 0xDC, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x1122_3344_5566_7777);
+            cpu.set(Register::Rbx, 0x99);
+        });
+        assert_eq!(state.get(Register::Rax), 0x1122_3344_5566_9977);
+        assert!(state.flags.zf);
+
+        // cmpxchg eax, edx aliases the accumulator and destination. Equality is
+        // certain and the shared register must end as the source, not the old
+        // accumulator value.
+        let state = assert_native_bmi(&[0x0F, 0xB1, 0xD0, 0xF4], |cpu, _| {
+            cpu.set(Register::Rax, 0x1234_5678);
+            cpu.set(Register::Rdx, 0xCAFE_BABE);
+        });
+        assert_eq!(state.get(Register::Rax), 0xCAFE_BABE);
+        assert!(state.flags.zf);
+
+        // Memory destinations and locked forms deliberately remain on the
+        // shared semantics until guest memory has an atomic backing design.
+        let bytes = [0x0F, 0xB1, 0x08];
+        let memory_insn = decode(ENTRY, |address| {
+            bytes.get((address - ENTRY) as usize).copied().ok_or(())
+        })
+        .unwrap();
+        assert!(!is_native(&memory_insn));
     }
 
     #[test]

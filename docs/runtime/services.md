@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 458 |
+| Services with a declared ABI | 461 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 443 |
-| Unique handler implementations | 399 |
+| Generated adapters | 446 |
+| Unique handler implementations | 402 |
 | Implemented | 141 |
-| Partial | 317 |
+| Partial | 320 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 458 |
-| API-set aliases (not services) | 405 |
+| Conformance-tested through guest dispatch | 461 |
+| API-set aliases (not services) | 442 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -468,12 +468,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!CreateMutexA` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
-| `kernel32.dll!CreateMutexW` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
-| `kernel32.dll!CreateMutexExA` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
-| `kernel32.dll!CreateMutexExW` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
-| `kernel32.dll!ReleaseMutex` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-mutex handle and ERROR_NOT_OWNER for a thread that does not own the recursion, exactly as documented |
+| `kernel32.dll!ReadFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero with ERROR_NOT_SUPPORTED for the overlapped form or a blocking pipe read the synchronous world cannot serve, ERROR_ACCESS_DENIED for a write-end read, a read without access or a directory handle, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer or count the guest cannot write, and the broken-pipe error when the read end is gone, exactly as documented |
+| `kernel32.dll!WriteFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero with ERROR_NOT_SUPPORTED for the overlapped form, ERROR_ACCESS_DENIED for a read-end write or a write without access, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer the guest cannot read, and disk-full when the transfer would exceed the machine's byte budget, exactly as documented |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
+| `kernel32.dll!GetStartupInfoW` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
+| `kernel32.dll!GetCommandLineA` | `() -> ptr` | partial | never; the process code page is always UTF-8 |
+| `kernel32.dll!GetCommandLineW` | `() -> ptr` | partial | never |
+| `ucrtbase.dll!_get_narrow_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the narrow command line, as the CRT winmain startup consumes it |
+| `ucrtbase.dll!_get_wide_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the wide command line |

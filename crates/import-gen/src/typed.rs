@@ -574,7 +574,7 @@ pub fn generate_rust(services: &[Service]) -> String {
         };
         let _ = writeln!(
             out,
-            "        let mut context = ServiceContext {{ state: &s, memory, teb: cpu.gs_base }};\n        {binding} = handlers::{}(&mut context{names})?;\n        {place}\n    }});",
+            "        let mut context = ServiceContext {{ state: &s, state_arc: &s, memory, teb: cpu.gs_base }};\n        {binding} = handlers::{}(&mut context{names})?;\n        {place}\n    }});",
             service.handler
         );
         if let Some((ordinal, _)) = &service.ordinal {

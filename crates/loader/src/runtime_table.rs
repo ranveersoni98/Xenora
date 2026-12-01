@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 458] = [
+pub static SERVICES: [ServiceMetadata; 461] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4956,58 +4956,25 @@ pub static SERVICES: [ServiceMetadata; 458] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "CreateMutexA",
-        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "initial_owner", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        symbol: "ReadFile",
+        parameters: &[Parameter { name: "file", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "transferred", kind: "ptr" }, Parameter { name: "overlapped", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented",
-        reference: "synchapi.h CreateMutexA",
-        tests: &["kernel32_mutex_narrow::the_narrow_mutex_forms_validate_and_create_exactly_as_the_wide_ones"],
+        aliases: &[],
+        failure: "zero with ERROR_NOT_SUPPORTED for the overlapped form or a blocking pipe read the synchronous world cannot serve, ERROR_ACCESS_DENIED for a write-end read, a read without access or a directory handle, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer or count the guest cannot write, and the broken-pipe error when the read end is gone, exactly as documented",
+        reference: "fileapi.h ReadFile",
+        tests: &["runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file", "crt_files::a_file_written_through_a_c_stream_is_read_through_win32"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "CreateMutexW",
-        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "initial_owner", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        symbol: "WriteFile",
+        parameters: &[Parameter { name: "file", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "transferred", kind: "ptr" }, Parameter { name: "overlapped", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented",
-        reference: "synchapi.h CreateMutexW",
-        tests: &["runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "CreateMutexExA",
-        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "access", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented",
-        reference: "synchapi.h CreateMutexExA",
-        tests: &["kernel32_mutex_narrow::the_narrow_mutex_forms_validate_and_create_exactly_as_the_wide_ones"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "CreateMutexExW",
-        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "access", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented",
-        reference: "synchapi.h CreateMutexExW",
-        tests: &["runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "ReleaseMutex",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a foreign or non-mutex handle and ERROR_NOT_OWNER for a thread that does not own the recursion, exactly as documented",
-        reference: "synchapi.h ReleaseMutex",
-        tests: &["runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads"],
+        aliases: &[],
+        failure: "zero with ERROR_NOT_SUPPORTED for the overlapped form, ERROR_ACCESS_DENIED for a read-end write or a write without access, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer the guest cannot read, and disk-full when the transfer would exceed the machine's byte budget, exactly as documented",
+        reference: "fileapi.h WriteFile",
+        tests: &["runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file", "crt_files::a_file_written_through_win32_is_read_through_a_c_stream"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -5053,6 +5020,72 @@ pub static SERVICES: [ServiceMetadata; 458] = [
         reference: "synchapi.h WakeByAddressAll",
         tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetStartupInfoA",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll", "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll", "api-ms-win-core-processthreads-l1-1-4.dll", "api-ms-win-core-processthreads-l1-1-5.dll", "api-ms-win-core-processthreads-l1-1-6.dll", "api-ms-win-core-processthreads-l1-1-7.dll", "api-ms-win-core-processthreads-l1-1-8.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll"],
+        failure: "never; the structure that cannot be written stops the guest — no window, console or handle follows from it",
+        reference: "Microsoft Learn, GetStartupInfoA and STARTUPINFOA",
+        tests: &["startup_info::a_c_program_reads_the_startup_information_it_was_given"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetStartupInfoW",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll", "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll", "api-ms-win-core-processthreads-l1-1-4.dll", "api-ms-win-core-processthreads-l1-1-5.dll", "api-ms-win-core-processthreads-l1-1-6.dll", "api-ms-win-core-processthreads-l1-1-7.dll", "api-ms-win-core-processthreads-l1-1-8.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll"],
+        failure: "never; the structure that cannot be written stops the guest — no window, console or handle follows from it",
+        reference: "Microsoft Learn, GetStartupInfoW and STARTUPINFOW",
+        tests: &["startup_info::a_c_program_reads_the_startup_information_it_was_given"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetCommandLineA",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll", "api-ms-win-core-processenvironment-l1-2-0.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll"],
+        failure: "never; the process code page is always UTF-8",
+        reference: "Microsoft Learn, GetCommandLineA",
+        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetCommandLineW",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll", "api-ms-win-core-processenvironment-l1-2-0.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll"],
+        failure: "never",
+        reference: "Microsoft Learn, GetCommandLineW",
+        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_get_narrow_winmain_command_line",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll"],
+        failure: "never; the argument tail of the narrow command line, as the CRT winmain startup consumes it",
+        reference: "Microsoft CRT startup source, _get_narrow_winmain_command_line",
+        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_get_wide_winmain_command_line",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll"],
+        failure: "never; the argument tail of the wide command line",
+        reference: "Microsoft CRT startup source, _get_wide_winmain_command_line",
+        tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -5062,7 +5095,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.bool32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::set_process_priority_boost(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5071,14 +5104,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.out::<4>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::get_process_priority_boost(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetCurrentProcess", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_current_process(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -5086,28 +5119,28 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "GetProcessId", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_process_id(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetCurrentThread", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_current_thread(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetCurrentProcessId", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_current_process_id(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetCurrentThreadId", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_current_thread_id(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -5117,7 +5150,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.bool32(1)?;
         let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::open_thread(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5125,7 +5158,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "GetThreadPriority", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::get_thread_priority(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5134,7 +5167,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::set_thread_priority(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5142,7 +5175,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "CloseHandle", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::close_handle(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5153,7 +5186,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::create_pipe(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -5161,7 +5194,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "GetSystemTimeAsFileTime", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.out::<8>(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::get_system_time_as_file_time(&mut context, a0)?;
         Ok(0)
     });
@@ -5169,7 +5202,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "__acrt_iob_func", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::standard_stream(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5181,7 +5214,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::vfprintf(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
@@ -5194,7 +5227,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.u64(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::vsscanf(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -5206,7 +5239,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::vfscanf(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
@@ -5219,7 +5252,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.u64(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::vsprintf(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -5232,7 +5265,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.u64(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::vswprintf(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -5245,7 +5278,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.u64(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::vsprintf_s(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -5257,7 +5290,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::vfprintf_s(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
@@ -5265,7 +5298,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "putchar", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::putchar(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5273,7 +5306,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "puts", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::puts(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5284,7 +5317,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::fwrite(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -5293,7 +5326,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fputs(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5301,7 +5334,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "fflush", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fflush(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5312,7 +5345,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.i32(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::setvbuf(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -5321,7 +5354,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::setbuf(&mut context, a0, a1)?;
         Ok(0)
     });
@@ -5337,7 +5370,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         // layer, so the stream half of the pipe trigger fires here as the
         // `_read` wiring does.
         crate::services::crt::run_pending_writer_for_stream(&s, a3, memory);
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::fread(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -5345,7 +5378,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "fgetc", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fgetc(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5355,7 +5388,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
         let a2 = call.i32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fseek(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5363,7 +5396,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "ftell", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::ftell(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5371,7 +5404,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "rewind", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::rewind(&mut context, a0)?;
         Ok(0)
     });
@@ -5380,7 +5413,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::fopen(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5388,7 +5421,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "fclose", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fclose(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5398,7 +5431,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::fgets(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5407,7 +5440,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::fputws(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5417,7 +5450,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::fgetws(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5425,7 +5458,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "putwchar", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::putwchar(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5434,21 +5467,21 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::fputwc(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "getwchar", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::getwchar(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "getchar", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::getchar(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -5456,7 +5489,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "ferror", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::ferror(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5464,7 +5497,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "feof", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::feof(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5474,7 +5507,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fopen_s(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5482,7 +5515,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "clearerr", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::clearerr(&mut context, a0)?;
         Ok(0)
     });
@@ -5490,7 +5523,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_ftelli64", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_ftelli64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5500,7 +5533,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.i32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_fseeki64(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5509,7 +5542,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fgetpos(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5518,7 +5551,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fsetpos(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5526,7 +5559,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "remove", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::remove(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5535,14 +5568,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::rename(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "tmpfile", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::tmpfile(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -5550,7 +5583,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "tmpnam", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::tmpnam(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5560,7 +5593,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
         let a2 = call.i32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_open(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5570,7 +5603,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.i32(0)?;
         let a1 = call.i32(1)?;
         let a2 = call.i32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_locking(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5578,7 +5611,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_commit", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_commit(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5586,7 +5619,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_close", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_close(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5601,7 +5634,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         if a0 >= 0 {
             crate::services::crt::run_pending_writer_for_fd(&s, a0 as u32, memory);
         }
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_read(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5611,7 +5644,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_write(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5621,7 +5654,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.i32(0)?;
         let a1 = call.i32(1)?;
         let a2 = call.i32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_lseek(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5629,7 +5662,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_fileno", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_fileno(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5637,7 +5670,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_isatty", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_isatty(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5647,7 +5680,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.i32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_lseeki64(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5656,7 +5689,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_open_osfhandle(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5664,7 +5697,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_get_osfhandle", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_get_osfhandle(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5672,7 +5705,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_filbuf", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_filbuf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5681,7 +5714,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_flsbuf(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5690,7 +5723,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::ungetc(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5698,7 +5731,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_telli64", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_telli64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5707,7 +5740,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_setmode(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5715,7 +5748,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_dup", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_dup(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5724,7 +5757,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_dup2(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5733,7 +5766,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_creat(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5741,7 +5774,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_mktemp", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_mktemp(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5750,7 +5783,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_fdopen(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5759,7 +5792,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_fstat64(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5767,7 +5800,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_mkdir", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_mkdir(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5775,7 +5808,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_rmdir", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_rmdir(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5785,7 +5818,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.i32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_pipe(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5793,7 +5826,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_gmtime64", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_gmtime64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5801,7 +5834,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_localtime64", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_gmtime64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5809,7 +5842,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_mktime64", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_mktime64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5817,7 +5850,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "asctime", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::asctime(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5825,7 +5858,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_ctime64", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_ctime64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5835,7 +5868,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::asctime_s(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5845,14 +5878,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::_ctime64_s(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "clock", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::clock(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -5861,7 +5894,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::_difftime64(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5872,7 +5905,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::strftime(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -5880,7 +5913,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "gmtime", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_gmtime64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5888,7 +5921,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "localtime", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_gmtime64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5896,7 +5929,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "mktime", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_mktime64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5904,7 +5937,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "ctime", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_ctime64(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -5914,7 +5947,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::_ctime64_s(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5923,7 +5956,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::_difftime64(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5932,7 +5965,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::file_time_to_local_file_time(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5942,7 +5975,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::mbtowc(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5951,7 +5984,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::wctomb(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5960,7 +5993,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::mblen(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -5970,7 +6003,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mbstowcs(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5980,7 +6013,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::wcstombs(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -5991,7 +6024,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mbsrtowcs(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -6002,7 +6035,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::wcsrtombs(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -6011,7 +6044,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::iswctype(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6019,7 +6052,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "iswalpha", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::iswalpha(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6027,7 +6060,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "iswdigit", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::iswdigit(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6035,7 +6068,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "iswalnum", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::iswalnum(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6043,7 +6076,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "iswlower", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::iswlower(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6051,7 +6084,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "iswupper", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::iswupper(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6059,7 +6092,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "iswspace", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::iswspace(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6067,7 +6100,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "towlower", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::towlower(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6075,7 +6108,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "towupper", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::towupper(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6083,7 +6116,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "isalpha", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::isalpha(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6091,7 +6124,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "isdigit", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::isdigit(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6099,7 +6132,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "isalnum", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::isalnum(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6107,7 +6140,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "islower", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::islower(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6115,7 +6148,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "isupper", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::isupper(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6123,7 +6156,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "isspace", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::isspace(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6131,7 +6164,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "ispunct", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::ispunct(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6139,7 +6172,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "iscntrl", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::iscntrl(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6147,7 +6180,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "isprint", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::isprint(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6155,7 +6188,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "isgraph", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::isgraph(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6163,7 +6196,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "isblank", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::isblank(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6171,7 +6204,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "isxdigit", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::isxdigit(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6179,7 +6212,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "tolower", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::tolower(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6187,7 +6220,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "toupper", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::toupper(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6195,7 +6228,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "atoi", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::atoi(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6203,7 +6236,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "atof", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::atof(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6213,7 +6246,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::wcsncat(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -6222,7 +6255,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::wcscpy(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6232,7 +6265,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wcsnicmp(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -6240,7 +6273,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_wcsdup", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_wcsdup(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6248,7 +6281,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_strdup", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_strdup(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6257,7 +6290,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_wfopen(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6266,7 +6299,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_wfopen(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6274,7 +6307,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_unlink", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_unlink(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6282,7 +6315,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcrt.dll", "_unlink", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_unlink(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6290,7 +6323,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_wunlink", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wunlink(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6298,7 +6331,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcrt.dll", "_wunlink", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wunlink(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6307,7 +6340,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_access(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6316,7 +6349,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_access(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6325,7 +6358,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_waccess(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6334,7 +6367,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_waccess(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6342,7 +6375,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_wmkdir", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wmkdir(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6350,7 +6383,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcrt.dll", "_wmkdir", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wmkdir(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6359,7 +6392,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_chmod(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6368,7 +6401,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_chmod(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6377,7 +6410,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wchmod(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6386,7 +6419,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wchmod(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6395,7 +6428,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wstat64i32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6404,7 +6437,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wstat64i32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6414,7 +6447,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::_assert(&mut context, a0, a1, a2)?;
         Ok(0)
     });
@@ -6427,7 +6460,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u32(4)?;
         let a5 = call.u64(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::_beginthreadex(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -6435,7 +6468,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_endthreadex", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::_endthreadex(&mut context, a0)?;
         Ok(0)
     });
@@ -6443,7 +6476,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "perror", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::perror(&mut context, a0)?;
         Ok(0)
     });
@@ -6452,7 +6485,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fputc(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6461,7 +6494,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::fputc(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6469,14 +6502,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "strerror", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::strerror(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "localeconv", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::localeconv(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -6487,7 +6520,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.i32(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mbrtowc(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -6497,7 +6530,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::wcrtomb(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -6506,7 +6539,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_lock_file(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6514,14 +6547,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_unlock_file", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_unlock_file(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetLastError", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_last_error(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -6529,7 +6562,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "SetLastError", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::set_last_error(&mut context, a0)?;
         Ok(0)
     });
@@ -6542,7 +6575,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.i32(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.i32(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::multibyte_to_wide_char(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -6557,21 +6590,21 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a5 = call.i32(5)?;
         let a6 = call.u64(6)?;
         let a7 = call.u64(7)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::wide_char_to_multibyte(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetACP", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_ansi_codepage(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetOEMCP", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_oem_codepage(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -6579,7 +6612,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "IsValidCodePage", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::is_valid_codepage(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6588,28 +6621,28 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.out::<18>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::get_codepage_info(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetSystemDefaultLCID", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_system_default_lcid(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetUserDefaultLCID", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_user_default_lcid(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetUserDefaultLangID", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_user_default_langid(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -6618,7 +6651,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::get_user_default_locale_name(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6629,7 +6662,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u32(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.i32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::get_locale_info_w(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -6640,7 +6673,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u32(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.i32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::get_locale_info_a(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -6651,7 +6684,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u32(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.i32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::get_locale_info_ex(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -6659,7 +6692,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "lstrlenA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::lstrlen_a(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6667,7 +6700,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "lstrlenW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::lstrlen_w(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6676,7 +6709,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lstrcpy_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6685,7 +6718,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::lstrcmp_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6694,7 +6727,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::lstrcmp_w(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6703,7 +6736,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::lstrcmpi_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6716,7 +6749,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.i32(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.i32(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::compare_string_a(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -6729,7 +6762,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.i32(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.i32(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::compare_string_w(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -6740,7 +6773,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.i32(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::get_string_type_w(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -6753,7 +6786,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.i32(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.i32(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::lcmap_string_w(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -6761,7 +6794,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "GetStdHandle", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_std_handle(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6770,21 +6803,21 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::set_std_handle(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetConsoleCP", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_console_cp(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetConsoleOutputCP", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_console_output_cp(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -6793,7 +6826,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::get_console_mode(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6802,7 +6835,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::set_console_mode(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6814,7 +6847,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::write_console_a(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
@@ -6826,7 +6859,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::write_console_w(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
@@ -6838,28 +6871,28 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::read_console_a(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "__p___argc", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::argc_pointer(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "__p___argv", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::argv_pointer(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "__p__environ", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::environ_pointer(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -6867,14 +6900,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_configure_narrow_argv", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::configure_narrow_argv(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "_initialize_narrow_environment", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::initialize_narrow_environment(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -6885,7 +6918,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u32(2)?;
         let a3 = call.u32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::virtual_alloc(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -6895,7 +6928,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::virtual_free(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -6906,7 +6939,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u32(2)?;
         let a3 = call.out::<4>(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::virtual_protect(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -6916,7 +6949,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.out::<48>(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::virtual_query(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -6924,7 +6957,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "sqrt", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::sqrt(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6932,7 +6965,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "sqrtf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::sqrtf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6940,7 +6973,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "fabs", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::fabs(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6948,7 +6981,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "fabsf", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::fabsf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6956,7 +6989,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "acos", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::acos(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6964,7 +6997,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "asin", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::asin(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6972,7 +7005,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "atan", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::atan(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -6981,7 +7014,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::atan2(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6990,7 +7023,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
         let a1 = call.f32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::atan2f(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -6998,7 +7031,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "cbrt", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::cbrt(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7006,7 +7039,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "ceil", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::ceil(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7014,7 +7047,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "ceilf", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::ceilf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7023,7 +7056,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::copysign(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7031,7 +7064,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "cos", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::cos(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7039,7 +7072,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "cosf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::cosf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7047,7 +7080,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "cosh", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::cosh(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7055,7 +7088,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "erf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::erf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7063,7 +7096,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "exp", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::exp(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7071,7 +7104,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "expf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::expf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7079,7 +7112,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "exp2", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::exp2(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7087,7 +7120,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "expm1", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::expm1(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7096,7 +7129,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::fdim(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7104,7 +7137,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "floor", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::floor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7112,7 +7145,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "floorf", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::floorf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7121,7 +7154,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::fmax(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7130,7 +7163,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::fmin(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7139,7 +7172,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::fmod(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7148,7 +7181,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
         let a1 = call.f32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::fmodf(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7157,7 +7190,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.out::<4>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::frexp(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7166,7 +7199,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::ldexp(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7175,7 +7208,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::hypot(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7183,7 +7216,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "llround", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::llround(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7191,7 +7224,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "log", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::log(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7199,7 +7232,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "logf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::logf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7207,7 +7240,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "log10", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::log10(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7215,7 +7248,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "log1p", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::log1p(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7223,7 +7256,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "log2", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::log2(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7231,7 +7264,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "lround", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::lround(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7239,7 +7272,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "lroundf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::lroundf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7248,7 +7281,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.out::<8>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::modf(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7257,7 +7290,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
         let a1 = call.out::<4>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::modff(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7265,7 +7298,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "nearbyint", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::nearbyint(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7274,7 +7307,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
         let a1 = call.f32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::nextafterf(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7283,7 +7316,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::pow(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7292,7 +7325,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
         let a1 = call.f32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::powf(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7301,7 +7334,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::remainder(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7310,7 +7343,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
         let a1 = call.f32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::remainderf(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7318,7 +7351,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "rint", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::rint(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7326,7 +7359,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "round", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::round(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7334,7 +7367,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "roundf", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::roundf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7342,7 +7375,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "sin", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::sin(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7350,7 +7383,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "sinf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::sinf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7358,7 +7391,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "sinh", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::sinh(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7366,7 +7399,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "tan", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::tan(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7374,7 +7407,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "tanf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::tanf(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7382,7 +7415,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "tanh", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::tanh(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7390,7 +7423,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "tgamma", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::tgamma(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7398,7 +7431,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "trunc", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float64 = handlers::trunc(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7406,7 +7439,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_set_app_type", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::set_app_type(&mut context, a0)?;
         Ok(0)
     });
@@ -7414,7 +7447,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_set_new_mode", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::set_new_mode(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7422,7 +7455,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_configthreadlocale", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::configure_thread_locale(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7430,7 +7463,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "__setusermatherr", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::set_user_math_error(&mut context, a0)?;
         Ok(0)
     });
@@ -7438,7 +7471,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_set_invalid_parameter_handler", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::set_invalid_parameter_handler(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7446,21 +7479,21 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("ucrtbase.dll", "_set_fmode", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::set_file_mode(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "__p__fmode", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::file_mode_pointer(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "__p__commode", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::commit_mode_pointer(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -7469,7 +7502,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::signal(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7477,7 +7510,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "SetUnhandledExceptionFilter", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::set_unhandled_exception_filter(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7485,7 +7518,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcrt.dll", "__set_app_type", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::set_app_type(&mut context, a0)?;
         Ok(0)
     });
@@ -7497,14 +7530,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let a3 = call.i32(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::getmainargs(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("msvcrt.dll", "___mb_cur_max_func", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::mb_cur_max_legacy(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -7512,7 +7545,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcrt.dll", "_amsg_exit", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.i32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::amsg_exit(&mut context, a0)?;
         Ok(0)
     });
@@ -7522,7 +7555,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::environment_variable_narrow(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -7532,14 +7565,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::environment_variable_wide(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetConsoleWindow", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::console_window(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -7547,7 +7580,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "SetConsoleTitleW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::set_console_title_wide(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7556,7 +7589,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::console_title_wide(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7564,7 +7597,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "SetConsoleTitleA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::set_console_title_narrow(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7573,14 +7606,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::console_title_narrow(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "_getpid", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::crt_getpid(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -7588,7 +7621,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("combase.dll", "CoInitialize", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_initialize(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7597,14 +7630,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_initialize_ex(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("combase.dll", "CoUninitialize", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_uninitialize(&mut context)?;
         Ok(0)
     });
@@ -7612,7 +7645,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("combase.dll", "CoCreateGuid", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.out::<16>(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_create_guid(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7622,7 +7655,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.i32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::string_from_guid2(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -7631,7 +7664,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.out::<16>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::clsid_from_string(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7640,7 +7673,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.out::<16>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::iid_from_string(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7648,7 +7681,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("combase.dll", "CoTaskMemAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::co_task_mem_alloc(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7656,7 +7689,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("combase.dll", "CoTaskMemFree", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_task_mem_free(&mut context, a0)?;
         Ok(0)
     });
@@ -7665,7 +7698,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::co_task_mem_realloc(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7677,7 +7710,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_create_instance(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
@@ -7689,7 +7722,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_get_class_object(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
@@ -7702,7 +7735,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u32(4)?;
         let a5 = call.u64(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_create_instance_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -7710,7 +7743,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("combase.dll", "PropVariantClear", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::prop_variant_clear(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7718,7 +7751,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("libstdc++-6.dll", "__cxa_guard_acquire", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::cxx_guard_acquire(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7726,7 +7759,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("libstdc++-6.dll", "__cxa_guard_release", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::cxx_guard_release(&mut context, a0)?;
         Ok(0)
     });
@@ -7734,7 +7767,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("libstdc++-6.dll", "__cxa_guard_abort", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::cxx_guard_abort(&mut context, a0)?;
         Ok(0)
     });
@@ -7744,7 +7777,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::xaudio2_create(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -7755,7 +7788,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u32(1)?;
         let a2 = call.u32(2)?;
         let a3 = call.u32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::xaudio2_create_with_version_info(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -7782,7 +7815,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.u32(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_date_format_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
@@ -7795,14 +7828,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
         let a5 = call.u32(5)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_time_format_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "TlsAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::tls_alloc(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -7810,7 +7843,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "TlsFree", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::tls_free(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7818,7 +7851,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "TlsGetValue", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::tls_get_value(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7826,7 +7859,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "TlsGetValue2", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::tls_get_value2(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7835,7 +7868,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::tls_set_value(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7843,7 +7876,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "FlsAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::fls_alloc(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7851,7 +7884,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "FlsGetValue", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::fls_get_value(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7860,7 +7893,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::fls_set_value(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7868,7 +7901,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Cnd_init_in_situ", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_init_in_situ(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7876,7 +7909,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Cnd_destroy_in_situ", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_destroy_in_situ(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7884,7 +7917,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Cnd_init", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_init(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7892,7 +7925,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Cnd_destroy", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_destroy(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7901,7 +7934,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_wait(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7911,7 +7944,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_timedwait(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -7919,7 +7952,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Cnd_signal", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_signal(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7927,7 +7960,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Cnd_broadcast", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_broadcast(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -7937,7 +7970,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_register_at_thread_exit(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -7945,14 +7978,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Cnd_unregister_at_thread_exit", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_unregister_at_thread_exit(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "_Cnd_do_broadcast_at_thread_exit", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::cnd_do_broadcast_at_thread_exit(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -7969,7 +8002,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_bool(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7978,7 +8011,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_i16(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7987,7 +8020,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_u16(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -7996,7 +8029,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_i32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8005,7 +8038,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_u32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8014,7 +8047,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_i32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8023,7 +8056,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_u32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8032,7 +8065,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_i64(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8041,7 +8074,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_u64(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8050,7 +8083,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.f32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_float(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8059,7 +8092,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_double(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8068,7 +8101,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_double(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8077,7 +8110,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ostream_insert_ptr(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8086,7 +8119,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::init_cnt_func(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -8098,7 +8131,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::init_static_ctor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8106,7 +8139,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "??0Init@ios_base@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::init_public_ctor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8114,7 +8147,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::init_dtor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8122,7 +8155,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "??1Init@ios_base@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::init_dtor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8131,7 +8164,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "?xalloc@ios_base@std@@SAHXZ", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_xalloc(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -8140,7 +8173,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_findarr(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8149,7 +8182,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_iword(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8158,7 +8191,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_pword(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8167,7 +8200,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_flags(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8176,7 +8209,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_setf(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8186,7 +8219,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_setf_masked(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8195,7 +8228,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_unsetf(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8204,7 +8237,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_precision(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8213,7 +8246,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_width(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8222,7 +8255,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ios_fill(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8231,7 +8264,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_i16(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8240,7 +8273,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_u16(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8249,7 +8282,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_i32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8258,7 +8291,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_u32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8267,7 +8300,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_i32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8276,7 +8309,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_u32(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8285,7 +8318,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_i64(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8294,7 +8327,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_u64(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8303,7 +8336,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_bool(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8312,7 +8345,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_init_in_situ(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8320,7 +8353,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtx_destroy_in_situ", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_destroy_in_situ(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8329,7 +8362,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_init(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8337,7 +8370,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtx_destroy", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_destroy(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8345,7 +8378,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtx_lock", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_lock(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8353,7 +8386,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtx_trylock", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_trylock(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8362,7 +8395,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_timedlock(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8370,7 +8403,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtx_unlock", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_unlock(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8378,7 +8411,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtx_current_owns", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_current_owns(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8386,7 +8419,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtx_getconcrtcs", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_getconcrtcs(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8395,7 +8428,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::locale_name_to_lcid(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8404,7 +8437,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.i32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::get_user_default_geo_name(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8412,7 +8445,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtxinit", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_legacy_init(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8420,7 +8453,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtxdst", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_dst(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8428,7 +8461,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtxlock", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_legacy_lock(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8436,35 +8469,35 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Mtxunlock", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::mtx_legacy_unlock(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "_lock_locales", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lock_locales(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "_unlock_locales", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::unlock_locales(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "_lock_locales", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lock_locales(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "_unlock_locales", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::unlock_locales(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -8472,7 +8505,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "??0_Lockit@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lockit_ctor_default(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8481,7 +8514,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lockit_ctor_kind(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8489,7 +8522,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "??1_Lockit@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lockit_dtor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8497,7 +8530,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "?_Lockit_ctor@_Lockit@std@@SAXH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lockit_legacy_ctor_kind(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8505,14 +8538,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "?_Lockit_dtor@_Lockit@std@@SAXH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lockit_legacy_dtor_kind(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lockit_static_ctor_object(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -8521,7 +8554,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lockit_static_ctor_object_kind(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8529,7 +8562,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::lockit_static_dtor_object(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8539,7 +8572,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::locinfo_ctor(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8547,14 +8580,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "??1_Locinfo@std@@QEAA@XZ", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::locinfo_dtor(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "_Xtime_get_ticks", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::xtime_get_ticks(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -8562,7 +8595,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Xtime_diff_to_millis", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::xtime_diff_to_millis(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8571,7 +8604,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::xtime_diff_to_millis2(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8580,21 +8613,21 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::xtime_get(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "_Query_perf_counter", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::query_perf_counter(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("msvcp140.dll", "_Query_perf_frequency", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::query_perf_frequency(&mut context)?;
         Ok(result.place(cpu))
     });
@@ -8603,7 +8636,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_f32_fp(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8612,7 +8645,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_f64_fp(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8621,7 +8654,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_f64_fp(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8630,7 +8663,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::istream_extract_ptr_fp(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8638,7 +8671,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("msvcp140.dll", "_Getctype", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ctype_getctype(&mut context, a0)?;
         Ok(result.place(cpu))
     });
@@ -8647,7 +8680,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ctype_tolower(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8656,7 +8689,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::ctype_toupper(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8667,7 +8700,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_stream_buffer_pointers(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -8676,7 +8709,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.out::<16>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_state(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8685,7 +8718,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.out::<16>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_state(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8694,7 +8727,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.out::<16>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_state(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8703,7 +8736,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.out::<16>(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_state(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8712,7 +8745,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_set_state(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8721,7 +8754,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_set_state(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8730,7 +8763,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_set_state(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8739,7 +8772,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
         let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_set_state(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8749,7 +8782,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<20>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_capabilities(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8759,7 +8792,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<20>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_capabilities(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8769,7 +8802,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<20>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_capabilities(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8779,7 +8812,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<20>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_capabilities(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8787,7 +8820,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("xinput1_3.dll", "XInputEnable", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.bool32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::xinput_enable(&mut context, a0)?;
         Ok(0)
     });
@@ -8795,7 +8828,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("xinput1_4.dll", "XInputEnable", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.bool32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::xinput_enable(&mut context, a0)?;
         Ok(0)
     });
@@ -8803,7 +8836,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("xinputuap.dll", "XInputEnable", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.bool32(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::xinput_enable(&mut context, a0)?;
         Ok(0)
     });
@@ -8813,7 +8846,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<8>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_keystroke(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8823,7 +8856,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<8>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_keystroke(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8833,7 +8866,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<8>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_keystroke(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8843,7 +8876,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<2>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_battery_information(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8853,7 +8886,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<2>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_battery_information(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8863,7 +8896,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.u32(1)?;
         let a2 = call.out::<2>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_battery_information(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8875,7 +8908,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_audio_device_ids(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
@@ -8887,7 +8920,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_audio_device_ids(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
@@ -8897,7 +8930,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.out::<16>(1)?;
         let a2 = call.out::<16>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_dsound_audio_device_guids(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
@@ -8907,58 +8940,32 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u32(0)?;
         let a1 = call.out::<16>(1)?;
         let a2 = call.out::<16>(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_dsound_audio_device_guids(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "CreateMutexA", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "ReadFile", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::create_mutex_a(&mut context, a0, a1, a2)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "CreateMutexW", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::create_mutex_w(&mut context, a0, a1, a2)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "CreateMutexExA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
+        let a2 = call.u32(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::create_mutex_ex_a(&mut context, a0, a1, a2, a3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_file(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "CreateMutexExW", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "WriteFile", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
+        let a2 = call.u32(2)?;
         let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::create_mutex_ex_w(&mut context, a0, a1, a2, a3)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "ReleaseMutex", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::release_mutex(&mut context, a0)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::write_file(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -8966,7 +8973,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
         let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::nexttowardf(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
@@ -8977,7 +8984,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let result: bool = handlers::wait_on_address(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
@@ -8985,7 +8992,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "WakeByAddressSingle", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::wake_by_address_single(&mut context, a0)?;
         Ok(0)
     });
@@ -8993,9 +9000,53 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     registry.register_with_status("kernel32.dll", "WakeByAddressAll", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
         let () = handlers::wake_by_address_all(&mut context, a0)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetStartupInfoA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
+        let () = handlers::get_startup_info_a(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetStartupInfoW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
+        let () = handlers::get_startup_info_w(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetCommandLineA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_command_line_a(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetCommandLineW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_command_line_w(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_get_narrow_winmain_command_line", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_narrow_winmain(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_get_wide_winmain_command_line", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, state_arc: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_wide_winmain(&mut context)?;
+        Ok(result.place(cpu))
     });
     for service in &SERVICES {
         for alias in service.aliases {

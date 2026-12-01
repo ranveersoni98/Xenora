@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 904] = [
+pub static SERVICES: [ServiceMetadata; 913] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -9960,6 +9960,105 @@ pub static SERVICES: [ServiceMetadata; 904] = [
         reference: "synchapi.h SleepEx",
         tests: &["runtime_sysinfo::sleeping_advances_the_injected_clock"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlushProcessWriteBuffers",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll", "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll", "api-ms-win-core-processthreads-l1-1-4.dll", "api-ms-win-core-processthreads-l1-1-5.dll", "api-ms-win-core-processthreads-l1-1-6.dll", "api-ms-win-core-processthreads-l1-1-7.dll", "api-ms-win-core-processthreads-l1-1-8.dll", "kernelbase.dll"],
+        failure: "never of its own",
+        reference: "processthreadsapi.h FlushProcessWriteBuffers",
+        tests: &["runtime_process_diagnostics::canonical_services_find_the_main_image_and_record_a_barrier", "runtime_process_diagnostics::documented_api_sets_resolve_to_the_synthetic_services"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptOpenAlgorithmProvider",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "algorithm", kind: "ptr" }, Parameter { name: "implementation", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented",
+        reference: "bcrypt.h BCryptOpenAlgorithmProvider",
+        tests: &["runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes", "runtime_bcrypt::invalid_provider_arguments_leave_guest_memory_untouched"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptGenRandom",
+        parameters: &[Parameter { name: "provider", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable buffer or a system-preferred misuse, STATUS_INVALID_HANDLE for a foreign provider and STATUS_UNSUCCESSFUL when the host entropy source fails, exactly as documented",
+        reference: "bcrypt.h BCryptGenRandom",
+        tests: &["runtime_bcrypt::system_preferred_rng_and_algorithm_pseudo_handle_work_without_opening", "runtime_bcrypt::invalid_generation_leaves_buffers_and_foreign_handles_untouched"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptCloseAlgorithmProvider",
+        parameters: &[Parameter { name: "provider", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with STATUS_INVALID_PARAMETER for nonzero flags and STATUS_INVALID_HANDLE for a foreign or already-closed provider, exactly as documented",
+        reference: "bcrypt.h BCryptCloseAlgorithmProvider",
+        tests: &["runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateToolhelp32Snapshot",
+        parameters: &[Parameter { name: "flags", kind: "u64" }, Parameter { name: "pid", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOT_SUPPORTED for a snapshot kind other than the process enumeration, ERROR_INVALID_PARAMETER for a process id that is neither zero nor the one process, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented",
+        reference: "tlhelp32.h CreateToolhelp32Snapshot",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Process32FirstW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "entry", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented",
+        reference: "tlhelp32.h Process32FirstW",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Process32NextW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "entry", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented",
+        reference: "tlhelp32.h Process32NextW",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Process32First",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "entry", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented",
+        reference: "tlhelp32.h Process32First",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Process32Next",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "entry", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented",
+        reference: "tlhelp32.h Process32Next",
+        tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -17881,6 +17980,89 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::sleep_ex(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlushProcessWriteBuffers", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::flush_process_write_buffers(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptOpenAlgorithmProvider", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_open_algorithm_provider(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptGenRandom", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_gen_random(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptCloseAlgorithmProvider", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_close_algorithm_provider(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateToolhelp32Snapshot", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_toolhelp32_snapshot(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Process32FirstW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::process32_first_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Process32NextW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::process32_next_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Process32First", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::process32_first(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Process32Next", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::process32_next(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

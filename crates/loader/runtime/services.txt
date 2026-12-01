@@ -7496,3 +7496,79 @@ service kernel32.dll SleepEx(millis: u32, alertable: u64) -> u64
     ref synchapi.h SleepEx
     alias api-ms-win-core-synch-l1-1-0.dll
     test runtime_sysinfo::sleeping_advances_the_injected_clock
+
+service kernel32.dll FlushProcessWriteBuffers() -> u64
+    handler flush_process_write_buffers
+    status partial
+    fails never of its own
+    ref processthreadsapi.h FlushProcessWriteBuffers
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    alias api-ms-win-core-processthreads-l1-1-2.dll
+    alias api-ms-win-core-processthreads-l1-1-3.dll
+    alias api-ms-win-core-processthreads-l1-1-4.dll
+    alias api-ms-win-core-processthreads-l1-1-5.dll
+    alias api-ms-win-core-processthreads-l1-1-6.dll
+    alias api-ms-win-core-processthreads-l1-1-7.dll
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    alias kernelbase.dll
+    test runtime_process_diagnostics::canonical_services_find_the_main_image_and_record_a_barrier
+    test runtime_process_diagnostics::documented_api_sets_resolve_to_the_synthetic_services
+
+service bcrypt.dll BCryptOpenAlgorithmProvider(output: ptr, algorithm: ptr, implementation: ptr, flags: u64) -> u64
+    handler bcrypt_open_algorithm_provider
+    status partial
+    fails with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented
+    ref bcrypt.h BCryptOpenAlgorithmProvider
+    test runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes
+    test runtime_bcrypt::invalid_provider_arguments_leave_guest_memory_untouched
+
+service bcrypt.dll BCryptGenRandom(provider: ptr, buffer: ptr, length: u64, flags: u64) -> u64
+    handler bcrypt_gen_random
+    status partial
+    fails with STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable buffer or a system-preferred misuse, STATUS_INVALID_HANDLE for a foreign provider and STATUS_UNSUCCESSFUL when the host entropy source fails, exactly as documented
+    ref bcrypt.h BCryptGenRandom
+    test runtime_bcrypt::system_preferred_rng_and_algorithm_pseudo_handle_work_without_opening
+    test runtime_bcrypt::invalid_generation_leaves_buffers_and_foreign_handles_untouched
+
+service bcrypt.dll BCryptCloseAlgorithmProvider(provider: ptr, flags: u64) -> u64
+    handler bcrypt_close_algorithm_provider
+    status partial
+    fails with STATUS_INVALID_PARAMETER for nonzero flags and STATUS_INVALID_HANDLE for a foreign or already-closed provider, exactly as documented
+    ref bcrypt.h BCryptCloseAlgorithmProvider
+    test runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes
+
+service kernel32.dll CreateToolhelp32Snapshot(flags: u64, pid: u64) -> u64
+    handler create_toolhelp32_snapshot
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for a snapshot kind other than the process enumeration, ERROR_INVALID_PARAMETER for a process id that is neither zero nor the one process, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented
+    ref tlhelp32.h CreateToolhelp32Snapshot
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32FirstW(handle: ptr, entry: ptr) -> u64
+    handler process32_first_w
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented
+    ref tlhelp32.h Process32FirstW
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32NextW(handle: ptr, entry: ptr) -> u64
+    handler process32_next_w
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented
+    ref tlhelp32.h Process32NextW
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32First(handle: ptr, entry: ptr) -> u64
+    handler process32_first
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented
+    ref tlhelp32.h Process32First
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process
+
+service kernel32.dll Process32Next(handle: ptr, entry: ptr) -> u64
+    handler process32_next
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented
+    ref tlhelp32.h Process32Next
+    test runtime_snapshot::the_snapshot_enumerates_the_one_process

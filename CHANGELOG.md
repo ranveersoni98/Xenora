@@ -8,6 +8,12 @@ exact revision and known limitations.
 
 ### Added
 
+- The kernel32 toolhelp snapshot services `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, `Process32First` and `Process32Next` now generate from the typed runtime-service catalog (`#2133`).
+
+- `bcrypt.dll` now generates the CNG random-generation surface from the typed runtime-service catalog: `BCryptOpenAlgorithmProvider`, `BCryptGenRandom` and `BCryptCloseAlgorithmProvider` (`#2110`).
+
+- `kernel32.dll` now generates `FlushProcessWriteBuffers` from the typed runtime-service catalog with all nine documented processthreads API-set forwarders and the `kernelbase.dll` implementation-module forwarder, adding `kernelbase.dll` to `kernel32.dll` compatibility modules (#2107).
+
 - `kernel32.dll` now generates `Sleep` and `SleepEx` from the typed runtime-service catalog with their documented synchronization API-set forwarders (`#2104`).
 
 - Moved the remaining single-precision CRT math primitives — `_fdsign`, `_fdtest`, `_dtest`, `atanf`, `cbrtf`, `erff`, `exp2f`, `log10f`, `log2f`, `sinhf`, `acosf` and `asinf` — from handwritten registrations into the typed runtime-service catalog (`#2189`).
@@ -70,6 +76,14 @@ exact revision and known limitations.
 ### Added
 
 - Overlapped synthetic-file handles can now be permanently associated with a completion port. Explicit-offset read and write transfers complete immediately where possible without moving the synchronous file position, queue FIFO IOCP packets with the documented key and overlapped pointer, and keep pending operations, event signaling, `GetOverlappedResult`, pipes and non-file endpoints as explicit refusals (#2303).
+
+- The translated graphics stages now accept the VOP3 `_e64` unary encodings
+  (`v_cvt_f32_i32/u32/ubyte*`, `v_trunc/ceil/rndne/floor_f32` and the bitwise
+  scans) through the existing unary expression and helper path. A new pixel
+  fixture computes ceil(0.25) = 1.0 and rndne(0.25) = 0.0 with `V_CEIL_F32`
+  and `V_RNDNE_F32` `_e64` and expects 255/0/255/255 pixels (#2334). The native
+  timeline test harness also constructs its errors through their public fields,
+  restoring compilation of the shared native GPU test target.
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 

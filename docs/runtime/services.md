@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 831 |
+| Services with a declared ABI | 833 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 816 |
-| Unique handler implementations | 746 |
+| Generated adapters | 818 |
+| Unique handler implementations | 748 |
 | Implemented | 196 |
-| Partial | 631 |
+| Partial | 633 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 831 |
-| API-set aliases (not services) | 690 |
+| Conformance-tested through guest dispatch | 833 |
+| API-set aliases (not services) | 692 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -850,3 +850,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!exit` | `(status: u32) -> void` | partial | never of its own; the service does not return at all |
 | `ucrtbase.dll!_initterm` | `(first: ptr, last: ptr) -> void` | partial | never of its own: initializer failures are ignored, exactly as the non-e contract documents |
 | `ucrtbase.dll!_initterm_e` | `(first: ptr, last: ptr) -> u32` | partial | with the failing initializer's answer, stopping the walk at the first failure |
+| `ucrtbase.dll!_cwait` | `(status: ptr, handle: u64, action: u32) -> u64` | partial | -1 with EINVAL when the handle is not a spawned child awaiting collection |
+| `msvcrt.dll!waitpid` | `(handle: u64, status: ptr, options: u32) -> u64` | partial | -1 with EINVAL when the handle is not a spawned child awaiting collection |

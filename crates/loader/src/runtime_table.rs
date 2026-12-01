@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 831] = [
+pub static SERVICES: [ServiceMetadata; 833] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -9156,6 +9156,29 @@ pub static SERVICES: [ServiceMetadata; 831] = [
         reference: "corecrt.h _initterm_e",
         tests: &["msvc_package_crt_lifecycle::cpp_global_initializers_and_module_exit_tables_run_in_order"],
     },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_cwait",
+        parameters: &[Parameter { name: "status", kind: "ptr" }, Parameter { name: "handle", kind: "u64" }, Parameter { name: "action", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-process-l1-1-0.dll", "msvcrt.dll"],
+        failure: "-1 with EINVAL when the handle is not a spawned child awaiting collection",
+        reference: "process.h _cwait",
+        tests: &["guest_spawn::nowait_children_are_collected_through_cwait_exactly_once"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "waitpid",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "status", kind: "ptr" }, Parameter { name: "options", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        // the POSIX-compatibility spelling of the same collection, handle first; absent from the UCRT import surface, legacy msvcrt only
+        aliases: &[],
+        failure: "-1 with EINVAL when the handle is not a spawned child awaiting collection",
+        reference: "process.h waitpid",
+        tests: &["waitpid_collects_with_the_handle_in_the_posix_position"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -16449,6 +16472,26 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
         let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
         handlers::initterm_e(&s, memory, teb, scratch, a0, a1)
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_cwait", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cwait(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "waitpid", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::waitpid(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
     });
     for service in &SERVICES {
         for alias in service.aliases {

@@ -853,8 +853,10 @@ impl ServicesState {
     }
 
     /// Register a finished `_P_NOWAIT` child, returning its synthetic
-    /// process handle.
-    pub(crate) fn finish_spawn_child(&self, status: u32) -> u64 {
+    /// process handle. Public for the integration tests that dispatch the
+    /// wait services directly, exactly as `set_spawn_image` is public for
+    /// the spawn fixtures.
+    pub fn finish_spawn_child(&self, status: u32) -> u64 {
         // The child becomes a real object-table handle: waitable, closeable
         // and re-openable through OpenProcess like any Windows process.
         let mut objects = self.objects.lock().expect("guest object state");
@@ -1383,7 +1385,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt_float::register(registry);
     crt::register_conio(registry);
 
-    crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
     files::register(registry, &state);
     crt_fpenv::register(registry);
@@ -3368,6 +3369,28 @@ pub(crate) mod handlers {
     /// _Thrd_hardware_concurrency: the documented processor-count answer.
     pub fn thrd_hardware_concurrency(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::msvc_thread::thrd_hardware_concurrency_typed(context.state)
+    }
+
+    /// `_cwait`: collect a `_P_NOWAIT` child exactly once, CRT argument order
+    /// (status pointer first, handle second).
+    pub fn cwait(
+        context: &mut ServiceContext<'_>,
+        status: u64,
+        handle: u64,
+        _action: u32,
+    ) -> Outcome<u64> {
+        super::crt::cwait_collect(context.state, context.memory, context.teb, status, handle)
+    }
+
+    /// `waitpid`: the POSIX-order spelling of the same collection, handle
+    /// first, as the legacy CRT exposes it.
+    pub fn waitpid(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        status: u64,
+        _options: u32,
+    ) -> Outcome<u64> {
+        super::crt::cwait_collect(context.state, context.memory, context.teb, status, handle)
     }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.

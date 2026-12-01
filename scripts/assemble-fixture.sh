@@ -19,7 +19,7 @@ fixtures='add bitwise-branch float-exact or shifts ashr
     scalar-alu vector-compare scalar-logic scalar-compare scalar-unary scalar-saveexec
     scalar-arith
     scalar-immediate vector-integer vector-compare-ft vector-vcc vop3-carry vop3-integer
-    vop3-compare vop3-compare64 vop3-compare-const vector-unary vector-compare-64 vector-compare-16 scalar-memory runtime-branch
+    vop3-compare vop3-compare64 vop3-compare-const vector-unary vector-compare-64 vector-compare-16 scalar-memory runtime-branch sopp-execnz
     vector-round vector-compare-f32 vop3-compare-f32
     vector-f32 vop3-float-975 vop3p-integer vop3p-dot vop3p-f16 vop3p-select llvm-xcheck
     vector-f32 vop3-float-975 llvm-xcheck

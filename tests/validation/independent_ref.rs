@@ -608,8 +608,11 @@ fn run_wave(
             .any(|(_, insn)| matches!(insn, Insn::FlatLoad { .. } | Insn::FlatStore { .. }));
     let mut write_proof = indexed.then(WriteProof::new);
     let mut scalar_dynamic = [false; 128];
+    let mut runtime_masks = [false; 128];
+    let mut mask_scc = false;
     let mut scc_dynamic = false;
     let mut proof_region_end = 0;
+    let mut runtime_branches = Vec::new();
     let mut lanes: Vec<Lane> = wave
         .iter()
         .enumerate()
@@ -659,6 +662,113 @@ fn run_wave(
             Err(error) => return Err(wave_error(&mut lanes, error)),
         };
 
+        let runtime_exec = scalar_dynamic[EXEC_LO];
+        let source_mask =
+            |src: Src| matches!(src, Src::Reg(reg) if runtime_masks[usize::from(reg)]);
+        let mask_source = match insn {
+            Insn::SMov(_, src) | Insn::SUnary(_, _, src) | Insn::SSaveExec(_, _, src) => {
+                source_mask(src)
+            }
+            Insn::SAlu(_, _, a, b) | Insn::SCmp(_, a, b) => source_mask(a) || source_mask(b),
+            Insn::SImm(opcode, dst, _) if opcode != 0 => runtime_masks[usize::from(dst)],
+            Insn::SCmp64(_, a, b) => [a, a + 1, b, b + 1]
+                .into_iter()
+                .any(|reg| runtime_masks[usize::from(reg)]),
+            Insn::SBitCmp(opcode, a, b) => {
+                runtime_masks[usize::from(a)]
+                    || runtime_masks[usize::from(b)]
+                    || (opcode >= 14 && runtime_masks[usize::from(a) + 1])
+            }
+            _ => false,
+        };
+        let reads_mask_scc = matches!(insn, Insn::SAlu(4 | 5 | 10, ..) | Insn::SImm(2, ..));
+        let saveexec = matches!(insn, Insn::SSaveExec(60..=62, ..));
+        let restore = matches!(insn, Insn::SMov(dst, Src::Reg(src)) if usize::from(dst) == EXEC_LO && src != 106 && runtime_masks[usize::from(src)]);
+        if (mask_source && !saveexec && !restore) || (reads_mask_scc && mask_scc) {
+            return Err(format!(
+                "{offset:#x}: scalar arithmetic on a run-time mask is unsupported"
+            ));
+        }
+        if let Insn::SMov(dst, Src::Reg(src)) = insn
+            && usize::from(dst) == EXEC_LO
+            && scalar_dynamic[usize::from(src)]
+            && !restore
+        {
+            return Err(format!(
+                "{offset:#x}: EXEC restore requires a saved run-time mask"
+            ));
+        }
+        if let Insn::SSaveExec(60..=62, _, Src::Reg(src)) = insn
+            && scalar_dynamic[usize::from(src)]
+            && !runtime_masks[usize::from(src)]
+        {
+            return Err(format!(
+                "{offset:#x}: EXEC-writing form requires a known or run-time mask source"
+            ));
+        }
+        if runtime_exec
+            && matches!(
+                insn,
+                Insn::Load { .. }
+                    | Insn::Store { .. }
+                    | Insn::FlatLoad { .. }
+                    | Insn::FlatStore { .. }
+                    | Insn::AtomicAdd { .. }
+                    | Insn::AtomicCmpSwap { .. }
+                    | Insn::SLoad { .. }
+                    | Insn::WaitRead
+                    | Insn::WaitWrite
+                    | Insn::WaitScalar
+                    | Insn::ImageSample { .. }
+                    | Insn::Ds(..)
+                    | Insn::Barrier
+            )
+        {
+            return Err(format!(
+                "{offset:#x}: memory and waits require a compile-time EXEC mask"
+            ));
+        }
+        if runtime_exec
+            && matches!(
+                insn,
+                Insn::VF16(..)
+                    | Insn::VPkrtz(..)
+                    | Insn::VFloatVop3(..)
+                    | Insn::VInt3(..)
+                    | Insn::VF16Vop3(..)
+                    | Insn::VF16TernaryVop3(..)
+                    | Insn::VPackB32F16(..)
+                    | Insn::VLdexpF16(..)
+                    | Insn::VTernaryVop3(..)
+                    | Insn::VPacked(..)
+                    | Insn::VPackedMad(..)
+                    | Insn::VPackedDot(..)
+                    | Insn::VPackedF16(..)
+                    | Insn::VPackedF16Fma(..)
+                    | Insn::VUnary(..)
+                    | Insn::VSwap(..)
+            )
+        {
+            return Err(format!(
+                "{offset:#x}: instruction is outside the bounded run-time EXEC subset"
+            ));
+        }
+        if runtime_exec
+            && let Insn::VInt(opcode, ..) = insn
+            && opcode != 37
+        {
+            return Err(format!(
+                "{offset:#x}: instruction is outside the bounded run-time EXEC subset"
+            ));
+        }
+        if let Insn::SSaveExec(opcode, _, src) = insn {
+            let dynamic_src = matches!(src, Src::Reg(reg) if scalar_dynamic[usize::from(reg)]);
+            if (runtime_exec || dynamic_src) && !matches!(opcode, 60..=62) {
+                return Err(format!(
+                    "{offset:#x}: unsupported run-time EXEC-writing form"
+                ));
+            }
+        }
         if let Some(proof) = &mut write_proof {
             let conditional = match insn {
                 Insn::BranchScc0(target) if scc_dynamic => Some(target),
@@ -702,17 +812,24 @@ fn run_wave(
                 },
                 offset,
             )?;
+        }
+        {
             let source_dynamic = |src: Src| match src {
                 Src::Reg(reg) => scalar_dynamic[usize::from(reg)],
                 Src::Imm(_) => false,
             };
             match insn {
-                Insn::SMov(dst, src) => scalar_dynamic[usize::from(dst)] = source_dynamic(src),
+                Insn::SMov(dst, src) => {
+                    scalar_dynamic[usize::from(dst)] = source_dynamic(src);
+                    runtime_masks[usize::from(dst)] = restore;
+                }
                 Insn::SUnary(opcode, dst, src) => {
                     let dynamic = source_dynamic(src);
                     scalar_dynamic[usize::from(dst)] = dynamic;
+                    runtime_masks[usize::from(dst)] = false;
                     if matches!(opcode, 7 | 13 | 15 | 52) {
                         scc_dynamic = dynamic;
+                        mask_scc = false;
                     }
                 }
                 Insn::SAlu(opcode, dst, a, b) => {
@@ -720,39 +837,64 @@ fn run_wave(
                         || source_dynamic(b)
                         || (matches!(opcode, 4 | 5 | 10) && scc_dynamic);
                     scalar_dynamic[usize::from(dst)] = dynamic;
+                    runtime_masks[usize::from(dst)] = false;
                     if !matches!(opcode, 10 | 36 | 38 | 53 | 54) {
                         scc_dynamic = dynamic;
+                        mask_scc = false;
                     }
                 }
-                Insn::SSaveExec(_, dst, src) => {
+                Insn::SSaveExec(opcode, dst, src) => {
                     let dynamic = source_dynamic(src) || scalar_dynamic[EXEC_LO];
-                    scalar_dynamic[usize::from(dst)] = dynamic;
+                    scalar_dynamic[usize::from(dst)] =
+                        if opcode <= 69 { runtime_exec } else { dynamic };
                     scalar_dynamic[EXEC_LO] = dynamic;
+                    runtime_masks[usize::from(dst)] = runtime_exec;
+                    runtime_masks[EXEC_LO] = dynamic;
+                    mask_scc = dynamic;
                     scc_dynamic = dynamic;
                 }
                 Insn::SImm(opcode, dst, _) => match opcode {
-                    0 => scalar_dynamic[usize::from(dst)] = false,
+                    0 => {
+                        scalar_dynamic[usize::from(dst)] = false;
+                        runtime_masks[usize::from(dst)] = false;
+                    }
                     2 => scalar_dynamic[usize::from(dst)] |= scc_dynamic,
-                    3..=15 => scc_dynamic = scalar_dynamic[usize::from(dst)],
+                    3..=15 => {
+                        scc_dynamic = scalar_dynamic[usize::from(dst)];
+                        mask_scc = false;
+                    }
                     _ => {}
                 },
-                Insn::SCmp(_, a, b) => scc_dynamic = source_dynamic(a) || source_dynamic(b),
+                Insn::SCmp(_, a, b) => {
+                    scc_dynamic = source_dynamic(a) || source_dynamic(b);
+                    mask_scc = false;
+                }
                 Insn::SCmp64(_, a, b) => {
                     scc_dynamic = [a, a + 1, b, b + 1]
                         .into_iter()
                         .any(|reg| scalar_dynamic[usize::from(reg)]);
+                    mask_scc = false;
                 }
                 Insn::SBitCmp(opcode, a, b) => {
                     scc_dynamic = scalar_dynamic[usize::from(a)]
                         || scalar_dynamic[usize::from(b)]
                         || (opcode >= 14 && scalar_dynamic[usize::from(a) + 1]);
+                    mask_scc = false;
                 }
                 Insn::SLoad { dst, dwords, .. } => {
                     let start = usize::from(dst);
                     scalar_dynamic[start..start + usize::from(dwords)].fill(true);
+                    runtime_masks[start..start + usize::from(dwords)].fill(false);
                 }
-                Insn::VCmp { dst, .. } => scalar_dynamic[usize::from(dst)] = true,
-                Insn::VIntVcc(..) => scalar_dynamic[106] = true,
+                Insn::VCmp { dst, .. } => {
+                    runtime_masks[usize::from(dst)] =
+                        dst != 106 || runtime_exec || execution_mask != 0;
+                    scalar_dynamic[usize::from(dst)] = runtime_masks[usize::from(dst)];
+                }
+                Insn::VIntVcc(opcode, ..) if opcode != 1 => {
+                    scalar_dynamic[106] = runtime_exec || execution_mask != 0;
+                    runtime_masks[106] = runtime_exec || execution_mask != 0;
+                }
                 _ => {}
             }
         }
@@ -801,12 +943,19 @@ fn run_wave(
                     if dst == 106 {
                         // VCC_HI has no known value after a VCC compare (contract 3).
                         sgpr[107] = None;
-                        vcc_lane_derived = execution_mask != 0;
+                        vcc_lane_derived = execution_mask != 0 || runtime_exec;
                     }
                     None
                 })
             }
             Insn::VIntVcc(opcode, dst, src0, src1) => {
+                if runtime_exec
+                    && lanes
+                        .iter()
+                        .any(|lane| lane.vgpr[usize::from(dst)].is_none())
+                {
+                    return Err(format!("{offset:#x}: run-time EXEC on uninitialized VGPR"));
+                }
                 if let Some(error) = first_error(&lanes) {
                     return Err(error);
                 }
@@ -821,7 +970,7 @@ fn run_wave(
                     if opcode != 1 {
                         sgpr[106] = Some(mask);
                         sgpr[107] = None;
-                        vcc_lane_derived = execution_mask != 0;
+                        vcc_lane_derived = execution_mask != 0 || runtime_exec;
                     }
                     None
                 })
@@ -951,31 +1100,74 @@ fn run_wave(
             Insn::SAlu(opcode, dst, a, b) => {
                 scalar_alu(&mut sgpr, &mut scc, (opcode, dst, a, b), offset).map(|()| None)
             }
-            Insn::BranchScc0(target) => scc
-                .ok_or_else(|| format!("{offset:#x}: uninitialized SCC"))
-                .and_then(|condition| {
-                    if condition {
-                        Ok(None)
-                    } else {
-                        index_of(program, target, offset).map(Some)
+            Insn::BranchScc0(target) => {
+                if mask_scc {
+                    if target <= offset {
+                        return Err(format!(
+                            "{offset:#x}: run-time branch requires a forward target"
+                        ));
                     }
-                }),
+                    runtime_branches.push(offset);
+                    let live = lanes.iter().find(|lane| lane.error.is_none()).unwrap();
+                    check_runtime_region(
+                        program,
+                        pc,
+                        target,
+                        live,
+                        &sgpr,
+                        if runtime_exec {
+                            u32::MAX
+                        } else {
+                            execution_mask
+                        },
+                        offset,
+                        true,
+                    )?;
+                }
+                scc.ok_or_else(|| format!("{offset:#x}: uninitialized SCC"))
+                    .and_then(|condition| {
+                        if condition {
+                            Ok(None)
+                        } else {
+                            index_of(program, target, offset).map(Some)
+                        }
+                    })
+            }
             Insn::BranchMask {
                 target,
                 register,
                 nonzero,
             } => {
                 let takes = |mask| (mask != 0) == nonzero;
-                if register == 106 && vcc_lane_derived {
+                if (register == 106 && vcc_lane_derived) || (register == EXEC_LO && runtime_exec) {
+                    if target <= offset {
+                        return Err(format!(
+                            "{offset:#x}: run-time branch requires a forward target"
+                        ));
+                    }
+                    runtime_branches.push(offset);
                     let live = lanes.iter().find(|lane| lane.error.is_none()).unwrap();
-                    check_runtime_region(program, pc, target, live, &sgpr, execution_mask, offset)
-                        .and_then(|()| {
-                            if takes(sgpr[106].unwrap()) {
-                                index_of(program, target, offset).map(Some)
-                            } else {
-                                Ok(None)
-                            }
-                        })
+                    check_runtime_region(
+                        program,
+                        pc,
+                        target,
+                        live,
+                        &sgpr,
+                        if runtime_exec {
+                            u32::MAX
+                        } else {
+                            execution_mask
+                        },
+                        offset,
+                        false,
+                    )
+                    .and_then(|()| {
+                        if takes(sgpr[register].unwrap()) {
+                            index_of(program, target, offset).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    })
                 } else {
                     sgpr[register]
                         .ok_or_else(|| format!("{offset:#x}: uninitialized mask"))
@@ -1201,6 +1393,7 @@ fn run_wave(
                             lane,
                             &sgpr,
                             execution_mask,
+                            runtime_exec,
                             insn,
                             offset,
                             lane_index,
@@ -1218,7 +1411,18 @@ fn run_wave(
             }
         };
         match scalar {
-            Ok(Some(next)) => pc = next,
+            Ok(Some(next)) => {
+                if next <= pc
+                    && runtime_branches
+                        .iter()
+                        .any(|branch| (program[next].0..=offset).contains(branch))
+                {
+                    return Err(format!(
+                        "{offset:#x}: loop body contains a run-time branch region"
+                    ));
+                }
+                pc = next;
+            }
             Ok(None) => pc += 1,
             Err(error) => return Err(wave_error(&mut lanes, error)),
         }
@@ -1911,6 +2115,7 @@ fn binary32_relation(relation: u8, a: u32, b: u32) -> bool {
 
 /// Static acceptance of the region skipped by a runtime `s_cbranch_vccz`
 /// (contract 6), independent of lane data, EXEC and the branch outcome.
+#[allow(clippy::too_many_arguments)]
 fn check_runtime_region(
     program: &[(usize, Insn)],
     pc: usize,
@@ -1919,13 +2124,29 @@ fn check_runtime_region(
     sgpr: &[Option<u32>; 128],
     execution_mask: u32,
     offset: usize,
+    allow_else: bool,
 ) -> Result<(), String> {
     // Contract 6 forbids an outstanding load; a pending store is waited for later.
-    if lane.pending_read.is_some() {
+    if lane.pending_read.is_some() || lane.pending_ds.is_some() {
         return Err(format!("{offset:#x}: load outstanding at a runtime branch"));
     }
-    let end = index_of(program, target, offset)?;
+    let then_end = index_of(program, target, offset)?;
+    let mut end = then_end;
+    let mut else_marker = None;
+    if allow_else
+        && then_end > pc + 1
+        && let (at, Insn::Branch(else_end)) = program[then_end - 1]
+    {
+        if else_end < target {
+            return Err(format!("{at:#x}: runtime else requires a forward target"));
+        }
+        end = index_of(program, else_end, at)?;
+        else_marker = Some(at);
+    }
     for &(at, insn) in &program[pc + 1..end] {
+        if else_marker == Some(at) {
+            continue;
+        }
         // (destination, VGPR sources, SGPR source)
         let (dst, vgprs, scalar): (u8, Vec<u8>, Option<u8>) = match insn {
             Insn::VMov(dst, Src::Reg(reg)) => (dst, vec![reg], None),
@@ -1971,6 +2192,7 @@ fn lane_step(
     lane: &mut Lane,
     sgpr: &[Option<u32>; 128],
     execution_mask: u32,
+    runtime_exec: bool,
     insn: Insn,
     offset: usize,
     lane_index: usize,
@@ -1984,7 +2206,7 @@ fn lane_step(
         sgpr[reg as usize].ok_or_else(|| format!("{offset:#x}: uninitialized s{reg}"))
     };
     let read_vcc = || sgpr[106].ok_or_else(|| format!("{offset:#x}: uninitialized vcc_lo"));
-    if execution_mask.count_ones() < 32 {
+    if runtime_exec || execution_mask.count_ones() < 32 {
         match insn {
             Insn::Load { .. }
             | Insn::Store { .. }
@@ -2017,11 +2239,26 @@ fn lane_step(
             | Insn::VPackedF16(_, dst, ..)
             | Insn::VPackedF16Fma(dst, ..)
             | Insn::VSwap(dst, _) => {
-                if execution_mask != 0 && lane.vgpr[usize::from(dst)].is_none() {
+                if (runtime_exec || execution_mask != 0) && lane.vgpr[usize::from(dst)].is_none() {
                     return Err(format!("{offset:#x}: partial EXEC on uninitialized VGPR"));
                 }
-                if execution_mask != 0 {
+                if runtime_exec || execution_mask != 0 {
                     match insn {
+                        Insn::VMov(_, Src::Reg(src)) if runtime_exec => {
+                            read_vgpr(lane, src, offset)?;
+                        }
+                        Insn::VAddNc(_, left, right)
+                        | Insn::VAnd(_, left, right)
+                        | Insn::VOr(_, left, right)
+                        | Insn::VXor(_, left, right)
+                        | Insn::VShiftLeft(_, left, right)
+                        | Insn::VShiftRight(_, left, right)
+                        | Insn::VShiftRightArithmetic(_, left, right)
+                            if runtime_exec =>
+                        {
+                            read_vgpr(lane, left, offset)?;
+                            read_vgpr(lane, right, offset)?;
+                        }
                         Insn::VMovFromSgpr(_, src) => {
                             read_s(src)?;
                         }
@@ -4575,7 +4812,8 @@ fn scalar_source(code: &[u8], offset: usize, selector: u8) -> Result<(Src, usize
 
 fn branch_target(first: u32, offset: usize) -> Result<usize, String> {
     let displacement = first as u16 as i16;
-    Ok((offset as i64 + 4 + i64::from(displacement) * 4) as usize)
+    usize::try_from(offset as i64 + 4 + i64::from(displacement) * 4)
+        .map_err(|_| format!("{offset:#x}: branch target outside stream"))
 }
 
 fn word(code: &[u8], offset: usize) -> Result<u32, String> {

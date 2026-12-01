@@ -1593,6 +1593,20 @@ pub fn is_translatable(insn: &Insn) -> bool {
 /// Whether an instruction is lowered to ARM64. Every other decoded instruction
 /// calls the shared semantics and is counted in
 /// [`DbtMetrics::interpreter_fallbacks`].
+/// Whether the host can execute the AArch64 CRC32C instructions used by the
+/// SSE4.2 lowering. Detection is runtime state rather than a target feature so
+/// translated code remains portable to ARM64 hosts without the extension.
+fn crc32_native_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("crc")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 pub fn is_native(insn: &Insn) -> bool {
     // Locked read-modify-writes stay on the shared semantics, the one place
     // atomicity has to be provided once guest threads run concurrently. So do
@@ -1630,6 +1644,12 @@ pub fn is_native(insn: &Insn) -> bool {
         Op::Adc | Op::Sbb => wide && insn.memory().is_none(),
         Op::Inc | Op::Dec | Op::Neg | Op::Not => wide,
         Op::Cmov => wide,
+        Op::Crc32 => {
+            crc32_native_available()
+                && insn.encoding == Encoding::RegRm
+                && matches!(insn.size, 2 | 4 | 8)
+                && matches!(insn.rm_size, 1 | 2 | 4 | 8)
+        }
         Op::Bsf | Op::Bsr | Op::Tzcnt | Op::Lzcnt | Op::Popcnt => scanned,
         // Only the `0F A3` form has the bit index in a register. The `0F BA`
         // group form takes an immediate index and may write memory, so it
@@ -2753,6 +2773,23 @@ impl Emitter<'_> {
         self.store_reg(insn.reg, insn.size, X11);
     }
 
+    /// Lower SSE4.2 CRC32 through the corresponding-width AArch64 CRC32C
+    /// instruction. The x86 instruction consumes source bytes low-first, which
+    /// is the same byte order implemented by CRC32CB/CH/CW/CX.
+    fn crc32(&mut self, insn: &Insn, completed: usize) {
+        self.load_rm(X10, insn, completed);
+        match insn.rm_size {
+            1 => self.asm.uxtb_32(X10, X10),
+            2 => self.asm.uxth_32(X10, X10),
+            4 => self.asm.mov_reg_32(X10, X10),
+            _ => {}
+        }
+        self.load_reg(X9, insn.reg);
+        self.asm.mov_reg_32(X9, X9);
+        self.asm.crc32c(X11, X9, X10, insn.rm_size);
+        self.store_reg(insn.reg, insn.size.max(4), X11);
+    }
+
     /// Lower RORX. AArch64 uses the same operand-width count mask as x86.
     fn rorx(&mut self, insn: &Insn, completed: usize) {
         self.load_rm(X9, insn, completed);
@@ -2904,6 +2941,7 @@ impl Emitter<'_> {
             Op::Bextr | Op::Bzhi => self.bit_extract(insn, completed),
             Op::Blsi | Op::Blsmsk | Op::Blsr => self.bls(insn, completed),
             Op::Andn => self.andn(insn, completed),
+            Op::Crc32 => self.crc32(insn, completed),
             Op::Rorx => self.rorx(insn, completed),
             Op::Mulx => self.mulx(insn, completed),
             Op::Pdep | Op::Pext => self.parallel_bit_transfer(insn, completed),
@@ -4987,6 +5025,75 @@ mod tests {
         );
         assert_eq!(state.get(Register::R10), 0x2345);
         assert!(!state.flags.cf && !state.flags.zf);
+    }
+
+    #[test]
+    fn crc32_widths_initial_values_aliases_and_memory_are_native() {
+        if !crc32_native_available() {
+            return;
+        }
+
+        // crc32 ebx, r9b uses only the low source byte and the low 32 bits of
+        // the initial destination CRC.
+        let state = assert_native_bmi(&[0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, 0xFFFF_FFFF_1234_5678);
+            cpu.set(Register::R9, 0xFFFF_FFFF_FFFF_FF9A);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x0219_ECBB);
+
+        // crc32 ebx, r9w consumes the word low byte first.
+        let state = assert_native_bmi(
+            &[0x66, 0xF2, 0x41, 0x0F, 0x38, 0xF1, 0xD9, 0xF4],
+            |cpu, _| {
+                cpu.set(Register::Rbx, 0x89AB_CDEF);
+                cpu.set(Register::R9, 0xFFFF_0000_BEAF);
+            },
+        );
+        assert_eq!(state.get(Register::Rbx), 0x9DDF_E856);
+
+        // crc32 ebx, r9d consumes all four bytes little-endian.
+        let state = assert_native_bmi(&[0xF2, 0x41, 0x0F, 0x38, 0xF1, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, u64::from(u32::MAX));
+            cpu.set(Register::R9, 0x1234_5678);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x4DEC_E20C);
+
+        // crc32 rbx, r9 consumes eight bytes and zero-extends the 32-bit CRC
+        // into the 64-bit destination.
+        let state = assert_native_bmi(&[0xF2, 0x49, 0x0F, 0x38, 0xF1, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, 0xFFFF_FFFF_1234_5678);
+            cpu.set(Register::R9, 0x0123_4567_89AB_CDEF);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xA3D2_07BE);
+
+        // crc32 edx, edx reads the initial CRC and source before overwriting
+        // the shared register.
+        let state = assert_native_bmi(&[0xF2, 0x0F, 0x38, 0xF1, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0x1234_5678);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+
+        // crc32 ebx, ah exercises the high-byte register path before masking.
+        let state = assert_native_bmi(&[0xF2, 0x0F, 0x38, 0xF0, 0xDC, 0xF4], |cpu, _| {
+            cpu.set(Register::Rbx, 0);
+            cpu.set(Register::Rax, 0x7700);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xA552_30E6);
+
+        // crc32 r10, qword [rsi + rdi*4 + 16] uses the checked memory source.
+        let state = assert_native_bmi(
+            &[0xF2, 0x4C, 0x0F, 0x38, 0xF1, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::R10, 0);
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x0123_4567_89AB_CDEF).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0xE998_6AA9);
     }
 
     #[test]

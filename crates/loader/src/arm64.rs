@@ -360,6 +360,28 @@ impl Arm64Assembler {
         );
     }
 
+    /// CRC32C checksum over 1, 2, 4 or 8 bytes. `wn` is the initial CRC and
+    /// `wm`/`xm` is the data operand, matching AArch64 CRC32CB/CH/CW/CX.
+    /// Panics if a register number or width is unsupported.
+    pub fn crc32c(&mut self, wd: u8, wn: u8, wm: u8, bytes: u8) {
+        assert!(
+            wd <= XZR && wn <= XZR && wm <= XZR,
+            "CRC32C register must be in 0..=31"
+        );
+        let base = match bytes {
+            1 => 0x1ac0_5000,
+            2 => 0x1ac0_5400,
+            4 => 0x1ac0_5800,
+            8 => 0x9ac0_5c00,
+            _ => panic!("CRC32C width must be 1, 2, 4 or 8 bytes"),
+        };
+        self.emit(
+            base | ((u32::from(wm) & 0x1f) << 16)
+                | ((u32::from(wn) & 0x1f) << 5)
+                | (u32::from(wd) & 0x1f),
+        );
+    }
+
     /// LSLV Xd, Xn, Xm: shift the source left by the amount in Xm.
     /// Panics if a register number exceeds 31.
     pub fn lslv_64(&mut self, xd: u8, xn: u8, xm: u8) {

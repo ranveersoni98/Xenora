@@ -123,6 +123,7 @@ service kernel32.dll GetSystemTimeAsFileTime(time: out<8>) -> void
     ref sysinfoapi.h GetSystemTimeAsFileTime
     test system_time_comes_from_the_injected_clock
 
+
 # Standard streams and formatted output for a hosted C program. Output to
 # stdout and stderr is captured, and a stream from fopen is a file. A pointer
 # that is no stream, reading stdin, and wide-character conversions stop the
@@ -265,6 +266,7 @@ service ucrtbase.dll setbuf(stream: ptr, buffer: ptr) -> void
     fails errno EINVAL for a null stream; stops the guest for a pointer that is no stream
     ref stdio.h setbuf
     test fflush_and_setvbuf_return_their_documented_results
+
 
 # Files for a hosted C program, on the in-memory drive the handle services use.
 
@@ -1466,6 +1468,7 @@ service kernel32.dll SetLastError(code: u32) -> void
     ref errhandlingapi.h SetLastError
     test last_error_is_set_by_failures_and_by_the_guest
 
+
 # The encoding conversions and their code pages: crates/loader/src/services/codepages.rs
 # says which pages Xenora serves and how each converts.
 
@@ -1516,6 +1519,7 @@ service kernel32.dll GetCPInfo(codepage: u32, info: out<18>) -> bool32
     fails false with ERROR_INVALID_PARAMETER for a page Xenora does not serve or a null output; stops the guest for memory that faults
     ref winnls.h GetCPInfo
     test the_codepages_answer_their_numbers
+
 
 # The locale identity: crates/loader/src/services/locale.rs says why one
 # locale and what it answers.
@@ -1575,6 +1579,7 @@ service kernel32.dll GetLocaleInfoEx(name: ptr, kind: u32, output: ptr, count: i
     fails 0 with ERROR_INVALID_PARAMETER for another locale, an unknown type or the number form, with ERROR_INSUFFICIENT_BUFFER for a small or null output; stops the guest for memory that faults
     ref winnls.h GetLocaleInfoEx
     test the_locale_is_en_us_and_answers_its_strings
+
 
 # The byte-order string comparison, classification and case mapping of the one
 # locale, package 7 third part of #459. crates/loader/src/services/compare.rs
@@ -1660,6 +1665,7 @@ service kernel32.dll LCMapStringW(lcid: u32, flags: u32, source: ptr, count: i32
     ref winnls.h LCMapStringW
     test the_string_comparison_services_answer_in_byte_order
 
+
 # The console identity and the standard handles, package 8 first part of
 # #459. crates/loader/src/services/console.rs documents what the modes do
 # and do not change, and why redirection is limited.
@@ -1736,6 +1742,7 @@ service kernel32.dll ReadConsoleA(handle: u64, buffer: ptr, size: u32, read: ptr
     ref consoleapi.h ReadConsoleA
     test the_console_identity_and_standard_handles_round_trip
 
+
 # What a hosted C program's startup code hands to `main`. The three pointer
 # functions and the two initialization functions are listed by Microsoft only
 # by name; crates/loader/src/services/crt_arguments.rs says what is documented,
@@ -1797,6 +1804,7 @@ service kernel32.dll VirtualFree(address: ptr, size: u64, kind: u32) -> bool32
     ref memoryapi.h VirtualFree
     test virtual_memory_is_mapped_released_and_bounded
 
+
 # Stubs. A program built with the mingw-w64 runtime imports these three and
 # does not call them on a normal run. They exist so that its imports bind. A
 # call stops the guest with the runtime-limit fault and changes nothing.
@@ -1852,6 +1860,7 @@ service ucrtbase.dll fabsf(x: f32) -> f32
     fails never
     ref math.h fabsf (ISO C, IEC 60559 abs)
     test floating_arguments_and_results_use_xmm_registers
+
 
 # The rest of math.h (#468). Exact functions are computed in crt_math.rs on
 # exact operations; the others return the host math library's result.
@@ -2338,6 +2347,7 @@ service ucrtbase.dll trunc(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 # What a C program's startup code configures before `main`. Each value is
 # recorded and returned as documented; nothing in the runtime acts on it.
 
@@ -2424,6 +2434,7 @@ service kernel32.dll SetUnhandledExceptionFilter(filter: ptr) -> ptr
     ref errhandlingapi.h SetUnhandledExceptionFilter
     test crt_startup_handlers_return_the_previous_handler
 
+
 # The legacy CRT startup path of a msvcrt-linked program (#632). These are
 # not aliases of the ucrtbase entries because the legacy names differ; they
 # share the implementations and the state.
@@ -2455,6 +2466,7 @@ service msvcrt.dll _amsg_exit(code: i32) -> void
     fails never returns; the runtime-error message of the CRT is not written
     ref msvcrt.dll export of the legacy CRT runtime error exit
     test legacy_amsg_exit_ends_the_process
+
 
 # Queries about the hosted process environment and the console identity.
 # The process environment starts empty: no host variable passes through.
@@ -2520,6 +2532,7 @@ service ucrtbase.dll _getpid() -> i32
     fails never
     ref process.h _getpid
     test crt_getpid_matches_the_process_identity
+
 
 # The COM base surface: the per-thread apartment, the GUID constructors and
 # parsers, the task allocator and the PROPVARIANT clear. The runtime has no
@@ -2700,6 +2713,7 @@ service xaudio2_9.dll XAudio2CreateWithVersionInfo(ppv: ptr, flags: u32, process
     ref the export list of xaudio2_9.dll in the Wine xaudio2_9 module specification, dlls/xaudio2_9/xaudio2_9.spec
     test xaudio2_create_with_version_info_records_the_version_argument
 
+
 # Legacy CRT variables imported as data: the IAT slot binds the variable
 # cell's guest address, as it does on Windows (#643). Each provider prepares
 # the cell the modern accessors maintain, so the data view and the function
@@ -2711,11 +2725,13 @@ data msvcrt.dll __argc
     ref stdlib.h __argc
     test legacy_data_imports_bind_the_crt_variable_cells
 
+
 data msvcrt.dll __argv
     provider argv_data
     status partial
     ref stdlib.h __argv
     test legacy_data_imports_bind_the_crt_variable_cells
+
 
 data msvcrt.dll _environ
     provider environ_data
@@ -2723,11 +2739,13 @@ data msvcrt.dll _environ
     ref stdlib.h _environ
     test legacy_data_imports_bind_the_crt_variable_cells
 
+
 data msvcrt.dll __initenv
     provider environ_data
     status partial
     ref stdlib.h __initenv
     test legacy_data_imports_bind_the_crt_variable_cells
+
 
 data msvcrt.dll _fmode
     provider fmode_data
@@ -2735,17 +2753,20 @@ data msvcrt.dll _fmode
     ref stdlib.h _fmode
     test legacy_data_imports_bind_the_crt_variable_cells
 
+
 data msvcrt.dll _commode
     provider commode_data
     status partial
     ref stdlib.h _commode
     test legacy_data_imports_bind_the_crt_variable_cells
 
+
 data msvcrt.dll _timezone
     provider timezone_data
     status partial
     ref stdlib.h _timezone
     test legacy_data_imports_bind_the_crt_variable_cells
+
 # Date and time pictures documented in winnls.h: the locale is a wide-string
 # name, the capacity a signed int whose upper register bits the ABI ignores.
 
@@ -2766,6 +2787,7 @@ service kernel32.dll GetTimeFormatEx(locale: ptr, flags: u32, time: ptr, picture
     fails 0 with ERROR_INVALID_PARAMETER for unsupported flags, an unsupported locale or an invalid time; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small
     ref winnls.h GetTimeFormatEx
     test runtime_datetime::time_honours_seconds_marker_and_24_hour_flags
+
 
 # Thread-local and fiber-local storage documented in processthreadsapi.h and
 # fibersapi.h: per-thread values, allocation failure shapes exactly as the
@@ -2834,6 +2856,7 @@ service kernel32.dll FlsSetValue(index: u32, value: u64) -> u32
     fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot
     ref fibersapi.h FlsSetValue
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
 # The MSVCP condition-variable surface, following the public STL contract:
 # the object layout is the guest-visible one, the waits park through the
 # cooperative machinery and the deadline conversion is the compiled
@@ -2896,6 +2919,7 @@ service msvcp140.dll _Cnd_broadcast(cnd: ptr) -> u64
     fails with the memory fault malformed object storage answers
     ref cond.cpp _Cnd_broadcast
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
 # The MSVCP thread-exit notification surface, following the public STL
 # contract: detached thread state broadcasts through the registered
 # condition and releases the mutex when the thread exits.
@@ -2921,6 +2945,7 @@ service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
     ref xnotify.cpp _Cnd_do_broadcast_at_thread_exit
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
 
+
 # The MSVCP codecvt locale::id data exports, following the public STL contract:
 # one distinct zero-initialized pointer-sized guest object per specialization,
 # allocated lazily on first binding.
@@ -2931,11 +2956,13 @@ data msvcp140_codecvt_ids.dll ?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
 
+
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_schar16_data
     status partial
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
+
 
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_uchar_data
@@ -2943,11 +2970,13 @@ data msvcp140_codecvt_ids.dll ?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
 
+
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_uchar16_data
     status partial
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
+
 
 # The MSVCP ostream insertion surface, following the public STL contract:
 # formatted output honoring the stream's flags, width and precision through
@@ -3043,6 +3072,7 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
 # The MSVCP ios_base::Init machinery, following the public STL contract: the
 # initialization count tracks nested constructions, the standard streams are
 # distinct zero-filled guest objects and the final destruction flushes clog
@@ -3061,11 +3091,13 @@ service msvcp140.dll ?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ() -> u64
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
+
 data msvcp140.dll ?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A
     provider cout_data
     status partial
     ref iostream cout
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
 
 data msvcp140.dll ?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A
     provider clog_data
@@ -3100,6 +3132,7 @@ service msvcp140.dll ??1Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
     fails with the limit answer a count underflow meets
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
 
 
 
@@ -3141,6 +3174,7 @@ service msvcp140.dll ?pword@ios_base@std@@QEAAAEAPEAXH@Z(ios: ptr, index: u64) -
     fails with the limit answer a corrupt node chain meets, exactly as the bounded walk documents
     ref iostream ios_base xalloc
     test msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants
+
 
 # The MSVCP ios format-state surface: the ios_base flags and field
 # replacements and the basic_ios fill character, each answering the previous
@@ -3194,6 +3228,7 @@ service msvcp140.dll ?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z(obj
     fails never of its own: the previous-character replacement is the whole documented contract
     ref iostream ios format state
     test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
 
 # The MSVCP istream integer extraction operators: the integer forms in
 # their signed and unsigned widths, sharing the documented extraction
@@ -3261,6 +3296,7 @@ service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     fails never of its own: extraction saturation and failbit arithmetic is the existing behavior
     ref iostream istream extraction
     test msvc_istream_extract::boolean_extraction_keeps_the_existing_registered_behavior
+
 
 # The MSVCP mutex surface, following the public STL contract: the object is
 # the 80-byte documented layout, exclusive admission shares the Win32 SRW
@@ -3336,9 +3372,9 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
-# Address waits documented in synchapi.h: the comparison width is a full
-# SIZE_T register, the millisecond timeout a DWORD. The wait parks the thread
-# in the scheduler when the values still compare equal.
+
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
 
 service kernel32.dll LocaleNameToLCID(name: ptr, flags: u32) -> u32
     handler locale_name_to_lcid
@@ -3357,6 +3393,7 @@ service kernel32.dll GetUserDefaultGeoName(buffer: ptr, count: i32) -> i32
     note writes US and a terminator and returns three when count is sufficient; count zero returns zero rather than the Windows size query
     ref winnls.h GetUserDefaultGeoName
     test runtime_probe220445::locale_name_and_geo_answers_are_bounded
+
 
 
 # The MSVCP locking surface, following the public STL contracts: the `_Mtx`
@@ -3497,6 +3534,7 @@ service msvcp140.dll ??1_Locinfo@std@@QEAA@XZ(this: ptr) -> u64
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
 
 
+
 # The MSVCP time surface, following the public STL contract: tick and
 # timespec queries plus the performance counters share the guest clock.
 
@@ -3543,6 +3581,7 @@ service msvcp140.dll _Query_perf_frequency() -> u64
     test guest_msvc_xtime::xtime_and_performance_clock_follow_the_guest_clocks
 
 
+
 # The MSVCP istream float and pointer extraction operators: the float,
 # double and long-double forms plus the void-pointer hexadecimal form,
 # sharing the documented extraction arithmetic.
@@ -3575,6 +3614,7 @@ service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref iostream istream extraction
     test msvc_istream_float::pointer_extraction_reads_hexadecimal_addresses
 
+
 # The MSVCP classic ctype surface: the _Getctype structure answer with its
 # freshly allocated table and canonical fallback, plus the ASCII case
 # conversions with the locale-vector rejection quirk.
@@ -3599,6 +3639,7 @@ service msvcp140.dll _Toupper(c: u64, locale: u64) -> u64
     fails with the limit answer a named locale vector meets, exactly as the documented quirk requires
     ref iostream ctype
     test msvc_ctype::case_conversion_rejects_a_named_locale_vector
+
 
 # The ucrtbase stream buffer pointers accessor: the documented out-pointer
 # triple for a standard stream, with the null-file errno answer.
@@ -3861,3 +3902,87 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     fails 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result
     ref xinput.h XInputGetDSoundAudioDeviceGuids
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
+
+service kernel32.dll GetStartupInfoA(output: ptr) -> void
+    handler get_startup_info_a
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    alias api-ms-win-core-processthreads-l1-1-2.dll
+    alias api-ms-win-core-processthreads-l1-1-3.dll
+    alias api-ms-win-core-processthreads-l1-1-4.dll
+    alias api-ms-win-core-processthreads-l1-1-5.dll
+    alias api-ms-win-core-processthreads-l1-1-6.dll
+    alias api-ms-win-core-processthreads-l1-1-7.dll
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-0.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-1.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-2.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-3.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-4.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-5.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias api-ms-win-downlevel-kernel32-l2-1-0.dll
+    fails never; the structure that cannot be written stops the guest — no window, console or handle follows from it
+    ref Microsoft Learn, GetStartupInfoA and STARTUPINFOA
+    test startup_info::a_c_program_reads_the_startup_information_it_was_given
+
+service kernel32.dll GetStartupInfoW(output: ptr) -> void
+    handler get_startup_info_w
+    status partial
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    alias api-ms-win-core-processthreads-l1-1-2.dll
+    alias api-ms-win-core-processthreads-l1-1-3.dll
+    alias api-ms-win-core-processthreads-l1-1-4.dll
+    alias api-ms-win-core-processthreads-l1-1-5.dll
+    alias api-ms-win-core-processthreads-l1-1-6.dll
+    alias api-ms-win-core-processthreads-l1-1-7.dll
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-0.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-1.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-2.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-3.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-4.dll
+    alias api-ms-win-core-kernel32-legacy-l1-1-5.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias api-ms-win-downlevel-kernel32-l2-1-0.dll
+    fails never; the structure that cannot be written stops the guest — no window, console or handle follows from it
+    ref Microsoft Learn, GetStartupInfoW and STARTUPINFOW
+    test startup_info::a_c_program_reads_the_startup_information_it_was_given
+
+service kernel32.dll GetCommandLineA() -> ptr
+    handler get_command_line_a
+    status partial
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    alias api-ms-win-core-processenvironment-l1-2-0.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    fails never; the process code page is always UTF-8
+    ref Microsoft Learn, GetCommandLineA
+    test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service kernel32.dll GetCommandLineW() -> ptr
+    handler get_command_line_w
+    status partial
+    alias api-ms-win-core-processenvironment-l1-1-0.dll
+    alias api-ms-win-core-processenvironment-l1-2-0.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    fails never
+    ref Microsoft Learn, GetCommandLineW
+    test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service ucrtbase.dll _get_narrow_winmain_command_line() -> ptr
+    handler get_narrow_winmain
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    fails never; the argument tail of the narrow command line, as the CRT winmain startup consumes it
+    ref Microsoft CRT startup source, _get_narrow_winmain_command_line
+    test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
+    handler get_wide_winmain
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    fails never; the argument tail of the wide command line
+    ref Microsoft CRT startup source, _get_wide_winmain_command_line
+    test startup_info::the_command_line_splits_into_the_programs_arguments

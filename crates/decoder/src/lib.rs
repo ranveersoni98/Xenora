@@ -4,10 +4,11 @@ use std::fmt;
 
 pub use xenora_isa::{
     Architecture, CompareRelation, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase,
-    ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource,
-    ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
-    VectorUnaryOp,
+    PackedSelect, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
+    ScalarSource, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp,
+    VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
+    VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp,
+    VectorTernaryVop3Op, VectorUnaryOp,
 };
 use xenora_isa::{
     BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
@@ -17,7 +18,7 @@ use xenora_isa::{
 use xenora_isa::meta::EncodingFamily;
 use xenora_isa::semantics::{FORM_IDS, OperandRule};
 pub use xenora_isa::semantics::{
-    Signedness, VectorBinary, VectorLowering, VectorTernary, VectorUnary, VectorVcc,
+    Signedness, VectorBinary, VectorLowering, VectorPacked, VectorTernary, VectorUnary, VectorVcc,
 };
 
 /// Metadata forms that [`decode`] turns into an [`Instruction`] for at least one
@@ -328,11 +329,25 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let dst = (first >> 17) as u8;
         // The guide does not define how a binary32 rounding form reads an
         // integer inline constant (selectors 128-208), so they are refused.
-        if op.semantics().operands == OperandRule::Vop1F32 && matches!(first & 0x1ff, 128..=208) {
-            return Err(unsupported(
-                op.assembly_name(),
-                "expected a VGPR, normal SGPR, vcc_lo or literal binary32 source",
-            ));
+        match op.semantics().operands {
+            OperandRule::Vop1F32 if matches!(first & 0x1ff, 128..=208) => {
+                return Err(unsupported(
+                    op.assembly_name(),
+                    "expected a VGPR, normal SGPR, vcc_lo or literal binary32 source",
+                ));
+            }
+            OperandRule::Vop1HalfToF32
+            | OperandRule::Vop1HalfFromF32
+            | OperandRule::Vop1HalfToInt
+            | OperandRule::Vop1HalfRound
+                if matches!(first & 0x1ff, 128..=208) =>
+            {
+                return Err(unsupported(
+                    op.assembly_name(),
+                    "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
+                ));
+            }
+            _ => {}
         }
         let (src, len) = vector_src0(first, bytes, op.assembly_name())?;
         return Ok((Instruction::VectorUnary { op, dst, src }, len));
@@ -390,6 +405,26 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if let Some(op) = VectorTernaryVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
         return vop3_f32_ternary(op, first, second, bytes);
+    }
+    if let Some(op) = VectorPackedOp::from_word(first) {
+        let second = word(bytes, 8)?;
+        return vop3p_packed(op, first, second);
+    }
+    if let Some(op) = VectorLdexpF16Vop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
+        return vop3_ldexp_f16(op, first, second, bytes);
+    }
+    if let Some(op) = VectorPackF16Vop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
+        return vop3_pack_f16(op, first, second, bytes);
+    }
+    if let Some(op) = VectorF16TernaryVop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
+        return vop3_f16_ternary(op, first, second, bytes);
+    }
+    if let Some(op) = VectorF16Vop3Op::from_word(first) {
+        let second = word(bytes, 8)?;
+        return vop3_f16(op, first, second, bytes);
     }
     if let Some(op) = VectorFloatAluVop3Op::from_word(first) {
         let second = word(bytes, 8)?;
@@ -511,6 +546,15 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 ));
             }
             OperandRule::Vop2F32 | OperandRule::Vop2F32Legacy => {
+                vector_src0(first, bytes, op.assembly_name())?
+            }
+            OperandRule::Vop2F16 => {
+                if matches!(first & 0x1ff, 128..=208) {
+                    return Err(unsupported(
+                        op.assembly_name(),
+                        "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
+                    ));
+                }
                 vector_src0(first, bytes, op.assembly_name())?
             }
             _ => unreachable!("non-VOP2 operand rule for VOP2 instruction"),
@@ -937,6 +981,121 @@ fn vop3_f32_ternary(
     ))
 }
 
+/// VOP3P packed 16-bit operation (RDNA 2 ISA section 13.3.6, printed pages
+/// 263-265). VDST is the low byte of the first word. The first batch keeps the
+/// default element-wise pairing: OP_SEL is 0 for the low result half and
+/// OP_SEL_HI (with OP_SEL_HI2 for SRC2) is 1 for the high half, so every result
+/// half reads the same half of each source. CLAMP, NEG and NEG_HI are clear,
+/// every source is a VGPR, and a two-source form requires its unused SRC2 field
+/// to select inline integer zero.
+fn vop3p_packed(
+    op: VectorPackedOp,
+    first: u32,
+    second: u32,
+) -> Result<(Instruction, u8), DecodeErrorKind> {
+    let mnemonic = op.assembly_name();
+    let lowering = op.lowering();
+    let f16 = lowering.is_f16();
+    let dot = lowering.is_dot();
+    let low = ((first >> 11) & 7) as u8;
+    let high =
+        (((second >> 27) & 1) | (((second >> 28) & 1) << 1) | (((first >> 14) & 1) << 2)) as u8;
+    let clamp = first & 0x8000 != 0;
+    let low_neg = ((second >> 29) & 7) as u8;
+    let high_neg = ((first >> 8) & 7) as u8;
+    if dot {
+        // The dot products keep the default element-wise fields: no selection,
+        // no clamp, no negate modifiers, OP_SEL_HI2 default.
+        if first & 0xff00 != 0x4000 || second >> 27 != 3 {
+            return Err(unsupported(
+                mnemonic,
+                "expected the default selection, negate and clamp fields",
+            ));
+        }
+    } else {
+        if !f16 && (low_neg != 0 || high_neg != 0) {
+            return Err(unsupported(mnemonic, "negate modifiers are unsupported"));
+        }
+        if clamp && !lowering.supports_clamp() {
+            return Err(unsupported(mnemonic, "clamp is unsupported for this form"));
+        }
+    }
+    // The unused SRC2 selection bits of a two-source form are ignored and
+    // canonicalized to the default high-half value, so any producer encoding is
+    // accepted without changing the result.
+    let (low, high) = if !dot && op.source_operands() == 2 {
+        (low & 0b011, (high & 0b011) | 0b100)
+    } else {
+        (low, high)
+    };
+    let select = PackedSelect { low, high, clamp };
+    let src0 = second & 0x1ff;
+    let src1 = (second >> 9) & 0x1ff;
+    let src2 = (second >> 18) & 0x1ff;
+    if src0 < 256 || src1 < 256 {
+        return Err(unsupported(mnemonic, "expected two VGPR sources"));
+    }
+    let dst = first as u8;
+    if op.source_operands() == 3 {
+        if src2 < 256 {
+            return Err(unsupported(mnemonic, "expected a third VGPR source"));
+        }
+        let instruction = if dot {
+            Instruction::VectorPackedDotVop3 {
+                op,
+                dst,
+                src0: src0 as u8,
+                src1: src1 as u8,
+                src2: src2 as u8,
+            }
+        } else if f16 {
+            Instruction::VectorPackedFloatTernaryVop3 {
+                op,
+                dst,
+                src0: src0 as u8,
+                src1: src1 as u8,
+                src2: src2 as u8,
+                low_neg,
+                high_neg,
+                select,
+            }
+        } else {
+            Instruction::VectorPackedMadVop3 {
+                op,
+                dst,
+                src0: src0 as u8,
+                src1: src1 as u8,
+                src2: src2 as u8,
+                select,
+            }
+        };
+        return Ok((instruction, 8));
+    }
+    if src2 != 128 {
+        return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
+    }
+    let instruction = if f16 {
+        Instruction::VectorPackedFloatVop3 {
+            op,
+            dst,
+            src0: src0 as u8,
+            src1: src1 as u8,
+            low_neg,
+            high_neg,
+            select,
+        }
+    } else {
+        Instruction::VectorPackedVop3 {
+            op,
+            dst,
+            src0: src0 as u8,
+            src1: src1 as u8,
+            select,
+        }
+    };
+    Ok((instruction, 8))
+}
+
 /// VOP3 encoding of the DX9 legacy binary32 multiply. OP_SEL, CLAMP, OMOD
 /// and the unused SRC2 are refused; ABS/NEG are transported per source.
 fn vop3_f32_legacy(
@@ -997,6 +1156,238 @@ fn vop3_f32_legacy(
             src1,
             abs,
             neg,
+        },
+        len,
+    ))
+}
+
+fn vop3_f16(
+    op: VectorF16Vop3Op,
+    first: u32,
+    second: u32,
+    bytes: &[u8],
+) -> Result<(Instruction, u8), DecodeErrorKind> {
+    let mnemonic = op.assembly_name();
+    // Default modifier fields only: ABS/NEG clear, no OP_SEL, CLAMP or OMOD,
+    // and the unused SRC2 field at inline zero.
+    if first & 0xff00 != 0 || second & 0xf800_0000 != 0 {
+        return Err(unsupported(
+            mnemonic,
+            "expected default binary16 modifier fields",
+        ));
+    }
+    if (second >> 18) & 0x1ff != 128 {
+        return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
+    }
+    let mut src0_bits = second & 0x1ff;
+    let mut src1_bits = (second >> 9) & 0x1ff;
+    // The reversed-subtract form computes S1 - S0: swap the decoded sources so
+    // the lifting keeps one operand order for every binary16 form.
+    if matches!(op, VectorF16Vop3Op::SubrevF16) {
+        std::mem::swap(&mut src0_bits, &mut src1_bits);
+    }
+    if src0_bits == 255 && src1_bits == 255 {
+        return Err(unsupported(
+            mnemonic,
+            "only one source may select a literal",
+        ));
+    }
+    let mut len = 8;
+    let source = |selector: u32, len: &mut u8| -> Result<VectorSource, DecodeErrorKind> {
+        Ok(match selector {
+            0..=106 => VectorSource::Scalar(selector as u8),
+            256..=511 => VectorSource::Register(selector as u8),
+            255 => {
+                *len = 12;
+                VectorSource::Immediate(word(bytes, 12)?)
+            }
+            _ => {
+                return Err(unsupported(
+                    mnemonic,
+                    "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
+                ));
+            }
+        })
+    };
+    let src0 = source(src0_bits, &mut len)?;
+    let src1 = source(src1_bits, &mut len)?;
+    Ok((
+        Instruction::VectorF16AluVop3 {
+            op,
+            dst: first as u8,
+            src0,
+            src1,
+        },
+        len,
+    ))
+}
+
+fn vop3_f16_ternary(
+    op: VectorF16TernaryVop3Op,
+    first: u32,
+    second: u32,
+    bytes: &[u8],
+) -> Result<(Instruction, u8), DecodeErrorKind> {
+    let mnemonic = op.assembly_name();
+    if first & 0xff00 != 0 || second & 0x1800_0000 != 0 {
+        return Err(unsupported(
+            mnemonic,
+            "expected default binary16 modifier fields",
+        ));
+    }
+    let selectors = [
+        second & 0x1ff,
+        (second >> 9) & 0x1ff,
+        (second >> 18) & 0x1ff,
+    ];
+    let mut len = 8;
+    let mut literals = 0;
+    let source =
+        |selector: u32, len: &mut u8, literals: &mut u8| -> Result<VectorSource, DecodeErrorKind> {
+            Ok(match selector {
+                0..=106 => VectorSource::Scalar(selector as u8),
+                256..=511 => VectorSource::Register(selector as u8),
+                255 => {
+                    *literals += 1;
+                    *len = 12;
+                    VectorSource::Immediate(word(bytes, 12)?)
+                }
+                _ => {
+                    return Err(unsupported(
+                        mnemonic,
+                        "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
+                    ));
+                }
+            })
+        };
+    let src0 = source(selectors[0], &mut len, &mut literals)?;
+    let src1 = source(selectors[1], &mut len, &mut literals)?;
+    let src2 = source(selectors[2], &mut len, &mut literals)?;
+    if literals > 1 {
+        return Err(unsupported(
+            mnemonic,
+            "only one source may select a literal",
+        ));
+    }
+    Ok((
+        Instruction::VectorF16TernaryVop3 {
+            op,
+            dst: first as u8,
+            src0,
+            src1,
+            src2,
+        },
+        len,
+    ))
+}
+
+fn vop3_pack_f16(
+    op: VectorPackF16Vop3Op,
+    first: u32,
+    second: u32,
+    bytes: &[u8],
+) -> Result<(Instruction, u8), DecodeErrorKind> {
+    let mnemonic = op.assembly_name();
+    if first & 0xff00 != 0 || second & 0x1800_0000 != 0 {
+        return Err(unsupported(
+            mnemonic,
+            "expected default binary16 modifier fields",
+        ));
+    }
+    if (second >> 18) & 0x1ff != 128 {
+        return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
+    }
+    let selectors = [second & 0x1ff, (second >> 9) & 0x1ff];
+    let mut len = 8;
+    let mut literals = 0;
+    let source =
+        |selector: u32, len: &mut u8, literals: &mut u8| -> Result<VectorSource, DecodeErrorKind> {
+            Ok(match selector {
+                0..=106 => VectorSource::Scalar(selector as u8),
+                256..=511 => VectorSource::Register(selector as u8),
+                255 => {
+                    *literals += 1;
+                    *len = 12;
+                    VectorSource::Immediate(word(bytes, 12)?)
+                }
+                _ => {
+                    return Err(unsupported(
+                        mnemonic,
+                        "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
+                    ));
+                }
+            })
+        };
+    let src0 = source(selectors[0], &mut len, &mut literals)?;
+    let src1 = source(selectors[1], &mut len, &mut literals)?;
+    if literals > 1 {
+        return Err(unsupported(
+            mnemonic,
+            "only one source may select a literal",
+        ));
+    }
+    Ok((
+        Instruction::VectorPackF16Vop3 {
+            op,
+            dst: first as u8,
+            src0,
+            src1,
+        },
+        len,
+    ))
+}
+
+fn vop3_ldexp_f16(
+    op: VectorLdexpF16Vop3Op,
+    first: u32,
+    second: u32,
+    bytes: &[u8],
+) -> Result<(Instruction, u8), DecodeErrorKind> {
+    let mnemonic = op.assembly_name();
+    if first & 0xff00 != 0 || second & 0x1800_0000 != 0 {
+        return Err(unsupported(
+            mnemonic,
+            "expected default binary16 modifier fields",
+        ));
+    }
+    if (second >> 18) & 0x1ff != 128 {
+        return Err(unsupported(mnemonic, "expected SRC2 inline zero"));
+    }
+    let selectors = [second & 0x1ff, (second >> 9) & 0x1ff];
+    let mut len = 8;
+    let mut literals = 0;
+    let source =
+        |selector: u32, len: &mut u8, literals: &mut u8| -> Result<VectorSource, DecodeErrorKind> {
+            Ok(match selector {
+                0..=106 => VectorSource::Scalar(selector as u8),
+                256..=511 => VectorSource::Register(selector as u8),
+                255 => {
+                    *literals += 1;
+                    *len = 12;
+                    VectorSource::Immediate(word(bytes, 12)?)
+                }
+                _ => {
+                    return Err(unsupported(
+                        mnemonic,
+                        "expected a VGPR, normal SGPR, vcc_lo or literal binary16 source",
+                    ));
+                }
+            })
+        };
+    let src0 = source(selectors[0], &mut len, &mut literals)?;
+    let src1 = source(selectors[1], &mut len, &mut literals)?;
+    if literals > 1 {
+        return Err(unsupported(
+            mnemonic,
+            "only one source may select a literal",
+        ));
+    }
+    Ok((
+        Instruction::VectorLdexpF16Vop3 {
+            op,
+            dst: first as u8,
+            src0,
+            src1,
         },
         len,
     ))

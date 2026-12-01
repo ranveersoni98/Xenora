@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Reserve a static TLS pointer array for every scheduled worker, including workers created before any DLL has been loaded. Runtime-loaded PE DLLs initialize independent static TLS storage for every current worker and the main thread before process attach, including suspended workers. Unloading, refused initialization and thread termination release the corresponding runtime TLS storage. The source-built C++ fixture exercises worker-initiated loading, isolation, refusal and repeated reloads at several scheduler quanta on Apple Silicon. Thread attach and detach notifications and independent acceptance are pending (#2369, #2370).
+
 - The cooperative guest scheduler exposes an interpreter entry point using the same import registry, thread lifecycle, wait handling and scheduler reports as the ARM64 dynamic binary translator. Interpreted turns have exact instruction budgets and require no native translation cache (#2375).
 
 - Runtime module loading shares already-resident provisioned dependencies across independent acyclic load roots. Import binding uses the provider's existing address, and each consumer owns its direct dependency references until its own detach completes. Failed initialization releases the fresh images and their acquired references while retaining providers still used by another root. An original C++ fixture checks identity, attach/detach counts, both release orders, forwarded imports, transition refusal and reload. Circular-graph integration and independent acceptance remain pending (#2079).

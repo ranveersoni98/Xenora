@@ -65,30 +65,33 @@ def write_reciprocal_inputs(count, input_bin_path, expected_txt_path):
     """Generate reciprocal arithmetic inputs and decimal-expected output.
 
     Numerator is always 1.0; denominator is a signed normal binary32 value
-    with unbiased exponents -125 through 125. Anchors cover both signs and
-    exponent/fraction extremes; remaining entries are RNG-generated.
+    whose exact reciprocal is normal. This includes all normal exponents
+    -126 through 125 and exponent 126 with fraction zero only. Anchors cover
+    both signs at the exponent/fraction extremes; remaining entries are
+    RNG-generated.
     """
-    # deterministic anchors (8 pairs): both signs, exponents -125 and 125,
-    # fraction bits 0 and all-1s (23 ones), matching the owned denominator
-    # generator fragment for issue 660.
+    # Deterministic anchors: both signs at exponent -126 (frac 0, 0x7fffff),
+    # exponent 125 (frac 0, 0x7fffff), and exponent 126 (frac 0 only).
     anchor_specs = [
-        (0, -125, 0),       # +, exp=-125, frac=0
-        (0, -125, 0x7FFFFF), # +, exp=-125, frac=all_1s
-        (0, 125, 0),       # +, exp=125, frac=0
-        (0, 125, 0x7FFFFF), # +, exp=125, frac=all_1s
-        (1, -125, 0),      # -, exp=-125, frac=0
-        (1, -125, 0x7FFFFF), # -, exp=-125, frac=all_1s
-        (1, 125, 0),       # -, exp=125, frac=0
-        (1, 125, 0x7FFFFF), # -, exp=125, frac=all_1s
+        (0, -126, 0),        # +, exp=-126, frac=0
+        (0, -126, 0x7FFFFF), # +, exp=-126, frac=all_1s
+        (0, 125, 0),         # +, exp=125, frac=0
+        (0, 125, 0x7FFFFF),  # +, exp=125, frac=all_1s
+        (0, 126, 0),         # +, exp=126, frac=0
+        (1, -126, 0),        # -, exp=-126, frac=0
+        (1, -126, 0x7FFFFF), # -, exp=-126, frac=all_1s
+        (1, 125, 0),         # -, exp=125, frac=0
+        (1, 125, 0x7FFFFF),  # -, exp=125, frac=all_1s
+        (1, 126, 0),         # -, exp=126, frac=0
     ]
 
     with open(input_bin_path, 'wb') as bin_file, open(expected_txt_path, 'w') as txt_file:
         for i in range(count):
-            if i < 8:
+            if i < len(anchor_specs):
                 sign, exp, frac = anchor_specs[i]
             else:
                 sign = random.getrandbits(1)
-                exp = random.randint(-125, 125)
+                exp = random.randint(-126, 125)
                 frac = random.getrandbits(23)
 
             biased_exp = exp + 127

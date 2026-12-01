@@ -602,7 +602,7 @@ fn code_outside_the_region_contract_is_refused_at_its_offset() {
     harness::check_rejected(&rejections).assert_none("not refused as expected");
 }
 
-/// A backward branch stays refused: there are no loops (#188).
+/// A run-time backward branch stays refused; only bounded compile-time loops are supported.
 #[test]
 fn runtime_backward_and_misaligned_targets_are_refused() {
     let mut ready = load_pair();

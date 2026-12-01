@@ -246,6 +246,45 @@ fn cases() -> Vec<Case> {
         }
     }
 
+    {
+        let mut code = lanes();
+        code.extend(literal(5, 0));
+        code.extend(literal(6, 1));
+        code.extend(literal(7, 10));
+        code.extend([
+            0x7d88_0d01, // input > 1
+            SAVEEXEC_AND,
+            0x7d82_0f01, // input < 10 under current EXEC
+            SAVEEXEC_AND_S13,
+            0x7e0a_0287, // v_mov_b32 v5, 7
+            0xbefe_030d, // s_mov_b32 exec_lo, s13 (saved run-time mask)
+            add_v5_v2(),
+            RESTORE,
+        ]);
+        code.extend(store_v5());
+        let input: Vec<u32> = (0..40).collect();
+        let expected = input
+            .iter()
+            .map(|value| {
+                if *value <= 1 {
+                    0
+                } else if *value < 10 {
+                    9
+                } else {
+                    2
+                }
+            })
+            .collect();
+        cases.push(Case {
+            form: "s_mov_b32",
+            family: "exec-divergence",
+            label: "restore saved run-time mask".into(),
+            code: words(&code),
+            input,
+            expected,
+        });
+    }
+
     // A predicated write whose active and inactive values are both constants
     // is still lane-dependent. Read the subsequent comparison's whole mask
     // back on each lane to catch any accidental per-thread uniformity.
@@ -441,6 +480,11 @@ fn refuses_runtime_mask_memory_and_uninitialized_destinations() {
     unsupported_saveexec.extend(literal(5, 0));
     unsupported_saveexec.extend(store_v5());
 
+    let mut scalar_arithmetic = setup.clone();
+    scalar_arithmetic.extend([0x800e_816a, RESTORE]); // s_add_u32 s14, vcc_lo, 1
+    scalar_arithmetic.extend(literal(5, 0));
+    scalar_arithmetic.extend(store_v5());
+
     let mut backward_runtime = setup;
     backward_runtime.extend([0xbf88_ffff, RESTORE]);
     backward_runtime.extend(literal(5, 0));
@@ -450,6 +494,7 @@ fn refuses_runtime_mask_memory_and_uninitialized_destinations() {
         write_new_register,
         memory_after_mask,
         unsupported_saveexec,
+        scalar_arithmetic,
         backward_runtime,
     ] {
         let code = words(&code);

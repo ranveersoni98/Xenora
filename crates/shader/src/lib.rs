@@ -3676,8 +3676,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 // logical and shift forms that were hand-written before (#215 M27).
                 | Instruction::VectorAlu {
                     op:
-                        VectorAluOp::AddNcU32
-                        | VectorAluOp::LshlrevB32
+                        VectorAluOp::LshlrevB32
                         | VectorAluOp::LshrrevB32
                         | VectorAluOp::AshrrevI32
                         | VectorAluOp::AndB32
@@ -3688,7 +3687,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 } => dst,
                 _ => {
                     return Err(error(
-                        "code skipped by a runtime branch may contain only v_mov_b32, v_add_nc_u32 and the VOP2 logical and shift forms",
+                        "code skipped by a runtime branch may contain only v_mov_b32, v_add_nc_u32_e64 and the VOP2 logical and shift forms",
                     ));
                 }
             };

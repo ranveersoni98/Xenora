@@ -13,17 +13,17 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1377 |
-| Typed registry services | 885 |
-| Manual code registrations | 492 |
+| Typed registry services | 890 |
+| Manual code registrations | 487 |
 | Canonical libraries | 31 |
-| Implemented | 307 |
-| Partial | 1067 |
+| Implemented | 306 |
+| Partial | 1068 |
 | Stub | 3 |
 | Data-import services | 20 |
 | Aliases of every kind | 1121 |
 | API-set aliases | 904 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 41 |
+| Statuses never explicitly set | 38 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 4 |
 
@@ -44,9 +44,9 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_2.dll</code> | <code>other</code> | 12 | 2 | 10 | 0 | 2 | 10 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
-| <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 27 | 12 | 7 | 14 | 25 | 0 | 10 |
+| <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 308 | 43 | 0 | 116 | 235 | 0 | 2 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 310 | 41 | 0 | 116 | 235 | 0 | 2 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 5 | 1 | 4 | 0 | 0 | 5 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -105,13 +105,10 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceFrequency (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_onexit (name)</code> | implemented | manual |
-| <code>msvcrt.dll!_umask (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_vscprintf (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_vsnprintf (name)</code> | implemented | manual |
 | <code>msvcrt.dll!fprintf (name)</code> | implemented | manual |
-| <code>msvcrt.dll!rand (name)</code> | implemented | manual |
 | <code>msvcrt.dll!sprintf (name)</code> | implemented | manual |
-| <code>msvcrt.dll!srand (name)</code> | implemented | manual |
 | <code>msvcrt.dll!sscanf (name)</code> | implemented | manual |
 | <code>msvcrt.dll!vfprintf (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_c_exit (name)</code> | implemented | manual |

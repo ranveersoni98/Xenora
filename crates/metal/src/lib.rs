@@ -4,11 +4,9 @@
 compile_error!("Xenora's Metal backend requires ARM64 macOS");
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-
 mod compute;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-
 pub mod sampler;
 
 pub mod texture_detile;
@@ -16,10 +14,11 @@ pub mod texture_detile;
 pub mod texture_pipeline;
 
 pub use compute::{
-    BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
-    DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, GuestBuffer, GuestBufferView,
-    IndexBuffer, IndexedDraw, IndexedPass, MetalError, NativeCompute, RunProfile, Submission,
-    SubmissionGate,
+    BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask,
+    ConstantBufferBinding, DepthCompare, DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState,
+    GraphicsColorFormat, GraphicsColorTarget, GraphicsPass, GraphicsPassDraw, GraphicsPassOutput,
+    GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalError, NativeCompute,
+    RunProfile, Submission, SubmissionGate,
 };
 
 pub use sampler::MetalSampler;

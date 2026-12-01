@@ -18,6 +18,7 @@ pub struct Parameter {
     pub kind: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Service {
     pub library: String,
     pub symbol: String,
@@ -319,6 +320,9 @@ fn validate(
                         .into(),
                 );
             }
+            if service.result == "void" {
+                return fail("a callback task answers a value even when it is zero".into());
+            }
             for parameter in &service.parameters {
                 if matches!(parameter.kind.as_str(), "f32" | "f64")
                     || parameter.kind.starts_with("out<")
@@ -327,8 +331,9 @@ fn validate(
                         "a callback task does not carry {:?}: the task path has no XMM state",
                         parameter.kind
                     ));
-            if service.result == "void" {
-                return fail("a callback task answers a value even when it is zero".into());
+                }
+            }
+        }
         if service.parameters.len() > MAX_PARAMETERS {
             return fail("too many parameters".into());
         }
@@ -891,10 +896,14 @@ mod tests {
             ),
             "the registration is the task kind:\n{generated}"
         );
+        assert!(
             generated.contains("handlers::fls_free(&s, memory, teb, scratch, a0)"),
             "the handler receives the task pieces:\n{generated}"
+        );
+        assert!(
             generated.contains("args.get(0, memory)"),
             "parameters extract from the argument positions:\n{generated}"
+        );
     }
 
     #[test]
@@ -909,10 +918,11 @@ mod tests {
         rejects(
             &entry("before run_pending_writer_for_fd(x)\n", "i32", "u32"),
             "no before hook",
-
-
+        );
         rejects(&entry("", "u32", "void"), "answers a value");
+    }
 
+    #[test]
     fn data_exports_collide_with_functions_on_the_same_key() {
         let text = format!(
             "{}{}",

@@ -8,7 +8,9 @@
 #[path = "../src/virtual_reservations.rs"]
 mod virtual_reservations;
 
-use virtual_reservations::{Error, Limits, Protection, Query, Reservations, State};
+use virtual_reservations::{
+    AddressRequirements, Error, Limits, Protection, Query, Reservations, State,
+};
 
 const START: u64 = 0x3_0000_0000;
 const END: u64 = START + (1 << 36);
@@ -198,6 +200,159 @@ fn first_fit_skips_short_gaps_and_handles_the_address_ceiling() {
         Some(READ),
     );
     assert_eq!(top.reserve(0, PAGE, READ), Err(Error::AddressUnavailable));
+}
+
+#[test]
+fn virtualalloc2_candidate_selects_aligned_addresses_within_inclusive_bounds() {
+    let mut memory = model(8);
+    let occupied = START + 0x40000;
+    assert_eq!(memory.reserve(occupied, PAGE, WRITE).unwrap(), occupied);
+    let requirements = AddressRequirements {
+        lowest: START + 0x10000,
+        highest: START + 0xbffff,
+        alignment: 0x40000,
+    };
+    let base = memory
+        .reserve_with_requirements(0, 2 * PAGE, READ, requirements, true)
+        .unwrap();
+    assert_eq!(base, START + 0x80000);
+    assert_eq!(memory.committed_bytes(), 2 * PAGE);
+    assert_eq!(
+        memory.reserve_with_requirements(0, PAGE, WRITE, requirements, false),
+        Err(Error::AddressUnavailable)
+    );
+    memory.release(occupied, 0).unwrap();
+    assert_eq!(
+        memory
+            .reserve_with_requirements(0, 0x40000, WRITE, requirements, false)
+            .unwrap(),
+        occupied
+    );
+    assert_eq!(memory.committed_bytes(), 2 * PAGE);
+}
+
+#[test]
+fn virtualalloc2_candidate_respects_the_last_page_and_rollback() {
+    let mut memory = model(2);
+    let requirements = AddressRequirements {
+        lowest: START + 0x20000,
+        highest: START + 0x2ffff,
+        alignment: 0x10000,
+    };
+    assert_eq!(
+        memory.reserve_with_requirements(0, 0x10000 + PAGE, WRITE, requirements, false),
+        Err(Error::AddressUnavailable)
+    );
+    assert_eq!(
+        memory.reserve_with_requirements(0, 3 * PAGE, WRITE, requirements, true),
+        Err(Error::CommitmentLimit)
+    );
+    assert_eq!(memory.reservation_count(), 0);
+    assert_eq!(
+        memory
+            .reserve_with_requirements(0, 0x10000, READ, requirements, false)
+            .unwrap(),
+        START + 0x20000
+    );
+    let mut high = Reservations::new(
+        0x8000_0000_0001_0000,
+        0x8000_0000_0002_0000,
+        Limits {
+            committed_bytes: PAGE,
+            reservations: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        high.reserve_with_requirements(
+            0,
+            PAGE,
+            WRITE,
+            AddressRequirements {
+                alignment: 1 << 63,
+                ..AddressRequirements::default()
+            },
+            false
+        ),
+        Err(Error::AddressUnavailable)
+    );
+    assert_eq!(high.reservation_count(), 0);
+}
+
+#[test]
+fn virtualalloc2_candidate_rejects_invalid_requirements_without_mutation() {
+    let mut memory = model(2);
+    let defaults = AddressRequirements::default();
+    for requirements in [
+        AddressRequirements {
+            lowest: START + 1,
+            ..defaults
+        },
+        AddressRequirements {
+            highest: START + 0x10000,
+            ..defaults
+        },
+        AddressRequirements {
+            alignment: PAGE,
+            ..defaults
+        },
+        AddressRequirements {
+            alignment: 0x30000,
+            ..defaults
+        },
+        AddressRequirements {
+            highest: u64::MAX,
+            ..defaults
+        },
+    ] {
+        assert_eq!(
+            memory.reserve_with_requirements(0, PAGE, WRITE, requirements, false),
+            Err(Error::InvalidRange)
+        );
+    }
+    assert_eq!(
+        memory.reserve_with_requirements(START + PAGE, PAGE, WRITE, defaults, false),
+        Err(Error::InvalidRange)
+    );
+    assert_eq!(
+        memory.reserve_with_requirements(
+            START,
+            PAGE,
+            WRITE,
+            AddressRequirements {
+                alignment: 0x10000,
+                ..defaults
+            },
+            false
+        ),
+        Err(Error::InvalidRange)
+    );
+    assert_eq!(
+        memory.reserve_with_requirements(START, PAGE + 1, WRITE, defaults, false),
+        Err(Error::InvalidRange)
+    );
+    assert_eq!(
+        memory.reserve_with_requirements(
+            0,
+            PAGE,
+            WRITE,
+            AddressRequirements {
+                lowest: START + 0x20000,
+                highest: START + 0x1ffff,
+                ..defaults
+            },
+            false
+        ),
+        Err(Error::AddressUnavailable)
+    );
+    assert_eq!(memory.reservation_count(), 0);
+    assert_eq!(memory.committed_bytes(), 0);
+    assert_eq!(
+        memory
+            .reserve_with_requirements(START, 2 * PAGE, WRITE, defaults, true)
+            .unwrap(),
+        START
+    );
 }
 
 #[test]

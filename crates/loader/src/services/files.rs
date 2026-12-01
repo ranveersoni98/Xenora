@@ -864,9 +864,8 @@ pub(super) fn find_first_file_typed(
 
 /// FindFirstFileEx of either width: the information levels Standard and
 /// Basic share the one output layout, the search operations filter the
-/// snapshot by kind, and the flags are performance hints the answers do
-/// not depend on. An unknown level or operation refuses honestly rather
-/// than guessing.
+/// snapshot by kind. This bounded model ignores the filter and flags. An
+/// unknown level or operation returns ERROR_INVALID_PARAMETER.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn find_first_file_ex_typed(
     state: &ServicesState,

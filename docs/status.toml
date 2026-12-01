@@ -750,36 +750,36 @@ llvm = "three-way passed"
 
 [[instruction]]
 form = "s_and_saveexec_b32"
-encoding = "SOP1, normal SGPR destination; normal SGPR, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 & EXEC_LO; SCC = EXEC_LO != 0"
+encoding = "SOP1, normal SGPR destination; normal SGPR, vcc_lo, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 & EXEC_LO; SCC = EXEC_LO != 0"
 representation = "`BE8A3C00`"
-lowering = "resolved scalar state, execution mask and SCC"
+lowering = "resolved scalar state, execution mask and SCC; a lane-derived source produces a run-time wave-uniform EXEC predicating integer vector writes per lane"
 reference = "implemented"
 cpu = "local known-answer test passed"
-gpu = "acceptance pending"
+gpu = "local Apple M5 readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
 form = "s_or_saveexec_b32"
-encoding = "SOP1, normal SGPR destination; normal SGPR, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 | EXEC_LO; SCC = EXEC_LO != 0"
+encoding = "SOP1, normal SGPR destination; normal SGPR, vcc_lo, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 | EXEC_LO; SCC = EXEC_LO != 0"
 representation = "`BE8B3D00`"
-lowering = "resolved scalar state, execution mask and SCC"
+lowering = "resolved scalar state, execution mask and SCC; a lane-derived source produces a run-time wave-uniform EXEC predicating integer vector writes per lane"
 reference = "implemented"
 cpu = "local known-answer test passed"
-gpu = "acceptance pending"
+gpu = "local Apple M5 readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
 form = "s_xor_saveexec_b32"
-encoding = "SOP1, normal SGPR destination; normal SGPR, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 ^ EXEC_LO; SCC = EXEC_LO != 0"
+encoding = "SOP1, normal SGPR destination; normal SGPR, vcc_lo, inline integer or literal source; D = previous EXEC_LO; EXEC_LO = S0 ^ EXEC_LO; SCC = EXEC_LO != 0"
 representation = "`BE8C3E00`"
-lowering = "resolved scalar state, execution mask and SCC"
+lowering = "resolved scalar state, execution mask and SCC; a lane-derived source produces a run-time wave-uniform EXEC predicating integer vector writes per lane"
 reference = "implemented"
 cpu = "local known-answer test passed"
-gpu = "acceptance pending"
+gpu = "local Apple M5 readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -2358,7 +2358,19 @@ llvm = "three-way passed"
 form = "s_cbranch_execz"
 encoding = "Nonnegative signed dword displacement (semantic registry)"
 representation = "`BF880001`"
-lowering = "resolved Wave32 EXEC_LO zero check"
+lowering = "resolved Wave32 EXEC_LO zero check, or a wave-uniform join select on a run-time EXEC mask"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M5 readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "s_cbranch_execnz"
+encoding = "Nonnegative signed dword displacement (semantic registry)"
+representation = "`BF890001`"
+lowering = "resolved Wave32 EXEC_LO nonzero check, or a wave-uniform join select on a run-time EXEC mask"
 reference = "implemented"
 cpu = "local known-answer test passed"
 gpu = "local Apple M5 readback passed; acceptance pending"

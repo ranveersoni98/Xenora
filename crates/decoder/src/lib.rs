@@ -749,11 +749,8 @@ fn branch_target(
     mnemonic: &'static str,
 ) -> Result<usize, DecodeErrorKind> {
     let displacement = immediate as i16;
-    let words = usize::try_from(displacement)
-        .map_err(|_| unsupported(mnemonic, "expected a forward branch"))?;
-    offset
-        .checked_add(4 + words * 4)
-        .ok_or_else(|| unsupported(mnemonic, "target byte offset overflowed"))
+    let target = offset as i64 + 4 + i64::from(displacement) * 4;
+    usize::try_from(target).map_err(|_| unsupported(mnemonic, "target byte offset underflowed"))
 }
 
 fn vop2_registers(first: u32, mnemonic: &'static str) -> Result<(u8, u8, u8), DecodeErrorKind> {

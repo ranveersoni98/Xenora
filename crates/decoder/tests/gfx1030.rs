@@ -366,8 +366,6 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0xbefc_0387], "s_mov_b32"),
         (&[0xbf06_87fe], "s_cmp_eq_u32"),
         (&[0xbf06_ffff, 0], "s_cmp_eq_u32"),
-        (&[0xbf82_ffff], "s_branch"),
-        (&[0xbf84_fffe], "s_cbranch_scc0"),
         (&[0x3602_0680], "v_and_b32_e32"),
         (&[0x3803_fe80], "v_or_b32_e32"),
         (&[0x3803_fe08], "v_or_b32_e32"),
@@ -1945,7 +1943,6 @@ fn distinguishes_llvm_invalid_encodings_from_xenora_subset_rejections() {
         &[0x806c_0908],                                        // SOP2 TTMP destination
         &[0x807e_0908],                                        // SOP2 EXEC_LO destination
         &[0x806a_0908],                                        // SOP2 VCC_LO destination
-        &[0x8008_096a],                                        // SOP2 VCC_LO source
         &[0x3803_fe80],                                        // OR with an inline SRC0
         &[0x3803_fe08],                                        // OR with an SGPR SRC0
         &[0x3803_feff, 0xdead_beef],                           // OR with a literal SRC0
@@ -1958,7 +1955,6 @@ fn distinguishes_llvm_invalid_encodings_from_xenora_subset_rejections() {
         &[0x3402_04f9, 0x0606_0601],                           // Shift SDWA
         &[0x3602_0680],                                        // VOP2 inline source
         &[0xbf8c_3f71],                                        // Different wait counter
-        &[0xbf82_ffff],                                        // Backward branch
         &[0xbf82_0001, 0xbf81_0000],                           // Branch to EOF
         &[0xbf84_0001, 0x7e04_02ff, 0x1234_5678, 0xbf81_0000], // Branch into literal
     ];

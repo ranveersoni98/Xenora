@@ -292,7 +292,12 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
     let mut vcc_lane_derived = false;
     let mut pc = 0usize;
 
+    let mut fuel = 1_000_000usize;
     while pc < program.len() {
+        fuel = match fuel.checked_sub(1) {
+            Some(fuel) => fuel,
+            None => return Err("loop does not terminate within the execution budget".to_string()),
+        };
         let (offset, insn) = program[pc];
         if lanes.iter().all(|lane| lane.error.is_some()) {
             break;
@@ -3429,9 +3434,7 @@ fn scalar_source(code: &[u8], offset: usize, selector: u8) -> Result<(Src, usize
 
 fn branch_target(first: u32, offset: usize) -> Result<usize, String> {
     let displacement = first as u16 as i16;
-    let words =
-        usize::try_from(displacement).map_err(|_| format!("{offset:#x}: backward branch"))?;
-    Ok(offset + 4 + words * 4)
+    Ok((offset as i64 + 4 + i64::from(displacement) * 4) as usize)
 }
 
 fn word(code: &[u8], offset: usize) -> Result<u32, String> {

@@ -197,6 +197,44 @@ fn cases() -> Vec<Case> {
             expected,
         });
     }
+    // Compile-time bounded loops: a scalar countdown controls backward
+    // branches unrolled statically by the lifter. s20 = trips, and each
+    // iteration adds v2 to v5 before decrementing; s_cmpk_lg_u32 sets SCC
+    // while the counter is nonzero and s_cbranch_scc1 jumps back.
+    let sopk = |op: u32, sdst: u32, simm16: u16| {
+        0xb000_0000u32 | op << 23 | sdst << 16 | u32::from(simm16)
+    };
+    let sop2 = |op: u32, dst: u32, src0: u32, src1: u32| {
+        0x8000_0000u32 | op << 23 | dst << 16 | src1 << 8 | src0
+    };
+    for trips in [1u32, 3, 5] {
+        let mut code = lanes();
+        code.extend(literal(5, 0));
+        code.push(sopk(0, 20, trips as u16)); // s_movk_i32 s20, trips
+        // loop_start (offset of the add):
+        let loop_start_words = code.len();
+        code.push(add(5, 5, 2)); // v5 += v2
+        code.push(sop2(1, 20, 20, 129)); // s_sub_u32 s20, s20, 1
+        code.push(sopk(10, 20, 0)); // s_cmpk_lg_u32 s20, 0 -> SCC = nonzero
+        // s_cbranch_scc0 past the backward jump when the counter reaches
+        // zero, else s_branch rewinds to loop_start. Displacements count
+        // words from the end of each branch instruction.
+        code.push(0xbf80_0000 | 4 << 16 | 1); // s_cbranch_scc0 +1 (skips s_branch)
+        let branch_words = code.len() + 1;
+        let back = loop_start_words as i32 - branch_words as i32;
+        code.push(0xbf80_0000 | 2 << 16 | (back as i16 as u16) as u32); // s_branch loop_start
+        code.extend(store_v5());
+        let input: Vec<u32> = (0..40u32).collect();
+        let expected = input.iter().map(|_| 2 * trips).collect();
+        cases.push(Case {
+            form: "s_cbranch_scc1",
+            family: "exec-divergence",
+            label: format!("bounded loop {trips} trips"),
+            code: words(&code),
+            input,
+            expected,
+        });
+    }
     cases
 }
 

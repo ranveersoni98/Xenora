@@ -167,7 +167,7 @@ fn first_fit_skips_short_gaps_and_handles_the_address_ceiling() {
     );
     assert_eq!(memory.reserve(0, 0x10000, READ).unwrap(), START);
 
-    let highest_page_boundary = u64::MAX & !(PAGE - 1);
+    let highest_page_boundary = u64::MAX - (PAGE - 1);
     let highest_granularity = highest_page_boundary & !0xffff;
     let mut top = Reservations::new(
         highest_granularity,

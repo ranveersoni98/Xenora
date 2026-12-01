@@ -10,6 +10,10 @@ exact revision and known limitations.
 
 - V5 acceptance checks that two triangles sharing an edge cover their union in either draw order. Both orders now pass on the reference and native Metal backends after the existing shared-edge fix (#1777).
 
+- The kernel32 message formatting services `FormatMessageW` and `FormatMessageA` now generate from the typed runtime-service catalog (`#2137`).
+
+- The kernel32 environment services `ExpandEnvironmentStringsW/A`, `GetEnvironmentStringsW`, `GetEnvironmentStrings`, `GetEnvironmentStringsA`, `FreeEnvironmentStringsW/A` and `SetEnvironmentVariableW/A` now generate from the typed runtime-service catalog (`#2135`).
+
 - The kernel32 toolhelp snapshot services `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, `Process32First` and `Process32Next` now generate from the typed runtime-service catalog (`#2133`).
 
 - `bcrypt.dll` now generates the CNG random-generation surface from the typed runtime-service catalog: `BCryptOpenAlgorithmProvider`, `BCryptGenRandom` and `BCryptCloseAlgorithmProvider` (`#2110`).
@@ -759,6 +763,8 @@ exact revision and known limitations.
 
 - The eight thread-local and fiber-local storage services (the TLS core five including `TlsGetValue2`, plus `FlsAlloc`, `FlsGetValue` and `FlsSetValue`) moved from hand-written registration into the typed runtime-service catalog as canonical kernel32 entries with generated processthreads and fibers api-set aliases; `FlsFree` stays hand-written because invoking its guest cleanup callback is beyond the catalog’s current typed dispatch.
 - `FreeLibrary` now runs a dynamically loaded module's detach notifications before teardown: TLS callbacks then `DllMain`, each with the detach reason and ignored return values as on Windows, with catalog removal and memory release only after the sequence completes; the original loadlib fixtures prove the ordering from the guest side through an armed probe that survives the image release, and the positive control still exits exactly 70 (#1978).
+- The gfx1030 decoder now records Data Parallel Primitive (DPP8 and DPP16) source controls on declared VOP1 and VOP2 forms, including register-only shifts and logical operations. Reserved control values, the unassigned DPP16 bit, unsupported source modifiers and VOPC DPP selectors are explicitly refused. LLVM-assembled decoder witnesses check the fields against the public AMD RDNA 2 ISA guide and LLVM modifier documentation, including row-share and row-xmask. Disassembly prints the LLVM-compatible `_dpp` mnemonic and trailing modifiers. DPP execution remains unsupported by the CPU reference and Metal compiler (#1983).
+
 - The five blocking-wait services (`WaitForSingleObject` and its Ex form, `WaitForMultipleObjects` and its Ex form, `SignalObjectAndWait`) moved into the typed runtime-service catalog as canonical kernel32 entries with generated synch api-set aliases, the park-and-resume machinery moving verbatim; the typed service context now carries the shared state Arc so services reaching the child-process machinery no longer need handwritten registration for that reason alone.
 
 - The eight critical-section services (the three initialize forms, enter, try-enter, leave, delete and the spin-count setter) moved from hand-written registration into the typed runtime-service catalog as canonical kernel32 entries with generated synch api-set aliases.

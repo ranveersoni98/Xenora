@@ -41,6 +41,9 @@ if [ -z "$gxx" ] || [ ! -x "$gxx" ]; then
 fi
 flavor=
 linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../../scripts/find-win64-linker.sh")
+case "${linker##*/}" in
+    rust-lld) flavor="-flavor link" ;;
+esac
 if [ -z "$linker" ] || [ ! -x "$linker" ]; then
     echo "missing tool: lld-link (set LLD_LINK, or install lld)" >&2
     exit 1

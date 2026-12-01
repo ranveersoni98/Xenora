@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 924 |
+| Services with a declared ABI | 927 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 909 |
-| Unique handler implementations | 835 |
+| Generated adapters | 912 |
+| Unique handler implementations | 838 |
 | Implemented | 208 |
 | Partial | 712 |
-| Stub | 4 |
-| Conformance-tested through guest dispatch | 924 |
-| API-set aliases (not services) | 778 |
+| Stub | 7 |
+| Conformance-tested through guest dispatch | 927 |
+| API-set aliases (not services) | 781 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -943,3 +943,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!SetEnvironmentVariableA` | `(name: ptr, value: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented |
 | `kernel32.dll!FormatMessageW` | `(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented |
 | `kernel32.dll!FormatMessageA` | `(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented |
+| `kernel32.dll!CreateRemoteThread` | `(process: ptr, security: ptr, stack: u64, start: ptr, parameter: ptr, flags: u64, id_out: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process |
+| `kernel32.dll!ReadDirectoryChangesW` | `(directory: ptr, buffer: ptr, length: u64, subtree: u64, filter: u64, returned: ptr, overlapped: ptr, completion: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine |
+| `kernel32.dll!CreateNamedPipeA` | `(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64` | stub | with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process |

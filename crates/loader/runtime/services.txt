@@ -7660,3 +7660,27 @@ service kernel32.dll FormatMessageA(flags: u64, source: ptr, identifier: u64, la
     alias api-ms-win-core-errorhandling-l1-1-0.dll
     alias api-ms-win-core-localization-l1-2-0.dll
     test runtime_errors::format_message_answers_the_system_text_in_both_widths
+
+service kernel32.dll CreateRemoteThread(process: ptr, security: ptr, stack: u64, start: ptr, parameter: ptr, flags: u64, id_out: ptr) -> u64
+    handler create_remote_thread
+    status stub
+    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a remote thread in another process has no target on a machine with one process
+    ref processthreadsapi.h CreateRemoteThread
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+
+service kernel32.dll ReadDirectoryChangesW(directory: ptr, buffer: ptr, length: u64, subtree: u64, filter: u64, returned: ptr, overlapped: ptr, completion: ptr) -> u64
+    handler read_directory_changes_w
+    status stub
+    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: directory watching has no watcher machinery on this machine
+    ref winbase.h ReadDirectoryChangesW
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+
+service kernel32.dll CreateNamedPipeA(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64
+    handler create_named_pipe_a
+    status stub
+    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process
+    ref namedpipeapi.h CreateNamedPipeA
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported

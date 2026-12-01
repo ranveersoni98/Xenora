@@ -51,8 +51,17 @@ done
 compile "$here/witness.cpp" -o rethrow.obj
 compile -DRETHROW_HELPER "$here/witness.cpp" -o helper.obj
 compile "$here/noactive.cpp" -o noactive.obj
-compile "$here/fresh_nested.cpp" -o nested.obj
-compile -DFRESH_NESTED_CONTROL "$here/fresh_nested.cpp" -o nested-control.obj
+compile "$here/nested.cpp" -o nested.obj
+compile "$here/nested_function.cpp" -o nested-function.obj
+compile "$here/inner_rethrow.cpp" -o inner-rethrow.obj
+compile "$here/abandoned.cpp" -o abandoned.obj
+compile "$here/nested_return_release.cpp" -o nested-return-release.obj
+compile "$here/helper_rethrow.cpp" -o helper-rethrow.obj
+compile "$here/same_object.cpp" -o same-object.obj
+compile -DCASE=0 "$here/nested_class.cpp" -o nested-class-throw.obj
+compile -DCASE=1 "$here/nested_class.cpp" -o nested-class-active.obj
+compile "$here/fresh_nested.cpp" -o fresh-nested.obj
+compile -DFRESH_NESTED_CONTROL "$here/fresh_nested.cpp" -o fresh-nested-control.obj
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/msvc-eh3-rethrow.exe" rethrow.obj type-info.obj kernel32.lib vcruntime140.lib
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
@@ -60,6 +69,20 @@ link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/msvc-eh3-noactive.exe" noactive.obj kernel32.lib vcruntime140.lib
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
-    "/out:$out/msvc-eh3-fresh-nested.exe" nested.obj type-info.obj kernel32.lib vcruntime140.lib
+    "/out:$out/msvc-eh3-nested.exe" nested.obj type-info.obj kernel32.lib vcruntime140.lib
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
-    "/out:$out/msvc-eh3-fresh-nested-control.exe" nested-control.obj type-info.obj kernel32.lib vcruntime140.lib
+    "/out:$out/msvc-eh3-nested-function.exe" nested-function.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-inner-rethrow.exe" inner-rethrow.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-abandoned.exe" abandoned.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-nested-return-release.exe" nested-return-release.obj type-info.obj kernel32.lib vcruntime140.lib
+for name in helper-rethrow same-object nested-class-throw nested-class-active; do
+    link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+        "/out:$out/msvc-eh3-$name.exe" "$name.obj" type-info.obj kernel32.lib vcruntime140.lib
+done
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-fresh-nested.exe" fresh-nested.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-fresh-nested-control.exe" fresh-nested-control.obj type-info.obj kernel32.lib vcruntime140.lib

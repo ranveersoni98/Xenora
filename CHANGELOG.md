@@ -83,11 +83,14 @@ exact revision and known limitations.
 
 - The ARM64 dynamic binary translator now lowers SSE4.2 CRC32 directly through AArch64 CRC32C instructions when runtime feature detection reports host support. Byte, word, dword and qword sources preserve x86 little-endian consumption, initial-CRC truncation, destination widths and fault-before-commit behavior; hosts without the extension keep the interpreter fallback (#2320).
 
+- The ARM64 dynamic binary translator now lowers legacy SSE4.1 PTEST directly for XMM register and checked memory operands. The scalar two-qword lowering preserves the unchanged destination, computes ZF from `destination AND source` and CF from `(NOT destination) AND source`, clears OF/SF/AF/PF, and commits no flags when the memory source faults. VEX and 256-bit forms remain outside this lowering; CPUID reporting is unchanged (#2353).
 - The ARM64 dynamic binary translator now lowers register-destination CMPXCHG directly for byte through qword widths. The lowering preserves exact comparison flags, high-byte access, partial-register rules, operand aliasing and the rule that equality does not write the accumulator; memory destinations and locked forms deliberately remain on the shared semantics pending a sound atomic guest-memory backing (#2324).
 
 ### Fixed
 
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).
+
+- Classify `WerRegisterFile` as a partial runtime service: the synthetic guest receives `S_OK` and the registration is forgotten because Xenora provides no host Windows Error Reporting integration. The conformance fixture checks both documented file kinds and the API-set alias. Remove stale CRT spawn comments and an unused local (#2247).
 
 - Restore the 31 handwritten service module registrations accidentally dropped during prior catalog merges (`threads`, `static_cxx`, `msvc_stl`, `crt_float`, `crt_fpenv`, `synch`, `sysinfo`, `console`, `graphics`, `crt_callbacks`, `environment`, `errors`, `registry`, `file_mapping`, `user32`, `xinput`, `advapi`, `crt_legacy`, `heap`, `cxx`, `winsock`, `winhttp`, `task_fixture`, `gdk_queue`, `xasync`, `process`, `threadpool`, and related C++ runtime hooks), remove the stale duplicate registrations remaining in `msvc_stl.rs`, `console.rs`, `sysinfo.rs`, and `files.rs`, declare `XTaskQueueCreate` and `MoveFileExW`'s `api-ms-win-core-file-l2-1-0.dll` alias in `services.txt`, expand the `runtime_services` synthetic PE section limits for the restored registry, and refresh `docs/runtime/inventory.*` and `docs/runtime/services.md`.
 
@@ -128,6 +131,12 @@ exact revision and known limitations.
   rounding cases, class A readback). The 17 added forms pass the focused
   LLVM three-way fixture comparison. Independent acceptance remains pending
   (#2336).
+
+- Added reproducible ARM64 Metal precision probes for safe and fast binary32
+  division and reciprocals, plus direct and expanded power, with deterministic
+  synthetic inputs and error reports in units in the last place. The
+  reciprocal corpus includes both limits for normal results. Local Apple M1 Max
+  readback completed all six 4,096-case probes with Metal validation (#660).
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 
@@ -357,6 +366,14 @@ exact revision and known limitations.
 
 - The pointer encoding pair `EncodePointer` and `DecodePointer` now generates from the runtime catalog, preserving the contract exactly: a deterministic synthetic cookie derived from the guest process id, exactly invertible inside one process without claiming Windows cookie compatibility. Verified locally against the synthetic fixtures of `runtime_services`.
 
+- Six kernel32 file-enumeration services now generate from the typed runtime catalog, preserving the synthetic drive's snapshot, wildcard matching and bounded information-level and filter behavior. The Ex variants have focused selector and output tests (#2152).
+
+- The four kernel32 hard-link and symbolic-link creation services now generate from the typed runtime catalog. Links remain confined to the synthetic drive, with the existing name resolution, shared file contents and reparse-text behavior. The runtime link fixtures cover both supported forms (#2149).
+
+- The kernel32 file information and compressed-size queries now generate from the typed runtime catalog. `GetFileInformationByHandle` also places the synthetic volume serial and link count in their documented separate fields; the file index remains unmodeled. No compression is modeled (#2144).
+
+- The kernel32 path resolution services `GetFullPathNameW` and `GetFullPathNameA` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: a relative input resolves against the working directory of the synthetic drive and answers the `c:\` form in either width, the drive canonicalizes lowercase with dot segments folded the way it does everywhere, and the buffer-too-small answer counts the terminator as the pages document. The synthetic `runtime_fullpath` fixtures cover the bounded resolution and buffer sizing behavior. The optional file-part output remains unused.
+
 - The x86 MFENCE, LFENCE and SFENCE forms now lower in the ARM64 DBT to one conservative inner-shareable data memory barrier each instead of using interpreter fallbacks. Guest state is unchanged under the current single-host-thread scheduler; this is preparation for future concurrent execution, not multi-thread TSO validation (#2183).
 
 - Moved the UCRT probe string and conversion services — `atoll`, `strtof`,
@@ -402,6 +419,35 @@ exact revision and known limitations.
   readback is verified locally on Apple Silicon with Metal validation. The
   guest ABI, descriptor model, upload/readback ring and PE fixture are not yet
   exposed or claimed (#2179).
+- A flat `DrawInstanced` draws a triangle list: it starts at the start
+  vertex, reads one `float4` position per vertex at the bound vertex buffer
+  view's stride, and draws every complete triangle in order, discarding a
+  trailing partial triangle. A flat draw with fewer than three vertices still
+  draws nothing and is not counted. Flat draws require a vertex buffer on the
+  command list and queue device with a stride of at least 16 bytes. They
+  check that every complete vertex fits in the resource, is readable and
+  contains a finite position before drawing any triangle. Synthetic
+  pixel tests and late non-finite rejection passed locally on the software
+  reference and native Apple Silicon Metal with validation enabled; other
+  rejection tests passed locally on the software path (#2101).
+- A flat (untextured) draw accepts any instance count. The bounded flat
+  pipeline has no per-instance inputs or instance-dependent shader behavior,
+  so each positive count draws the same image as one instance and is counted
+  once. The host command API also accepts any start instance. A flat draw
+  refuses a resource bound simultaneously as its vertex buffer and target,
+  preserving the vertex input. Zero instances draw nothing. Textured and
+  indexed draws retain their instance limits.
+  Synthetic pixel and range/rejection tests passed locally, including
+  native Apple Silicon Metal with validation enabled, and the guest service
+  round trip passed for instance counts 1, 3 and the largest `u32` (#2106).
+- `DrawIndexedInstanced` draws complete groups of three indices from the
+  start index, applies the signed base vertex and discards a trailing
+  partial triangle. Flat and textured indexed lists check the complete
+  input ranges and finite vertex attributes before rendering and refuse
+  target aliasing with their inputs. One instance per indexed draw remains
+  supported. Synthetic pixel, range, non-finite and alias tests passed on
+  the software reference and, for pixel, non-finite and alias cases, native
+  Apple Silicon Metal with validation enabled (#2125).
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
@@ -426,6 +472,16 @@ exact revision and known limitations.
   or involving an unsupported resource shape is refused. Execution requires
   copy-source and copy-destination states after preceding barriers. The command is not exposed to guests yet
   (#2076).
+- Host `GraphicsContext` D3D12-shaped samplers accept the `BORDER` (4) address mode beside `WRAP` (1),
+  `MIRROR` (2), `CLAMP` (3) and `MIRROR_ONCE` (5), with the three border
+  colours a native Metal sampler can hold: transparent black, opaque black
+  and opaque white. A border colour outside those three, including one with
+  a NaN component, is refused when an axis uses border addressing, and the
+  colour is ignored when no axis does, as in D3D12. The software reference
+  reads the border colour instead of a texel when a border axis is outside
+  the texture, and the native Metal sampler maps the mode to
+  `ClampToBorderColor` with the matching border colour. The guest
+  `XenoraCreateSampler` ABI still exposes clamp-only point sampling (#2085).
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - `advapi32.dll` now generates the security-token surface from the typed runtime-service catalog: `OpenProcessToken`, `DuplicateToken`, `GetTokenInformation`, `EqualSid`, `AccessCheck`, `CheckTokenMembership` and the honestly-refused `SetTokenInformation`, completing `register_tokens`. The fixed-identity answers are unchanged: one user, one logon session, one token, duplication yielding the same identity, the TokenUser record with its self-referencing header, byte-exact SID comparison, and the access grant that is machine truth on a machine without privilege separation. **New witness coverage written first**: `advapi_token_family.rs` pins the duplication, comparison, membership, access-check and refusal contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
@@ -618,6 +674,7 @@ exact revision and known limitations.
 
 - A freestanding tagged-counter guest fixture now stresses locked CMPXCHG16B through four contending scheduler threads at multiple deterministic quanta, validating exact 128-bit count/tag pairing and final totals. The evidence remains limited to Xenora's one-host-thread interleaving model (#2224).
 - RDTSCP now decodes and executes in both CPU engines using the documented deterministic guest time-stamp counter, returning zero for the fixed TSC_AUX contract and reporting its CPUID feature bit; no host timer, frequency, writable MSR or hardware comparison is implied (#2194).
+- Added the bounded gfx1030 MUBUF multi-word and buffer-atomic subset: `buffer_load_dwordx2`, `buffer_load_dwordx4`, `buffer_store_dwordx2`, `buffer_store_dwordx4`, `buffer_atomic_add` and `buffer_atomic_cmpswap`. The synthetic output memory is now documented as a zero-initialized dispatch-wide image for these forms, with per-component out-of-range behavior, exact compare-and-swap/wrapping-add semantics, static disjointness proofs for every output write, independent structural write proofs in both CPU references, checked high-register and out-of-range component handling, and a zero-initialized native output path selected through the compiled shader’s explicit output-memory contract. Local verification on Apple M1 Max includes 11 Metal programs with API and shader validation, 52 targeted three-way LLVM instruction comparisons and CPU known answers, including mutation and overlap refusals. Independent acceptance remains pending. The poison-filled legacy fixture path remains available (#2197).
 
 - A bounded gfx1030 Local Data Share subset decodes, interprets and lowers `ds_write_b32`, `ds_write2_b32`, `ds_read_b32`, `ds_read2_b32`, `ds_add_u32`, `ds_add_rtn_u32` and `s_barrier`. Each synthetic Wave32 wave owns a 1024-byte zero-initialized allocation. Translation requires provable alignment, bounds and full EXEC, and allows one outstanding returning DS operation completed by `s_waitcnt lgkmcnt(0)`. Metal uses atomic threadgroup words throughout, avoiding non-atomic memory races, and declares a 512-thread pipeline ceiling for the backed wave partitions. Deterministic fixtures require disjoint ordinary writes and barrier-separated cross-lane dependencies. Equal paired offsets use one access, and both CPU references reject overlapping ordinary writes. The six independent cases, three assembled fixtures and threadgroup-width boundary passed local native tests on Apple M1 Max with Metal API and shader validation, including the effective limit of 512 threads and refusal of 513. Independent acceptance is pending (#2178).
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
@@ -1334,8 +1391,9 @@ exact revision and known limitations.
 - `xenora run --pe <entry> --package <module>...` starts an explicit multi-image package through the ordinary supervisor and worker path. Every module is an original file supplied by the caller, admitted as a bounded regular-file snapshot with a unique file name; no host module search exists. The package uses the scheduler and the existing mapped-image budget, and an unresolved import or a missing provider is refused before the entry point with structured counts. The original three-image fixture reaches the same guest status through the CLI as through the library API. Package startup remains experimental; no game execution or independent acceptance is claimed.
 - Experimental multi-DLL package startup now composes the existing dependency graph, layout, batch mapping, relocation, exception registration, import binding, TLS preparation and dependency-ordered initialization into one path. An original no-CRT consumer EXE with two dependent provider DLLs runs to its entry point: function and data imports bind to provider addresses, a leaf TLS callback runs before the leaf `DllMain`, both `DllMain`s run leaf-before-middle, `ExitProcess` resolves through the service registry, and orderly teardown detaches the middle provider before the leaf. A missing provider fails closed with structured per-import diagnostics instead of a first-error-only message. Local verification only; game execution and independent acceptance are not claimed.
 - The narrow `ctype.h` classification and conversion surface moves to the canonical runtime table and resolves on `msvcrt.dll` for legacy-linked mingw binaries: the eleven class predicates plus `isblank`, `tolower` and `toupper` follow the C locale's ASCII table exactly, with EOF and out-of-range integers in no class as documented undefined behaviour read honestly. `atoi` and `atof` parse the decimal forms of the C contract - whitespace, sign, digits, fraction and exponent - clamping the integer overflow the contract leaves undefined. The partial hand-registered `isblank`/`isgraph` pair is replaced by the canonical table entries. Measured against the busybox probe binary, unresolved msvcrt imports drop by fourteen; `_putenv` and `setbuf` remain unresolved because the environment and stream-machinery surfaces are their own batches.
-- A bounded copy-based video texture upload layer: decoded 32-bit BGRA pixel buffers can be uploaded into native shader-read Metal textures with exact row-stride preservation, non-BGRA rejection and native Apple Silicon tests covering both an independent byte-exact control and one decoded H.264 fixture frame. Zero-copy import, presentation, color conversion, scheduling and console-specific video interfaces remain unsupported.
-- A narrow native video playback foundation in the Swift application layer: AVFoundation-backed single-track decoding with explicit lifecycle states, serialized seek/reader replacement, stable end-of-stream behavior, timestamp/frame-duration reporting, terminal cleanup semantics and independently generated H.264 fixture tests. Metal texture upload, real-time scheduling, audio synchronization, Bink and every console-specific video ABI remain unsupported. Verified through native Apple Silicon Swift tests only; no game or Xbox video compatibility is claimed.
+- Native video texture import now uses Core Video's live Metal texture cache bindings for IOSurface-backed BGRA and NV12 planes. A bounded Metal compute converter handles BT.601 and BT.709 video/full-range NV12, and a separate local H.264 VideoToolbox decoder requires and checks actual hardware acceleration before returning a frame. Existing playback and copy upload remain available. All 15 focused native video tests passed locally on M1 Max with Metal API and GPU validation, including hardware-decoded BGRA and NV12 frames (class A synthetic local evidence). The full native app gate also passed all 128 Swift tests and bundle smoke checks. Independent maintainer acceptance and wider codec, device and game compatibility remain open (#2358).
+- A bounded copy-based video texture upload layer: decoded 32-bit BGRA pixel buffers can be uploaded into native shader-read Metal textures with exact row-stride preservation, non-BGRA rejection and native Apple Silicon tests covering both an independent byte-exact control and one decoded H.264 fixture frame. Zero-copy import, presentation, color conversion, scheduling and console-specific video interfaces were outside that initial slice.
+- A narrow native video playback foundation in the Swift application layer: AVFoundation-backed single-track decoding with explicit lifecycle states, serialized seek/reader replacement, stable end-of-stream behavior, timestamp/frame-duration reporting, terminal cleanup semantics and independently generated H.264 fixture tests. Metal texture upload, real-time scheduling, audio synchronization, Bink and every console-specific video ABI were outside that initial slice. Verified through native Apple Silicon Swift tests only; no game or Xbox video compatibility is claimed.
 - A narrow host-side Metal acceleration-structure probe now performs runtime ray-tracing capability detection and builds one original single-triangle primitive acceleration structure through public classic Metal APIs, with explicit scratch/input lifetime extension and command-buffer completion validation. The local Apple Silicon probe passes repeated construction, but it does not test ray intersections, rendering, performance, refit/compaction or console compatibility.
 - Partial COM base services provide thread apartment tracking, GUID text conversion, a bounded task allocator, variant clearing for values and task strings, and explicit failure for unavailable local classes (#880). Original C and C++ guests exercise guest vtables and an opt-in synthetic host factory; no Windows classes are implemented and independent acceptance is pending.
 - The opt-in synthetic COM factory tracks balanced server locks and reports unload eligibility after the last lock and interface reference are gone (#1255).

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 939] = [
+pub static SERVICES: [ServiceMetadata; 953] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -5307,6 +5307,160 @@ pub static SERVICES: [ServiceMetadata; 939] = [
         tests: &["advapi_security_info::the_query_answers_the_one_identity_and_refuses_acls"],
     },
     ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFullPathNameW",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "file_part", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service",
+        reference: "fileapi.h GetFullPathNameW",
+        tests: &["runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFullPathNameA",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "file_part", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service",
+        reference: "fileapi.h GetFullPathNameA",
+        tests: &["runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileInformationByHandle",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not an open file, FILE_NOT_FOUND for a file no longer on the synthetic drive, and ERROR_NOACCESS for an unwritable output; file identity indexes remain zero in the bounded model",
+        reference: "fileapi.h GetFileInformationByHandle",
+        tests: &["runtime_file_types::handle_information_and_the_size_form"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetCompressedFileSizeA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "high_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with INVALID_NAME for an invalid name and 0xFFFFFFFF with FILE_NOT_FOUND or ERROR_NOACCESS for a missing file or unwritable high word; unreadable guest memory can fault; the compressed size equals the size in this model",
+        reference: "fileapi.h GetCompressedFileSizeA",
+        tests: &["runtime_file_types::the_compressed_size_is_the_size"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateHardLinkW",
+        parameters: &[Parameter { name: "link", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented",
+        reference: "winbase.h CreateHardLinkW",
+        tests: &["runtime_links::a_hard_link_names_the_same_file_and_refuses_the_documented_cases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateHardLinkA",
+        parameters: &[Parameter { name: "link", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented",
+        reference: "winbase.h CreateHardLinkA",
+        tests: &["runtime_links::a_hard_link_names_the_same_file_and_refuses_the_documented_cases"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateSymbolicLinkW",
+        parameters: &[Parameter { name: "link", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags outside the directory and unprivileged-create mask 0x3, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires",
+        reference: "winbase.h CreateSymbolicLinkW",
+        tests: &["runtime_links::a_symbolic_link_stores_the_target_text_as_written"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateSymbolicLinkA",
+        parameters: &[Parameter { name: "link", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags outside the directory and unprivileged-create mask 0x3, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires",
+        reference: "winbase.h CreateSymbolicLinkA",
+        tests: &["runtime_links::a_symbolic_link_stores_the_target_text_as_written"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindFirstFileW",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the invalid handle value and the invalid-name error for an invalid pattern; unreadable guest memory can fault, the path-gone error for a missing directory, the file-gone error for no match, the memory errors of the snapshot budget and ERROR_NOACCESS for unwritable output in this model",
+        reference: "fileapi.h FindFirstFileW",
+        tests: &["runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindFirstFileA",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the invalid handle value and the invalid-name error for an invalid pattern; unreadable guest memory can fault, the path-gone error for a missing directory, the file-gone error for no match, the memory errors of the snapshot budget and ERROR_NOACCESS for unwritable output in this model",
+        reference: "fileapi.h FindFirstFileA",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindFirstFileExW",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "level", kind: "u64" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "search_op", kind: "u64" }, Parameter { name: "filter", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileW, in this bounded model; filter and flags are unused",
+        reference: "fileapi.h FindFirstFileExW",
+        tests: &["runtime_file_types::find_first_ex_admits_bounded_levels_and_refuses_unknown_selectors"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindFirstFileExA",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "level", kind: "u64" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "search_op", kind: "u64" }, Parameter { name: "filter", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileA, in this bounded model; filter and flags are unused",
+        reference: "fileapi.h FindFirstFileExA",
+        tests: &["runtime_file_types::find_first_ex_admits_bounded_levels_and_refuses_unknown_selectors"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindNextFileW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search, ERROR_NOACCESS for unwritable output and ERROR_NO_MORE_FILES when the snapshot is exhausted",
+        reference: "fileapi.h FindNextFileW",
+        tests: &["runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindNextFileA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search, ERROR_NOACCESS for unwritable output and ERROR_NO_MORE_FILES when the snapshot is exhausted",
+        reference: "fileapi.h FindNextFileA",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
         library: "ucrtbase.dll",
         symbol: "nexttowardf",
         parameters: &[Parameter { name: "from", kind: "f32" }, Parameter { name: "toward", kind: "f64" }],
@@ -8204,7 +8358,7 @@ pub static SERVICES: [ServiceMetadata; 939] = [
         symbol: "WerRegisterFile",
         parameters: &[Parameter { name: "file", kind: "ptr" }, Parameter { name: "kind", kind: "u32" }, Parameter { name: "flags", kind: "u32" }],
         result: "i32",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-windowserrorreporting-l1-1-0.dll"],
         failure: "never: registration is accepted and forgotten, since no host WER integration exists",
         reference: "werapi.h WerRegisterFile",
@@ -14500,6 +14654,148 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFullPathNameW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_full_path_name_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFullPathNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_full_path_name_a(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileInformationByHandle", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_information_by_handle(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetCompressedFileSizeA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_compressed_file_size_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateHardLinkW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_hard_link_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateHardLinkA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_hard_link_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateSymbolicLinkW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_symbolic_link_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateSymbolicLinkA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_symbolic_link_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindFirstFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_first_file_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindFirstFileA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_first_file_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindFirstFileExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_first_file_ex_w(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindFirstFileExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_first_file_ex_a(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindNextFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_next_file_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindNextFileA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_next_file_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "nexttowardf", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.f32(0)?;
@@ -16883,7 +17179,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WerRegisterFile", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "WerRegisterFile", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u32(1)?;

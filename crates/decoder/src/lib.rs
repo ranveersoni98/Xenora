@@ -3,8 +3,8 @@
 use std::fmt;
 
 pub use xenora_isa::{
-    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DataShareOp, Dpp16Control, DppKind,
-    DppSource, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase, PackedSelect,
+    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DataShareOp, Dpp16Control,
+    DppKind, DppSource, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase, PackedSelect,
     ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
     ScalarSource, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op,
     VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op,
@@ -13,8 +13,9 @@ pub use xenora_isa::{
     VectorSource, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
 };
 use xenora_isa::{
-    BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
-    V_MOV_B32, VCC_LO,
+    BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORDX2, BUFFER_LOAD_DWORDX4,
+    BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32,
+    V_INTERP_P2_F32, V_MOV_B32, VCC_LO,
 };
 
 use xenora_isa::meta::{EncodingFamily, SRC_DPP8, SRC_DPP8_FI, SRC_DPP16};
@@ -251,7 +252,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if let Some((_, width, mnemonic)) = load_width {
         let len = 8;
         let second = word(bytes, len)?;
-        let (data, index, resource) = buffer_operands(first, second, mnemonic)?;
+        let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
         return Ok((
             Instruction::BufferLoad {
                 data,
@@ -272,7 +273,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if let Some((_, width, mnemonic)) = store_width {
         let len = 8;
         let second = word(bytes, len)?;
-        let (data, index, resource) = buffer_operands(first, second, mnemonic)?;
+        let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
         return Ok((
             Instruction::BufferStore {
                 data,
@@ -282,6 +283,97 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             },
             len,
         ));
+    }
+    for (opcode, dwords, store) in [
+        (BUFFER_LOAD_DWORDX2, 2_u8, false),
+        (BUFFER_LOAD_DWORDX4, 4, false),
+        (BUFFER_STORE_DWORDX2, 2, true),
+        (BUFFER_STORE_DWORDX4, 4, true),
+    ] {
+        if opcode.matches(first) {
+            let len = opcode.byte_len();
+            let second = word(bytes, len)?;
+            let mnemonic = if store {
+                if dwords == 2 {
+                    "buffer_store_dwordx2"
+                } else {
+                    "buffer_store_dwordx4"
+                }
+            } else if dwords == 2 {
+                "buffer_load_dwordx2"
+            } else {
+                "buffer_load_dwordx4"
+            };
+            let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
+            if !data.is_multiple_of(dwords) || data.checked_add(dwords - 1).is_none() {
+                return Err(unsupported(
+                    mnemonic,
+                    "expected an aligned consecutive VGPR range",
+                ));
+            }
+            let instruction = match (store, dwords) {
+                (false, 2) => Instruction::BufferLoad {
+                    data,
+                    index,
+                    resource,
+                    width: BufferLoadWidth::Dwordx2,
+                },
+                (false, _) => Instruction::BufferLoad {
+                    data,
+                    index,
+                    resource,
+                    width: BufferLoadWidth::Dwordx4,
+                },
+                (true, 2) => Instruction::BufferStore {
+                    data,
+                    index,
+                    resource,
+                    width: BufferStoreWidth::Dwordx2,
+                },
+                (true, _) => Instruction::BufferStore {
+                    data,
+                    index,
+                    resource,
+                    width: BufferStoreWidth::Dwordx4,
+                },
+            };
+            return Ok((instruction, len));
+        }
+    }
+    for (opcode, cmpswap) in [(BUFFER_ATOMIC_CMPSWAP, true), (BUFFER_ATOMIC_ADD, false)] {
+        if opcode.matches(first) {
+            let len = opcode.byte_len();
+            let second = word(bytes, len)?;
+            let mnemonic = if cmpswap {
+                "buffer_atomic_cmpswap"
+            } else {
+                "buffer_atomic_add"
+            };
+            let (data, index, resource, returning) =
+                buffer_operands(first, second, mnemonic, true)?;
+            if cmpswap && (!data.is_multiple_of(2) || data == u8::MAX) {
+                return Err(unsupported(
+                    mnemonic,
+                    "expected an even consecutive VGPR pair",
+                ));
+            }
+            let instruction = if cmpswap {
+                Instruction::BufferAtomicCmpSwap {
+                    data,
+                    index,
+                    resource,
+                    returning,
+                }
+            } else {
+                Instruction::BufferAtomicAdd {
+                    data,
+                    index,
+                    resource,
+                    returning,
+                }
+            };
+            return Ok((instruction, len));
+        }
     }
     if EXP.matches(first) {
         let len = EXP.byte_len();
@@ -698,7 +790,9 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let src1 = ((first >> 9) & 0xff) as u8;
         let (src0, len) = match op.operand_rule() {
             // A DPP extension still names a VGPR in its control dword.
-            OperandRule::Vop2Vgpr2 if matches!(first & 0x1ff, SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16) => {
+            OperandRule::Vop2Vgpr2
+                if matches!(first & 0x1ff, SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16) =>
+            {
                 dpp_source(bytes, first & 0x1ff, op.assembly_name())?
             }
             // Without DPP, `vop2_vgpr2` admits only a direct VGPR (256-511).
@@ -983,16 +1077,24 @@ fn buffer_operands(
     first: u32,
     second: u32,
     mnemonic: &'static str,
-) -> Result<(u8, u8, u8), DecodeErrorKind> {
+    atomic: bool,
+) -> Result<(u8, u8, u8, bool), DecodeErrorKind> {
     // OFFSET, OFFEN, IDXEN, GLC, DLC, LDS and the reserved bit before OP.
     const ADDRESS_MODE_MASK: u32 = 0x0003_ffff;
     const IDXEN: u32 = 1 << 13;
+    const GLC: u32 = 1 << 14;
 
     // SOFFSET is inline zero. TFE, SLC and the reserved high operand bit are zero.
-    if first & ADDRESS_MODE_MASK != IDXEN || second & 0xffe0_0000 != 0x8000_0000 {
+    let mode = first & ADDRESS_MODE_MASK;
+    let returning = atomic && mode & GLC != 0;
+    if mode != IDXEN && (!atomic || mode != (IDXEN | GLC)) || second & 0xffe0_0000 != 0x8000_0000 {
         return Err(unsupported(
             mnemonic,
-            "expected idxen alone with zero offsets",
+            if atomic {
+                "expected idxen alone with zero offsets; GLC only selects an atomic return"
+            } else {
+                "expected idxen alone with zero offsets"
+            },
         ));
     }
 
@@ -1006,7 +1108,7 @@ fn buffer_operands(
             "resource descriptor must fit in normal SGPRs",
         ));
     }
-    Ok((data, index, resource))
+    Ok((data, index, resource, returning))
 }
 
 /// VOPC: SRC0 in bits 0-8, VSRC1 in bits 9-16 (RDNA 2 ISA section 12.9). The
@@ -1748,7 +1850,7 @@ fn vop3_ldexp_f16(
     ))
 }
 
-const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 16] = [
+const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 22] = [
     ("BUFFER_LOAD_UBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_SBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_USHORT", EncodingFamily::Mubuf),
@@ -1761,6 +1863,12 @@ const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 16] = [
     ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),
     ("S_BUFFER_LOAD_DWORDX2", EncodingFamily::Smem),
     ("S_BUFFER_LOAD_DWORDX4", EncodingFamily::Smem),
+    ("BUFFER_LOAD_DWORDX2", EncodingFamily::Mubuf),
+    ("BUFFER_LOAD_DWORDX4", EncodingFamily::Mubuf),
+    ("BUFFER_STORE_DWORDX2", EncodingFamily::Mubuf),
+    ("BUFFER_STORE_DWORDX4", EncodingFamily::Mubuf),
+    ("BUFFER_ATOMIC_CMPSWAP", EncodingFamily::Mubuf),
+    ("BUFFER_ATOMIC_ADD", EncodingFamily::Mubuf),
     ("S_WAITCNT_VSCNT", EncodingFamily::Sopk),
     ("V_INTERP_P1_F32", EncodingFamily::Vintrp),
     ("V_INTERP_P2_F32", EncodingFamily::Vintrp),

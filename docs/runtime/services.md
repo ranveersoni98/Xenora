@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 975 |
+| Services with a declared ABI | 982 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 960 |
-| Unique handler implementations | 885 |
-| Implemented | 208 |
-| Partial | 760 |
+| Generated adapters | 967 |
+| Unique handler implementations | 892 |
+| Implemented | 212 |
+| Partial | 763 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 975 |
+| Conformance-tested through guest dispatch | 982 |
 | API-set aliases (not services) | 827 |
 | Independently accepted | 0 |
 
@@ -994,3 +994,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!WriteConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
 | `kernel32.dll!ReadConsoleOutputW` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
 | `kernel32.dll!ReadConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
+| `libwinpthread-1.dll!pthread_key_create` | `(output: ptr, destructor: ptr) -> u32` | partial | 0 when the key is minted, 11 (EAGAIN) when the bounded table of 1024 keys is full; destructors are accepted and never called; unwritable output can fault |
+| `libwinpthread-1.dll!pthread_getspecific` | `(key: u32) -> u64` | implemented | never; a key never set answers zero |
+| `libwinpthread-1.dll!pthread_setspecific` | `(key: u32, value: u64) -> u32` | implemented | 22 (EINVAL) for a key the table does not know |
+| `libwinpthread-1.dll!pthread_mutex_init` | `(mutex: ptr, attributes: ptr) -> u32` | partial | stops the guest for a non-null attribute pointer: recursive and error-checking types are not modelled |
+| `libwinpthread-1.dll!pthread_mutex_lock` | `(mutex: ptr) -> u32` | partial | 36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest |
+| `libwinpthread-1.dll!pthread_mutex_unlock` | `(mutex: ptr) -> u32` | implemented | 1 (EPERM) when the calling thread does not own the mutex |
+| `libwinpthread-1.dll!pthread_mutex_destroy` | `(mutex: ptr) -> u32` | implemented | 16 (EBUSY) while the mutex is locked |

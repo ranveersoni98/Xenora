@@ -514,11 +514,16 @@ impl HeapArena {
         desc: Rgba8TextureDesc,
     ) -> Result<HeapTexture, MetalError> {
         let validated = Rgba8TextureDesc::new(desc.width, desc.height, desc.mips)?;
-        let guest_bytes = validated
-            .width
-            .checked_mul(validated.height)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| MetalError::new("texture size", "texture byte footprint overflow"))?;
+        // Guest addresses describe tightly packed texels, not the driver's
+        // padded placement interval. Each mip belongs to the live texture.
+        let guest_bytes = (0..validated.mips).try_fold(0usize, |total, level| {
+            let (width, height) = validated.mip_extent(level)?;
+            width
+                .checked_mul(height)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| MetalError::new("texture size", "texture byte footprint overflow"))
+        })?;
         let guest_end = guest_address.checked_range(guest_bytes)?;
 
         let mut state = self.lock();

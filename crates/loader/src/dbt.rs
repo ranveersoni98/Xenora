@@ -854,6 +854,20 @@ impl DbtEngine {
         let mut missed_slot: *mut LinkSlot = std::ptr::null_mut();
 
         while instructions_count < max_instructions {
+            if std::env::var_os("XENORA_CPU_TRACE").is_some() {
+                eprintln!(
+                    "[cpu-trace] rip={:#018x} steps={}",
+                    cpu.rip, instructions_count
+                );
+            }
+
+            if std::env::var_os("XENORA_CPU_TRACE").is_some() {
+                eprintln!(
+                    "[cpu-trace] rip={:#018x} steps={}",
+                    cpu.rip, instructions_count
+                );
+            }
+
             // Check if current RIP is an attached import registry trampoline
             if let Some(registry) = &self.import_registry
                 && registry.is_service_trampoline(cpu.rip)
@@ -917,6 +931,8 @@ impl DbtEngine {
                 Err(reason) => {
                     // A fetch or decode fault of a guest instruction may be
                     // caught by the guest's own exception handlers.
+                    // The single-instruction retry has identified the actual fault.
+                    wave53_trace_fault("decode", &reason, cpu, memory);
                     let dispatched = crate::exceptions::dispatch_fault(reason, true, cpu, memory);
                     self.advance_epoch();
                     missed_slot = std::ptr::null_mut();
@@ -1001,6 +1017,7 @@ impl DbtEngine {
             if let Some(exit) = ctx.exit_reason {
                 // A guest instruction's fault may be caught by the guest's
                 // own exception handlers; RIP is at that instruction.
+                wave53_trace_fault("execute", &exit, cpu, memory);
                 let exit = match crate::exceptions::dispatch_fault(exit, false, cpu, memory) {
                     Ok(()) => continue,
                     Err(stop) => stop,
@@ -1314,6 +1331,51 @@ impl DbtEngine {
             links,
             native_bytes,
         })
+    }
+}
+
+/// Read at most one architectural x86 instruction window. Never read data-only
+/// mappings or wrap an address, and stop at the first denied instruction fetch.
+fn wave53_instruction_window(memory: &GuestMemory, rip: u64) -> Vec<u8> {
+    let mut window = Vec::with_capacity(15);
+    for offset in 0..15u64 {
+        let Some(address) = rip.checked_add(offset) else {
+            break;
+        };
+        match memory.fetch_instruction_byte(address) {
+            Ok(byte) => window.push(byte),
+            Err(_) => break,
+        }
+    }
+    window
+}
+
+/// Re-decode without changing registers, guest memory or translator state.
+/// The window is context, not a claim about the length of an unknown form.
+fn wave53_fault_diagnostic(memory: &GuestMemory, rip: u64) -> String {
+    let window = wave53_instruction_window(memory, rip);
+    let mut consumed = 0usize;
+    let decoded = decode(rip, |address| {
+        let byte = memory.fetch_instruction_byte(address)?;
+        consumed += 1;
+        Ok::<u8, crate::memory::MemoryError>(byte)
+    });
+    format!("rip={rip:#x} window={window:02x?} consumed={consumed} decoded={decoded:?}")
+}
+
+fn wave53_trace_fault(phase: &str, reason: &ExitReason, cpu: &CpuState, memory: &GuestMemory) {
+    if std::env::var_os("XENORA_DECODE_TRACE").is_some()
+        && matches!(
+            reason,
+            ExitReason::IllegalInstruction(_)
+                | ExitReason::MemoryFault(_)
+                | ExitReason::GeneralProtection
+        )
+    {
+        eprintln!(
+            "[dbt-fault] phase={phase} reason={reason:?} {}",
+            wave53_fault_diagnostic(memory, cpu.rip)
+        );
     }
 }
 
@@ -3530,6 +3592,48 @@ mod tests {
         assert_eq!(engine.metrics.blocks_compiled, 3);
         assert_eq!(engine.metrics.cache_misses, 3);
         assert_eq!(engine.metrics.cache_hits, 2);
+    }
+
+    #[test]
+    fn wave53_instruction_window_obeys_execute_permissions_and_bounds() {
+        let mut memory = GuestMemory::new();
+        let code = [0xb8, 0x2a, 0, 0, 0, 0xf4];
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region_with_data(
+                ENTRY + code.len() as u64,
+                4,
+                MemoryPermissions::READ_WRITE,
+                &[0xaa; 4],
+            )
+            .unwrap();
+        assert_eq!(wave53_instruction_window(&memory, ENTRY), code.to_vec());
+        assert!(wave53_instruction_window(&memory, ENTRY + code.len() as u64).is_empty());
+        assert!(wave53_instruction_window(&memory, u64::MAX).is_empty());
+        let diagnostic = wave53_fault_diagnostic(&memory, ENTRY);
+        assert!(diagnostic.contains("consumed=5"), "{diagnostic}");
+        assert!(diagnostic.contains("decoded=Ok"), "{diagnostic}");
+        memory
+            .map_region_with_data(0x4000, 32, MemoryPermissions::READ_EXECUTE, &[0x90; 32])
+            .unwrap();
+        assert_eq!(wave53_instruction_window(&memory, 0x4000), vec![0x90; 15]);
+    }
+
+    #[test]
+    fn wave53_precise_fault_preserves_retired_instruction_effects() {
+        // Independent fixture: mov eax, 42; int3 (currently unsupported).
+        let (mut engine, mut cpu, mut memory) = fixture(&[0xb8, 42, 0, 0, 0, 0xcc]);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::IllegalInstruction(0xcc));
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(cpu.rip, ENTRY + 5);
+        assert_eq!(cpu.get(Register::Rax), 42);
+        let before = cpu.clone();
+        let diagnostic = wave53_fault_diagnostic(&memory, cpu.rip);
+        assert!(diagnostic.contains("window=[cc]"), "{diagnostic}");
+        assert_eq!(cpu, before);
     }
 
     #[test]

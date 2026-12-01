@@ -6063,4 +6063,108 @@ pub(crate) mod handlers {
             false,
         )
     }
+
+    pub fn yarn_copy_ctor_wide(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source_object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_copy_ctor_wide_typed(context.memory, object, source_object)
+    }
+
+    pub fn yarn_pointer_assign_wide(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_pointer_assign_wide_typed(context.memory, object, source)
+    }
+
+    pub fn yarn_dtor_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_dtor_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_default_ctor_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_default_ctor_narrow_typed(context.memory, object)
+    }
+
+    pub fn yarn_pointer_ctor_wide(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_pointer_ctor_wide_typed(context.memory, object, source)
+    }
+
+    pub fn yarn_copy_assign_wide(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source_object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_copy_assign_wide_typed(context.memory, object, source_object)
+    }
+
+    pub fn yarn_tidy_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_tidy_narrow_typed(context.memory, object)
+    }
+
+    pub fn yarn_tidy_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_tidy_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_pointer_ctor_narrow(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_pointer_ctor_narrow_typed(context.memory, object, source)
+    }
+
+    pub fn yarn_pointer_assign_narrow(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_pointer_assign_narrow_typed(context.memory, object, source)
+    }
+
+    pub fn yarn_empty_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_empty_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_dtor_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_dtor_narrow_typed(context.memory, object)
+    }
+
+    pub fn yarn_c_str_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_c_str_narrow_typed(context.memory, object)
+    }
+
+    pub fn yarn_c_str_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_c_str_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_copy_assign_narrow(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source_object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_copy_assign_narrow_typed(context.memory, object, source_object)
+    }
+
+    pub fn yarn_copy_ctor_narrow(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source_object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_copy_ctor_narrow_typed(context.memory, object, source_object)
+    }
+
+    pub fn yarn_default_ctor_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_default_ctor_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_empty_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_empty_narrow_typed(context.memory, object)
+    }
 }

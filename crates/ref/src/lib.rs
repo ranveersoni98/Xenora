@@ -4365,8 +4365,8 @@ impl OutputProof {
         let width = u64::from(width) * 4;
         let start = u64::from(range.first);
         let step = u64::from(range.last - range.first) / (MAX_INPUT_WORDS as u64 - 1);
-        if start % width != 0
-            || step % width != 0
+        if !start.is_multiple_of(width)
+            || !step.is_multiple_of(width)
             || start + width > 16
             || step > 16
             || (store && step < width)
@@ -4854,7 +4854,7 @@ fn execute_wave(
                     if high != 0 {
                         return Err(error(offset, "flat load outside the input aperture"));
                     }
-                    if low % width_bytes != 0 {
+                    if !low.is_multiple_of(width_bytes) {
                         return Err(error(offset, "misaligned flat address"));
                     }
                     let word = u64::from(low / 4);
@@ -4881,7 +4881,7 @@ fn execute_wave(
                     if high != 1 {
                         return Err(error(offset, "flat store outside the output aperture"));
                     }
-                    if low % width_bytes != 0 {
+                    if !low.is_multiple_of(width_bytes) {
                         return Err(error(offset, "misaligned flat address"));
                     }
                     let word = u64::from(low / 4);

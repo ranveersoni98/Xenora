@@ -29,11 +29,24 @@ const EXEC_LO: usize = 126;
 pub const ENTRY_POINT: &str = "xenora_compute";
 const MAX_CODE_BYTES: usize = 1024;
 
+/// Output buffer size and initialization required by a translated compute kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeOutputMemory {
+    /// Each invocation writes its own word. Use the diagnostic poison fill.
+    LaneLocal,
+    /// Indexed memory shares the dispatch-wide output image. Initialize it to zero.
+    SharedIndexed,
+    /// Flat memory output aperture contains four zero-initialized words per invocation.
+    FlatAperture,
+}
+
 #[derive(Debug)]
 pub struct CompiledShader {
     pub disassembly: String,
     pub ir: String,
     pub msl: String,
+    /// Compute output memory contract. Graphics pipelines have no compute output.
+    pub compute_output: Option<ComputeOutputMemory>,
 }
 
 /// Optional translation passes applied after verification.
@@ -1445,8 +1458,9 @@ impl KnownBits {
 
 /// Compiles explicitly tagged raw machine code to a synthetic Metal compute kernel.
 ///
-/// Bind equal-length disjoint input and output word buffers and dispatch one
-/// invocation per word in a one-dimensional grid. Equivalent to
+/// Bind disjoint input and output word buffers according to the returned
+/// compute output contract, and dispatch one invocation per input word in
+/// a one-dimensional grid. Equivalent to
 /// [`compile_with`] using [`CompileOptions::default`].
 pub fn compile(architecture: Architecture, bytes: &[u8]) -> Result<CompiledShader, CompileError> {
     compile_with(architecture, bytes, CompileOptions::default())
@@ -1469,6 +1483,16 @@ pub fn compile_with(
         eliminate_common_subexpressions(&mut operations);
     }
 
+    let output_memory = if operations
+        .iter()
+        .any(|(_, op)| matches!(op, Op::FlatLoad { .. } | Op::FlatStore { .. }))
+    {
+        ComputeOutputMemory::FlatAperture
+    } else if operations.iter().any(|(_, op)| matches!(op, Op::LaneIndex)) {
+        ComputeOutputMemory::SharedIndexed
+    } else {
+        ComputeOutputMemory::LaneLocal
+    };
     let disassembly = decoded.iter().map(|line| format!("{line}\n")).collect();
     let mut ir = String::new();
     let reads_grid = operations.iter().any(|(_, operation)| {
@@ -2320,6 +2344,7 @@ pub fn compile_with(
         disassembly,
         ir,
         msl,
+        compute_output: Some(output_memory),
     })
 }
 

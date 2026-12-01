@@ -59,19 +59,22 @@ from the compare operand. Normal stores in such a kernel use relaxed
 statically disjoint footprints make this ordering sufficient. Kernels without
 atomics keep the plain `device uint*` output parameter.
 
-The native validation path uses `NativeCompute::run_words_zeroed` for these
-fixtures so the output memory starts at zero, matching both CPU interpreters.
-The older `run_words` poison fill remains unchanged for lane-local fixtures
-that use it as a write-coverage diagnostic.
+Compute translation supplies `CompiledShader::compute_output`, with
+`SharedIndexed` for indexed memory forms and `LaneLocal` for the original
+lane-local ABI. The CLI and native known-answer tests select
+`NativeCompute::run_words_zeroed` for the shared contract, matching both CPU
+interpreters, and `run_words` for the lane-local poison-fill diagnostic.
+Graphics translation has no compute output contract.
 
 Encoding and operation descriptions come from the public AMD RDNA 2 ISA
 manual (sections 4.4 and 8.1 and Table 35) and the pinned public AMD XML.
 Metal atomics follow the Metal Shading Language specification, sections 2.6
 and 6.16. These are spec-derived synthetic ABI checks on Apple Silicon.
 
-Local Apple M1 Max verification passed nine native Metal known-answer programs
+Local Apple M1 Max verification passed eleven native Metal known-answer programs
 with API and shader validation enabled, including a partial final component and
-a two-word load at index `0xffffffff` into v254:v255. The LLVM comparison
+a two-word load at index `0xffffffff` into v254:v255 and byte stores that
+distinguish the metadata-selected zero and poison output fills. The LLVM comparison
 covered 52 instructions in the five assembled fixtures, including all six new
 forms. Both CPU interpreters passed the independent boundary cases and
 refused input-dependent or constant overlapping output addresses. Independent

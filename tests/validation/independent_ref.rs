@@ -431,7 +431,7 @@ impl WriteProof {
         for (lane, &value) in low.iter().enumerate() {
             let start = u64::from(value);
             // The smallest dispatch containing this lane determines the range.
-            if start % bytes != 0 || start + bytes > 16 * (lane as u64 + 1) {
+            if !start.is_multiple_of(bytes) || start + bytes > 16 * (lane as u64 + 1) {
                 return Err(format!(
                     "{offset:#x}: flat address not aligned and in range"
                 ));
@@ -2219,7 +2219,7 @@ fn lane_step(
                 return Err(format!("{offset:#x}: flat load outside the input aperture"));
             }
             let width = u32::from(dwords) * 4;
-            if low % width != 0 {
+            if !low.is_multiple_of(width) {
                 return Err(format!("{offset:#x}: misaligned flat address"));
             }
             for component in 0..dwords {
@@ -2254,7 +2254,7 @@ fn lane_step(
                 ));
             }
             let width = u32::from(dwords) * 4;
-            if low % width != 0 {
+            if !low.is_multiple_of(width) {
                 return Err(format!("{offset:#x}: misaligned flat address"));
             }
             let word = u64::from(low / 4);

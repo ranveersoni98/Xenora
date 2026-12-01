@@ -64,7 +64,7 @@ class RuntimeInventory:
 
 
 _SERVICE_HEAD = re.compile(
-    r"^service\s+(\S+)\s+(\S+)\((.*)\)\s*->\s*(\S+)\s*$"
+    r"^(?:service|module_service|callback)\s+(\S+)\s+(\S+)\((.*)\)\s*->\s*(\S+)\s*$"
 )
 _DATA_HEAD = re.compile(r"^data\s+(\S+)\s+(\S+)\s*$")
 
@@ -99,7 +99,7 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("service "):
+        if line.startswith(("service ", "module_service ", "callback ")):
             match = _SERVICE_HEAD.match(line)
             if not match:
                 raise ValueError(f"bad service header: {line}")

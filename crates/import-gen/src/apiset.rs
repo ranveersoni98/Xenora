@@ -15,7 +15,12 @@
 /// that merely starts like a known family is not assumed to forward anywhere.
 pub fn resolve_api_set_canonical(module: &str) -> &'static str {
     let lower = module.to_ascii_lowercase();
-    for canonical in ["kernel32.dll", "ucrtbase.dll", "combase.dll"] {
+    for canonical in [
+        "kernel32.dll",
+        "ucrtbase.dll",
+        "combase.dll",
+        "advapi32.dll",
+    ] {
         if get_api_sets_for_canonical(canonical).contains(&lower.as_str()) {
             return canonical;
         }
@@ -37,6 +42,12 @@ pub fn resolve_api_set_canonical(module: &str) -> &'static str {
 pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
     match canonical {
         "kernel32.dll" => &[
+            // The heap sets carry the heapapi.h allocation services
+            // (HeapAlloc, HeapFree, GetProcessHeap and the obsolete
+            // Global/Local allocation family) and forward to kernel32 in the
+            // Windows API-set schema.
+            "api-ms-win-core-heap-l1-1-0.dll",
+            "api-ms-win-core-heap-obsolete-l1-1-0.dll",
             // The processthreads set versions l1-1-0 through l1-1-8 all ship
             // in the Windows API-set schema and forward to kernel32; the
             // handwritten registry aliased the full range for the startup
@@ -61,17 +72,30 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             "api-ms-win-core-kernel32-legacy-l1-1-3.dll",
             "api-ms-win-core-kernel32-legacy-l1-1-4.dll",
             "api-ms-win-core-kernel32-legacy-l1-1-5.dll",
+            "api-ms-win-core-kernel32-legacy-l1-1-6.dll",
             "api-ms-win-downlevel-kernel32-l1-1-0.dll",
             "api-ms-win-downlevel-kernel32-l2-1-0.dll",
             "api-ms-win-core-synch-l1-1-0.dll",
             "api-ms-win-core-synch-l1-2-0.dll",
             "api-ms-win-core-synch-l1-2-1.dll",
+            "api-ms-win-core-synch-ansi-l1-1-0.dll",
             "api-ms-win-core-sysinfo-l1-1-0.dll",
             "api-ms-win-core-sysinfo-l1-2-0.dll",
             "api-ms-win-core-version-l1-1-0.dll",
             "api-ms-win-core-profile-l1-1-0.dll",
+            // These exact module-service aliases already existed in the handwritten registry.
+            "api-ms-win-core-libraryloader-l1-1-0.dll",
+            "api-ms-win-core-libraryloader-l1-1-1.dll",
             "api-ms-win-core-libraryloader-l1-2-0.dll",
             "api-ms-win-core-libraryloader-l1-2-1.dll",
+            "api-ms-win-core-libraryloader-l1-2-2.dll",
+            "api-ms-win-core-libraryloader-l1-2-3.dll",
+            "api-ms-win-core-rtlsupport-l1-1-0.dll",
+            "api-ms-win-core-rtlsupport-l1-2-0.dll",
+            "api-ms-win-core-rtlsupport-l1-2-1.dll",
+            "api-ms-win-core-rtlsupport-l1-2-2.dll",
+            "api-ms-win-core-psapi-l1-1-0.dll",
+            "api-ms-win-core-psapi-obsolete-l1-1-0.dll",
             "api-ms-win-core-file-l1-1-0.dll",
             "api-ms-win-core-file-l2-1-0.dll",
             "api-ms-win-core-errorhandling-l1-1-0.dll",
@@ -123,6 +147,17 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             // forwarders. No document naming this set was found.
             "api-ms-win-crt-private-l1-1-0.dll",
         ],
+        // PSAPI's unprefixed exports share these API-set module names with
+        // kernel32's K32-prefixed exports. Individual aliases remain explicit.
+        "psapi.dll" => &[
+            "api-ms-win-core-psapi-l1-1-0.dll",
+            "api-ms-win-core-psapi-obsolete-l1-1-0.dll",
+        ],
+        "advapi32.dll" => &[
+            // On Microsoft's "Windows API sets" page: the registry set
+            // carries the current-user hive services of winreg.h.
+            "api-ms-win-core-registry-l1-1-0.dll",
+        ],
         // Microsoft's "Windows API sets" page lists the COM base set as
         // forwarding to combase.dll, the module that has carried the COM base
         // entry points since Windows 8.
@@ -151,6 +186,10 @@ pub fn get_compat_modules_for_canonical(canonical: &str) -> &'static [&'static s
     match canonical {
         "ucrtbase.dll" => &["msvcrt.dll"],
         "combase.dll" => &["ole32.dll"],
+        // kernelbase.dll is the modern implementation module: on real Windows
+        // it genuinely exports the entry points kernel32 forwards, so serving
+        // it with the same implementation is exact, not an approximation.
+        "kernel32.dll" => &["kernelbase.dll"],
         _ => &[],
     }
 }
@@ -166,6 +205,7 @@ mod tests {
             "api-ms-win-core-processthreads",
             "api-ms-win-core-filesomething.dll",
             "api-ms-win-crt-unknown-l1-1-0.dll",
+            "api-ms-win-core-registry-l9-9-9.dll",
         ] {
             assert_eq!(
                 resolve_api_set_canonical(unknown),
@@ -177,6 +217,10 @@ mod tests {
             resolve_api_set_canonical("API-MS-Win-Core-Memory-L1-1-0.DLL"),
             "kernel32.dll"
         );
+        assert_eq!(
+            resolve_api_set_canonical("API-MS-Win-Core-Registry-L1-1-0.DLL"),
+            "advapi32.dll"
+        );
     }
 
     #[test]
@@ -186,7 +230,10 @@ mod tests {
             get_compat_modules_for_canonical("ucrtbase.dll"),
             &["msvcrt.dll"]
         );
-        assert!(get_compat_modules_for_canonical("kernel32.dll").is_empty());
+        assert_eq!(
+            get_compat_modules_for_canonical("kernel32.dll"),
+            &["kernelbase.dll"]
+        );
     }
 
     #[test]

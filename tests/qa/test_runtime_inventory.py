@@ -48,6 +48,16 @@ class RuntimeInventory(unittest.TestCase):
         self.assertEqual(services[1].library, "ucrtbase.dll")
         self.assertEqual(services[2].before, "run_pending_writer_for_fd(fd)")
 
+    def test_parse_module_service_and_callback_records(self):
+        for kind in ("module_service", "callback"):
+            with self.subTest(kind=kind):
+                services = parse_services_text(
+                    SAMPLE.replace("service kernel32.dll", f"{kind} kernel32.dll")
+                )
+                self.assertEqual(len(services), 3)
+                self.assertEqual(services[0].key, "kernel32.dll!GetCurrentProcess")
+                self.assertEqual(services[0].aliases, ["api-ms-win-core-processthreads-l1-1-0.dll"])
+
     def test_parse_data_export_record(self):
         services = parse_services_text(
             """

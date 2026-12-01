@@ -480,8 +480,8 @@ fn compiler_accepts_the_packed_integer_domain() {
 
 fn assert_rejected(code: &[u8], offset: usize, label: &str) {
     let compiler = compile(Architecture::Gfx1030, code).expect_err(label);
-    let compiler_offset = match compiler {
-        xenora_shader::CompileError::Verify { offset: at, .. } => at,
+    let compiler_offset = match &compiler {
+        xenora_shader::CompileError::Verify { offset: at, .. } => *at,
         xenora_shader::CompileError::Decode(error) => error.offset,
         other => panic!("{label}: unexpected compiler error {other:?}"),
     };

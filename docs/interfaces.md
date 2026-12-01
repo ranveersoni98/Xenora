@@ -6,7 +6,7 @@ The first input is little-endian gfx1030 machine code for a compute fixture with
 
 The production decoder takes borrowed code bytes. Its output records typed instructions, operand classes, original offsets and byte lengths. Unknown encodings and unsupported forms fail with a byte offset. The reference interpreter takes the original bytes and input words and performs its own decoding. It shares no production instruction definitions.
 
-The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The initial subset permits only lane-indexed 32-bit buffer accesses against two disjoint buffers with equal lengths. The input is read-only. Each invocation may write only its own output word. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time known forward scalar branches. Dynamic branches, workgroup barriers and cross-lane operations remain unsupported.
+The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The buffer subset uses two disjoint equal-length word buffers. The input is read-only. Lane-local single-word accesses keep the original rule that an invocation writes its own output word. Multi-word, non-lane-local indexed dword and atomic forms use the bounded shared output image of [ADR 0005](adr/0005-mubuf-shared-output-memory.md): output memory starts at zero, out-of-range components read as zero or are dropped, and every normal or atomic write footprint must be statically disjoint across the dispatch. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time scalar branches, including bounded statically unrolled loops. [Run-time EXEC divergence](shaders/exec-divergence.md) permits predicated integer writes and forward wave-uniform EXEC-testing regions. Memory and waits under a run-time EXEC mask, and recomputation of mutable memory operations, are refused. Cross-lane operations outside the bounded Local Data Share subset remain unsupported. That subset gives each Wave32 wave a zero-initialized 1024-byte synthetic LDS allocation, requires provably aligned in-range accesses and full EXEC, permits at most one outstanding returning DS operation, completes it with `s_waitcnt lgkmcnt(0)`, and maps `s_barrier` to a threadgroup memory barrier. All generated DS accesses use atomic threadgroup words. Deterministic DS fixture inputs must keep ordinary writes disjoint across lanes and synchronize cross-lane dependencies; contending returning atomics do not promise a fixed lane assignment. The DS kernel declares a Metal pipeline limit of 512 threads per threadgroup, enforced by the native backend before dispatch. Callers must select a nonzero multiple of 32 within the available limit; the validated fixtures use the default width of 64.
 
 The Wave32 execution mask (EXEC) starts full. A supported scalar move can
 assign a known 32-bit value to its low half. Each bit selects the corresponding
@@ -17,7 +17,11 @@ Empty EXEC suppresses vector arithmetic and moves. Reachable vector memory
 operations require full EXEC. Forward branches on EXEC or the vector condition
 code (VCC) test only their low halves. VCC must be initialized before use.
 
-The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
+The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. The output is poison-filled in that legacy path as a write-coverage diagnostic. Compute translation exposes `CompiledShader::compute_output`: `LaneLocal` uses `run_words`, `SharedIndexed` requires `run_words_zeroed` to initialize the shared MUBUF output, and `FlatAperture` requires `run_words_flat` for a four-word-per-invocation output. Graphics translation has no compute output contract. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
+
+## Flat memory contract
+
+Compute fixtures using FLAT or GLOBAL memory forms address a synthetic flat space through the 64-bit per-lane VGPR pair. The high word selects an aperture: zero is the dispatch input, one is the output. The output aperture holds `4 * grid` words, zero-initialized before dispatch; input reads past the input words return zero. The low word must be a compile-time lane-affine byte offset proven aligned to the access width, in range for every dispatch size, and lane-disjoint for stores; anything else is rejected at compile time. Both CPU references fault explicitly on aperture, alignment, range and overlap violations, the Metal lowering carries the same bounds, v0 is the immutable dispatch lane index in these programs, and FLAT forms cannot be mixed with MUBUF or sampled-texture contracts in one program.
 
 ## Synthetic guest experiment
 
@@ -336,25 +340,38 @@ traces drop and its image memory releases. The refusing module itself never
 initialized, so it is not detached. A later load of the same name maps and
 initializes a fresh copy. Static TLS indexes are never reused.
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
+Static TLS templates of a runtime-loaded batch join the process-wide
+replication list when the batch publishes, so workers created afterwards
+initialize correct static TLS storage for the runtime-loaded modules; the
+templates leave the list when the module unloads or its attach fails, so
+new threads never write into released image memory. Threads already running
+when the module loads keep their existing TLS arrays — only the loading
+thread is initialized, a documented deviation from Windows, which copies
+the templates into every live thread.
 `FreeLibrary` unloads a dynamically loaded module when its count reaches
 zero and it is neither pinned nor resident. The module's detach sequence
 runs first on the calling thread: its TLS callbacks and then its `DllMain`,
 each with the detach reason, their return values ignored as on Windows. Only
 when the sequence completes does the teardown run — the catalog entry is
 removed and the image memory releases together with the retained reservation
-span and the image's function table. Exactly the root handle the guest
-received is unpinned at load time; dependency modules of a batch keep their
-process-resident pin until inter-module reference tracking exists and never
-detach. Nested service calls from inside TLS callbacks and `DllMain` execute
-with correct Windows nesting order: a nested `LoadLibrary` completes the
-inner module's full initialization before the calling attach resumes,
-and a nested `FreeLibrary` completes the inner detach before the calling
-detach resumes — both locked by guest-observable fixture evidence.
-True loader-lock serialization is not meaningful in the cooperative
-single-threaded executor, and circular import graphs are refused before
-mutation as documented above. Detach during process teardown, delay-load
-imports, `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES`
-remain unsupported. Sharing one already-resident dependency
+span and the image's function table. Batch modules carry no
+process-resident pin: one count is the batch's own reference, matching
+Windows per-load counting. A root unload cascades in reverse topological
+order — each member's batch reference drops once, members reaching zero run
+their own detach sequence and unload in turn, and a member the guest
+separately loaded keeps its extra count and stays resident. The closure is
+batch-private because resident-dependency sharing is refused before
+mutation, so the cascade is exactly the batch list. Nested service calls
+from inside TLS callbacks and `DllMain` execute with correct Windows
+nesting order: a nested `LoadLibrary` completes the inner module's full
+initialization before the calling attach resumes, and a nested
+`FreeLibrary` completes the inner detach before the calling detach resumes
+— both locked by guest-observable fixture evidence. True loader-lock
+serialization is not meaningful in the cooperative single-threaded
+executor, and circular import graphs are refused before mutation as
+documented above. Detach during process teardown, delay-load imports,
+`LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES` remain
+unsupported. Sharing one already-resident dependency
 across two independent roots is refused before mutation rather than
 double-mapped. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects
@@ -2303,7 +2320,10 @@ The vertex stage supports a bounded set of 32-bit floating-point add and
 multiply forms. Both stages support the VOP1 unary operations whose semantics
 the compute path implements (the bitwise complement, bit reverse, bit scans,
 binary32 rounding to an integral value, the binary32/integer and half-precision
-conversions) and the VOP2 integer and bitwise operations, all lowered through
+conversions) and the VOP2 integer and bitwise operations. Both stages also
+accept the declared default-field VOP3 `_e64` encodings of the 32-bit rounding,
+bitwise, integer-to-binary32 and binary16 conversion forms, binary16 rounding,
+fract and frexp, and FLR/RPI binary32-to-integer conversions. These forms lower through
 the same expression builders as the compute path with values kept in dword SSA
 slots and reinterpreted with `as_type`. Both stages also support the
 default-field packed binary16 forms `V_PK_ADD_F16`, `V_PK_MUL_F16`,
@@ -2414,11 +2434,16 @@ no-CRT C++ fixture exercises the compiler-emitted guard calls and all three
 services directly, and the hosted C++ fixture now uses the default thread-safe
 initialization.
 
-Microsoft x64 C++ EH3 is implemented for synchronous scalar throws: typed
-by-value and reference catches plus `catch(...)` can cross images, with
-non-scalar, nested, rethrow and consolidation cases explicitly refused. GNU
-C++ exception propagation is not implemented, so GNU C++ guests are still
-built with `-fno-exceptions`.
+Microsoft x64 C++ EH3 is implemented for synchronous scalar throws and a
+bounded ordinary class-object subset. Scalar by-value and reference catches
+plus `catch(...)` can cross images. A simple non-inherited class object can
+be caught by const reference or, when its metadata records trivial copying,
+by value: the catch parameter copy is destroyed by the compiler catch funclet
+and the original exception object is destroyed after the handler returns.
+Copy-constructor metadata, inherited or virtual-base shapes, nested, rethrow
+and consolidation cases remain explicit refusals. GNU C++ exception
+propagation is not implemented, so GNU C++ guests are still built with
+`-fno-exceptions`.
 
 ## Guest graphics command path
 
@@ -2446,27 +2471,38 @@ must be closed before it is destroyed. A refusal is an explicit error.
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
 
-### Command list buffer copies
+### Command list resource copies
 
-A command list can copy bytes between two buffers. The copy runs in command
-order when the list executes, so the draws recorded around it observe the
-copied bytes: a draw recorded before the copy reads the old bytes and a draw
-recorded after it reads the new ones.
+A command list can copy bytes between two buffers, or copy a whole resource
+into another one. Every copy runs in command order when the list executes, so
+the draws recorded around it observe the copied contents: a draw recorded
+before the copy reads the old contents and a draw recorded after it reads the
+new ones.
 
 | Command | Effect |
 | --- | --- |
-| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Texture copies, copies into guest memory and a guest export are not provided. |
+| `cmd_copy_buffer_region` | Copies `num_bytes` from `src` at `src_offset` into `dst` at `dst_offset`. Both handles must name buffers, they must differ, the destination must not be a guest-backed buffer, and each range must lie inside its own buffer; a range whose end overflows is out of range as well. A copy of zero bytes inside the buffers is recorded and does nothing. A copy between non-buffer resources, a copy within one buffer and a copy into a guest-backed buffer are refused with `GraphicsError::Unsupported`; a range outside a buffer is refused with `GraphicsError::CopyOutOfRange`. A refused copy records nothing. While a recording list names a buffer as a copy source or destination, the buffer cannot be destroyed (`ResourceLifetimeViolation`), as for every resource a recording list references. Copies into guest memory and a guest export are not provided. |
+| `cmd_copy_resource` | Copies the whole contents of `src` into `dst`. Both must be distinct, nonempty buffers or single-subresource packed `R8G8B8A8_UNORM` 2D textures on the command list's device, with identical shape, storage size and format. The destination cannot have guest backing. A shape, byte-length or format mismatch returns `GraphicsError::CopyResourceMismatch`; unsupported resources, self-copies and cross-device copies return `GraphicsError::Unsupported`. A refused recording adds no command. At execution, the source must include `COPY_SOURCE` with only modeled read states and the destination must be in `COPY_DEST`, taking preceding barriers into account. Invalid execution state returns `ResourceLifetimeViolation` before writing the destination. A guest-backed source is read at execution and a failed read leaves the destination untouched. A copy into the bound RGBA8 render target replaces the reported frame; a subsequent draw composes over its texels. A recording list retains both resource handles. |
 
 The handles are checked again when the list executes, so a resource destroyed
 after the recording fails the copy with `GraphicsError::InvalidResourceHandle`.
-Only buffer-to-buffer copies exist: there are no texture copies and no copy
-into guest memory, and the command has no guest export yet, so it is not
-reachable from `xenora_graphics.dll`.
+`cmd_copy_buffer_region` copies between buffers only: there is no copy into
+guest memory, and the command has no guest export yet, so it is not reachable
+from `xenora_graphics.dll`.
+
+The source contract follows Microsoft's public
+[`CopyResource`](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copyresource)
+reference for whole-resource dimensions and copy states. The synthetic host
+API implements a bounded subset: no region copies, format reinterpretation,
+multisampling, additional mip or array slices, or guest export for this
+command. A guest-backed source acts as an upload source in this model.
 
 ### Guest texture binding (descriptor tables)
 
-`GraphicsContext` lets a guest command list sample one texture in the pixel
-stage through a D3D12-shaped binding. Draws accumulate into the bound render
+`GraphicsContext` supports sampling one texture in the pixel stage through a
+D3D12-shaped binding. Its host API supports the sampler modes described below.
+The guest `XenoraCreateSampler` export accepts only point filtering with clamp
+addressing and has no border-colour argument. Draws accumulate into the bound render
 target: a draw contributes only the pixels its triangle covers, so earlier
 draws remain visible until the next `SetRenderTargets` clears the target. This
 applies to flat and textured draws. A draw samples only if a root signature
@@ -2481,7 +2517,7 @@ run.
 | `create_descriptor_heap` | Shader-visible `CBV_SRV_UAV` (0) or `SAMPLER` (1) heaps of 1–64 descriptors. RTV, DSV and CPU-only heaps are unsupported. |
 | `create_committed_texture2d` | One level of `R8G8B8A8_UNORM` (28) or `BC1_UNORM` (71), 1–64 texels per side. BC1 sizes must be multiples of four. Rows are linear: 4 bytes per texel, or 8 bytes per 4×4 block. Xbox tiling is not handled. |
 | `create_shader_resource_view` | A `Texture2D` view of mip 0 of a single-level, single-slice 2D texture, in the resource's own format. |
-| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), wrap, mirror, mirror-once or clamp addressing on U, V and W, no LOD bias and a minimum LOD of 0. Every other address mode, including `BORDER` (4), is refused. |
+| `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), wrap, mirror, clamp, border or mirror-once addressing on U, V and W, no LOD bias and a minimum LOD of 0. Every other address mode is refused. A border address mode is accepted only with one of the three border colours a native Metal sampler can hold: transparent black (`0, 0, 0, 0`), opaque black (`0, 0, 0, 1`) or opaque white (`1, 1, 1, 1`). Any other colour, including one with a NaN component, is refused. The border colour is ignored when no axis uses border addressing, as in D3D12. |
 | `create_root_signature` | Exactly two pixel-visibility descriptor tables, in either order: one with a single SRV range for `t0`, and one with a single sampler range for `s0` (one descriptor each, space 0). Root constants, root descriptors, CBV and UAV ranges, extra tables or ranges and static samplers are unsupported. |
 | `cmd_set_descriptor_heaps` | At most one heap of each type. |
 | `cmd_set_graphics_root_descriptor_table` | The base must be a GPU handle to a slot of the bound heap of the table's type. The slot must hold a descriptor when a draw reads it. Changing the heaps or binding a different root signature clears every table. Setting the same heaps or the same root signature again keeps them. |
@@ -2489,19 +2525,21 @@ run.
 Descriptor handles follow D3D12 pointer arithmetic: the heap start plus
 `index × GetDescriptorHandleIncrementSize` (32 here; guests must query the
 value). `offset` returns `None` rather than carry into the next heap. CPU and
-GPU handles are separate spaces. A textured draw is a `DrawInstanced` of
-one instance of three vertices with start instance 0, starting at any vertex. Zero vertices or
-instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
+GPU handles are separate spaces. A textured non-indexed `DrawInstanced`
+draws one instance of a triangle list with start instance 0, starting at any
+vertex. Fewer than three vertices or zero instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
 `PIXEL_SHADER_RESOURCE`. The software reference draws at most 4096 pixels. Each vertex record holds a float4 position
 at byte 0 and a float4 texture coordinate at byte 16, with a stride of at
-least 32. Textured indexed draws are unsupported.
+least 32. A textured indexed draw uses the resolved index and base vertex
+for both position and texture coordinate. Both paths render every complete
+triangle and discard a trailing partial triangle.
 
 The native backend receives a `TexturedDraw` with the bound level and must
 bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` arguments of
 the translated `image_sample_lz` pixel stage. The shared hosted Metal adapter
 installs that renderer for both the CLI and XTRE: it uploads RGBA8 levels with
 `NativeCompute::render_rgba8_sampled` and BC1 levels with
-`NativeCompute::render_rgba8_sampled_bc1`, using the guest's point-sampler address modes (clamp, wrap, mirror or mirror-once). The software reference has no
+`NativeCompute::render_rgba8_sampled_bc1`, using the host command context's point-sampler address modes (clamp, wrap, mirror, border or mirror-once). The software reference has no
 clipping or depth test. A pixel is covered when its centre lies inside or on
 an edge of the triangle. The texture coordinate is interpolated affinely, so
 `w = 1` is required, and point sampled with the sampler's address mode applied
@@ -2510,7 +2548,9 @@ along U and its height along V: wrap repeats the index with the period of the
 texture, mirror reflects it with the period of twice the texture size, and
 clamp limits it to `0 … size − 1`. Mirror-once takes the absolute value of
 the coordinate, so the index is `floor(|coord| × size)`, and then applies the
-same clamp. An unsupported sampler is refused instead of being sampled as if
+same clamp. Border reads the border colour instead of a texel when the index
+is outside the texture, and the colour is read when any border axis is
+outside it. An unsupported sampler is refused instead of being sampled as if
 it were clamped. It decodes BC1 with the spec-exact
 `xenora_texture::decode_bc1`. Apple's hardware rounds BC1's two
 interpolated palette entries differently (171/84 against 170/85, measured
@@ -2539,6 +2579,19 @@ including across a render-target bind. A list that sets no rectangle is not
 clipped at all. That is a deliberate deviation from D3D12, which requires a
 rectangle to be set before a draw. No guest export sets a rectangle yet, so
 the command list API is the only way to set one.
+
+### Explicit render-target clears
+
+A command list can clear a render target explicitly, in command order, the
+way `ClearRenderTargetView` with no rectangles does. The clear fills every
+texel of the target when the command is reached; the scissor rectangle and
+the viewport do not limit it, and the draws recorded after it compose over
+the cleared texels.
+
+| Command | Effect |
+| --- | --- |
+| `cmd_set_render_targets` | Binds the colour target and sets the colour that the bind clears it with. |
+| `cmd_clear_render_target` | Fills every texel of `target` with `color` when the command is reached in the list. A clear of the target that is currently bound also replaces the frame the execution reports, so a list that only clears still shows the cleared colour; a clear of a texture that is not bound changes only that texture, and a later `cmd_set_render_targets` starts a new cleared frame as it does today. The target must be a nonempty, single-subresource `R8G8B8A8_UNORM` 2D texture on the list’s device. Unsupported targets record nothing. The command checks `RENDER_TARGET` state at execution, after any preceding barriers. An unknown target is refused with `GraphicsError::InvalidResourceHandle`. Rectangles, depth and stencil clears and float colours are not supported. A texture a recording list names in a clear cannot be destroyed while the list records, as for every resource a recording list references. The command has no guest export, so it is reachable only through the command list API. |
 
 ## Bounded GPU workload resource budget
 
@@ -2577,16 +2630,35 @@ that every backend performs every check in the same place.
 ### Guest-visible resource limits
 
 - The `xenora_graphics.dll` command path exposes opaque, generation-checked
-  handles, not host pointers. One draw is at most one triangle with one
-  instance: `DrawInstanced` accepts three vertices and one instance, and
-  `DrawIndexedInstanced` accepts three indices and one instance. A nonempty
-  flat draw also requires zero `startVertex` and `startInstance`; a textured
-  draw requires zero `startInstance` and allows any `startVertex`. The
-  non-indexed paths skip zero vertex or instance counts, and the indexed path
-  skips zero index or instance counts only after rejecting an instance count
-  above one or a nonzero start instance. Each vertex holds a `float4` position
-  plus, for a textured draw, a `float4` texture coordinate; sampling is point
-  filtering with clamp addressing. Render targets are `R8G8B8A8_UNORM`;
+  handles, not host pointers. A flat
+  `DrawInstanced` is a triangle list that starts at `startVertex`, reads every
+  vertex at the bound vertex buffer view's stride (at least 16 bytes) and
+  draws each complete triangle in order, discarding a trailing partial
+  triangle. A textured `DrawInstanced` draws complete triangles using the
+  texture coordinates in each vertex record. `DrawIndexedInstanced` draws
+  complete triangles from the start index,
+  applying the signed base vertex, and discards a trailing partial triangle.
+  A flat non-indexed draw accepts any
+  instance count. Each positive count draws the image of one instance, since
+  the flat pipeline has no per-instance input or instance-dependent shader
+  behavior. The host command API accepts any `startInstance` for a flat draw;
+  the guest `XenoraDraw` service provides zero. A textured or indexed draw
+  accepts one instance with zero `startInstance`; a textured draw allows any
+  `startVertex`. Non-indexed draws with fewer than three vertices or zero
+  instances draw nothing. Before the first flat triangle,
+  the complete vertices must fit in a buffer on the command list and queue
+  device and contain readable, finite `float4` positions. A flat draw
+  refuses a vertex buffer also bound as its render target. Textured and
+  indexed draws preflight the complete vertex ranges and finite attributes,
+  refuse an input aliased with the target, and require the input resources
+  to belong to the command list and queue device. Indexed draws also
+  preflight the complete index range.
+  Indexed draws with fewer than three indices or zero instances draw
+  nothing after rejecting an instance count above one or nonzero start
+  instance. Each
+  vertex holds a `float4` position plus, for a textured draw, a `float4`
+  texture coordinate; sampling is point filtering with clamp addressing.
+  Render targets are `R8G8B8A8_UNORM`;
   sampled textures are `R8G8B8A8_UNORM` or `BC1_UNORM`. Both are at most 64
   texels per side, and BC1 dimensions must be multiples of four. Viewports
   accept dimensions from 1 through 4096. Shader-visible descriptor heaps hold
@@ -3082,3 +3154,54 @@ or a performance claim.
 - Validation isolation: archives record whether `MTL_SHADER_VALIDATION=1` was active when opened or created, and `NativeCompute::attach_binary_archive` / `prepare_compute_pipeline` fail explicitly if the attached archive does not match the active validation state.
 - Scope: accelerates compute pipeline builds on `NativeCompute` (`create_binary_archive`, `open_binary_archive`, `attach_binary_archive`, `save_binary_archive`, `detach_binary_archive`, `binary_archive_stats`). Render pipelines, dynamic libraries, and unkeyed cross-validation archive sharing are outside this interface.
 
+
+### Native bounded presentation surfaces (#2181)
+
+`xenora-metal` exposes `MetalPresenter`, an original bounded presentation
+contract for native ARM64 macOS. A surface is either a configured
+`CAMetalLayer`/`CAMetalDrawable` target using BGRA8Unorm, or a headless
+ring of shared RGBA8Unorm textures. Apple's layer-supported formats are
+listed in [CAMetalLayer.pixelFormat](https://developer.apple.com/documentation/quartzcore/cametallayer/pixelformat). Constructors accept dimensions from 1 through 4096 pixels per
+axis. Frame numbers start at one, and one `MTLSharedEvent` tracks the ordered
+GPU work. Each encoded command waits for the preceding signal. Before frame
+`n` is acquired, the presenter checks that frame `n - 3` reached a successful
+terminal command status; at most three frames are in flight. The
+`completed_sequence` value advances through the contiguous prefix of
+successfully completed commands, even if later event signals arrive earlier.
+A timeout preserves the submitted command records for retry. A texture may
+be reused after completion. The command wait budget is one second per call, and
+failed or unavailable layer acquisition returns an explicit error.
+Layer surfaces may be resized to zero while a native view is minimized;
+acquisition then returns an explicit drawable-loss error. Resize first waits for already
+submitted frames so the three-frame bound survives the target exchange, then
+recreates the headless ring or updates the layer drawable size. `flush` waits
+for all submitted frame numbers and checks terminal command status.
+`finish_and_wait` also uses the bounded completion check. The unsafe RGBA8
+readback helper requires synchronized, non-mutating access and rejects
+mismatched format, storage, texture type, mip count, array length, depth,
+sample count and extent before calling Metal. Event completion
+records GPU work and provides no display-compositor evidence.
+
+The CLI example `xenora present --mode headless` renders authored RGBA8 clear
+frames into the headless ring and checks exact CPU readback. On native macOS,
+`xenora present --mode window` attaches the layer to a small AppKit window,
+pumps window events, applies bounded positive or zero resize dimensions,
+submits authored color frames and flushes before shutdown. These examples are
+synthetic host-authored frames only: they do not execute a game, do not use a
+compatibility layer, and make no display-compositor, Xbox hardware or
+independent-acceptance claim.
+
+The native adapter adds `objc2-app-kit` and `objc2-quartz-core` 0.3.2. The
+locked registry manifests declare Zlib OR Apache-2.0 OR MIT and identify
+[objc2 revision `7b1abfd750a2cacaea71d6a56ecfb83cb7de560b`](https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b).
+MIT is the selected option. Preserve the existing [upstream licensing notice](../licenses/objc2-LICENSE.md)
+and [MIT text](../licenses/objc2-LICENSE-MIT.txt) for both packages. The
+[redistribution review](licenses.md#runtime-redistribution-review) records the
+remaining SDK and earlier-attribution questions. No Apple SDK files ship here.
+
+Class A local synthetic evidence: ten focused native Metal tests, including
+three asynchronous submissions and incompatible metadata refusal, passed
+with API and GPU validation enabled. The headless command checked 350 exact
+RGBA8 pixels over ten 7-by-5 frames. The native AppKit command submitted three
+CAMetalLayer frames at an 80-by-60 initial content rectangle. A forced GPU
+command fault and physical display output were not exercised.

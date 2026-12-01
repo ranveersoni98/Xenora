@@ -459,6 +459,8 @@ pub struct ServicesState {
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
+    /// Process-local winpthreads key values and default mutex ownership.
+    pub(crate) pthreads: Mutex<static_cxx::Pthreads>,
     guest_registry: Mutex<registry::GuestRegistry>,
     /// Lazy guest cells for the four codecvt locale identifiers.
     codecvt_ids: Mutex<[Option<u64>; 4]>,
@@ -581,7 +583,6 @@ pub struct ServicesState {
     platform_fixture: Mutex<platform_fixture::PlatformFixture>,
     gdk_queues: Mutex<gdk_queue::QueueHandles>,
     xasync_ops: Mutex<xasync::AsyncOperations>,
-    xasync_changed: Condvar,
     gdk_queue_changed: Condvar,
     winsock_changed: Condvar,
     threadpool: Mutex<threadpool::ThreadpoolState>,
@@ -727,6 +728,7 @@ impl ServicesState {
             startup: Mutex::default(),
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
+            pthreads: Mutex::default(),
             guest_registry: Mutex::default(),
             codecvt_ids: Mutex::new([None; 4]),
             msvc_lockit_slots: Mutex::new(None),
@@ -762,7 +764,6 @@ impl ServicesState {
             platform_fixture: Mutex::default(),
             gdk_queues: Mutex::default(),
             xasync_ops: Mutex::default(),
-            xasync_changed: Condvar::new(),
             gdk_queue_changed: Condvar::new(),
             winsock_changed: Condvar::new(),
             threadpool: Mutex::default(),
@@ -1092,7 +1093,6 @@ impl ServicesState {
             .lock()
             .expect("XAsync operation table")
             .clear();
-        self.xasync_changed.notify_all();
         status
     }
 
@@ -2111,7 +2111,9 @@ pub(crate) mod handlers {
     }
 
     pub(crate) use super::static_cxx::{
-        getenv_impl, getenv_s_impl, memchr_impl, putenv_impl, rand_s_impl, strchr_impl,
+        getenv_impl, getenv_s_impl, memchr_impl, pthread_getspecific, pthread_key_create,
+        pthread_mutex_destroy, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock,
+        pthread_setspecific, putenv_impl, rand_s_impl, strchr_impl,
     };
 
     /// strrchr finds the last occurrence.

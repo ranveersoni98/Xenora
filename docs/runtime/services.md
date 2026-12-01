@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 985 |
+| Services with a declared ABI | 992 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 970 |
-| Unique handler implementations | 895 |
-| Implemented | 208 |
-| Partial | 770 |
+| Generated adapters | 977 |
+| Unique handler implementations | 902 |
+| Implemented | 212 |
+| Partial | 773 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 985 |
+| Conformance-tested through guest dispatch | 992 |
 | API-set aliases (not services) | 833 |
 | Independently accepted | 0 |
 
@@ -1004,3 +1004,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `advapi32.dll!RegQueryValueExW` | `(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault |
 | `advapi32.dll!RegQueryValueExA` | `(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64` | partial | ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault |
 | `advapi32.dll!RegCloseKey` | `(key: u64) -> u64` | partial | ERROR_INVALID_HANDLE for a handle that is neither a predefined root nor an open key, answered directly without modifying last error |
+| `libwinpthread-1.dll!pthread_key_create` | `(output: ptr, destructor: ptr) -> u32` | partial | 0 when the key is minted, 11 (EAGAIN) when the bounded table of 1024 keys is full; destructors are accepted and never called; unwritable output can fault |
+| `libwinpthread-1.dll!pthread_getspecific` | `(key: u32) -> u64` | implemented | never; a key never set answers zero |
+| `libwinpthread-1.dll!pthread_setspecific` | `(key: u32, value: u64) -> u32` | implemented | 22 (EINVAL) for a key the table does not know |
+| `libwinpthread-1.dll!pthread_mutex_init` | `(mutex: ptr, attributes: ptr) -> u32` | partial | stops the guest for a non-null attribute pointer: recursive and error-checking types are not modelled |
+| `libwinpthread-1.dll!pthread_mutex_lock` | `(mutex: ptr) -> u32` | partial | 36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest |
+| `libwinpthread-1.dll!pthread_mutex_unlock` | `(mutex: ptr) -> u32` | implemented | 1 (EPERM) when the calling thread does not own the mutex |
+| `libwinpthread-1.dll!pthread_mutex_destroy` | `(mutex: ptr) -> u32` | implemented | 16 (EBUSY) while the mutex is locked |

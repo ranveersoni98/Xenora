@@ -250,6 +250,13 @@ follows the top-left rule; `crates/cli/tests/shared_edge_coverage.rs` draws
 seven tilings with centres on their shared edges in every order on both
 backends.
 
+Two further cases split a 16 by 16 square along a diagonal through sixteen
+pixel centres and draw both halves in one list, in each order, on the software
+reference and on the hosted Metal backend. Every pixel must be covered whatever
+the fill rule. The same-color oracle verifies coverage of the union. Both
+orders now pass on the hosted Metal backend. They are driven through the host
+graphics context, not a guest.
+
 ### Blocked V5 cases
 
 | Cases | Issue |

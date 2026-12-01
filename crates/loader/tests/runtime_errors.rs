@@ -20,6 +20,8 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "GetLastError"),
     (KERNEL32, "SetLastError"),
     (KERNEL32, "LocalFree"),
+    (KERNEL32, "UnhandledExceptionFilter"),
+    (KERNEL32, "WerRegisterFile"),
 ];
 
 const BUFFER: u64 = SCRATCH + 0x400;
@@ -336,4 +338,13 @@ fn compiled_debug_probe_binds_the_exact_api_set_and_exits_quietly() {
     assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
     assert!(state.standard_output().is_empty());
     assert!(state.standard_error().is_empty());
+}
+
+#[test]
+fn the_error_reporting_tail_answers_its_constant_zero() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    // No host unhandled-filter or error-reporting integration exists: the
+    // fail-safe answer is the honest zero both services return.
+    assert_eq!(guest.call("UnhandledExceptionFilter", &[0]), 0);
+    assert_eq!(guest.call("WerRegisterFile", &[STRING, 0, 0]), 0);
 }

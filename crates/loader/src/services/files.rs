@@ -3,6 +3,7 @@
 //! Bounded synthetic C: drive with no host filesystem mapping.
 
 use super::crt_files::{EEXIST, ENOENT, ENOSPC};
+use super::iocp::FileCompletion;
 use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
     ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_LOCKED, ERROR_NOT_SUPPORTED, GuestObject,
@@ -15,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FILE_API: &str = "api-ms-win-core-file-l1-1-0.dll";
-const FILE_API_2: &str = "api-ms-win-core-file-l2-1-0.dll";
 const CRT_FILESYSTEM_API: &str = "api-ms-win-crt-filesystem-l1-1-0.dll";
 const INVALID_HANDLE: u64 = u64::MAX;
 const READ: u32 = 0x8000_0000;
@@ -37,6 +37,8 @@ const MAX_FILES: usize = 256;
 const MAX_DIRECTORIES: usize = 256;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFER: usize = 1024 * 1024;
+/// FILE_FLAG_OVERLAPPED in CreateFile's flags-and-attributes argument.
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
 #[derive(Clone)]
 pub(super) struct OpenFile {
@@ -46,6 +48,11 @@ pub(super) struct OpenFile {
     open_access: u32,
     pub(super) access: u32,
     share: u32,
+    // Whether this open instance was created for overlapped I/O. Association
+    // is permanent once made and cloned with a duplicated handle, matching the
+    // shared file object the duplicated Win32 handles name.
+    pub(super) overlapped: bool,
+    pub(super) completion: Option<FileCompletion>,
     // A directory opens only through the backup-semantics flag and supports
     // no read or write: the handle exists so callers can prove the entry is
     // a directory and close it again, which is all the win32 opendir chain
@@ -71,6 +78,8 @@ impl OpenFile {
             open_access: access,
             access,
             share: 0,
+            overlapped: false,
+            completion: None,
             directory: false,
             reparse: false,
         }
@@ -776,6 +785,7 @@ fn update_range_lock(
 /// fixed: there is no mount manager to generate one.
 pub(super) const VOLUME_GUID: &str = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\";
 pub(super) const VOLUME_LABEL: &str = "XENORA";
+const VOLUME_SERIAL: u32 = 0x58414E4F;
 pub(super) const VOLUME_FS: &str = "XENORA-FS";
 pub(super) const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_MORE_DATA: u32 = 234;
@@ -818,6 +828,372 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
         return None;
     }
     memory.read_u64(ptr).ok()
+}
+
+// ---- typed find-files services, one per catalog handler ----
+
+/// FindFirstFile of either width: the search root resolves exactly as
+/// opening a file does, and only the trailing component is the wildcard
+/// pattern.
+pub(super) fn find_first_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    match find_first(state, memory, &path, output, write, 0) {
+        Ok(handle) => Ok(handle),
+        Err(error) => state.fail(teb, error, INVALID_HANDLE),
+    }
+}
+
+/// FindFirstFileEx of either width: the information levels Standard and
+/// Basic share the one output layout, the search operations filter the
+/// snapshot by kind. This bounded model ignores the filter and flags. An
+/// unknown level or operation returns ERROR_INVALID_PARAMETER.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_first_file_ex_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    level: u64,
+    output: u64,
+    search_op: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    if level as u32 > 1 || search_op as u32 > 2 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(path) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    match find_first(state, memory, &path, output, write, search_op as u32) {
+        Ok(handle) => Ok(handle),
+        Err(error) => state.fail(teb, error, INVALID_HANDLE),
+    }
+}
+
+/// FindNextFile of either width answers the next entry of the snapshot the
+/// search handle carries, ending honestly when it is exhausted.
+pub(super) fn find_next_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    output: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Search(search)) = objects.handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let Some(entry) = search.entries.get(search.next) else {
+        return state.fail(teb, 18, 0); // ERROR_NO_MORE_FILES
+    };
+    let write = if narrow {
+        write_find_data_a
+    } else {
+        write_find_data
+    };
+    // The entry fields copy out before the write so the borrow of the
+    // search state ends first.
+    let entry = SearchEntry {
+        name: entry.name.clone(),
+        attributes: entry.attributes,
+        size: entry.size,
+        times: entry.times,
+        tag: entry.tag,
+    };
+    if write(memory, output, &entry).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    search.next += 1;
+    Ok(1)
+}
+
+// ---- typed link creation services, one per catalog handler ----
+
+/// CreateHardLink of either width: the link names the file the target
+/// names, security attributes of the one machine unimplemented either way.
+/// Windows refuses directories here — hard links are file-only — and the
+/// one drive makes the same-volume rule vacuous. The link name comes first
+/// in the native order, exactly as busybox-w32's own link() shim passes
+/// them.
+pub(super) fn create_hard_link_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    raw_link_in: u64,
+    raw_target_in: u64,
+    security: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw_link) = reader(memory, raw_link_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, raw_target_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(link) = resolve_bare_path(state, &raw_link) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = resolve_bare_path(state, &raw_target) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if security != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&target) {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let link_parent = parent(&link);
+    if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    if !objects.files.contains_key(&target) && !objects.hardlinks.contains_key(&target) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    if objects.files.contains_key(&link)
+        || objects.hardlinks.contains_key(&link)
+        || objects.directories.contains(&link)
+    {
+        return state.fail(teb, ALREADY_EXISTS, 0);
+    }
+    if objects.drive_hardlink(&target, &link) {
+        Ok(1)
+    } else {
+        state.fail(teb, FILE_NOT_FOUND, 0)
+    }
+}
+
+/// CreateSymbolicLink of either width: the link points at the target text,
+/// needing it to exist no more than Windows does. The flags pick the
+/// directory bit, which the one drive stores only as a hint — resolution
+/// decides what the target is when the link is followed, exactly as the
+/// reparse text is re-evaluated. The link name comes first in the native
+/// order; the target text is stored in the drive-relative canonical form
+/// the path reader produces.
+pub(super) fn create_symbolic_link_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    raw_link_in: u64,
+    raw_target_in: u64,
+    flags: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(raw_link) = reader(memory, raw_link_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(raw_target) = reader(memory, raw_target_in).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(link) = resolve_bare_path(state, &raw_link) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    if flags & !3 != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    let link_parent = parent(&link);
+    if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    let target = raw_target.replace('/', "\\").to_lowercase();
+    if objects.drive_symlink(&target, &link) {
+        Ok(1)
+    } else {
+        state.fail(teb, ALREADY_EXISTS, 0)
+    }
+}
+
+// ---- typed file information queries, one per catalog handler ----
+
+/// GetFileInformationByHandle: the attributes, size, link count, index and
+/// times of an open file in the fixed BY_HANDLE_FILE_INFORMATION layout —
+/// creation, access and write at offsets 4, 12 and 20, exactly as the
+/// layout orders them.
+pub(super) fn get_file_information_by_handle_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    let mut bytes = [0u8; 52];
+    {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        let Some(data) = objects.files.get(&file.path) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0);
+        };
+        let link_count = 1 + objects
+            .hardlinks
+            .values()
+            .filter(|canonical| canonical.as_str() == file.path)
+            .count() as u32;
+        let times_key = objects
+            .hardlinks
+            .get(&file.path)
+            .map_or(file.path.as_str(), String::as_str);
+        let times = objects
+            .file_times
+            .get(times_key)
+            .copied()
+            .unwrap_or(EPOCH_FILETIME3);
+        bytes[..4].copy_from_slice(&0x80u32.to_le_bytes()); // FILE_ATTRIBUTE_NORMAL
+        for (slot, offset) in [(0, 4), (1, 12), (2, 20)] {
+            bytes[offset..offset + 8].copy_from_slice(&times[slot].to_le_bytes());
+        }
+        bytes[28..32].copy_from_slice(&VOLUME_SERIAL.to_le_bytes());
+        bytes[32..36].copy_from_slice(&((data.len() >> 32) as u32).to_le_bytes());
+        bytes[36..40].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes[40..44].copy_from_slice(&link_count.to_le_bytes());
+    }
+    if out == 0 || memory.write_bytes(out, &bytes).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+/// GetCompressedFileSizeA: nothing on the drive is compressed, so the
+/// compressed size is the size, and the high word of a memory drive's file
+/// is always zero.
+pub(super) fn get_compressed_file_size_a_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    name: u64,
+    high_out: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = guest_path_a(memory, name).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let length = {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(data) = objects.files.get(
+            objects
+                .hardlinks
+                .get(&path)
+                .map_or(path.as_str(), String::as_str),
+        ) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0xFFFF_FFFF);
+        };
+        data.len() as u64
+    };
+    if high_out != 0 {
+        if memory.check_write(high_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
+        }
+        memory
+            .write_u32(high_out, (length >> 32) as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(length & 0xFFFF_FFFF)
+}
+
+// ---- typed full-path resolution services, one per catalog handler ----
+
+/// GetFullPathName in either width: a relative input resolves against the
+/// working directory of the synthetic drive and answers the `c:\` form.
+/// The buffer-too-small answer counts the terminator as the pages
+/// document.
+pub(super) fn get_full_path_name_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    size: u64,
+    buffer: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow {
+        read_guest_path_a
+    } else {
+        read_guest_path
+    };
+    let Some(name) = reader(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let cwd = state.crt_streams().working_directory();
+    let Some(full_path) = full_name(&cwd, &name) else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let size = size as usize;
+    if narrow {
+        let bytes = full_path.as_bytes();
+        if size < bytes.len() + 1 {
+            return Ok((bytes.len() + 1) as u64);
+        }
+        if memory.write_bytes(buffer, bytes).is_err()
+            || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
+        {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        Ok(bytes.len() as u64)
+    } else {
+        let units: Vec<u16> = full_path.encode_utf16().collect();
+        if size < units.len() + 1 {
+            return Ok((units.len() + 1) as u64);
+        }
+        let mut ok = true;
+        for (index, unit) in units.iter().enumerate() {
+            if memory.write_u16(buffer + index as u64 * 2, *unit).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if ok
+            && memory
+                .write_u16(buffer + units.len() as u64 * 2, 0)
+                .is_err()
+        {
+            ok = false;
+        }
+        if !ok {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        Ok(units.len() as u64)
+    }
 }
 
 // ---- typed file-mode and type-query services, one per catalog handler ----
@@ -885,6 +1261,94 @@ pub(super) fn get_file_type_typed(
     }
 }
 
+// ---- typed copy and temporary-name services, one per catalog handler ----
+
+/// CopyFile copies the file exactly as documented, the fail-if-exists flag
+/// honored by the shared drive helper.
+pub(super) fn copy_file_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    source_ptr: u64,
+    target_ptr: u64,
+    fail_if_exists: u64,
+    narrow: bool,
+) -> Result<u64, ExitReason> {
+    let reader = if narrow { guest_path_a } else { guest_path };
+    let Some(source) = reader(memory, source_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let Some(target) = reader(memory, target_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    match copy_file(&mut objects, &source, &target, fail_if_exists != 0) {
+        Ok(()) => Ok(1),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+/// GetTempFileNameA creates the uniquely named empty file exactly as
+/// documented: the guest's own number when nonzero, else the next one, the
+/// prefix lowercased and truncated at three bytes, and the empty file
+/// materialized on the drive.
+pub(super) fn get_temp_file_name_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    directory_ptr: u64,
+    prefix_ptr: u64,
+    unique: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let Some(directory) = guest_path_a(memory, directory_ptr).map_err(ExitReason::MemoryFault)?
+    else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut prefix_bytes = Vec::new();
+    for index in 0..3u64 {
+        match memory.read_u8(prefix_ptr + index) {
+            Ok(0) | Err(_) => break,
+            Ok(byte) => prefix_bytes.push(byte),
+        }
+    }
+    let prefix = String::from_utf8_lossy(&prefix_bytes).to_ascii_lowercase();
+    if prefix.is_empty() {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !directory.is_empty() && !objects.directories.contains(&directory) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    let mut number = unique as u32;
+    if number == 0 {
+        objects.next_temp = objects.next_temp.max(1) + 1;
+        number = objects.next_temp;
+    }
+    let name = format!("{prefix}{number:x}.tmp");
+    let path = if directory.is_empty() {
+        name.clone()
+    } else {
+        format!("{directory}\\{name}")
+    };
+    if !valid_component(&name)
+        || objects.files.contains_key(&path)
+        || objects.hardlinks.contains_key(&path)
+    {
+        return state.fail(teb, FILE_EXISTS, 0);
+    }
+    if objects.files.len() >= MAX_FILES {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    objects.files.insert(path, Vec::new());
+    let mut output_bytes = name.into_bytes();
+    output_bytes.push(0);
+    if memory.write_bytes(output, &output_bytes).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(u64::from(number))
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -897,13 +1361,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         // flag bit the machine models, and it matters only for directories.
         let backup_semantics = flags & 0x0200_0000 != 0;
         let open_reparse = flags & 0x0020_0000 != 0;
+        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
         if args.r9 != 0
             // BACKUP_SEMANTICS and OPEN_REPARSE_POINT are accepted beside
             // the zero and normal attribute flags: on a file the first is a
             // no-op on Windows itself, the machine models no backup
             // privilege, and directories refuse on their own path below.
             || template != 0
-            || !matches!(flags & !0x0220_0000, 0 | 0x80)
+            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
             || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
             || share & !3 != 0
         {
@@ -945,6 +1410,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: false,
                     reparse: false,
                 }),
@@ -982,6 +1449,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: false,
                     reparse: true,
                 }),
@@ -1011,6 +1480,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: true,
                     reparse: false,
                 }),
@@ -1062,6 +1533,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 open_access: access,
                 access,
                 share,
+                overlapped,
+                completion: None,
                 directory: false,
                 reparse: false,
             }),
@@ -1080,9 +1553,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         // flag bit the machine models, and it matters only for directories.
         let backup_semantics = flags & 0x0200_0000 != 0;
         let open_reparse = flags & 0x0020_0000 != 0;
+        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
         if args.r9 != 0
             || template != 0
-            || !matches!(flags & !0x0220_0000, 0 | 0x80)
+            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
             || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
             || share & !3 != 0
         {
@@ -1123,6 +1597,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: false,
                     reparse: false,
                 }),
@@ -1150,6 +1626,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         open_access: access,
                         access,
                         share,
+                        overlapped,
+                        completion: None,
                         directory: false,
                         reparse: true,
                     }),
@@ -1180,6 +1658,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: true,
                     reparse: false,
                 }),
@@ -1231,6 +1711,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 open_access: access,
                 access,
                 share,
+                overlapped,
+                completion: None,
                 directory: false,
                 reparse: false,
             }),
@@ -1330,7 +1812,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             }
             if serial_out != 0 {
                 memory
-                    .write_u32(serial_out, 0x58414E4F)
+                    .write_u32(serial_out, VOLUME_SERIAL)
                     .map_err(ExitReason::MemoryFault)?;
             }
             if component_out != 0 {
@@ -1426,212 +1908,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    // CopyFile of both widths: the copy shares the content within the drive,
-    // the `fail_if_exists` flag is the third parameter of the contract.
-    for (symbol, narrow) in [("CopyFileW", false), ("CopyFileA", true)] {
-        let copy = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow { guest_path_a } else { guest_path };
-            let Some(source) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return copy.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(target) = reader(memory, args.rdx).map_err(ExitReason::MemoryFault)? else {
-                return copy.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let mut objects = copy.objects.lock().expect("guest object state");
-            match copy_file(&mut objects, &source, &target, args.r8 != 0) {
-                Ok(()) => Ok(1),
-                Err(error) => copy.fail(cpu.gs_base, error, 0),
-            }
-        });
-    }
-
-    // CreateHardLink of either width: the link names the file the target
-    // names, security attributes of the one machine unimplemented either
-    // way. Windows refuses directories here - hard links are file-only -
-    // and the one drive makes the same-volume rule vacuous.
-    for (symbol, narrow) in [("CreateHardLinkW", false), ("CreateHardLinkA", true)] {
-        let hardlink = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            // The link name comes first in the native order, exactly as
-            // busybox-w32's own link() shim passes them. Both names resolve
-            // against the working directory as the kernel32 file services
-            // resolve them, since the shell's `ln` passes what the user
-            // typed without the CRT's own absolutizing.
-            let Some(raw_link) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(raw_target) = reader(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-            else {
-                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(link) = resolve_bare_path(&hardlink, &raw_link) else {
-                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(target) = resolve_bare_path(&hardlink, &raw_target) else {
-                return hardlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            if args.r8 != 0 {
-                return hardlink.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            let mut objects = hardlink.objects.lock().expect("guest object state");
-            if objects.directories.contains(&target) {
-                return hardlink.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
-            }
-            let link_parent = parent(&link);
-            if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
-                return hardlink.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-            }
-            if !objects.files.contains_key(&target) && !objects.hardlinks.contains_key(&target) {
-                return hardlink.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-            }
-            if objects.files.contains_key(&link)
-                || objects.hardlinks.contains_key(&link)
-                || objects.directories.contains(&link)
-            {
-                return hardlink.fail(cpu.gs_base, ALREADY_EXISTS, 0);
-            }
-            if objects.drive_hardlink(&target, &link) {
-                Ok(1)
-            } else {
-                hardlink.fail(cpu.gs_base, FILE_NOT_FOUND, 0)
-            }
-        });
-    }
-
-    // CreateSymbolicLink of either width: the link points at the target
-    // text exactly as written, needing it to exist no more than Windows
-    // does. The flags pick the directory bit, which the one drive stores
-    // only as a hint - resolution decides what the target is when the
-    // link is followed, exactly as the reparse text is re-evaluated.
-    for (symbol, narrow) in [
-        ("CreateSymbolicLinkW", false),
-        ("CreateSymbolicLinkA", true),
-    ] {
-        let symlink = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            // The link name comes first in the native order, exactly as
-            // busybox-w32's own symlink() shim passes them. Both names
-            // resolve against the working directory as the kernel32 file
-            // services resolve them on Windows - except the target text,
-            // which is stored as written because a relative one belongs
-            // beside the link rather than beside the caller.
-            let Some(raw_link) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return symlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(raw_target) = reader(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-            else {
-                return symlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let Some(link) = resolve_bare_path(&symlink, &raw_link) else {
-                return symlink.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            if args.r8 & !3 != 0 {
-                return symlink.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            let mut objects = symlink.objects.lock().expect("guest object state");
-            let link_parent = parent(&link);
-            if !link_parent.is_empty() && !objects.directories.contains(link_parent) {
-                return symlink.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-            }
-            let target = raw_target.replace('/', "\\").to_lowercase();
-            if objects.drive_symlink(&target, &link) {
-                Ok(1)
-            } else {
-                symlink.fail(cpu.gs_base, ALREADY_EXISTS, 0)
-            }
-        });
-    }
-
-    for (symbol, narrow) in [("FindFirstFileW", false), ("FindFirstFileA", true)] {
-        let find = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            let Some(path) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return find.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-            };
-            let write = if narrow {
-                write_find_data_a
-            } else {
-                write_find_data
-            };
-            match find_first(&find, memory, &path, args.rdx, write, 0) {
-                Ok(handle) => Ok(handle),
-                Err(error) => find.fail(cpu.gs_base, error, INVALID_HANDLE),
-            }
-        });
-    }
-
-    // `FindFirstFileEx` of either width: the information levels Standard and
-    // Basic share the one output layout, the search operations filter the
-    // snapshot by kind, and the flags are performance hints the answers do
-    // not depend on. An unknown level or operation refuses honestly rather
-    // than guessing.
-    for (symbol, narrow) in [("FindFirstFileExW", false), ("FindFirstFileExA", true)] {
-        let find_ex = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let level = args.rdx as u32;
-            let search_op = args.r9 as u32;
-            if level > 1 || search_op > 2 {
-                return find_ex.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, INVALID_HANDLE);
-            }
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            let Some(path) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return find_ex.fail(cpu.gs_base, INVALID_NAME, INVALID_HANDLE);
-            };
-            let write = if narrow {
-                write_find_data_a
-            } else {
-                write_find_data
-            };
-            match find_first(&find_ex, memory, &path, args.r8, write, search_op) {
-                Ok(handle) => Ok(handle),
-                Err(error) => find_ex.fail(cpu.gs_base, error, INVALID_HANDLE),
-            }
-        });
-    }
-
-    for (symbol, narrow) in [("FindNextFileW", false), ("FindNextFileA", true)] {
-        let find_next = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let mut objects = find_next.objects.lock().expect("guest object state");
-            let Some(GuestObject::Search(search)) = objects.handles.get_mut(&args.rcx) else {
-                return find_next.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            let Some(entry) = search.entries.get(search.next) else {
-                return find_next.fail(cpu.gs_base, 18, 0); // ERROR_NO_MORE_FILES
-            };
-            let write = if narrow {
-                write_find_data_a
-            } else {
-                write_find_data
-            };
-            if write(memory, args.rdx, entry).is_err() {
-                return find_next.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            search.next += 1;
-            Ok(1)
-        });
-    }
-
     let find_close = Arc::clone(state);
 
     let size = Arc::clone(state);
@@ -1690,112 +1966,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let truncate = Arc::clone(state);
 
-    // GetFullPathName resolves a relative name against the synthetic root
-    // and answers the `c:\` form, in either width. There is no current
-    // directory yet, so a relative input is relative to the root - which
-    // is what every fixture uses; the buffer-too-small answer counts the
-    // terminator as the pages document.
-    for (symbol, narrow) in [("GetFullPathNameW", false), ("GetFullPathNameA", true)] {
-        let full = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let reader = if narrow {
-                read_guest_path_a
-            } else {
-                read_guest_path
-            };
-            let Some(name) = reader(memory, args.rcx).map_err(ExitReason::MemoryFault)? else {
-                return full.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let cwd = full.crt_streams().working_directory();
-            let Some(full_path) = full_name(&cwd, &name) else {
-                return full.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            // args: rcx input, rdx buffer size in characters, r8 buffer, r9 file-part output.
-            let size = args.rdx as usize;
-            let buffer = args.r8;
-            if narrow {
-                let bytes = full_path.as_bytes();
-                if size < bytes.len() + 1 {
-                    return Ok((bytes.len() + 1) as u64);
-                }
-                if memory.write_bytes(buffer, bytes).is_err()
-                    || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
-                {
-                    return full.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                Ok(bytes.len() as u64)
-            } else {
-                let units: Vec<u16> = full_path.encode_utf16().collect();
-                if size < units.len() + 1 {
-                    return Ok((units.len() + 1) as u64);
-                }
-                let mut ok = true;
-                for (index, unit) in units.iter().enumerate() {
-                    if memory.write_u16(buffer + index as u64 * 2, *unit).is_err() {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok
-                    && memory
-                        .write_u16(buffer + units.len() as u64 * 2, 0)
-                        .is_err()
-                {
-                    ok = false;
-                }
-                if !ok {
-                    return full.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-                }
-                Ok(units.len() as u64)
-            }
-        });
-    }
-
-    // GetFileInformationByHandle: the attributes, size and index of an open
-    // file in the fixed BY_HANDLE_FILE_INFORMATION layout, times included:
-    // creation, access and write at offsets 4, 12 and 20, exactly as the
-    // layout orders them.
-    let information = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetFileInformationByHandle",
-        move |args, cpu, memory| {
-            let objects = information.objects.lock().expect("guest object state");
-            let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-                return information.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            let Some(data) = objects.files.get(&file.path) else {
-                return information.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-            };
-            let link_count = 1 + objects
-                .hardlinks
-                .values()
-                .filter(|canonical| canonical.as_str() == file.path)
-                .count() as u32;
-            let times_key = objects
-                .hardlinks
-                .get(&file.path)
-                .map_or(file.path.as_str(), String::as_str);
-            let times = objects
-                .file_times
-                .get(times_key)
-                .copied()
-                .unwrap_or(EPOCH_FILETIME3);
-            let mut bytes = [0u8; 52];
-            bytes[..4].copy_from_slice(&0x80u32.to_le_bytes()); // FILE_ATTRIBUTE_NORMAL
-            for (slot, offset) in [(0, 4), (1, 12), (2, 20)] {
-                bytes[offset..offset + 8].copy_from_slice(&times[slot].to_le_bytes());
-            }
-            bytes[28..32].copy_from_slice(&link_count.to_le_bytes());
-            bytes[32..36].copy_from_slice(&((data.len() >> 32) as u32).to_le_bytes());
-            bytes[36..40].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            if args.rdx == 0 || memory.write_bytes(args.rdx, &bytes).is_err() {
-                return information.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            Ok(1)
-        },
-    );
-
     // SetFileAttributesW: only the normal/archive bit is modelled - the
     // drive keeps no attribute state yet, so setting normal succeeds and
     // anything else is refused rather than silently dropped.
@@ -1808,66 +1978,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // page documents; the guest reads GetLastError to disambiguate.
     let pointer = Arc::clone(state);
 
-    // GetTempFileNameA: a unique name of the `xxxTMP` form in the given
-    // directory, in the narrow width the survey measured. The counter makes
-    // each answer unique within the run.
-    let temp = Arc::clone(state);
-    registry.register(KERNEL32, "GetTempFileNameA", move |args, cpu, memory| {
-        let Some(directory) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            return temp.fail(cpu.gs_base, INVALID_NAME, 0);
-        };
-        let mut prefix_bytes = Vec::new();
-        for index in 0..3u64 {
-            match memory.read_u8(args.rdx + index) {
-                Ok(0) | Err(_) => break,
-                Ok(byte) => prefix_bytes.push(byte),
-            }
-        }
-        let prefix = String::from_utf8_lossy(&prefix_bytes).to_ascii_lowercase();
-        if prefix.is_empty() {
-            return temp.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        }
-        let mut objects = temp.objects.lock().expect("guest object state");
-        if !directory.is_empty() && !objects.directories.contains(&directory) {
-            return temp.fail(cpu.gs_base, PATH_NOT_FOUND, 0);
-        }
-        // The unique number: the guest's own when nonzero, else the next one.
-        let mut number = args.r8 as u32;
-        if number == 0 {
-            objects.next_temp = objects.next_temp.max(1) + 1;
-            number = objects.next_temp;
-        }
-        let name = format!("{prefix}{number:x}.tmp");
-        let path = if directory.is_empty() {
-            name.clone()
-        } else {
-            format!("{directory}\\{name}")
-        };
-        if !valid_component(&name)
-            || objects.files.contains_key(&path)
-            || objects.hardlinks.contains_key(&path)
-        {
-            return temp.fail(cpu.gs_base, FILE_EXISTS, 0);
-        }
-        if objects.files.len() >= MAX_FILES {
-            return temp.fail(cpu.gs_base, DISK_FULL, 0);
-        }
-        objects.files.insert(path, Vec::new());
-        let mut output = name.clone().into_bytes();
-        output.push(0);
-        if memory.write_bytes(args.r9, &output).is_err() {
-            return temp.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-        }
-        Ok(u64::from(number))
-    });
-
     for (symbol, writing) in [("ReadFile", false), ("WriteFile", true)] {
         let state = Arc::clone(state);
         registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            if args.get(4, memory).map_err(ExitReason::MemoryFault)? != 0 {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
+            let overlapped = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
             let count = args.r8 as u32 as usize;
             if count > MAX_TRANSFER {
                 return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
@@ -1883,6 +1997,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
             };
             if let Some((pipe_state, is_write_end)) = pipe_end {
+                if overlapped != 0 {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
                 if writing != is_write_end {
                     return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
                 }
@@ -1937,6 +2054,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return Ok(1);
             }
             if !writing && args.rcx == state.standard_input_handle() {
+                if overlapped != 0 {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
                 // The standard input handle reads the captured input bytes,
                 // exactly as on Windows when input is redirected: the CRT
                 // streams and the handle layer name the same device.
@@ -1980,7 +2100,44 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 // again, never to read or write through.
                 return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
             }
-            if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
+            let overlapped_transfer = if overlapped == 0 {
+                if file.overlapped {
+                    // An overlapped file object needs a unique OVERLAPPED for
+                    // every transfer: the explicit offset is the operation's
+                    // only position.
+                    return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+                }
+                None
+            } else {
+                if !file.overlapped {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
+                let Some(completion) = file.completion.clone() else {
+                    // This first layer has no pending operation table, event
+                    // signaling or GetOverlappedResult. IOCP association is
+                    // therefore required before an overlapped transfer starts.
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                };
+                let offsets = overlapped
+                    .checked_add(16)
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                let event = overlapped
+                    .checked_add(24)
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                if memory.read_u64(event).map_err(ExitReason::MemoryFault)? != 0 {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
+                if !super::iocp::completion_has_capacity(&completion.port) {
+                    return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
+                }
+                Some((
+                    memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?,
+                    completion,
+                ))
+            };
+            if (args.r9 == 0 && overlapped_transfer.is_none())
+                || (args.r9 != 0 && memory.check_write(args.r9, 4).is_err())
+            {
                 return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
             }
 
@@ -2000,7 +2157,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 0
             };
             let data = files.get_mut(&file.path).expect("open file exists");
-            let position = file.position.load(Ordering::Relaxed);
+            let position = overlapped_transfer.as_ref().map_or_else(
+                || file.position.load(Ordering::Relaxed),
+                |(offset, _)| *offset,
+            );
             let transferred = if writing {
                 if count == 0 {
                     0
@@ -2046,11 +2206,23 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
                 transferred
             };
-            memory
-                .write_u32(args.r9, transferred as u32)
-                .map_err(ExitReason::MemoryFault)?;
-            file.position
-                .store(position + transferred as u64, Ordering::Relaxed);
+            if args.r9 != 0 {
+                memory
+                    .write_u32(args.r9, transferred as u32)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+            if let Some((_, completion)) = overlapped_transfer {
+                super::iocp::queue_file_completion(
+                    &state,
+                    &completion.port,
+                    transferred as u32,
+                    completion.key,
+                    overlapped,
+                );
+            } else {
+                file.position
+                    .store(position + transferred as u64, Ordering::Relaxed);
+            }
             Ok(1)
         });
     }
@@ -2058,7 +2230,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // The Ex forms take their 64-bit offset from the two DWORDs after
     // the Internal fields of the x64 OVERLAPPED. UnlockFileEx has no flags,
     // so its length and pointer arguments appear one place earlier.
-
 
     // The CRT file-system services the runtime library links against
     // `ucrtbase.dll`. `_fullpath` is GetFullPathName of the narrow form with
@@ -2197,39 +2368,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let size = Arc::clone(state);
 
-    let compressed = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetCompressedFileSizeA",
-        move |args, cpu, memory| {
-            // Nothing on the drive is compressed: the compressed size is the
-            // size, and the high word of a memory drive's file is always zero.
-            let Some(path) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-            else {
-                return compressed.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let objects = compressed.objects.lock().expect("guest object state");
-            let Some(data) = objects.files.get(
-                objects
-                    .hardlinks
-                    .get(&path)
-                    .map_or(path.as_str(), String::as_str),
-            ) else {
-                return compressed.fail(cpu.gs_base, FILE_NOT_FOUND, 0xFFFF_FFFF);
-            };
-            let length = data.len() as u64;
-            if args.rdx != 0 {
-                if memory.check_write(args.rdx, 4).is_err() {
-                    return compressed.fail(cpu.gs_base, ERROR_NOACCESS, 0xFFFF_FFFF);
-                }
-                memory
-                    .write_u32(args.rdx, (length >> 32) as u32)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(length & 0xFFFF_FFFF)
-        },
-    );
-
     let flush = Arc::clone(state);
 
     // GetFileAttributesEx packs the attributes with the times and size.
@@ -2268,19 +2406,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "DeleteFileW",
         "GetFileAttributesW",
         "MoveFileW",
-        "FindFirstFileW",
-        "FindNextFileW",
         "FindClose",
         "CreateDirectoryA",
         "RemoveDirectoryA",
         "MoveFileA",
         "CopyFileW",
         "CopyFileA",
-        "FindFirstFileA",
-        "FindNextFileA",
-        "GetFullPathNameW",
-        "GetFullPathNameA",
-        "GetFileInformationByHandle",
         "SetFileAttributesW",
         "SetFilePointer",
         "GetTempFileNameA",
@@ -2311,15 +2442,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "GetFileAttributesExW",
         "GetFileAttributesExA",
         "UnlockFile",
-        "IsDBCSLeadByteEx",
         "SetFileTime",
-        "SetSystemTime",
         "DeviceIoControl",
     ] {
         registry.alias(FILE_API, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
-    registry.alias(FILE_API_2, KERNEL32, "MoveFileExW");
 }
 
 /// The shared state of one anonymous pipe: the bytes written and not yet read,

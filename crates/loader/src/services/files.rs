@@ -7,7 +7,7 @@ use super::iocp::FileCompletion;
 use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
     ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_LOCKED, ERROR_NOT_SUPPORTED, GuestObject,
-    KERNEL32, ServicesState, crt::UCRT,
+    KERNEL32, ServicesState,
 };
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FILE_API: &str = "api-ms-win-core-file-l1-1-0.dll";
-const CRT_FILESYSTEM_API: &str = "api-ms-win-crt-filesystem-l1-1-0.dll";
 const INVALID_HANDLE: u64 = u64::MAX;
 const READ: u32 = 0x8000_0000;
 const WRITE: u32 = 0x4000_0000;
@@ -1065,6 +1064,140 @@ pub(super) fn get_disk_free_space_typed(
 }
 
 // ---- typed find-files services, one per catalog handler ----
+
+/// `_fullpath` is GetFullPathName of the narrow form with the CRT
+/// contract: a null buffer means the caller wants a heap copy it frees, an
+/// empty or invalid path sets EINVAL, and a buffer that is too small — or
+/// a result longer than the 260 characters a null buffer gets — sets
+/// ERANGE. The display form is lowercase because the drive's names are
+/// case-folded.
+pub(super) fn crt_fullpath_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    buffer_in: u64,
+    input: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    fn fail(memory: &mut GuestMemory, teb: u64, error: u32) -> Result<u64, ExitReason> {
+        super::crt::set_errno(memory, teb, error)?;
+        Ok(0)
+    }
+    let Some(name) = read_guest_path_a(memory, input).map_err(ExitReason::MemoryFault)? else {
+        return fail(memory, teb, super::crt_files::EINVAL);
+    };
+    let cwd = state.crt_streams().working_directory();
+    let Some(resolved) = full_name(&cwd, &name) else {
+        return fail(memory, teb, super::crt_files::EINVAL);
+    };
+    // `full_name` already answers the machine's display form — the
+    // lowercase drive letter the case-folded drive uses everywhere.
+    let bytes = resolved.as_bytes();
+    let needed = bytes.len() + 1;
+    let buffer = if buffer_in == 0 {
+        if needed > 260 {
+            return fail(memory, teb, super::crt_files::ERANGE);
+        }
+        match memory.map_heap_allocation(crate::memory::PROCESS_HEAP, needed.max(1)) {
+            Ok(address) if address != 0 => address,
+            _ => return fail(memory, teb, super::crt_files::ENOMEM),
+        }
+    } else {
+        if size < needed as u64 {
+            return fail(memory, teb, super::crt_files::ERANGE);
+        }
+        buffer_in
+    };
+    if memory.write_bytes(buffer, bytes).is_err()
+        || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
+    {
+        return fail(memory, teb, super::crt_files::ENOMEM);
+    }
+    Ok(buffer)
+}
+
+/// _findclose releases the search snapshot, a bad handle ending with -1
+/// and EBADF.
+pub(super) fn crt_findclose_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+        drop(objects);
+        super::crt::set_errno(memory, teb, super::crt_files::EBADF)?;
+        return Ok(u64::MAX);
+    }
+    objects.handles.remove(&handle);
+    Ok(0)
+}
+
+/// The CRT search is the same snapshot the kernel32 search hands out; only
+/// the record layout and the error channel differ: errno and -1 instead of
+/// GetLastError and INVALID_HANDLE_VALUE. A search that finds nothing sets
+/// ENOENT.
+pub(super) fn crt_findfirst_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    input: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = read_guest_path_a(memory, input).map_err(ExitReason::MemoryFault)? else {
+        super::crt::set_errno(memory, teb, super::crt_files::EINVAL)?;
+        return Ok(u64::MAX);
+    };
+    match find_first(state, memory, &path, output, crt_write_finddata64i32, 0) {
+        Ok(handle) => Ok(handle),
+        Err(code) => {
+            let errno = match code {
+                FILE_NOT_FOUND | PATH_NOT_FOUND => super::crt_files::ENOENT,
+                ERROR_NOACCESS => super::crt_files::EACCES,
+                ERROR_NOT_ENOUGH_MEMORY => super::crt_files::ENOMEM,
+                _ => super::crt_files::EINVAL,
+            };
+            super::crt::set_errno(memory, teb, errno)?;
+            Ok(u64::MAX)
+        }
+    }
+}
+
+/// _findnext64i32 answers the next entry of the CRT search snapshot,
+/// ending with -1 and ENOENT when it is exhausted.
+pub(super) fn crt_findnext_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let error = {
+        let mut objects = state.objects.lock().expect("guest object state");
+        let Some(GuestObject::Search(search)) = objects.handles.get_mut(&handle) else {
+            drop(objects);
+            super::crt::set_errno(memory, teb, super::crt_files::EINVAL)?;
+            return Ok(u64::MAX);
+        };
+        let Some(entry) = search.entries.get(search.next) else {
+            drop(objects);
+            super::crt::set_errno(memory, teb, super::crt_files::ENOENT)?;
+            return Ok(u64::MAX);
+        };
+        if crt_write_finddata64i32(memory, output, entry).is_err() {
+            Some(super::crt_files::EACCES)
+        } else {
+            search.next += 1;
+            None
+        }
+    };
+    if let Some(error) = error {
+        super::crt::set_errno(memory, teb, error)?;
+        return Ok(u64::MAX);
+    }
+    Ok(0)
+}
 
 /// FindFirstFile of either width: the search root resolves exactly as
 /// opening a file does, and only the trailing component is the wildcard
@@ -2250,136 +2383,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // The Ex forms take their 64-bit offset from the two DWORDs after
     // the Internal fields of the x64 OVERLAPPED. UnlockFileEx has no flags,
     // so its length and pointer arguments appear one place earlier.
-
-    // The CRT file-system services the runtime library links against
-    // `ucrtbase.dll`. `_fullpath` is GetFullPathName of the narrow form with
-    // the CRT contract: a null buffer means the caller wants a heap copy it
-    // frees, an empty or invalid path sets EINVAL, and a buffer that is too
-    // small - or a result longer than the 260 characters a null buffer gets -
-    // sets ERANGE. The display form is lowercase because the drive's names
-    // are case-folded.
-    let fullpath_state = Arc::clone(state);
-    registry.register(UCRT, "_fullpath", move |args, cpu, memory| {
-        let fail = |memory: &mut GuestMemory, error: u32| -> Result<u64, ExitReason> {
-            super::crt::set_errno(memory, cpu.gs_base, error)?;
-            Ok(0)
-        };
-        let Some(name) = read_guest_path_a(memory, args.rdx).map_err(ExitReason::MemoryFault)?
-        else {
-            return fail(memory, super::crt_files::EINVAL);
-        };
-        let cwd = fullpath_state.crt_streams().working_directory();
-        let Some(resolved) = full_name(&cwd, &name) else {
-            return fail(memory, super::crt_files::EINVAL);
-        };
-        // `full_name` already answers the machine's display form - the
-        // lowercase drive letter the case-folded drive uses everywhere.
-        let full_path = resolved;
-        let bytes = full_path.as_bytes();
-        let needed = bytes.len() + 1;
-        let buffer = if args.rcx == 0 {
-            if needed > 260 {
-                return fail(memory, super::crt_files::ERANGE);
-            }
-            match memory.map_heap_allocation(crate::memory::PROCESS_HEAP, needed.max(1)) {
-                Ok(address) if address != 0 => address,
-                _ => return fail(memory, super::crt_files::ENOMEM),
-            }
-        } else {
-            if args.r8 < needed as u64 {
-                return fail(memory, super::crt_files::ERANGE);
-            }
-            args.rcx
-        };
-        if memory.write_bytes(buffer, bytes).is_err()
-            || memory.write_u8(buffer + bytes.len() as u64, 0).is_err()
-        {
-            return fail(memory, super::crt_files::ENOMEM);
-        }
-        Ok(buffer)
-    });
-
-    // The CRT search is the same snapshot the kernel32 search hands out;
-    // only the record layout and the error channel differ: errno and -1
-    // instead of GetLastError and INVALID_HANDLE_VALUE. A search that finds
-    // nothing sets ENOENT.
-    let crt_first = Arc::clone(state);
-    registry.register(UCRT, "_findfirst64i32", move |args, cpu, memory| {
-        let Some(path) = read_guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-        else {
-            super::crt::set_errno(memory, cpu.gs_base, super::crt_files::EINVAL)?;
-            return Ok(u64::MAX);
-        };
-        match find_first(
-            &crt_first,
-            memory,
-            &path,
-            args.rdx,
-            crt_write_finddata64i32,
-            0,
-        ) {
-            Ok(handle) => Ok(handle),
-            Err(code) => {
-                let errno = match code {
-                    FILE_NOT_FOUND | PATH_NOT_FOUND => super::crt_files::ENOENT,
-                    ERROR_NOACCESS => super::crt_files::EACCES,
-                    ERROR_NOT_ENOUGH_MEMORY => super::crt_files::ENOMEM,
-                    _ => super::crt_files::EINVAL,
-                };
-                super::crt::set_errno(memory, cpu.gs_base, errno)?;
-                Ok(u64::MAX)
-            }
-        }
-    });
-
-    let crt_next = Arc::clone(state);
-    registry.register(UCRT, "_findnext64i32", move |args, cpu, memory| {
-        let error = {
-            let mut objects = crt_next.objects.lock().expect("guest object state");
-            let Some(GuestObject::Search(search)) = objects.handles.get_mut(&args.rcx) else {
-                super::crt::set_errno(memory, cpu.gs_base, super::crt_files::EINVAL)?;
-                return Ok(u64::MAX);
-            };
-            let Some(entry) = search.entries.get(search.next) else {
-                drop(objects);
-                super::crt::set_errno(memory, cpu.gs_base, super::crt_files::ENOENT)?;
-                return Ok(u64::MAX);
-            };
-            if crt_write_finddata64i32(memory, args.rdx, entry).is_err() {
-                Some(super::crt_files::EACCES)
-            } else {
-                search.next += 1;
-                None
-            }
-        };
-        if let Some(error) = error {
-            super::crt::set_errno(memory, cpu.gs_base, error)?;
-            return Ok(u64::MAX);
-        }
-        Ok(0)
-    });
-
-    let crt_close = Arc::clone(state);
-    registry.register(UCRT, "_findclose", move |args, cpu, memory| {
-        let mut objects = crt_close.objects.lock().expect("guest object state");
-        if !matches!(objects.handles.get(&args.rcx), Some(GuestObject::Search(_))) {
-            drop(objects);
-            super::crt::set_errno(memory, cpu.gs_base, super::crt_files::EBADF)?;
-            return Ok(u64::MAX);
-        }
-        objects.handles.remove(&args.rcx);
-        Ok(0)
-    });
-
-    for symbol in [
-        "_fullpath",
-        "_findfirst64i32",
-        "_findnext64i32",
-        "_findclose",
-    ] {
-        registry.alias(CRT_FILESYSTEM_API, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
-    }
 
     let peek = Arc::clone(state);
 

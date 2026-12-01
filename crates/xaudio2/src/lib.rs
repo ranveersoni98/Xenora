@@ -27,6 +27,9 @@ pub mod consts;
 pub mod engine;
 pub mod format;
 pub mod hresult;
+pub mod mixer;
+mod operations;
+mod routing;
 pub mod runtime;
 pub mod voice;
 
@@ -42,3 +45,9 @@ pub const MAX_ENGINES: usize = 8;
 
 /// The number of source voices one engine holds at a time.
 pub const MAX_SOURCE_VOICES: usize = 256;
+
+/// Largest number of submix voices per engine.
+pub const MAX_SUBMIX_VOICES: usize = 64;
+
+/// Largest number of explicitly routed destinations per voice.
+pub const MAX_SENDS: usize = 32;

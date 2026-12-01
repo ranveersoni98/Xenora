@@ -2030,6 +2030,18 @@ pub(crate) mod handlers {
         super::msvc_mutex::mtx_getconcrtcs_typed(context.memory, mtx)
     }
 
+    /// WerRegisterFile: bounded fail-safe success; no host WER integration
+    /// exists, so registration is accepted and forgotten exactly as the
+    /// handwritten service documented.
+    pub fn wer_register_file(
+        _context: &mut ServiceContext<'_>,
+        _file: u64,
+        _kind: u32,
+        _flags: u32,
+    ) -> Outcome<i32> {
+        Ok(0)
+    }
+
     /// istream extraction operator, Ptr output form.
     pub fn istream_extract_ptr_fp(
         context: &mut ServiceContext<'_>,

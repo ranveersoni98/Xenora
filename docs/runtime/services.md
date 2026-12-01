@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 780 |
+| Services with a declared ABI | 785 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 765 |
-| Unique handler implementations | 695 |
+| Generated adapters | 770 |
+| Unique handler implementations | 700 |
 | Implemented | 181 |
-| Partial | 595 |
+| Partial | 600 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 779 |
+| Conformance-tested through guest dispatch | 784 |
 | API-set aliases (not services) | 654 |
 | Independently accepted | 0 |
 
@@ -799,3 +799,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!IsDebuggerPresent` | `() -> u64` | implemented | never: the answer is false because no debugger is attached to a Xenora guest, exactly as documented |
 | `kernel32.dll!OutputDebugStringA` | `(text: ptr) -> u64` | implemented | never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached |
 | `kernel32.dll!OutputDebugStringW` | `(text: ptr) -> u64` | implemented | never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached |
+| `advapi32.dll!CryptAcquireContextA` | `(output: ptr, container: ptr, provider: ptr, provider_type: u64, flags: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a provider type other than RSA full, flags beyond the documented machine-default forms or a null output, and with ERROR_NOT_SUPPORTED beyond the process table exactly as documented |
+| `advapi32.dll!CryptReleaseContext` | `(provider: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a token this process never acquired exactly as documented |
+| `advapi32.dll!CryptGenRandom` | `(provider: ptr, length: u64, buffer: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign provider token, ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented |
+| `advapi32.dll!SystemFunction036` | `(buffer: ptr, length: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented |
+| `advapi32.dll!GetUserNameA` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null size pointer and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size with its terminator written first exactly as documented |

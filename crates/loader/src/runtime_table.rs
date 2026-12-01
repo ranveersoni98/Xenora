@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 780] = [
+pub static SERVICES: [ServiceMetadata; 785] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -8595,6 +8595,61 @@ pub static SERVICES: [ServiceMetadata; 780] = [
         reference: "debugapi.h OutputDebugStringW",
         tests: &["runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width"],
     },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "CryptAcquireContextA",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "container", kind: "ptr" }, Parameter { name: "provider", kind: "ptr" }, Parameter { name: "provider_type", kind: "u64" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a provider type other than RSA full, flags beyond the documented machine-default forms or a null output, and with ERROR_NOT_SUPPORTED beyond the process table exactly as documented",
+        reference: "wincrypt.h CryptAcquireContextA",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "CryptReleaseContext",
+        parameters: &[Parameter { name: "provider", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a token this process never acquired exactly as documented",
+        reference: "wincrypt.h CryptReleaseContext",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "CryptGenRandom",
+        parameters: &[Parameter { name: "provider", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign provider token, ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented",
+        reference: "wincrypt.h CryptGenRandom",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "SystemFunction036",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented",
+        reference: "ntsecapi.h SystemFunction036",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "GetUserNameA",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null size pointer and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size with its terminator written first exactly as documented",
+        reference: "advapi32.h GetUserNameA",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -15436,6 +15491,54 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::output_debug_string_w(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "CryptAcquireContextA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crypt_acquire_context_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "CryptReleaseContext", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crypt_release_context(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "CryptGenRandom", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crypt_gen_random(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "SystemFunction036", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::system_function_036(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "GetUserNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_user_name_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

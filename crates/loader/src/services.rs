@@ -467,6 +467,13 @@ pub struct ServicesState {
     /// the level services model in the process table.
     /// The shared scan position of `strtok`, one per CRT instance exactly as
     /// the CRT documents — the reason the CRT later grew `strtok_s`.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live cryptographic provider tokens of the process, as a token
+    /// lifecycle in the process table exactly as the API models it.
+    pub(crate) crypto_providers: Mutex<advapi::CryptoProviders>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
@@ -640,6 +647,7 @@ impl ServicesState {
                 };
                 Arc::new(Mutex::new(objects))
             },
+            crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
             crt_strtok_position: Mutex::new(0),
             safer_levels: Mutex::new(advapi::SaferLevels::default()),
             provisioned_modules: Mutex::new(None),
@@ -1645,6 +1653,69 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    pub fn crypt_acquire_context_a(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+        _container: u64,
+        _provider: u64,
+        provider_type: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::crypt_acquire_context_a_typed(
+            context.state,
+            context.memory,
+            teb,
+            output,
+            provider_type,
+            flags,
+        )
+    }
+
+    /// CryptReleaseContext destroys a live provider token.
+    pub fn crypt_release_context(context: &mut ServiceContext<'_>, provider: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::crypt_release_context_typed(context.state, teb, provider)
+    }
+
+    /// CryptGenRandom fills the buffer with real host entropy.
+    pub fn crypt_gen_random(
+        context: &mut ServiceContext<'_>,
+        provider: u64,
+        length: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::crypt_gen_random_typed(
+            context.state,
+            context.memory,
+            teb,
+            provider,
+            length,
+            buffer,
+        )
+    }
+
+    /// SystemFunction036 is RtlGenRandom, the unexported-by-name form.
+    pub fn system_function_036(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        length: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::system_function_036_typed(context.state, context.memory, teb, buffer, length)
+    }
+
+    /// GetUserNameA answers the machine's one fixed user.
+    pub fn get_user_name_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::get_user_name_a_typed(context.state, context.memory, teb, buffer, size)
+    }
 
     /// SetErrorMode exchanges the error mode, answering the previous one.
     pub fn set_error_mode(context: &mut ServiceContext<'_>, mode: u64) -> Outcome<u64> {

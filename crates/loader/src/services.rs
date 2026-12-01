@@ -1379,7 +1379,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
     crt::register_errno(registry);
-    crt::register_conversions(registry);
     crt_float::register(registry);
     crt::register_conio(registry);
 
@@ -2649,6 +2648,138 @@ pub(crate) mod handlers {
         buffer: u64,
     ) -> Outcome<u64> {
         super::msvc_ios_lifecycle::set_rdbuf_typed(context.state, context.memory, object, buffer)
+    }
+
+    /// strtol parses the integer and reports through errno.
+    pub fn crt_strtol(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtol(context.memory, teb, text, end, radix)
+    }
+
+    /// strtoul parses the integer and reports through errno.
+    pub fn crt_strtoul(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoul(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstol parses the integer and reports through errno.
+    pub fn crt_wcstol(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstol(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstoul parses the integer and reports through errno.
+    pub fn crt_wcstoul(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoul(context.memory, teb, text, end, radix)
+    }
+
+    /// strtoll parses the integer and reports through errno.
+    pub fn crt_strtoll(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoll(context.memory, teb, text, end, radix)
+    }
+
+    /// strtoull parses the integer and reports through errno.
+    pub fn crt_strtoull(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoull(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstoll parses the integer and reports through errno.
+    pub fn crt_wcstoll(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoll(context.memory, teb, text, end, radix)
+    }
+
+    /// wcstoull parses the integer and reports through errno.
+    pub fn crt_wcstoull(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoull(context.memory, teb, text, end, radix)
+    }
+
+    /// _strtoi64 parses the integer and reports through errno.
+    pub fn crt_strtoi64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoi64(context.memory, teb, text, end, radix)
+    }
+
+    /// _strtoui64 parses the integer and reports through errno.
+    pub fn crt_strtoui64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_strtoui64(context.memory, teb, text, end, radix)
+    }
+
+    /// _wcstoi64 parses the integer and reports through errno.
+    pub fn crt_wcstoi64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoi64(context.memory, teb, text, end, radix)
+    }
+
+    /// _wcstoui64 parses the integer and reports through errno.
+    pub fn crt_wcstoui64(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        end: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_wcstoui64(context.memory, teb, text, end, radix)
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.

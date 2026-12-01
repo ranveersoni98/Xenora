@@ -3794,6 +3794,117 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
 
+# The integer parse family: narrow and wide, 32-bit and 64-bit results,
+# with the legacy underscore spellings sharing the 64-bit forms.
+
+service ucrtbase.dll strtol(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_strtol
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the long value, saturated with errno ERANGE on overflow; an invalid radix answers 0 with errno EINVAL; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h strtol
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll strtoul(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_strtoul
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the unsigned long value, saturated with errno ERANGE on overflow; a leading minus negates the result as documented; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h strtoul
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll wcstol(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_wcstol
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the wide form of strtol reads 16-bit units; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h wcstol
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll wcstoul(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_wcstoul
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the wide form of strtoul reads 16-bit units; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h wcstoul
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll strtoll(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_strtoll
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the 64-bit long long value, saturated with errno ERANGE on overflow; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h strtoll
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll strtoull(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_strtoull
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the 64-bit unsigned long long value; a leading minus negates the result as documented; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h strtoull
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll wcstoll(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_wcstoll
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the wide form of strtoll reads 16-bit units; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h wcstoll
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll wcstoull(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_wcstoull
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the wide form of strtoull reads 16-bit units; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h wcstoull
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll _strtoi64(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_strtoi64
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the legacy spelling of the 64-bit signed parse; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h strtoi64
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll _strtoui64(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_strtoui64
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the legacy spelling of the 64-bit unsigned parse; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h strtoui64
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll _wcstoi64(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_wcstoi64
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the legacy wide spelling of the 64-bit signed parse; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h wcstoi64
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
+service ucrtbase.dll _wcstoui64(text: ptr, end: ptr, radix: u64) -> u64
+    handler crt_wcstoui64
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the legacy wide spelling of the 64-bit unsigned parse; the end pointer reports the scan stop exactly as documented
+    ref stdlib.h wcstoui64
+    test runtime_x15::test_guest_crt_long_conversions_through_iat
+
 # The device control of kernel32. Device drivers need devices the machine
 # does not have — except the one control code the file system itself
 # answers: FSCTL_GET_REPARSE_POINT on a handle opened through the

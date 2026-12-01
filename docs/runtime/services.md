@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 866 |
+| Services with a declared ABI | 878 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 851 |
-| Unique handler implementations | 778 |
+| Generated adapters | 863 |
+| Unique handler implementations | 790 |
 | Implemented | 196 |
-| Partial | 666 |
+| Partial | 678 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 866 |
-| API-set aliases (not services) | 706 |
+| Conformance-tested through guest dispatch | 878 |
+| API-set aliases (not services) | 730 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -462,6 +462,18 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `ucrtbase.dll!strtol` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the long value, saturated with errno ERANGE on overflow; an invalid radix answers 0 with errno EINVAL; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!strtoul` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the unsigned long value, saturated with errno ERANGE on overflow; a leading minus negates the result as documented; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstol` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtol reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstoul` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtoul reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!strtoll` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the 64-bit long long value, saturated with errno ERANGE on overflow; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!strtoull` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the 64-bit unsigned long long value; a leading minus negates the result as documented; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstoll` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtoll reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstoull` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtoull reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_strtoi64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy spelling of the 64-bit signed parse; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_strtoui64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy spelling of the 64-bit unsigned parse; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_wcstoi64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy wide spelling of the 64-bit signed parse; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_wcstoui64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy wide spelling of the 64-bit unsigned parse; the end pointer reports the scan stop exactly as documented |
 | `xinput1_3.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput1_4.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput9_1_0.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |

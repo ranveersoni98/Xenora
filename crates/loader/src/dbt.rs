@@ -1806,7 +1806,10 @@ fn flags_read(insn: &Insn) -> u8 {
 fn may_leave_block(insn: &Insn) -> bool {
     insn.op.is_terminator()
         || insn.memory().is_some()
-        || matches!(insn.op, Op::Push | Op::Pop | Op::Leave)
+        || matches!(
+            insn.op,
+            Op::Push | Op::Pop | Op::Leave | Op::Pushfq | Op::Popfq
+        )
         || insn.op.can_fault()
         || insn.vex.is_some()
 }
@@ -6147,6 +6150,49 @@ mod tests {
             );
             assert_eq!(got, expected, "POPFQ with linking {linking}");
             assert_eq!(engine.metrics.interpreter_fallbacks, 2);
+        }
+    }
+
+    #[test]
+    fn a_faulting_popfq_keeps_the_flags_of_the_previous_instruction() {
+        // ADD EAX, EAX; POPFQ; HLT with RSP unmapped. POPFQ writes every
+        // status flag, but it faults before writing any, so the flags ADD
+        // produced must still be stored when the block stops.
+        let mut cpu = link_cpu();
+        cpu.set(Register::Rax, 0x8000_0000);
+        cpu.set(Register::Rsp, 0x4000_0000);
+        let code = [0x01, 0xc0, 0x9d, 0xf4];
+        let expected = interpreted_with_cpu(cpu.clone(), &code, MemoryPermissions::READ_EXECUTE, 8);
+        assert_eq!(
+            expected.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x4000_0000))
+        );
+        assert_eq!(expected.final_state.rip, ENTRY + 2);
+        assert_eq!(
+            expected.final_state.get(Register::Rsp),
+            cpu.get(Register::Rsp)
+        );
+        assert_eq!(expected.final_state.get(Register::Rax), 0);
+        assert_eq!(
+            expected.final_state.flags,
+            RFlags {
+                cf: true,
+                pf: true,
+                af: false,
+                zf: true,
+                sf: false,
+                of: true,
+            }
+        );
+        for linking in [false, true] {
+            let (got, _) = translated_with_cpu(
+                cpu.clone(),
+                &code,
+                MemoryPermissions::READ_EXECUTE,
+                8,
+                linking,
+            );
+            assert_eq!(got, expected, "POPFQ fault with linking {linking}");
         }
     }
 

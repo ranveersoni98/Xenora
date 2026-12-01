@@ -12375,7 +12375,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateEventA"
@@ -12385,7 +12385,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateEventExA"
@@ -12395,7 +12395,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateEventExW"
@@ -12405,7 +12405,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateEventW"
@@ -13105,7 +13105,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetActiveProcessorCount"
@@ -13125,7 +13125,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineA"
@@ -13135,7 +13135,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineW"
@@ -13155,7 +13155,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetComputerNameA"
@@ -13165,7 +13165,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetComputerNameW"
@@ -13265,7 +13265,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCurrentProcessorNumber"
@@ -13565,7 +13565,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetLocalTime"
@@ -13615,7 +13615,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetLogicalProcessorInformation"
@@ -13625,7 +13625,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetLogicalProcessorInformationEx"
@@ -13695,7 +13695,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetNativeSystemInfo"
@@ -13735,7 +13735,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcessAffinityMask"
@@ -13795,7 +13795,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoA"
@@ -13805,7 +13805,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoW"
@@ -13845,7 +13845,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSystemDirectoryA"
@@ -13855,7 +13855,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSystemInfo"
@@ -13865,7 +13865,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSystemTime"
@@ -13885,7 +13885,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSystemTimePreciseAsFileTime"
@@ -14005,7 +14005,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVersionExA"
@@ -14015,7 +14015,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetVersionExW"
@@ -14085,7 +14085,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetWindowsDirectoryA"
@@ -14115,7 +14115,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GlobalMemoryStatusEx"
@@ -14355,7 +14355,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "IsProcessorFeaturePresent"
@@ -14965,7 +14965,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ResetEvent"
@@ -15195,7 +15195,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEvent"
@@ -15325,7 +15325,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetThreadAffinityMask"
@@ -19955,7 +19955,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_narrow_winmain_command_line"
@@ -19985,7 +19985,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_wide_winmain_command_line"
@@ -25670,13 +25670,13 @@
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 33,
-    "manual_services": 914,
+    "manual_services": 933,
     "ordinal_aliases": 35,
     "partial": 1070,
     "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 478,
-    "typed_services": 478,
+    "typed_registry_entries": 459,
+    "typed_services": 459,
     "wanted_imports": null,
     "wanted_missing": null
   },

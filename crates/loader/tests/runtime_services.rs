@@ -28,8 +28,10 @@ use xenora_loader::services::{
 const BASE: u64 = 0x1_4000_0000;
 const CODE_RVA: u32 = 0x1000;
 const IDATA_RVA: u32 = 0x10000;
-const IDATA_RAW: usize = 0x2200;
-const IDATA_LEN: usize = 0x10000;
+/// One 16-byte call stub per import: room for 2048 imports.
+const CODE_LEN: usize = 0x8000;
+const IDATA_RAW: usize = 0x200 + CODE_LEN;
+const IDATA_LEN: usize = 0x40000;
 const SCRATCH: u64 = 0x5_0000;
 const CPBUF: u64 = 0x6_0000;
 const STACK: u64 = 0x8_0000;
@@ -49,6 +51,11 @@ struct Image {
 }
 
 fn build(imports: &[(&str, Symbol)]) -> Image {
+    assert!(
+        16 * imports.len() <= CODE_LEN,
+        "{} imports overflow the call-stub section",
+        imports.len()
+    );
     let mut pe = vec![0u8; IDATA_RAW + IDATA_LEN];
     fn put(pe: &mut [u8], at: usize, bytes: &[u8]) {
         pe[at..at + bytes.len()].copy_from_slice(bytes);
@@ -65,14 +72,18 @@ fn build(imports: &[(&str, Symbol)]) -> Image {
     put(&mut pe, optional + 24, &BASE.to_le_bytes());
     put(&mut pe, optional + 32, &0x1000u32.to_le_bytes());
     put(&mut pe, optional + 36, &0x200u32.to_le_bytes());
-    put(&mut pe, optional + 56, &0x20000u32.to_le_bytes());
+    put(
+        &mut pe,
+        optional + 56,
+        &(IDATA_RVA + IDATA_LEN as u32).to_le_bytes(),
+    );
     put(&mut pe, optional + 60, &0x200u32.to_le_bytes());
     put(&mut pe, optional + 108, &16u32.to_le_bytes());
     put(&mut pe, optional + 120, &IDATA_RVA.to_le_bytes());
     let descriptor_size = 20 * (imports.len() as u32 + 1);
     put(&mut pe, optional + 124, &descriptor_size.to_le_bytes());
     for (index, (name, rva, raw, len, flags)) in [
-        (b".text", CODE_RVA, 0x200, 0x2000, 0x6000_0020u32),
+        (b".text", CODE_RVA, 0x200, CODE_LEN, 0x6000_0020u32),
         (b".idat", IDATA_RVA, IDATA_RAW, IDATA_LEN, 0xC000_0040),
     ]
     .into_iter()
@@ -4290,6 +4301,36 @@ fn crt_rounding_services_translate_modes_to_the_real_guest_mxcsr() {
     assert_eq!(call("fegetround", &mut fresh, 0), 0);
 }
 
+/// `WerRegisterFile` (werapi.h) returns `S_OK` for files the synthetic guest
+/// registers. The registration is forgotten because Xenora has no host WER
+/// integration. The canonical and API-set names share this partial service.
+#[test]
+fn wer_register_file_accepts_and_forgets_the_registration() {
+    let mut guest = Guest::new();
+    let path = place_wide(&mut guest, SCRATCH, r"C:\xenora\report.txt");
+    // WerRegFileTypeUserDocument (1), WerRegFileTypeOther (2), and
+    // WER_FILE_DELETE_WHEN_DONE (1).
+    for (kind, flags) in [(1, 0), (2, 1)] {
+        assert_eq!(
+            guest.call("WerRegisterFile", &[path, kind, flags]),
+            0,
+            "{kind} {flags}"
+        );
+    }
+    let (registry, _) = standard(0);
+    let canonical = registry
+        .resolve("kernel32.dll", &named("WerRegisterFile"))
+        .unwrap();
+    let api_set = registry
+        .resolve(
+            "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+            &named("WerRegisterFile"),
+        )
+        .unwrap();
+    assert!(std::ptr::eq(api_set, canonical));
+    assert_eq!(canonical.status, ServiceStatus::Partial);
+}
+
 /// `__C_specific_handler` (a partial service) resolves by the module and
 /// symbol pairs a program built with mingw-w64 14.0.0 (UCRT) imports it by.
 #[test]
@@ -4338,12 +4379,16 @@ fn memory_and_exception_services_bind_and_are_declared() {
             "{module}!{symbol}"
         );
     }
-    assert!(
-        SERVICES
-            .iter()
-            .all(|service| service.status != ServiceStatus::Stub),
-        "no generated service remains a declared stop-the-guest stub"
-    );
+    for service in SERVICES
+        .iter()
+        .filter(|service| service.status == ServiceStatus::Stub)
+    {
+        assert!(
+            !service.failure.is_empty() && !service.tests.is_empty(),
+            "stub {} must declare a bounded non-trapping failure contract and test",
+            service.symbol
+        );
+    }
 }
 
 #[test]
@@ -6220,9 +6265,19 @@ fn generated_metadata_matches_the_live_registry() {
                 .is_none()
                 || service.symbol == service.symbol.to_ascii_uppercase()
         );
+        if !service.aliases.contains(&"api-ms-win-core-file-l2-1-0.dll") {
+            assert!(
+                registry
+                    .resolve("api-ms-win-core-file-l2-1-0.dll", &named(service.symbol))
+                    .is_none()
+            );
+        }
         assert!(
             registry
-                .resolve("api-ms-win-core-file-l2-1-0.dll", &named(service.symbol))
+                .resolve(
+                    "api-ms-win-core-unlisted-l1-1-0.dll",
+                    &named(service.symbol)
+                )
                 .is_none()
         );
     }
@@ -7552,6 +7607,7 @@ fn the_locale_is_en_us_and_answers_its_strings() {
 
 /// Writes args 5 and 6 to the guest stack above the shadow space, then calls
 /// with the first four in registers: the Microsoft x64 calling convention.
+
 #[test]
 fn the_string_comparison_services_answer_in_byte_order() {
     let mut guest = Guest::new();
@@ -9669,5 +9725,38 @@ fn xaudio2_create_with_version_info_records_the_version_argument() {
     assert_eq!(
         guest.state.xaudio2_engine_version(engine),
         Some(0x0A00_0000)
+    );
+}
+
+/// `waitpid` is the POSIX-order spelling of the `_cwait` child collection:
+/// the handle is the first argument there and the second one here, with the
+/// status pointer mirrored. The shared collector is covered end to end by
+/// the guest spawn fixture; this dispatch proves the adapter wiring binds
+/// the POSIX order to the same machine state.
+#[test]
+fn waitpid_collects_with_the_handle_in_the_posix_position() {
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    let handle = state.finish_spawn_child(42);
+    let mut registry = ImportRegistry::new();
+    register_standard_services(&mut registry, Arc::clone(&state));
+
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut cpu = CpuState::default();
+    cpu.set(Register::Rcx, handle);
+    cpu.set(Register::Rdx, 0x1800);
+    cpu.set(Register::R8, 0);
+    let descriptor = registry
+        .resolve("msvcrt.dll", &ImportName::Name("waitpid".to_owned()))
+        .expect("waitpid resolves through the legacy CRT");
+    let result = (descriptor.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory)
+        .expect("a waiting child collects without a fault");
+    assert_eq!(result, handle, "the return is the collected handle itself");
+    assert_eq!(
+        memory.read_u32(0x1800).expect("the status lands"),
+        42,
+        "the status lands at the second-argument pointer"
     );
 }

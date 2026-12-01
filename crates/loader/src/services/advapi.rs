@@ -11,6 +11,11 @@
 
 mod bcrypt;
 
+pub(crate) use bcrypt::{
+    bcrypt_close_algorithm_provider_typed, bcrypt_gen_random_typed,
+    bcrypt_open_algorithm_provider_typed,
+};
+
 use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -168,10 +173,6 @@ pub(super) fn get_user_name_a_typed(
     Ok(1)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    bcrypt::register(registry, state);
-}
-
 // The security-token surface of a machine with exactly one identity.
 // There is one user, one logon session, one token: every process token is
 // that token, duplication yields the same identity, and the information
@@ -187,108 +188,20 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 pub(super) fn register_tokens(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "OpenProcessToken",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            // The process handle must be the current-process pseudo-handle:
-            // there is exactly one process. The token is the machine's one
-            // fixed identity token.
-            if args.rcx != u64::MAX {
-                return open.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            memory
-                .write_u64(args.r8, 0x70C0DE)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
+
 
     let duplicate = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "DuplicateToken",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            if args.rcx != 0x70C0DE {
-                return duplicate.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            memory
-                .write_u64(args.r8, 0x70C0DE)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
+
 
     // TokenUser returns an AMD64 SID_AND_ATTRIBUTES header followed by the
     // fixed SID. The header points to the SID in the caller's buffer.
     let info = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "GetTokenInformation",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            if args.rcx != 0x70C0DE {
-                return info.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            // Only TokenUser (class 1) has a fixed answer on this machine.
-            if args.rdx != 1 {
-                return info.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            const HEADER_SIZE: usize = 16;
-            const RECORD_SIZE: usize = HEADER_SIZE + MACHINE_SID.len();
-            let return_length = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let output = args.r8;
-            let short = (args.r9 as u32) < RECORD_SIZE as u32;
-            if !short {
-                memory
-                    .check_write(output, RECORD_SIZE)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            memory
-                .write_u32(return_length, RECORD_SIZE as u32)
-                .map_err(ExitReason::MemoryFault)?;
-            if short {
-                return info.fail(cpu.gs_base, ERROR_INSUFFICIENT_BUFFER, 0);
-            }
 
-            let mut record = [0; RECORD_SIZE];
-            record[..8].copy_from_slice(&(output + HEADER_SIZE as u64).to_le_bytes());
-            record[HEADER_SIZE..].copy_from_slice(&MACHINE_SID);
-            memory
-                .write_bytes(output, &record)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
 
     // EqualSid compares byte-for-byte: on a machine with one identity it is
     // the honest implementation, not a shortcut.
     let equal = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "EqualSid",
-        ServiceStatus::Partial,
-        move |args, _cpu, memory| {
-            let _ = &equal;
-            let read_sid = |address: u64| -> Option<Vec<u8>> {
-                let revision = memory.read_u8(address).ok()?;
-                let count = memory.read_u8(address + 1).ok()? as u64;
-                if revision != 1 || count > 15 {
-                    return None;
-                }
-                let length = 8 + count * 4;
-                let mut bytes = vec![0; length as usize];
-                memory.read_bytes(address, &mut bytes).ok()?;
-                Some(bytes)
-            };
-            let (Some(left), Some(right)) = (read_sid(args.rcx), read_sid(args.rdx)) else {
-                return Ok(0);
-            };
-            Ok(u64::from(left == right))
-        },
-    );
+
 
     // AccessCheck on a machine with one fully trusted identity and no
     // access control lists: validation is exact, the generic mapping is
@@ -297,92 +210,7 @@ pub(super) fn register_tokens(registry: &mut ImportRegistry, state: &Arc<Service
     // enough to know it is there - no DACL is evaluated, because there is
     // none.
     let check = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "AccessCheck",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let descriptor = args.rcx;
-            let token = args.rdx;
-            let desired = args.r8 as u32;
-            let mapping = args.r9;
-            let privilege_set = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let privilege_length = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-            let granted_out = args.get(6, memory).map_err(ExitReason::MemoryFault)?;
-            let status_out = args.get(7, memory).map_err(ExitReason::MemoryFault)?;
-            if descriptor == 0
-                || mapping == 0
-                || privilege_length == 0
-                || granted_out == 0
-                || status_out == 0
-            {
-                return check.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            if token != MACHINE_TOKEN {
-                return check.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            // The descriptor must at least be present to mean anything:
-            // its revision and control words are the smallest honest read.
-            memory
-                .read_u32(descriptor)
-                .map_err(ExitReason::MemoryFault)?;
-            // The privilege set of a machine that never needs privileges
-            // is empty, but its header - count and control, eight bytes -
-            // is still written, so the buffer must hold it.
-            let length = memory
-                .read_u32(privilege_length)
-                .map_err(ExitReason::MemoryFault)?;
-            if privilege_set != 0 && length < 8 {
-                memory
-                    .write_u32(privilege_length, 8)
-                    .map_err(ExitReason::MemoryFault)?;
-                return check.fail(cpu.gs_base, ERROR_INSUFFICIENT_BUFFER, 0);
-            }
-            if privilege_set != 0 {
-                memory
-                    .write_u32(privilege_set, 0)
-                    .map_err(ExitReason::MemoryFault)?;
-                memory
-                    .write_u32(privilege_set + 4, 0)
-                    .map_err(ExitReason::MemoryFault)?;
-                memory
-                    .write_u32(privilege_length, 8)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            // GENERIC_READ/WRITE/EXECUTE/ALL map through the caller's
-            // mapping exactly as the contract documents.
-            let generic_read = memory.read_u32(mapping).map_err(ExitReason::MemoryFault)?;
-            let generic_write = memory
-                .read_u32(mapping + 4)
-                .map_err(ExitReason::MemoryFault)?;
-            let generic_execute = memory
-                .read_u32(mapping + 8)
-                .map_err(ExitReason::MemoryFault)?;
-            let generic_all = memory
-                .read_u32(mapping + 12)
-                .map_err(ExitReason::MemoryFault)?;
-            let mut granted = desired & !0xF000_0000;
-            if desired & 0x8000_0000 != 0 {
-                granted |= generic_read;
-            }
-            if desired & 0x4000_0000 != 0 {
-                granted |= generic_write;
-            }
-            if desired & 0x2000_0000 != 0 {
-                granted |= generic_execute;
-            }
-            if desired & 0x1000_0000 != 0 {
-                granted |= generic_all;
-            }
-            memory
-                .write_u32(granted_out, granted)
-                .map_err(ExitReason::MemoryFault)?;
-            memory
-                .write_u32(status_out, 1)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
+
 }
 
 // The SAFER surface and the remaining token queries. The machine has one
@@ -558,44 +386,13 @@ pub(super) fn register_safer(registry: &mut ImportRegistry, state: &Arc<Services
     // token, every other SID is not. A null token means the thread's
     // token, which is the same one.
     let membership = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "CheckTokenMembership",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            if args.rcx != 0 && args.rcx != MACHINE_TOKEN {
-                return membership.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            if args.rdx == 0 || args.r8 == 0 {
-                return membership.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let mut sid = vec![0u8; MACHINE_SID.len()];
-            memory
-                .read_bytes(args.rdx, &mut sid)
-                .map_err(ExitReason::MemoryFault)?;
-            let member = u32::from(sid[..] == MACHINE_SID[..]);
-            memory
-                .write_u32(args.r8, member)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
+
 
     // SetTokenInformation would reprogram the machine's one fixed
     // identity. Nothing here is reprogrammable, so the honest answer is
     // refusal, not silent acceptance.
     let set_info = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "SetTokenInformation",
-        ServiceStatus::Implemented,
-        move |args, cpu, _| {
-            if args.rcx != MACHINE_TOKEN {
-                return set_info.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            set_info.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
-        },
-    );
+
 }
 
 #[cfg(test)]
@@ -989,7 +786,7 @@ fn access_check_grants_the_one_identity_and_validates_exactly() {
 
     let mut registry = ImportRegistry::new();
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-    register(&mut registry, &state);
+    crate::runtime_table::register(&mut registry, &state);
     register_tokens(&mut registry, &state);
     let mut memory = GuestMemory::new();
     memory

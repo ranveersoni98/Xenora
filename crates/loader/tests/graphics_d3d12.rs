@@ -81,7 +81,7 @@ fn test_d3d12_device_and_resource_lifecycle() {
     ctx.cmd_set_viewport(cmd_list, 64, 64).expect("viewport");
     ctx.cmd_set_render_targets(cmd_list, Some(rt), [0, 0, 0, 255])
         .expect("render target");
-    ctx.cmd_set_vertex_buffer(cmd_list, vb, 0, 48)
+    ctx.cmd_set_vertex_buffer(cmd_list, vb, 0, 16)
         .expect("vertex buffer");
     ctx.cmd_draw_instanced(cmd_list, 3, 1, 0, 0).expect("draw");
 
@@ -348,7 +348,7 @@ fn test_d3d12_native_metal_missing_backend_fails() {
     ctx.cmd_set_viewport(list, 4, 3).unwrap();
     ctx.cmd_set_render_targets(list, None, [0, 0, 0, 255])
         .unwrap();
-    ctx.cmd_set_vertex_buffer(list, vb, 0, 48).unwrap();
+    ctx.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
     ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
     ctx.close_command_list(list).unwrap();
 

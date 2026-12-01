@@ -184,3 +184,17 @@ fn rejects_either_out_of_domain_operand_even_if_the_product_is_normal() {
     assert_eq!(multiply(negative_one, one), Ok(vec![negative_one]));
     assert_eq!(multiply(one, negative_one), Ok(vec![negative_one]));
 }
+
+#[test]
+fn mubuf_atomic_fixture_interleaves_output_memory() {
+    let code = include_bytes!("../../../fixtures/rdna2/mubuf-atomic.bin");
+    let input = vec![0_u32; 64];
+    let mut expected = vec![0_u32; 64];
+    for lane in 0..16_u32 {
+        let base = (lane * 4) as usize;
+        expected[base] = 0;
+        expected[base + 1] = 1;
+        expected[base + 2] = lane + 1;
+    }
+    assert_eq!(execute(code, &input), Ok(expected));
+}

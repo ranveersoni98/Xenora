@@ -499,6 +499,40 @@ verify = ["reference", "independent", "metal", "llvm_encoding"]
 # from -0.5 to +0.4375 in steps of 0.0625 (printed page 139).
 
 [[form]]
+name = "V_CVT_RPI_I32_F32"
+family = "VOP1"
+opcode = 12
+variant = "ConvertRpiF32ToI32"
+operation = "cvt_rpi_i32_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_f32"
+spec = [{ document = "guide", section = "12.8", page = 138 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_CVT_FLR_I32_F32"
+family = "VOP1"
+opcode = 13
+variant = "ConvertFlrF32ToI32"
+operation = "cvt_flr_i32_f32"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "vop1_f32"
+spec = [{ document = "guide", section = "12.8", page = 138 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
 name = "V_CVT_U32_F32"
 family = "VOP1"
 opcode = 7

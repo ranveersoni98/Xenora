@@ -11,6 +11,20 @@ SOURCE_SHA256 = "d671ecbc36543674ab59e9b2feffd56718fd2137e7ad913c314f2e2508b9f4f
 VARIANTS = (
     ("BUFFER_LOAD_DWORD", "ENC_MUBUF"),
     ("BUFFER_STORE_DWORD", "ENC_MUBUF"),
+    ("BUFFER_LOAD_DWORDX2", "ENC_MUBUF"),
+    ("BUFFER_LOAD_DWORDX4", "ENC_MUBUF"),
+    ("BUFFER_STORE_DWORDX2", "ENC_MUBUF"),
+    ("BUFFER_STORE_DWORDX4", "ENC_MUBUF"),
+    ("BUFFER_ATOMIC_CMPSWAP", "ENC_MUBUF"),
+    ("BUFFER_ATOMIC_ADD", "ENC_MUBUF"),
+    ("FLAT_LOAD_DWORD", "ENC_FLAT"),
+    ("FLAT_LOAD_DWORDX4", "ENC_FLAT"),
+    ("FLAT_STORE_DWORD", "ENC_FLAT"),
+    ("FLAT_STORE_DWORDX4", "ENC_FLAT"),
+    ("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL"),
+    ("GLOBAL_LOAD_DWORDX4", "ENC_FLAT_GLBL"),
+    ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL"),
+    ("GLOBAL_STORE_DWORDX4", "ENC_FLAT_GLBL"),
     ("S_WAITCNT", "ENC_SOPP"),
     ("S_WAITCNT_VSCNT", "ENC_SOPK"),
     ("V_MOV_B32", "ENC_VOP1"),
@@ -102,6 +116,13 @@ def main(xml_path):
             int(ident.text, 2) for ident in encoding.findall("EncodingIdentifiers/EncodingIdentifier")
         ]
         prefix_mask, _ = bits_to_word(0, read_field(encoding, "ENCODING"))
+        # The FLAT family shares one encoding prefix across flat, scratch and
+        # global memory; the SEG field distinguishes them, so it is part of
+        # the identifying prefix where the encoding has one.
+        field_names = {field.findtext("FieldName") for field in encoding.findall("MicrocodeFormat/BitMap/Field")}
+        if "SEG" in field_names:
+            seg_mask, _ = bits_to_word(0, read_field(encoding, "SEG"))
+            prefix_mask |= seg_mask
         prefixes = {identifier & prefix_mask for identifier in identifiers}
         if len(prefixes) != 1:
             raise ValueError(f"{encoding_name} has an ambiguous encoding prefix")

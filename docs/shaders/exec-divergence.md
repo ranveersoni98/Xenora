@@ -41,9 +41,9 @@ with a compile-time source resolves EXEC statically as before.
 - Vector compares and carry-out forms produce lane masks under a run-time
   EXEC: the recomputation loop gates each lane with its bit of the
   recomputed mask, so inactive lanes contribute zero (guide 3.9).
-- Vector memory, scalar memory, image samples, waits and nested run-time
-  branches still require a compile-time full EXEC, as documented for the
-  memory contracts.
+- Vector and scalar memory, image samples, waits and nested run-time branches
+  are refused under a run-time EXEC mask. Existing compile-time mask rules
+  for those operations remain as documented in their memory contracts.
 - Scalar instructions execute regardless of the mask (guide 3.3), but a
   scalar instruction that reads or writes a run-time EXEC or SCC value is
   limited to the forms above; arbitrary scalar arithmetic on run-time masks
@@ -74,7 +74,9 @@ data-dependent loop masks are future work.
 
 A run-time EXEC or VCC mask lowers to the wave-recomputation loop of
 vector-compare.md section 8, extended so the recomputation cone reaches
-through the merge selects introduced by predicated writes. Predication itself
+through the merge selects introduced by predicated writes. Mutable memory
+results, including returning buffer atomics, cannot be replayed in that cone
+and are refused before MSL emission. Predication itself
 is a per-lane select on the lane's bit of the recomputed mask. No simd or
 threadgroup primitive is used, and memory bounds behavior is unchanged.
 

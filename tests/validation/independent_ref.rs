@@ -196,8 +196,43 @@ enum Insn {
     VUnary(u32, u8, CmpSrc),
     /// `v_swap_b32 vD, vS` (VOP1 opcode 101).
     VSwap(u8, u8),
-    Load(u8, LoadWidth),
-    Store(u8, StoreWidth),
+    /// Indexed MUBUF load of `width`-spanned consecutive dwords; narrowed
+    /// widths mask or sign-extend the addressed word.
+    Load {
+        data: u8,
+        index: u8,
+        width: LoadWidth,
+    },
+    /// Indexed MUBUF store of `width`-spanned consecutive dwords.
+    Store {
+        data: u8,
+        index: u8,
+        width: StoreWidth,
+    },
+    /// Indexed wrapping unsigned buffer add; GLC selects the old-value return.
+    AtomicAdd {
+        data: u8,
+        index: u8,
+        returning: bool,
+    },
+    /// Indexed buffer compare-and-swap; `data + 1` is the comparand.
+    AtomicCmpSwap {
+        data: u8,
+        index: u8,
+        returning: bool,
+    },
+    FlatLoad {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
+    /// FLAT/GLOBAL write of `dwords` consecutive dwords through the per-lane
+    /// 64-bit address pair `addr` from consecutive VGPRs.
+    FlatStore {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
     WaitRead,
     WaitWrite,
     /// SMEM `s_buffer_load_dword`, `_x2` or `_x4` from the synthetic input
@@ -209,6 +244,12 @@ enum Insn {
     },
     /// `s_waitcnt lgkmcnt(0)`. The synthetic scalar load completes immediately.
     WaitScalar,
+    /// DS indexed forms: (operation shape, address source, first data/dest,
+    /// second data, combined or first offset, second offset). Shape 0 write,
+    /// 1 write2, 2 read, 3 read2, 4 add, 5 add-return.
+    Ds(u8, u8, u8, u8, u16, u8),
+    /// `s_barrier`: the bounded workgroup is one wave, so execution is already synchronized.
+    Barrier,
     /// MIMG 2D image sample into `dst..` with one VGPR per DMASK component;
     /// the LOD is level zero or read from `coord + 2` (`explicit_lod`).
     ImageSample {
@@ -231,22 +272,84 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
         return Err("code exceeds limit".to_string());
     }
     let program = decode(code)?;
-    let mut output = Vec::with_capacity(input.len());
-    for wave in input.chunks(32) {
-        output.extend(run_wave(&program, wave, input)?);
+    let flat_mode = program
+        .iter()
+        .any(|(_, insn)| matches!(insn, Insn::FlatLoad { .. } | Insn::FlatStore { .. }));
+    let mubuf_mode = program.iter().any(|(_, insn)| {
+        matches!(
+            insn,
+            Insn::Load { .. }
+                | Insn::Store { .. }
+                | Insn::AtomicAdd { .. }
+                | Insn::AtomicCmpSwap { .. }
+        )
+    });
+    if flat_mode && mubuf_mode {
+        return Err("flat and buffer vector memory cannot be mixed".to_string());
     }
-    Ok(output)
+    if program
+        .iter()
+        .filter(|(_, insn)| matches!(insn, Insn::FlatStore { .. }))
+        .count()
+        > 1
+    {
+        return Err("multiple flat store instructions".to_string());
+    }
+    let initial_output = if flat_mode || uses_indexed_buffer_memory(&program) {
+        0
+    } else {
+        OUTPUT_POISON
+    };
+    let words = if flat_mode {
+        4 * input.len()
+    } else {
+        input.len()
+    };
+    let mut memory = vec![initial_output; words];
+    let mut normal_writes = vec![false; words];
+    let mut atomic_writes = vec![false; words];
+    for (wave_index, wave) in input.chunks(32).enumerate() {
+        run_wave(
+            &program,
+            wave,
+            input,
+            wave_index * 32,
+            &mut memory,
+            &mut normal_writes,
+            &mut atomic_writes,
+        )?;
+    }
+    Ok(memory)
 }
 
 /// Per-lane vector and memory state of one wave lane.
+type PendingDsValue = Option<(u8, u32, Option<(u8, u32)>)>;
+
 struct Lane {
-    input: u32,
     vgpr: [Option<u32>; 256],
-    pending_read: Option<(u8, LoadWidth)>,
-    pending_write: Option<u32>,
-    written: Option<u32>,
+    pending_read: Option<PendingRead>,
+    pending_write: bool,
+    /// Old/read values of one outstanding returning DS instruction.
+    pending_ds: PendingDsValue,
+    store_executed: bool,
     /// A lane-local failure; the lane stops executing.
     error: Option<String>,
+}
+
+/// Captured results of one outstanding vector-memory read or returning atomic.
+#[derive(Clone, Copy)]
+struct PendingRead {
+    base: u8,
+    width: LoadWidth,
+    values: [u32; 4],
+}
+
+impl PendingRead {
+    fn contains(self, register: u8) -> bool {
+        register
+            .checked_sub(self.base)
+            .is_some_and(|delta| delta < self.width.span())
+    }
 }
 
 /// The lowest-index failed lane's error, in dispatch order.
@@ -263,16 +366,258 @@ fn wave_error(lanes: &mut [Lane], error: String) -> String {
     first_error(lanes).unwrap_or(error)
 }
 
-fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<Vec<u32>, String> {
+fn uses_indexed_buffer_memory(program: &[(usize, Insn)]) -> bool {
+    program.iter().any(|(_, insn)| match insn {
+        Insn::Load { index, width, .. } => *index != 0 || width.span() != 1,
+        Insn::Store { index, width, .. } => *index != 0 || width.span() != 1,
+        Insn::AtomicAdd { .. } | Insn::AtomicCmpSwap { .. } => true,
+        _ => false,
+    })
+}
+
+// Independently enumerate every possible dispatch index. Each known register
+// is represented by its value at all 4096 lanes, and arithmetic that could
+// wrap a word invalidates the address proof. The occupancy set is independent
+// of the actual buffer length, so discarded writes cannot hide aliases.
+struct WriteProof {
+    registers: Vec<Option<Vec<u32>>>,
+    occupied: std::collections::BTreeSet<u64>,
+}
+
+impl WriteProof {
+    fn new() -> Self {
+        let mut registers = vec![None; 256];
+        registers[0] = Some((0..MAX_INPUT_WORDS as u32).collect());
+        Self {
+            registers,
+            occupied: Default::default(),
+        }
+    }
+
+    fn clear(&mut self, start: u8, width: usize) {
+        let start = usize::from(start);
+        self.registers[start..start + width].fill(None);
+    }
+
+    fn write(&mut self, index: u8, width: u8, offset: usize) -> Result<(), String> {
+        let words = self.registers[usize::from(index)].as_ref().ok_or_else(|| {
+            format!("{offset:#x}: output index is not a provably affine lane expression")
+        })?;
+        for base in words {
+            for component in 0..width {
+                if !self
+                    .occupied
+                    .insert(u64::from(*base) + u64::from(component))
+                {
+                    return Err(format!("{offset:#x}: overlapping output memory writes"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prove_flat(&self, addr: u8, width: u8, store: bool, offset: usize) -> Result<(), String> {
+        let high = self.registers[usize::from(addr) + 1]
+            .as_ref()
+            .ok_or_else(|| format!("{offset:#x}: flat aperture selector is not a constant"))?;
+        if high.iter().any(|value| *value != u32::from(store)) {
+            return Err(format!("{offset:#x}: invalid flat aperture"));
+        }
+        let low = self.registers[usize::from(addr)]
+            .as_ref()
+            .ok_or_else(|| format!("{offset:#x}: flat address is not provably affine"))?;
+        let bytes = u64::from(width) * 4;
+        let mut occupied = std::collections::BTreeSet::new();
+        for (lane, &value) in low.iter().enumerate() {
+            let start = u64::from(value);
+            // The smallest dispatch containing this lane determines the range.
+            if !start.is_multiple_of(bytes) || start + bytes > 16 * (lane as u64 + 1) {
+                return Err(format!(
+                    "{offset:#x}: flat address not aligned and in range"
+                ));
+            }
+            if store {
+                for word in start / 4..(start + bytes) / 4 {
+                    if !occupied.insert(word) {
+                        return Err(format!("{offset:#x}: overlapping flat output writes"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn step(
+        &mut self,
+        insn: Insn,
+        mask: u32,
+        scalar: impl Fn(u8) -> Option<u32>,
+        offset: usize,
+    ) -> Result<(), String> {
+        if mask != u32::MAX
+            && matches!(
+                insn,
+                Insn::Load { .. }
+                    | Insn::Store { .. }
+                    | Insn::FlatLoad { .. }
+                    | Insn::FlatStore { .. }
+                    | Insn::AtomicAdd { .. }
+                    | Insn::AtomicCmpSwap { .. }
+            )
+        {
+            return Err(format!(
+                "{offset:#x}: vector-memory operation requires statically full EXEC"
+            ));
+        }
+        if mask == 0 {
+            return Ok(());
+        }
+        let index = |reg: u8| self.registers[usize::from(reg)].as_ref();
+        let constant = |value: u32| vec![value; MAX_INPUT_WORDS];
+        let add = |left: &[u32], right: &[u32]| -> Option<Vec<u32>> {
+            left.iter()
+                .zip(right)
+                .map(|(left, right)| left.checked_add(*right))
+                .collect()
+        };
+        let (dst, proof) = match insn {
+            Insn::Store { index, width, .. } => return self.write(index, width.span(), offset),
+            Insn::FlatLoad { data, addr, dwords } => {
+                self.prove_flat(addr, dwords, false, offset)?;
+                self.clear(data, usize::from(dwords));
+                return Ok(());
+            }
+            Insn::FlatStore { addr, dwords, .. } => {
+                return self.prove_flat(addr, dwords, true, offset);
+            }
+            Insn::AtomicAdd {
+                data,
+                index,
+                returning,
+            }
+            | Insn::AtomicCmpSwap {
+                data,
+                index,
+                returning,
+            } => {
+                self.write(index, 1, offset)?;
+                if returning {
+                    self.clear(data, 1);
+                }
+                return Ok(());
+            }
+            Insn::Load { data, width, .. } => {
+                self.clear(data, usize::from(width.span()));
+                return Ok(());
+            }
+            Insn::Ds(shape @ (2 | 3 | 5), _, dst, ..) => {
+                self.clear(dst, if shape == 3 { 2 } else { 1 });
+                return Ok(());
+            }
+            Insn::ImageSample { dst, dmask, .. } => {
+                self.clear(dst, dmask.count_ones() as usize);
+                return Ok(());
+            }
+            Insn::VSwap(dst, src) => {
+                if mask == u32::MAX {
+                    self.registers.swap(usize::from(dst), usize::from(src));
+                } else {
+                    self.clear(dst, 1);
+                    self.clear(src, 1);
+                }
+                return Ok(());
+            }
+            Insn::VMov(dst, Src::Imm(value)) => (dst, Some(constant(value))),
+            Insn::VMov(dst, Src::Reg(reg)) => (dst, index(reg).cloned()),
+            Insn::VMovFromSgpr(dst, src) => (dst, scalar(src).map(constant)),
+            Insn::VMovFromVcc(dst) => (dst, scalar(106).map(constant)),
+            Insn::VAddNc(dst, left, right) => {
+                (dst, index(left).and_then(|left| add(left, index(right)?)))
+            }
+            Insn::VInt(37, dst, left, right) => {
+                let left = match left {
+                    CmpSrc::Imm(value) => Some(constant(value)),
+                    CmpSrc::Vgpr(reg) => index(reg).cloned(),
+                    CmpSrc::Sgpr(reg) => scalar(reg).map(constant),
+                    CmpSrc::Vcc => scalar(106).map(constant),
+                };
+                (dst, left.and_then(|left| add(&left, index(right)?)))
+            }
+            Insn::VShiftLeft(dst, count, value) => {
+                let scaled = index(count).and_then(|counts| {
+                    let shift = counts[0];
+                    if counts.iter().any(|count| *count != shift) {
+                        return None;
+                    }
+                    let factor = 1_u32.checked_shl(shift)?;
+                    index(value)?
+                        .iter()
+                        .map(|value| value.checked_mul(factor))
+                        .collect()
+                });
+                (dst, scaled)
+            }
+            Insn::VAnd(dst, ..)
+            | Insn::VOr(dst, ..)
+            | Insn::VShiftRight(dst, ..)
+            | Insn::VShiftRightArithmetic(dst, ..)
+            | Insn::VXor(dst, ..)
+            | Insn::VInt(_, dst, ..)
+            | Insn::VF16(_, dst, ..)
+            | Insn::VPkrtz(dst, ..)
+            | Insn::VFloatVop3(_, dst, ..)
+            | Insn::VInt3(_, dst, ..)
+            | Insn::VF16Vop3(_, dst, ..)
+            | Insn::VF16TernaryVop3(_, dst, ..)
+            | Insn::VPackB32F16(dst, ..)
+            | Insn::VLdexpF16(dst, ..)
+            | Insn::VTernaryVop3(dst, ..)
+            | Insn::VPacked(_, dst, ..)
+            | Insn::VPackedMad(_, dst, ..)
+            | Insn::VPackedDot(_, dst, ..)
+            | Insn::VPackedF16(_, dst, ..)
+            | Insn::VPackedF16Fma(dst, ..)
+            | Insn::VIntVcc(_, dst, ..)
+            | Insn::VUnary(_, dst, ..) => (dst, None),
+            _ => return Ok(()),
+        };
+        self.registers[usize::from(dst)] = if mask == u32::MAX { proof } else { None };
+        Ok(())
+    }
+}
+
+fn run_wave(
+    program: &[(usize, Insn)],
+    wave: &[u32],
+    buffer: &[u32],
+    wave_start: usize,
+    memory: &mut [u32],
+    normal_writes: &mut [bool],
+    atomic_writes: &mut [bool],
+) -> Result<(), String> {
+    let indexed = uses_indexed_buffer_memory(program)
+        || program
+            .iter()
+            .any(|(_, insn)| matches!(insn, Insn::FlatLoad { .. } | Insn::FlatStore { .. }));
+    let mut write_proof = indexed.then(WriteProof::new);
+    let mut scalar_dynamic = [false; 128];
+    let mut scc_dynamic = false;
+    let mut proof_region_end = 0;
+    let mut runtime_branches = Vec::new();
     let mut lanes: Vec<Lane> = wave
         .iter()
-        .map(|&input| Lane {
-            input,
-            vgpr: [None; 256],
-            pending_read: None,
-            pending_write: None,
-            written: None,
-            error: None,
+        .enumerate()
+        .map(|(lane_index, _)| {
+            let mut vgpr = [None; 256];
+            vgpr[0] = indexed.then_some((wave_start + lane_index) as u32);
+            Lane {
+                vgpr,
+                pending_read: None,
+                pending_write: false,
+                pending_ds: None,
+                store_executed: false,
+                error: None,
+            }
         })
         .collect();
     // Scalar state is wave-uniform and shared by all lanes.
@@ -281,6 +626,8 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
     let mut scc: Option<bool> = None;
     // sgpr[106] holds VCC_LO's value; this flag marks it lane-derived.
     let mut vcc_lane_derived = false;
+    // One-wave synthetic workgroup: 256 dword slots, zero-initialized.
+    let mut lds = [0_u32; 256];
     let mut pc = 0usize;
 
     let mut fuel = 1_000_000usize;
@@ -306,19 +653,190 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
             Err(error) => return Err(wave_error(&mut lanes, error)),
         };
 
+        let runtime_exec = scalar_dynamic[EXEC_LO];
+        if runtime_exec
+            && matches!(
+                insn,
+                Insn::Load { .. }
+                    | Insn::Store { .. }
+                    | Insn::FlatLoad { .. }
+                    | Insn::FlatStore { .. }
+                    | Insn::AtomicAdd { .. }
+                    | Insn::AtomicCmpSwap { .. }
+                    | Insn::SLoad { .. }
+                    | Insn::WaitRead
+                    | Insn::WaitWrite
+                    | Insn::WaitScalar
+                    | Insn::ImageSample { .. }
+                    | Insn::Ds(..)
+                    | Insn::Barrier
+            )
+        {
+            return Err(format!(
+                "{offset:#x}: memory and waits require a compile-time EXEC mask"
+            ));
+        }
+        if runtime_exec
+            && matches!(
+                insn,
+                Insn::VF16(..)
+                    | Insn::VPkrtz(..)
+                    | Insn::VFloatVop3(..)
+                    | Insn::VInt3(..)
+                    | Insn::VF16Vop3(..)
+                    | Insn::VF16TernaryVop3(..)
+                    | Insn::VPackB32F16(..)
+                    | Insn::VLdexpF16(..)
+                    | Insn::VTernaryVop3(..)
+                    | Insn::VPacked(..)
+                    | Insn::VPackedMad(..)
+                    | Insn::VPackedDot(..)
+                    | Insn::VPackedF16(..)
+                    | Insn::VPackedF16Fma(..)
+                    | Insn::VUnary(..)
+                    | Insn::VSwap(..)
+            )
+        {
+            return Err(format!(
+                "{offset:#x}: instruction is outside the bounded run-time EXEC subset"
+            ));
+        }
+        if runtime_exec
+            && let Insn::VInt(opcode, ..) = insn
+            && opcode != 37
+        {
+            return Err(format!(
+                "{offset:#x}: instruction is outside the bounded run-time EXEC subset"
+            ));
+        }
+        if let Insn::SSaveExec(opcode, _, src) = insn {
+            let dynamic_src = matches!(src, Src::Reg(reg) if scalar_dynamic[usize::from(reg)]);
+            if (runtime_exec || dynamic_src) && !matches!(opcode, 60..=62) {
+                return Err(format!(
+                    "{offset:#x}: unsupported run-time EXEC-writing form"
+                ));
+            }
+        }
+        if let Some(proof) = &mut write_proof {
+            let conditional = match insn {
+                Insn::BranchScc0(target) if scc_dynamic => Some(target),
+                Insn::BranchMask {
+                    target, register, ..
+                } if scalar_dynamic[register] => Some(target),
+                _ => None,
+            };
+            if let Some(end) = conditional {
+                let mut region_end = end;
+                for &(at, branch) in &program[pc + 1..] {
+                    if at >= end {
+                        break;
+                    }
+                    if let Insn::Branch(target) = branch {
+                        region_end = region_end.max(target);
+                    }
+                }
+                proof_region_end = region_end;
+                for &(at, skipped) in &program[pc + 1..] {
+                    if at >= proof_region_end {
+                        break;
+                    }
+                    proof.step(skipped, 1, |_| None, at)?;
+                }
+            }
+            let mask = if scalar_dynamic[EXEC_LO] || offset < proof_region_end {
+                1
+            } else {
+                execution_mask
+            };
+            proof.step(
+                insn,
+                mask,
+                |src| {
+                    if scalar_dynamic[usize::from(src)] {
+                        None
+                    } else {
+                        sgpr[usize::from(src)]
+                    }
+                },
+                offset,
+            )?;
+        }
+        {
+            let source_dynamic = |src: Src| match src {
+                Src::Reg(reg) => scalar_dynamic[usize::from(reg)],
+                Src::Imm(_) => false,
+            };
+            match insn {
+                Insn::SMov(dst, src) => scalar_dynamic[usize::from(dst)] = source_dynamic(src),
+                Insn::SUnary(opcode, dst, src) => {
+                    let dynamic = source_dynamic(src);
+                    scalar_dynamic[usize::from(dst)] = dynamic;
+                    if matches!(opcode, 7 | 13 | 15 | 52) {
+                        scc_dynamic = dynamic;
+                    }
+                }
+                Insn::SAlu(opcode, dst, a, b) => {
+                    let dynamic = source_dynamic(a)
+                        || source_dynamic(b)
+                        || (matches!(opcode, 4 | 5 | 10) && scc_dynamic);
+                    scalar_dynamic[usize::from(dst)] = dynamic;
+                    if !matches!(opcode, 10 | 36 | 38 | 53 | 54) {
+                        scc_dynamic = dynamic;
+                    }
+                }
+                Insn::SSaveExec(opcode, dst, src) => {
+                    let dynamic = source_dynamic(src) || scalar_dynamic[EXEC_LO];
+                    scalar_dynamic[usize::from(dst)] =
+                        if opcode <= 69 { runtime_exec } else { dynamic };
+                    scalar_dynamic[EXEC_LO] = dynamic;
+                    scc_dynamic = dynamic;
+                }
+                Insn::SImm(opcode, dst, _) => match opcode {
+                    0 => scalar_dynamic[usize::from(dst)] = false,
+                    2 => scalar_dynamic[usize::from(dst)] |= scc_dynamic,
+                    3..=15 => scc_dynamic = scalar_dynamic[usize::from(dst)],
+                    _ => {}
+                },
+                Insn::SCmp(_, a, b) => scc_dynamic = source_dynamic(a) || source_dynamic(b),
+                Insn::SCmp64(_, a, b) => {
+                    scc_dynamic = [a, a + 1, b, b + 1]
+                        .into_iter()
+                        .any(|reg| scalar_dynamic[usize::from(reg)]);
+                }
+                Insn::SBitCmp(opcode, a, b) => {
+                    scc_dynamic = scalar_dynamic[usize::from(a)]
+                        || scalar_dynamic[usize::from(b)]
+                        || (opcode >= 14 && scalar_dynamic[usize::from(a) + 1]);
+                }
+                Insn::SLoad { dst, dwords, .. } => {
+                    let start = usize::from(dst);
+                    scalar_dynamic[start..start + usize::from(dwords)].fill(true);
+                }
+                Insn::VCmp { dst, .. } => {
+                    scalar_dynamic[usize::from(dst)] = runtime_exec || execution_mask != 0
+                }
+                Insn::VIntVcc(opcode, ..) if opcode != 1 => {
+                    scalar_dynamic[106] = runtime_exec || execution_mask != 0
+                }
+                _ => {}
+            }
+        }
         let scalar: Result<Option<usize>, String> = match insn {
             Insn::End => {
                 for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
-                    if lane.pending_read.is_some() || lane.pending_write.is_some() {
+                    if lane.pending_read.is_some()
+                        || lane.pending_write
+                        || lane.pending_ds.is_some()
+                    {
                         lane.error = Some(format!("{offset:#x}: outstanding transfer at end"));
-                    } else if lane.written.is_none() {
+                    } else if memory.len() == buffer.len() && !lane.store_executed {
                         lane.error = Some(format!("{offset:#x}: missing output store"));
                     }
                 }
                 if let Some(error) = first_error(&lanes) {
                     return Err(error);
                 }
-                return Ok(lanes.iter().map(|lane| lane.written.unwrap()).collect());
+                return Ok(());
             }
             Insn::VCmp {
                 dst,
@@ -354,6 +872,13 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                 })
             }
             Insn::VIntVcc(opcode, dst, src0, src1) => {
+                if runtime_exec
+                    && lanes
+                        .iter()
+                        .any(|lane| lane.vgpr[usize::from(dst)].is_none())
+                {
+                    return Err(format!("{offset:#x}: run-time EXEC on uninitialized VGPR"));
+                }
                 if let Some(error) = first_error(&lanes) {
                     return Err(error);
                 }
@@ -429,7 +954,17 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                 }
                 Ok(None)
             }
-            Insn::WaitScalar => Ok(None),
+            Insn::WaitScalar => {
+                for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
+                    if let Some((dst, value, second)) = lane.pending_ds.take() {
+                        lane.vgpr[dst as usize] = Some(value);
+                        if let Some((dst, value)) = second {
+                            lane.vgpr[dst as usize] = Some(value);
+                        }
+                    }
+                }
+                Ok(None)
+            }
             Insn::SMov(dst, src) => {
                 if dst < 8 {
                     Err(format!("{offset:#x}: write to a resource SGPR"))
@@ -503,16 +1038,34 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                 nonzero,
             } => {
                 let takes = |mask| (mask != 0) == nonzero;
-                if register == 106 && vcc_lane_derived {
+                if (register == 106 && vcc_lane_derived) || (register == EXEC_LO && runtime_exec) {
+                    if target <= offset {
+                        return Err(format!(
+                            "{offset:#x}: run-time branch requires a forward target"
+                        ));
+                    }
+                    runtime_branches.push(offset);
                     let live = lanes.iter().find(|lane| lane.error.is_none()).unwrap();
-                    check_runtime_region(program, pc, target, live, &sgpr, execution_mask, offset)
-                        .and_then(|()| {
-                            if takes(sgpr[106].unwrap()) {
-                                index_of(program, target, offset).map(Some)
-                            } else {
-                                Ok(None)
-                            }
-                        })
+                    check_runtime_region(
+                        program,
+                        pc,
+                        target,
+                        live,
+                        &sgpr,
+                        if runtime_exec {
+                            u32::MAX
+                        } else {
+                            execution_mask
+                        },
+                        offset,
+                    )
+                    .and_then(|()| {
+                        if takes(sgpr[register].unwrap()) {
+                            index_of(program, target, offset).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    })
                 } else {
                     sgpr[register]
                         .ok_or_else(|| format!("{offset:#x}: uninitialized mask"))
@@ -526,6 +1079,190 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                 }
             }
             Insn::Branch(target) => index_of(program, target, offset).map(Some),
+            Insn::Barrier => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on a data-share barrier"),
+                    ));
+                }
+                Ok(None)
+            }
+            Insn::Ds(shape, a, x, y, off0, off1) => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on a data-share instruction"),
+                    ));
+                }
+                let access = |address: u32| -> Result<Option<usize>, String> {
+                    if address & 3 != 0 {
+                        return Err(format!("{offset:#x}: misaligned data-share address"));
+                    }
+                    Ok((address < 1024).then_some((address / 4) as usize))
+                };
+                let mut writes = [false; 256];
+                let write = |lds: &mut [u32; 256], writes: &mut [bool; 256], address, value| {
+                    if let Some(index) = access(address)? {
+                        if std::mem::replace(&mut writes[index], true) {
+                            return Err(format!(
+                                "{offset:#x}: overlapping ordinary data-share writes"
+                            ));
+                        }
+                        lds[index] = value;
+                    }
+                    Ok(())
+                };
+                for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
+                    if matches!(shape, 2 | 3 | 5) {
+                        if lane.pending_ds.is_some() {
+                            lane.error =
+                                Some(format!("{offset:#x}: overlapping data-share return"));
+                            continue;
+                        }
+                        let destinations = if shape == 3 {
+                            [Some(x), x.checked_add(1)]
+                        } else {
+                            [Some(x), None]
+                        };
+                        let invalid = destinations.into_iter().flatten().find_map(|dst| {
+                            check_destination(dst, lane.pending_read, lane.pending_ds, offset).err()
+                        });
+                        if let Some(error) = invalid {
+                            lane.error = Some(error);
+                            continue;
+                        }
+                    }
+                    let vgpr = |reg: u8| read_vgpr(lane, reg, offset);
+                    let base = match vgpr(a) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            lane.error = Some(e);
+                            continue;
+                        }
+                    };
+                    match shape {
+                        0 | 4 => {
+                            let value = match vgpr(x) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    lane.error = Some(e);
+                                    continue;
+                                }
+                            };
+                            let at = base.wrapping_add(u32::from(off0));
+                            if shape == 0 {
+                                if let Err(error) = write(&mut lds, &mut writes, at, value) {
+                                    lane.error = Some(error);
+                                }
+                            } else {
+                                match access(at) {
+                                    Ok(Some(i)) => lds[i] = lds[i].wrapping_add(value),
+                                    Ok(None) => {}
+                                    Err(e) => lane.error = Some(e),
+                                }
+                            }
+                        }
+                        1 => {
+                            let v0 = match vgpr(x) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    lane.error = Some(e);
+                                    continue;
+                                }
+                            };
+                            let first = base.wrapping_add(u32::from(off0) * 4);
+                            let second = base.wrapping_add(u32::from(off1) * 4);
+                            // Equal offsets issue only one access and use DATA0.
+                            let v1 = if first == second {
+                                v0
+                            } else {
+                                match vgpr(y) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        lane.error = Some(e);
+                                        continue;
+                                    }
+                                }
+                            };
+                            if let Err(e) = write(&mut lds, &mut writes, first, v0) {
+                                lane.error = Some(e);
+                                continue;
+                            }
+                            if first != second
+                                && let Err(e) = write(&mut lds, &mut writes, second, v1)
+                            {
+                                lane.error = Some(e);
+                            }
+                        }
+                        2 | 3 | 5 => {
+                            let at = if shape == 3 {
+                                base.wrapping_add(u32::from(off0) * 4)
+                            } else {
+                                base.wrapping_add(u32::from(off0))
+                            };
+                            let read = |at| match access(at) {
+                                Ok(Some(i)) => Ok(lds[i]),
+                                Ok(None) => Ok(0),
+                                Err(e) => Err(e),
+                            };
+                            match shape {
+                                5 => {
+                                    let add = match vgpr(y) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            lane.error = Some(e);
+                                            continue;
+                                        }
+                                    };
+                                    match access(at) {
+                                        Ok(Some(i)) => {
+                                            let old = lds[i];
+                                            lds[i] = old.wrapping_add(add);
+                                            lane.vgpr[x as usize] = None;
+                                            lane.pending_ds = Some((x, old, None));
+                                        }
+                                        Ok(None) => {
+                                            lane.vgpr[x as usize] = None;
+                                            lane.pending_ds = Some((x, 0, None));
+                                        }
+                                        Err(e) => lane.error = Some(e),
+                                    }
+                                }
+                                2 => match read(at) {
+                                    Ok(v) => {
+                                        lane.vgpr[x as usize] = None;
+                                        lane.pending_ds = Some((x, v, None));
+                                    }
+                                    Err(e) => lane.error = Some(e),
+                                },
+                                _ => {
+                                    let second_at = base.wrapping_add(u32::from(off1) * 4);
+                                    let first = read(at);
+                                    let second = if at == second_at {
+                                        first.clone()
+                                    } else {
+                                        read(second_at)
+                                    };
+                                    match (first, second) {
+                                        (Ok(v0), Ok(v1)) => {
+                                            lane.vgpr[x as usize] = None;
+                                            lane.vgpr[(x as usize) + 1] = None;
+                                            lane.pending_ds = Some((x, v0, Some((x + 1, v1))));
+                                        }
+                                        (Err(e), _) | (_, Err(e)) => lane.error = Some(e),
+                                    }
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                Ok(None)
+            }
             Insn::ImageSample {
                 dst,
                 coord,
@@ -550,8 +1287,20 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
             _ => {
                 for (lane_index, lane) in lanes.iter_mut().enumerate() {
                     if lane.error.is_none()
-                        && let Err(error) =
-                            lane_step(lane, &sgpr, execution_mask, insn, offset, lane_index)
+                        && let Err(error) = lane_step(
+                            lane,
+                            &sgpr,
+                            execution_mask,
+                            runtime_exec,
+                            insn,
+                            offset,
+                            lane_index,
+                            wave_start,
+                            buffer,
+                            memory,
+                            normal_writes,
+                            atomic_writes,
+                        )
                     {
                         lane.error = Some(error);
                     }
@@ -560,7 +1309,18 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
             }
         };
         match scalar {
-            Ok(Some(next)) => pc = next,
+            Ok(Some(next)) => {
+                if next <= pc
+                    && runtime_branches
+                        .iter()
+                        .any(|branch| (program[next].0..=offset).contains(branch))
+                {
+                    return Err(format!(
+                        "{offset:#x}: loop body contains a run-time branch region"
+                    ));
+                }
+                pc = next;
+            }
             Ok(None) => pc += 1,
             Err(error) => return Err(wave_error(&mut lanes, error)),
         }
@@ -708,7 +1468,7 @@ fn image_sample(
             if dmask & (1 << component) == 0 {
                 continue;
             }
-            check_destination(slot, lane.pending_read, offset)?;
+            check_destination(slot, lane.pending_read, lane.pending_ds, offset)?;
             lane.vgpr[usize::from(slot)] =
                 Some((f32::from(texel[usize::from(component)]) / 255.0).to_bits());
             slot += 1;
@@ -746,7 +1506,7 @@ fn vector_vcc(
         if exec & lane_bit == 0 {
             continue;
         }
-        check_destination(dst, lane.pending_read, offset)?;
+        check_destination(dst, lane.pending_read, lane.pending_ds, offset)?;
         let bit = incoming / lane_bit % 2;
         let (value, flag) = match opcode {
             1 => (if bit == 1 { b } else { a }, false),
@@ -1093,10 +1853,10 @@ fn saveexec_mask(opcode: u32, s0: u32, exec: u32) -> u32 {
 }
 
 fn read_vgpr(lane: &Lane, reg: u8, offset: usize) -> Result<u32, String> {
-    if reg == 0 {
-        return Err(format!("{offset:#x}: v0 is the resource index"));
-    }
-    if lane.pending_read.is_some_and(|(pending, _)| pending == reg) {
+    if lane
+        .pending_read
+        .is_some_and(|pending| pending.contains(reg))
+    {
         return Err(format!("{offset:#x}: read before load wait"));
     }
     lane.vgpr[reg as usize].ok_or_else(|| format!("{offset:#x}: uninitialized v{reg}"))
@@ -1312,17 +2072,28 @@ fn lane_step(
     lane: &mut Lane,
     sgpr: &[Option<u32>; 128],
     execution_mask: u32,
+    runtime_exec: bool,
     insn: Insn,
     offset: usize,
     lane_index: usize,
+    wave_start: usize,
+    input: &[u32],
+    memory: &mut [u32],
+    normal_writes: &mut [bool],
+    atomic_writes: &mut [bool],
 ) -> Result<(), String> {
     let read_s = |reg: u8| -> Result<u32, String> {
         sgpr[reg as usize].ok_or_else(|| format!("{offset:#x}: uninitialized s{reg}"))
     };
     let read_vcc = || sgpr[106].ok_or_else(|| format!("{offset:#x}: uninitialized vcc_lo"));
-    if execution_mask.count_ones() < 32 {
+    if runtime_exec || execution_mask.count_ones() < 32 {
         match insn {
-            Insn::Load(..) | Insn::Store(..) => {
+            Insn::Load { .. }
+            | Insn::Store { .. }
+            | Insn::FlatLoad { .. }
+            | Insn::FlatStore { .. }
+            | Insn::AtomicAdd { .. }
+            | Insn::AtomicCmpSwap { .. } => {
                 return Err(format!(
                     "{offset:#x}: incomplete EXEC on a buffer instruction"
                 ));
@@ -1348,11 +2119,26 @@ fn lane_step(
             | Insn::VPackedF16(_, dst, ..)
             | Insn::VPackedF16Fma(dst, ..)
             | Insn::VSwap(dst, _) => {
-                if execution_mask != 0 && lane.vgpr[usize::from(dst)].is_none() {
+                if (runtime_exec || execution_mask != 0) && lane.vgpr[usize::from(dst)].is_none() {
                     return Err(format!("{offset:#x}: partial EXEC on uninitialized VGPR"));
                 }
-                if execution_mask != 0 {
+                if runtime_exec || execution_mask != 0 {
                     match insn {
+                        Insn::VMov(_, Src::Reg(src)) if runtime_exec => {
+                            read_vgpr(lane, src, offset)?;
+                        }
+                        Insn::VAddNc(_, left, right)
+                        | Insn::VAnd(_, left, right)
+                        | Insn::VOr(_, left, right)
+                        | Insn::VXor(_, left, right)
+                        | Insn::VShiftLeft(_, left, right)
+                        | Insn::VShiftRight(_, left, right)
+                        | Insn::VShiftRightArithmetic(_, left, right)
+                            if runtime_exec =>
+                        {
+                            read_vgpr(lane, left, offset)?;
+                            read_vgpr(lane, right, offset)?;
+                        }
                         Insn::VMovFromSgpr(_, src) => {
                             read_s(src)?;
                         }
@@ -1442,31 +2228,204 @@ fn lane_step(
     let read_v = |reg: u8| read_vgpr(lane, reg, offset);
     let pending_read = lane.pending_read;
     let value = match insn {
-        Insn::Load(data, width) => {
+        Insn::Load { data, index, width } => {
             if data == 0 || pending_read.is_some() {
                 return Err(format!("{offset:#x}: invalid or overlapping load"));
             }
-            lane.pending_read = Some((data, width));
+            for component in 0..width.span() {
+                check_destination(data + component, pending_read, lane.pending_ds, offset)?;
+            }
+            let word = if index == 0 {
+                wave_start + lane_index
+            } else {
+                read_v(index)? as usize
+            };
+            let mut values = [0_u32; 4];
+            for (component, value) in values
+                .iter_mut()
+                .enumerate()
+                .take(usize::from(width.span()))
+            {
+                *value = word
+                    .checked_add(component)
+                    .and_then(|word| input.get(word))
+                    .copied()
+                    .unwrap_or(0);
+            }
+            lane.pending_read = Some(PendingRead {
+                base: data,
+                width,
+                values,
+            });
             return Ok(());
         }
-        Insn::Store(data, width) => {
-            let value = read_v(data)?;
-            if lane.pending_write.is_some() || lane.written.is_some() {
+        Insn::Store { data, index, width } => {
+            if lane.store_executed {
                 return Err(format!("{offset:#x}: multiple output writes"));
             }
-            lane.pending_write = Some(store_part(width, OUTPUT_POISON, value));
+            let base = if index == 0 {
+                wave_start + lane_index
+            } else {
+                read_v(index)? as usize
+            };
+            for component in 0..width.span() {
+                let value = read_v(data + component)?;
+                if let Some(word) = base.checked_add(usize::from(component))
+                    && word < memory.len()
+                {
+                    if normal_writes[word] || atomic_writes[word] {
+                        return Err(format!("{offset:#x}: overlapping output memory writes"));
+                    }
+                    normal_writes[word] = true;
+                    memory[word] = store_part(width, memory[word], value);
+                }
+            }
+            lane.pending_write = true;
+            lane.store_executed = true;
             return Ok(());
         }
+        Insn::AtomicAdd {
+            data,
+            index,
+            returning,
+        }
+        | Insn::AtomicCmpSwap {
+            data,
+            index,
+            returning,
+        } => {
+            if returning && data == 0 {
+                return Err(format!(
+                    "{offset:#x}: returning atomic writes immutable index VGPR"
+                ));
+            }
+            if returning && lane.pending_read.is_some() {
+                return Err(format!("{offset:#x}: overlapping vector-memory read"));
+            }
+            let cmpswap = matches!(insn, Insn::AtomicCmpSwap { .. });
+            let word = if index == 0 {
+                wave_start + lane_index
+            } else {
+                read_v(index)? as usize
+            };
+            let source = read_v(data)?;
+            let compare = if cmpswap { read_v(data + 1)? } else { 0 };
+            let old = memory.get(word).copied().unwrap_or(0);
+            let new = if cmpswap {
+                if old == compare { source } else { old }
+            } else {
+                old.wrapping_add(source)
+            };
+            if word < memory.len() {
+                if normal_writes[word] || atomic_writes[word] {
+                    return Err(format!("{offset:#x}: overlapping output memory writes"));
+                }
+                atomic_writes[word] = true;
+                memory[word] = new;
+            }
+            if returning {
+                lane.pending_read = Some(PendingRead {
+                    base: data,
+                    width: LoadWidth::Dword,
+                    values: [old, 0, 0, 0],
+                });
+            } else {
+                lane.pending_write = true;
+            }
+            return Ok(());
+        }
+        Insn::FlatLoad { data, addr, dwords } => {
+            if data == 0 || lane.pending_read.is_some() {
+                return Err(format!("{offset:#x}: invalid or overlapping load"));
+            }
+            let low = read_vgpr(lane, addr, offset)?;
+            let high = read_vgpr(lane, addr + 1, offset)?;
+            if high != 0 {
+                return Err(format!("{offset:#x}: flat load outside the input aperture"));
+            }
+            let width = u32::from(dwords) * 4;
+            if !low.is_multiple_of(width) {
+                return Err(format!("{offset:#x}: misaligned flat address"));
+            }
+            for component in 0..dwords {
+                check_destination(data + component, pending_read, lane.pending_ds, offset)?;
+            }
+            let word = u64::from(low / 4);
+            let mut values = [0; 4];
+            for component in 0..u64::from(dwords) {
+                let slot = word + component;
+                if slot >= (input.len() * 4) as u64 {
+                    return Err(format!("{offset:#x}: flat address outside the aperture"));
+                }
+                values[component as usize] = input.get(slot as usize).copied().unwrap_or(0);
+            }
+            lane.pending_read = Some(PendingRead {
+                base: data,
+                width: if dwords == 4 {
+                    LoadWidth::Dwordx4
+                } else {
+                    LoadWidth::Dword
+                },
+                values,
+            });
+            return Ok(());
+        }
+        Insn::FlatStore { data, addr, dwords } => {
+            let low = read_vgpr(lane, addr, offset)?;
+            let high = read_vgpr(lane, addr + 1, offset)?;
+            if high != 1 {
+                return Err(format!(
+                    "{offset:#x}: flat store outside the output aperture"
+                ));
+            }
+            let width = u32::from(dwords) * 4;
+            if !low.is_multiple_of(width) {
+                return Err(format!("{offset:#x}: misaligned flat address"));
+            }
+            let word = u64::from(low / 4);
+            let mut values = Vec::new();
+            for component in 0..dwords {
+                values.push(read_vgpr(lane, data + component, offset)?);
+            }
+            for (component, value) in values.into_iter().enumerate() {
+                let slot = word + component as u64;
+                if slot >= memory.len() as u64 {
+                    return Err(format!("{offset:#x}: flat address outside the aperture"));
+                }
+                let slot = slot as usize;
+                if normal_writes[slot] {
+                    return Err(format!("{offset:#x}: overlapping flat output writes"));
+                }
+                normal_writes[slot] = true;
+                memory[slot] = value;
+            }
+            if lane.pending_write {
+                return Err(format!("{offset:#x}: multiple output writes"));
+            }
+            lane.pending_write = true;
+            lane.store_executed = true;
+            return Ok(());
+        }
+
         Insn::WaitRead => {
-            if let Some((dst, width)) = lane.pending_read.take() {
-                lane.vgpr[dst as usize] = Some(load_part(width, lane.input));
+            if let Some(pending) = lane.pending_read.take() {
+                match pending.width {
+                    LoadWidth::Dwordx2 | LoadWidth::Dwordx4 => {
+                        for component in 0..pending.width.span() {
+                            lane.vgpr[usize::from(pending.base + component)] =
+                                Some(pending.values[usize::from(component)]);
+                        }
+                    }
+                    width => {
+                        lane.vgpr[usize::from(pending.base)] =
+                            Some(load_part(width, pending.values[0]));
+                    }
+                }
             }
             return Ok(());
         }
         Insn::WaitWrite => {
-            if let Some(value) = lane.pending_write.take() {
-                lane.written = Some(value);
-            }
+            lane.pending_write = false;
             return Ok(());
         }
         Insn::VMov(dst, src) => {
@@ -1474,45 +2433,45 @@ fn lane_step(
                 Src::Imm(value) => value,
                 Src::Reg(reg) => read_v(reg)?,
             };
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             (dst, value)
         }
         Insn::VMovFromSgpr(dst, src) => {
             let value = read_s(src)?;
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             (dst, value)
         }
         Insn::VMovFromVcc(dst) => {
             let value = read_vcc()?;
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             (dst, value)
         }
         Insn::VAddNc(dst, a, b) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let sum = u64::from(read_v(a)?) + u64::from(read_v(b)?);
             (dst, sum as u32)
         }
         Insn::VAnd(dst, a, b) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             (dst, read_v(a)? & read_v(b)?)
         }
         Insn::VOr(dst, a, b) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             (dst, read_v(a)? | read_v(b)?)
         }
         Insn::VShiftLeft(dst, count, value) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let factor = 2_u64.pow(read_v(count)? % 32);
             let product = u64::from(read_v(value)?) * factor;
             (dst, (product % (1_u64 << 32)) as u32)
         }
         Insn::VShiftRight(dst, count, value) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let divisor = 2_u32.pow(read_v(count)? % 32);
             (dst, read_v(value)? / divisor)
         }
         Insn::VShiftRightArithmetic(dst, count, value) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             // Floor division of the sign-extended value, reduced modulo
             // 2^32. This is arithmetic shift without using `>>`.
             let shifted =
@@ -1520,11 +2479,11 @@ fn lane_step(
             (dst, shifted.rem_euclid(1_i64 << 32) as u32)
         }
         Insn::VXor(dst, a, b) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             (dst, read_v(a)? ^ read_v(b)?)
         }
         Insn::VInt(opcode, dst, src0, src1) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let a = match src0 {
                 CmpSrc::Sgpr(reg) => read_s(reg)?,
                 CmpSrc::Vcc => read_vcc()?,
@@ -1540,14 +2499,14 @@ fn lane_step(
             (dst, d)
         }
         Insn::VInt3(opcode, dst, src0, src1, src2) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let a = read_v(src0)?;
             let b = read_v(src1)?;
             let c = read_v(src2)?;
             (dst, vector_int3(opcode, a, b, c))
         }
         Insn::VF16Vop3(opcode, dst, src0, src1) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let read_source = |source: CmpSrc| -> Result<u32, String> {
                 match source {
                     CmpSrc::Sgpr(reg) => read_s(reg),
@@ -1572,7 +2531,7 @@ fn lane_step(
             (dst, u32::from(value))
         }
         Insn::VF16TernaryVop3(opcode, dst, src0, src1, src2) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let read_source = |source: CmpSrc| -> Result<u32, String> {
                 match source {
                     CmpSrc::Sgpr(reg) => read_s(reg),
@@ -1619,7 +2578,7 @@ fn lane_step(
             (dst, u32::from(value))
         }
         Insn::VLdexpF16(dst, src0, src1) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let read_source = |source: CmpSrc| -> Result<u32, String> {
                 match source {
                     CmpSrc::Sgpr(reg) => read_s(reg),
@@ -1636,7 +2595,7 @@ fn lane_step(
             (dst, u32::from(value))
         }
         Insn::VPackB32F16(dst, src0, src1) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let read_source = |source: CmpSrc| -> Result<u32, String> {
                 match source {
                     CmpSrc::Sgpr(reg) => read_s(reg),
@@ -1650,7 +2609,7 @@ fn lane_step(
             (dst, first | (second << 16))
         }
         Insn::VFloatVop3(opcode, dst, src0, src1, abs, neg) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let read_source = |source: CmpSrc| match source {
                 CmpSrc::Sgpr(reg) => read_s(reg),
                 CmpSrc::Vcc => read_vcc(),
@@ -1672,7 +2631,7 @@ fn lane_step(
             (dst, vector_float(opcode, a, b, offset)?)
         }
         Insn::VTernaryVop3(dst, src0, src1, src2, abs, neg) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let read_source = |source: CmpSrc| match source {
                 CmpSrc::Sgpr(reg) => read_s(reg),
                 CmpSrc::Vcc => read_vcc(),
@@ -1695,7 +2654,7 @@ fn lane_step(
             (dst, binary32_med3(first, second, third, offset)?)
         }
         Insn::VPacked(opcode, dst, src0, src1, select_low, select_high, clamp) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             (
                 dst,
                 packed_integer(
@@ -1709,20 +2668,26 @@ fn lane_step(
             )
         }
         Insn::VPackedMad(opcode, dst, src0, src1, src2, select_low, select_high, clamp) => {
-            let value = packed_multiply_add(
-                opcode,
-                read_v(src0)?,
-                read_v(src1)?,
-                read_v(src2)?,
-                select_low,
-                select_high,
-                clamp,
-            );
-            (dst, value)
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
+            (
+                dst,
+                packed_multiply_add(
+                    opcode,
+                    read_v(src0)?,
+                    read_v(src1)?,
+                    read_v(src2)?,
+                    select_low,
+                    select_high,
+                    clamp,
+                ),
+            )
         }
         Insn::VPackedDot(opcode, dst, src0, src1, src2) => {
-            let value = packed_dot(opcode, read_v(src0)?, read_v(src1)?, read_v(src2)?);
-            (dst, value)
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
+            (
+                dst,
+                packed_dot(opcode, read_v(src0)?, read_v(src1)?, read_v(src2)?),
+            )
         }
         Insn::VPackedF16(
             opcode,
@@ -1735,6 +2700,7 @@ fn lane_step(
             select_high,
             clamp,
         ) => {
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let value = packed_f16(
                 opcode,
                 read_v(src0)?,
@@ -1760,6 +2726,7 @@ fn lane_step(
             select_high,
             clamp,
         ) => {
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let value = packed_f16(
                 14,
                 read_v(src0)?,
@@ -1775,6 +2742,7 @@ fn lane_step(
             (dst, value)
         }
         Insn::VPkrtz(dst, src0, src1) => {
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let a = match src0 {
                 CmpSrc::Sgpr(reg) => read_s(reg)?,
                 CmpSrc::Vcc => read_vcc()?,
@@ -1788,7 +2756,7 @@ fn lane_step(
             (dst, value)
         }
         Insn::VF16(opcode, dst, src0, src1) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let a = match src0 {
                 CmpSrc::Sgpr(reg) => read_s(reg)?,
                 CmpSrc::Vcc => read_vcc()?,
@@ -1807,7 +2775,7 @@ fn lane_step(
             (dst, u32::from(value))
         }
         Insn::VUnary(opcode, dst, src0) => {
-            check_destination(dst, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
             let a = match src0 {
                 CmpSrc::Sgpr(reg) => read_s(reg)?,
                 CmpSrc::Vcc => read_vcc()?,
@@ -1830,6 +2798,10 @@ fn lane_step(
                 f32_to_int_independent(a, false)
             } else if opcode == 8 {
                 f32_to_int_independent(a, true)
+            } else if opcode == 12 {
+                round_f32_to_i32_independent(a, true)
+            } else if opcode == 13 {
+                round_f32_to_i32_independent(a, false)
             } else if opcode == 14 {
                 i4_to_f32_independent(a)
             } else if opcode == 82 {
@@ -1899,8 +2871,8 @@ fn lane_step(
         // Guide 12.8: tmp = D; D = S0; S0 = tmp. Both are VGPR writes.
         Insn::VSwap(dst, src0) => {
             let (old_dst, old_src0) = (read_v(dst)?, read_v(src0)?);
-            check_destination(dst, pending_read, offset)?;
-            check_destination(src0, pending_read, offset)?;
+            check_destination(dst, pending_read, lane.pending_ds, offset)?;
+            check_destination(src0, pending_read, lane.pending_ds, offset)?;
             lane.vgpr[dst as usize] = Some(old_src0);
             lane.vgpr[src0 as usize] = Some(old_dst);
             return Ok(());
@@ -2072,8 +3044,16 @@ fn ripple(a: u32, b: u32, carry_in: bool) -> (u32, bool) {
     (sum, carry)
 }
 
-fn check_destination(dst: u8, load: Option<(u8, LoadWidth)>, offset: usize) -> Result<(), String> {
-    if dst == 0 || load.is_some_and(|(pending, _)| pending == dst) {
+fn check_destination(
+    dst: u8,
+    load: Option<PendingRead>,
+    ds: PendingDsValue,
+    offset: usize,
+) -> Result<(), String> {
+    let ds_pending = ds.is_some_and(|(first, _, second)| {
+        first == dst || second.is_some_and(|(register, _)| register == dst)
+    });
+    if dst == 0 || load.is_some_and(|pending| pending.contains(dst)) || ds_pending {
         return Err(format!("{offset:#x}: write to the index or pending VGPR"));
     }
     Ok(())
@@ -2666,46 +3646,98 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
     let first = word(code, offset)?;
     let fail = |detail: &str| format!("{offset:#x}: {detail}");
 
-    // The synthetic ABI permits only idxen with zero offsets. Only the
-    // data VGPR varies across each complete eight-byte encoding.
-    if matches!(
-        first,
-        0xe020_2000
-            | 0xe024_2000
-            | 0xe028_2000
-            | 0xe02c_2000
-            | 0xe030_2000
-            | 0xe060_2000
-            | 0xe068_2000
-            | 0xe070_2000
-    ) {
-        let load_width = match first {
-            0xe020_2000 => Some(LoadWidth::U8),
-            0xe024_2000 => Some(LoadWidth::S8),
-            0xe028_2000 => Some(LoadWidth::U16),
-            0xe02c_2000 => Some(LoadWidth::S16),
-            0xe030_2000 => Some(LoadWidth::Dword),
-            _ => None,
-        };
-        let store_width = match first {
-            0xe060_2000 => Some(StoreWidth::Byte),
-            0xe068_2000 => Some(StoreWidth::Short),
-            0xe070_2000 => Some(StoreWidth::Dword),
-            _ => None,
-        };
-        let load = load_width.is_some();
-        let expected = if load { 0x8000_0000 } else { 0x8001_0000 };
-        let second = word(code, offset + 4)?;
-        if second & 0xffff_00ff != expected {
-            return Err(fail("buffer operand outside synthetic ABI"));
+    // MUBUF: the bounded synthetic ABI uses IDXEN with zero immediate,
+    // vector and scalar offsets. Loads and stores require GLC=0; for atomics
+    // GLC selects the old-value return rather than a cache policy here.
+    if first >> 26 == 0b111000 {
+        let opcode = (first >> 18) & 0xff;
+        if matches!(
+            opcode,
+            8 | 9 | 10 | 11 | 12 | 13 | 14 | 24 | 26 | 28 | 29 | 30 | 49 | 50
+        ) {
+            let mode = first & 0x0003_ffff;
+            let idxen = 1 << 13;
+            let glc = 1 << 14;
+            let atomic = matches!(opcode, 49 | 50);
+            if (mode != idxen && (!atomic || mode != idxen | glc)) || (!atomic && mode & glc != 0) {
+                return Err(fail("buffer operand outside synthetic ABI"));
+            }
+            let second = word(code, offset + 4)?;
+            if second & 0xffe0_0000 != 0x8000_0000 {
+                return Err(fail("buffer operand outside synthetic ABI"));
+            }
+            let index = second as u8;
+            let data = (second >> 8) as u8;
+            let resource = ((second >> 16) & 0x1f) * 4;
+            let returning = atomic && mode & glc != 0;
+            let load_width = |width| Insn::Load { data, index, width };
+            let store_width = |width| Insn::Store { data, index, width };
+            let insn = match opcode {
+                8 if index == 0 && resource == 0 => load_width(LoadWidth::U8),
+                9 if index == 0 && resource == 0 => load_width(LoadWidth::S8),
+                10 if index == 0 && resource == 0 => load_width(LoadWidth::U16),
+                11 if index == 0 && resource == 0 => load_width(LoadWidth::S16),
+                12 if resource == 0 => load_width(LoadWidth::Dword),
+                13 if resource == 0 && data.is_multiple_of(2) => load_width(LoadWidth::Dwordx2),
+                14 if resource == 0 && data.is_multiple_of(4) => load_width(LoadWidth::Dwordx4),
+                24 if index == 0 && resource == 4 => store_width(StoreWidth::Byte),
+                26 if index == 0 && resource == 4 => store_width(StoreWidth::Short),
+                28 if resource == 4 => store_width(StoreWidth::Dword),
+                29 if resource == 4 && data.is_multiple_of(2) => store_width(StoreWidth::Dwordx2),
+                30 if resource == 4 && data.is_multiple_of(4) => store_width(StoreWidth::Dwordx4),
+                49 if resource == 4 && data.is_multiple_of(2) => Insn::AtomicCmpSwap {
+                    data,
+                    index,
+                    returning,
+                },
+                50 if resource == 4 => Insn::AtomicAdd {
+                    data,
+                    index,
+                    returning,
+                },
+                _ => return Err(fail("buffer operand outside synthetic ABI")),
+            };
+            return Ok((insn, 8));
         }
-        let data = (second >> 8) as u8;
-        let insn = if let Some(width) = load_width {
-            Insn::Load(data, width)
-        } else {
-            Insn::Store(data, store_width.expect("store width matched above"))
+    }
+    // FLAT (SEG 0) and GLOBAL (SEG 2) dword and dwordx4 loads and stores:
+    // zero immediate offset, null SADDR, every cache-control bit clear.
+    if first & 0xfc00_0000 == 0xdc00_0000 {
+        // SEG is 0 (flat) or 2 (global); OFFSET, DLC, LDS, GLC and SLC clear.
+        if first & 0x0003_3fff != 0 || !matches!(first & 0xc000, 0 | 0x8000) {
+            return Err(fail("flat operand outside the synthetic space"));
+        }
+        let op = (first >> 18) & 0x7f;
+        let (load, dwords) = match op {
+            12 => (true, 1_u8),
+            14 => (true, 4),
+            28 => (false, 1),
+            30 => (false, 4),
+            _ => {
+                return Err(fail("unsupported flat opcode"));
+            }
         };
-        return Ok((insn, 8));
+        let second = word(code, offset + 4)?;
+        let bytes = second.to_le_bytes();
+        let (addr, data_field, saddr, vdst) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+        if saddr != 0x7d {
+            return Err(fail("flat scalar address is not null"));
+        }
+        if load && data_field != 0 || !load && vdst != 0 {
+            return Err(fail("malformed flat memory operands"));
+        }
+        let data = if load { vdst } else { data_field };
+        if usize::from(data) + usize::from(dwords) > 256 || addr == u8::MAX {
+            return Err(fail("flat register range exceeds the file"));
+        }
+        return Ok((
+            if load {
+                Insn::FlatLoad { data, addr, dwords }
+            } else {
+                Insn::FlatStore { data, addr, dwords }
+            },
+            8,
+        ));
     }
     if first & 0xfe01_fe00 == 0x7e00_0200 {
         let dst = (first >> 17) as u8;
@@ -2733,6 +3765,8 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             opcode @ (5..=8
             | 10
             | 11
+            | 12
+            | 13
             | 14
             | 17..=20
             | 33..=36
@@ -2744,7 +3778,10 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             | 63
             | 64) => {
                 let float_source = (33..=36).contains(&opcode)
-                    || matches!(opcode, 7 | 8 | 10 | 11 | 82 | 83 | 89..=95 | 32 | 63 | 64);
+                    || matches!(
+                        opcode,
+                        7 | 8 | 10 | 11 | 12 | 13 | 82 | 83 | 89..=95 | 32 | 63 | 64
+                    );
                 if float_source && (128..=208).contains(&(first & 0x1ff)) {
                     return Err(fail("integer inline constant as a floating-point source"));
                 }
@@ -2828,6 +3865,33 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let insn = Insn::VInt(vop2_op, (first >> 17) as u8, src0, (first >> 9) as u8);
         return Ok((insn, len));
     }
+    // VOP2 binary16 forms: same fields as the integer forms; inline integer
+    // constants are refused for the float source.
+    if first >> 31 == 0
+        && matches!(vop2_op, 50..=54 | 57 | 58)
+        && (128..=208).contains(&(first & 0x1ff))
+    {
+        return Err(fail("integer inline constant as a binary16 source"));
+    }
+    if first >> 31 == 0 && matches!(vop2_op, 50..=54 | 57 | 58) {
+        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
+        return Ok((
+            Insn::VF16(vop2_op, (first >> 17) as u8, src0, (first >> 9) as u8),
+            len,
+        ));
+    }
+    // VOP2 packed binary16 conversion: integer inline constants are refused
+    // for the binary32 sources.
+    if first >> 31 == 0 && vop2_op == 47 && (128..=208).contains(&(first & 0x1ff)) {
+        return Err(fail("integer inline constant as a binary32 source"));
+    }
+    if first >> 31 == 0 && vop2_op == 47 {
+        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
+        return Ok((
+            Insn::VPkrtz((first >> 17) as u8, src0, (first >> 9) as u8),
+            len,
+        ));
+    }
     // VOP3P (guide 13.3.6, printed pages 263-265): ENCODING 0b110011 in
     // bits 31:26, VDST in bits 7:0, OP[6:0] in bits 22:16, the three 9-bit
     // source selectors and the per-half selection, negate and clamp fields.
@@ -2906,6 +3970,9 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             ));
         }
         if dot {
+            if src2 < 256 {
+                return Err(fail("unsupported VOP3P source"));
+            }
             return Ok((
                 Insn::VPackedDot(opcode, dst, src0 as u8, src1 as u8, src2 as u8),
                 8,
@@ -2915,6 +3982,9 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             return Err(fail("unsupported VOP3P opcode"));
         }
         if matches!(opcode, 0 | 9) {
+            if src2 < 256 {
+                return Err(fail("unsupported VOP3P source"));
+            }
             return Ok((
                 Insn::VPackedMad(
                     opcode,
@@ -2940,33 +4010,6 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 clamp,
             ),
             8,
-        ));
-    }
-    // VOP2 binary16 forms: same fields as the integer forms; inline integer
-    // constants are refused for the float source.
-    if first >> 31 == 0
-        && matches!(vop2_op, 50..=54 | 57 | 58)
-        && (128..=208).contains(&(first & 0x1ff))
-    {
-        return Err(fail("integer inline constant as a binary16 source"));
-    }
-    if first >> 31 == 0 && matches!(vop2_op, 50..=54 | 57 | 58) {
-        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
-        return Ok((
-            Insn::VF16(vop2_op, (first >> 17) as u8, src0, (first >> 9) as u8),
-            len,
-        ));
-    }
-    // VOP2 packed binary16 conversion: integer inline constants are refused
-    // for the binary32 sources.
-    if first >> 31 == 0 && vop2_op == 47 && (128..=208).contains(&(first & 0x1ff)) {
-        return Err(fail("integer inline constant as a binary32 source"));
-    }
-    if first >> 31 == 0 && vop2_op == 47 {
-        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
-        return Ok((
-            Insn::VPkrtz((first >> 17) as u8, src0, (first >> 9) as u8),
-            len,
         ));
     }
     if first >> 26 == 0b110101 {
@@ -3225,7 +4268,11 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 8,
             ));
         }
-        if matches!(opcode, 389 | 390 | 401..=404 | 417..=420 | 439..=443) {
+        if matches!(
+            opcode,
+            389 | 390 | 394 | 395 | 396 | 397 | 401..=404 | 417..=420 | 439..=443
+                | 464..=467 | 473..=479
+        ) {
             if first & 0xff00 != 0
                 || second >> 27 != 0
                 || src0 < 256
@@ -3525,6 +4572,31 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             8,
         ));
     }
+    // DS (guide 13.5): LDS only, reserved bit 16 and GDS bit 17 clear.
+    if first >> 24 == 0xd8 {
+        if first & 0x0003_0000 != 0 {
+            return Err(fail("unsupported DS encoding"));
+        }
+        let second = word(code, offset + 4).map_err(|_| fail("truncated DS"))?;
+        let opcode = ((first >> 18) & 0xff) as u8;
+        let [addr, data0, data1, vdst] = second.to_le_bytes();
+        let off0 = (first & 0xff) as u8;
+        let off1 = ((first >> 8) & 0xff) as u8;
+        let combined = (first & 0xffff) as u16;
+        let insn = match opcode {
+            0 => Insn::Ds(4, addr, data0, 0, combined, 0),
+            13 => Insn::Ds(0, addr, data0, 0, combined, 0),
+            14 => Insn::Ds(1, addr, data0, data1, u16::from(off0), off1),
+            32 => Insn::Ds(5, addr, vdst, data0, combined, 0),
+            54 => Insn::Ds(2, addr, vdst, 0, combined, 0),
+            55 if vdst != u8::MAX => Insn::Ds(3, addr, vdst, 0, u16::from(off0), off1),
+            _ => return Err(fail("unsupported DS opcode or destination")),
+        };
+        return Ok((insn, 8));
+    }
+    if first == 0xbf8a_0000 {
+        return Ok((Insn::Barrier, 4));
+    }
     // MIMG (guide 8.2 and 13.9 Table 100, printed page 277): byte 3 (bits
     // 24-31) carries the ENCODING 0b111100 with the opcode's high bit and SLC
     // clear. Only the two explicit-LOD sample forms are accepted.
@@ -3620,7 +4692,8 @@ fn scalar_source(code: &[u8], offset: usize, selector: u8) -> Result<(Src, usize
 
 fn branch_target(first: u32, offset: usize) -> Result<usize, String> {
     let displacement = first as u16 as i16;
-    Ok((offset as i64 + 4 + i64::from(displacement) * 4) as usize)
+    usize::try_from(offset as i64 + 4 + i64::from(displacement) * 4)
+        .map_err(|_| format!("{offset:#x}: branch target outside stream"))
 }
 
 fn word(code: &[u8], offset: usize) -> Result<u32, String> {
@@ -4190,6 +5263,22 @@ fn f16_ldexp_independent(bits: u16, exponent_bits: u16) -> Option<u16> {
     Some(sign | if q >= 1024 { 0x0400 } else { q as u16 })
 }
 
+/// Independent binary32 floor/nearest to i32 with saturation and NaN to zero,
+/// using binary64 for the integral step and explicit i32 clamping.
+fn round_f32_to_i32_independent(bits: u32, nearest: bool) -> u32 {
+    let value = f64::from(f32::from_bits(bits));
+    if value.is_nan() {
+        return 0;
+    }
+    let rounded = if nearest {
+        (value + 0.5).floor()
+    } else {
+        value.floor()
+    };
+    let clamped = rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
+    (clamped as i32) as u32
+}
+
 /// Independent binary32 to binary16 round-toward-zero conversion, using
 /// integer division for the subnormal truncation. `None` for a NaN input.
 fn f32_to_f16_rtz_independent(bits: u32) -> Option<u16> {
@@ -4252,6 +5341,19 @@ enum LoadWidth {
     U16,
     S16,
     Dword,
+    Dwordx2,
+    Dwordx4,
+}
+
+impl LoadWidth {
+    /// Number of consecutive destination VGPRs a load of this width writes.
+    fn span(self) -> u8 {
+        match self {
+            LoadWidth::Dwordx2 => 2,
+            LoadWidth::Dwordx4 => 4,
+            _ => 1,
+        }
+    }
 }
 
 /// Width of a byte-granular buffer store.
@@ -4260,6 +5362,19 @@ enum StoreWidth {
     Byte,
     Short,
     Dword,
+    Dwordx2,
+    Dwordx4,
+}
+
+impl StoreWidth {
+    /// Number of consecutive source VGPRs a store of this width reads.
+    fn span(self) -> u8 {
+        match self {
+            StoreWidth::Dwordx2 => 2,
+            StoreWidth::Dwordx4 => 4,
+            _ => 1,
+        }
+    }
 }
 
 const OUTPUT_POISON: u32 = 0xa5a5_a5a5;
@@ -4280,7 +5395,7 @@ fn load_part(width: LoadWidth, word: u32) -> u32 {
                 low
             }
         }
-        LoadWidth::Dword => word,
+        LoadWidth::Dword | LoadWidth::Dwordx2 | LoadWidth::Dwordx4 => word,
     }
 }
 
@@ -4288,7 +5403,7 @@ fn store_part(width: StoreWidth, old: u32, value: u32) -> u32 {
     match width {
         StoreWidth::Byte => (old / 0x100 * 0x100) + value % 0x100,
         StoreWidth::Short => (old / 0x1_0000 * 0x1_0000) + value % 0x1_0000,
-        StoreWidth::Dword => value,
+        StoreWidth::Dword | StoreWidth::Dwordx2 | StoreWidth::Dwordx4 => value,
     }
 }
 

@@ -570,7 +570,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     register_srw_and_conditions(registry, state);
     register_init_once(registry, state);
     register_slist(registry, state);
-    register_tls(registry, state);
 }
 
 /// `InitializeCriticalSection`: initialize the caller's cell with no spin
@@ -1296,44 +1295,39 @@ pub(super) fn fls_set_value(
     Ok(1)
 }
 
-fn register_tls(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register_callback_task(
-        KERNEL32,
-        "FlsFree",
-        ServiceStatus::Partial,
-        move |args, teb, _, _| {
-            let index = args.rcx as u32;
-            let mut synch = s.synch.lock().expect("guest synchronization state");
-            let Some(slot) = synch.fls_slots.remove(&index) else {
-                drop(synch);
-                s.fail(teb, ERROR_INVALID_PARAMETER, 0)?;
-                return Ok(CallbackStart::Return(0));
-            };
-            // The slot is released first; its callback then receives each
-            // thread's nonnull value, in TEB order, on the calling thread.
-            let mut values = Vec::new();
-            synch.fls_values.retain(|&(_, slot), value| {
-                if slot == index {
-                    values.push(*value);
-                }
-                slot != index
-            });
-            if slot.callback == 0 || values.is_empty() {
-                return Ok(CallbackStart::Return(1));
-            }
-            let first = values.remove(0);
-            Ok(CallbackStart::Call {
-                task: Box::new(FlsCleanup {
-                    callback: slot.callback,
-                    values: values.into_iter(),
-                }),
-                entry: slot.callback,
-                args: [first, 0, 0, 0],
-            })
-        },
-    );
-
-    registry.alias(FLS_API, KERNEL32, "FlsFree");
-    registry.set_status(KERNEL32, "FlsFree", ServiceStatus::Partial);
+/// `FlsFree`: release the slot, then run its cleanup callback for each
+/// thread's nonnull value through the task machinery. The slot is released
+/// first; the callbacks then run in TEB order on the calling thread.
+pub(super) fn fls_free(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    index: u32,
+) -> Result<CallbackStart, ExitReason> {
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    let Some(slot) = synch.fls_slots.remove(&index) else {
+        drop(synch);
+        state.fail(teb, ERROR_INVALID_PARAMETER, 0)?;
+        return Ok(CallbackStart::Return(0));
+    };
+    // The slot is released first; its callback then receives each
+    // thread's nonnull value, in TEB order, on the calling thread.
+    let mut values = Vec::new();
+    synch.fls_values.retain(|&(_, slot), value| {
+        if slot == index {
+            values.push(*value);
+        }
+        slot != index
+    });
+    if slot.callback == 0 || values.is_empty() {
+        return Ok(CallbackStart::Return(1));
+    }
+    let first = values.remove(0);
+    Ok(CallbackStart::Call {
+        task: Box::new(FlsCleanup {
+            callback: slot.callback,
+            values: values.into_iter(),
+        }),
+        entry: slot.callback,
+        args: [first, 0, 0, 0],
+    })
 }

@@ -73,6 +73,7 @@ exact revision and known limitations.
 
 - The ARM64 dynamic binary translator now lowers SSE4.2 CRC32 directly through AArch64 CRC32C instructions when runtime feature detection reports host support. Byte, word, dword and qword sources preserve x86 little-endian consumption, initial-CRC truncation, destination widths and fault-before-commit behavior; hosts without the extension keep the interpreter fallback (#2320).
 
+- The ARM64 dynamic binary translator now lowers legacy SSE4.1 PTEST directly for XMM register and checked memory operands. The scalar two-qword lowering preserves the unchanged destination, computes ZF from `destination AND source` and CF from `(NOT destination) AND source`, clears OF/SF/AF/PF, and commits no flags when the memory source faults. VEX and 256-bit forms remain outside this lowering; CPUID reporting is unchanged (#2353).
 - The ARM64 dynamic binary translator now lowers register-destination CMPXCHG directly for byte through qword widths. The lowering preserves exact comparison flags, high-byte access, partial-register rules, operand aliasing and the rule that equality does not write the accumulator; memory destinations and locked forms deliberately remain on the shared semantics pending a sound atomic guest-memory backing (#2324).
 
 ### Fixed

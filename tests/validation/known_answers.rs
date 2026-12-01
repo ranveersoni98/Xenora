@@ -2516,6 +2516,9 @@ mod review {
                 Some(ComputeOutputMemory::SharedIndexed) => {
                     metal.run_words_zeroed(&compiled.msl, xenora_shader::ENTRY_POINT, input)
                 }
+                Some(ComputeOutputMemory::FlatAperture) => {
+                    metal.run_words_flat(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                }
                 None => panic!("graphics pipeline returned for a compute fixture"),
             }
             .unwrap()

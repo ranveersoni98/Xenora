@@ -221,6 +221,18 @@ enum Insn {
         index: u8,
         returning: bool,
     },
+    FlatLoad {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
+    /// FLAT/GLOBAL write of `dwords` consecutive dwords through the per-lane
+    /// 64-bit address pair `addr` from consecutive VGPRs.
+    FlatStore {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
     WaitRead,
     WaitWrite,
     /// SMEM `s_buffer_load_dword`, `_x2` or `_x4` from the synthetic input
@@ -260,14 +272,49 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
         return Err("code exceeds limit".to_string());
     }
     let program = decode(code)?;
-    let initial_output = if uses_indexed_buffer_memory(&program) {
+    let flat_mode = program
+        .iter()
+        .any(|(_, insn)| matches!(insn, Insn::FlatLoad { .. } | Insn::FlatStore { .. }));
+    let mubuf_mode = program.iter().any(|(_, insn)| {
+        matches!(
+            insn,
+            Insn::Load { .. }
+                | Insn::Store { .. }
+                | Insn::AtomicAdd { .. }
+                | Insn::AtomicCmpSwap { .. }
+        )
+    });
+    if flat_mode
+        && program
+            .iter()
+            .any(|(_, insn)| matches!(insn, Insn::ImageSample { .. }))
+    {
+        return Err("flat and image memory cannot be mixed".to_string());
+    }
+    if flat_mode && mubuf_mode {
+        return Err("flat and buffer vector memory cannot be mixed".to_string());
+    }
+    if program
+        .iter()
+        .filter(|(_, insn)| matches!(insn, Insn::FlatStore { .. }))
+        .count()
+        > 1
+    {
+        return Err("multiple flat store instructions".to_string());
+    }
+    let initial_output = if flat_mode || uses_indexed_buffer_memory(&program) {
         0
     } else {
         OUTPUT_POISON
     };
-    let mut memory = vec![initial_output; input.len()];
-    let mut normal_writes = vec![false; input.len()];
-    let mut atomic_writes = vec![false; input.len()];
+    let words = if flat_mode {
+        4 * input.len()
+    } else {
+        input.len()
+    };
+    let mut memory = vec![initial_output; words];
+    let mut normal_writes = vec![false; words];
+    let mut atomic_writes = vec![false; words];
     for (wave_index, wave) in input.chunks(32).enumerate() {
         run_wave(
             &program,
@@ -376,6 +423,37 @@ impl WriteProof {
         Ok(())
     }
 
+    fn prove_flat(&self, addr: u8, width: u8, store: bool, offset: usize) -> Result<(), String> {
+        let high = self.registers[usize::from(addr) + 1]
+            .as_ref()
+            .ok_or_else(|| format!("{offset:#x}: flat aperture selector is not a constant"))?;
+        if high.iter().any(|value| *value != u32::from(store)) {
+            return Err(format!("{offset:#x}: invalid flat aperture"));
+        }
+        let low = self.registers[usize::from(addr)]
+            .as_ref()
+            .ok_or_else(|| format!("{offset:#x}: flat address is not provably affine"))?;
+        let bytes = u64::from(width) * 4;
+        let mut occupied = std::collections::BTreeSet::new();
+        for (lane, &value) in low.iter().enumerate() {
+            let start = u64::from(value);
+            // The smallest dispatch containing this lane determines the range.
+            if !start.is_multiple_of(bytes) || start + bytes > 16 * (lane as u64 + 1) {
+                return Err(format!(
+                    "{offset:#x}: flat address not aligned and in range"
+                ));
+            }
+            if store {
+                for word in start / 4..(start + bytes) / 4 {
+                    if !occupied.insert(word) {
+                        return Err(format!("{offset:#x}: overlapping flat output writes"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn step(
         &mut self,
         insn: Insn,
@@ -388,6 +466,8 @@ impl WriteProof {
                 insn,
                 Insn::Load { .. }
                     | Insn::Store { .. }
+                    | Insn::FlatLoad { .. }
+                    | Insn::FlatStore { .. }
                     | Insn::AtomicAdd { .. }
                     | Insn::AtomicCmpSwap { .. }
             )
@@ -409,6 +489,14 @@ impl WriteProof {
         };
         let (dst, proof) = match insn {
             Insn::Store { index, width, .. } => return self.write(index, width.span(), offset),
+            Insn::FlatLoad { data, addr, dwords } => {
+                self.prove_flat(addr, dwords, false, offset)?;
+                self.clear(data, usize::from(dwords));
+                return Ok(());
+            }
+            Insn::FlatStore { addr, dwords, .. } => {
+                return self.prove_flat(addr, dwords, true, offset);
+            }
             Insn::AtomicAdd {
                 data,
                 index,
@@ -514,7 +602,10 @@ fn run_wave(
     normal_writes: &mut [bool],
     atomic_writes: &mut [bool],
 ) -> Result<(), String> {
-    let indexed = uses_indexed_buffer_memory(program);
+    let indexed = uses_indexed_buffer_memory(program)
+        || program
+            .iter()
+            .any(|(_, insn)| matches!(insn, Insn::FlatLoad { .. } | Insn::FlatStore { .. }));
     let mut write_proof = indexed.then(WriteProof::new);
     let mut scalar_dynamic = [false; 128];
     let mut scc_dynamic = false;
@@ -673,7 +764,7 @@ fn run_wave(
                         || lane.pending_ds.is_some()
                     {
                         lane.error = Some(format!("{offset:#x}: outstanding transfer at end"));
-                    } else if !lane.store_executed {
+                    } else if memory.len() == buffer.len() && !lane.store_executed {
                         lane.error = Some(format!("{offset:#x}: missing output store"));
                     }
                 }
@@ -1896,6 +1987,8 @@ fn lane_step(
         match insn {
             Insn::Load { .. }
             | Insn::Store { .. }
+            | Insn::FlatLoad { .. }
+            | Insn::FlatStore { .. }
             | Insn::AtomicAdd { .. }
             | Insn::AtomicCmpSwap { .. } => {
                 return Err(format!(
@@ -2123,6 +2216,79 @@ fn lane_step(
             }
             return Ok(());
         }
+        Insn::FlatLoad { data, addr, dwords } => {
+            if data == 0 || lane.pending_read.is_some() {
+                return Err(format!("{offset:#x}: invalid or overlapping load"));
+            }
+            let low = read_vgpr(lane, addr, offset)?;
+            let high = read_vgpr(lane, addr + 1, offset)?;
+            if high != 0 {
+                return Err(format!("{offset:#x}: flat load outside the input aperture"));
+            }
+            let width = u32::from(dwords) * 4;
+            if !low.is_multiple_of(width) {
+                return Err(format!("{offset:#x}: misaligned flat address"));
+            }
+            for component in 0..dwords {
+                check_destination(data + component, pending_read, lane.pending_ds, offset)?;
+            }
+            let word = u64::from(low / 4);
+            let mut values = [0; 4];
+            for component in 0..u64::from(dwords) {
+                let slot = word + component;
+                if slot >= (input.len() * 4) as u64 {
+                    return Err(format!("{offset:#x}: flat address outside the aperture"));
+                }
+                values[component as usize] = input.get(slot as usize).copied().unwrap_or(0);
+            }
+            lane.pending_read = Some(PendingRead {
+                base: data,
+                width: if dwords == 4 {
+                    LoadWidth::Dwordx4
+                } else {
+                    LoadWidth::Dword
+                },
+                values,
+            });
+            return Ok(());
+        }
+        Insn::FlatStore { data, addr, dwords } => {
+            let low = read_vgpr(lane, addr, offset)?;
+            let high = read_vgpr(lane, addr + 1, offset)?;
+            if high != 1 {
+                return Err(format!(
+                    "{offset:#x}: flat store outside the output aperture"
+                ));
+            }
+            let width = u32::from(dwords) * 4;
+            if !low.is_multiple_of(width) {
+                return Err(format!("{offset:#x}: misaligned flat address"));
+            }
+            let word = u64::from(low / 4);
+            let mut values = Vec::new();
+            for component in 0..dwords {
+                values.push(read_vgpr(lane, data + component, offset)?);
+            }
+            for (component, value) in values.into_iter().enumerate() {
+                let slot = word + component as u64;
+                if slot >= memory.len() as u64 {
+                    return Err(format!("{offset:#x}: flat address outside the aperture"));
+                }
+                let slot = slot as usize;
+                if normal_writes[slot] {
+                    return Err(format!("{offset:#x}: overlapping flat output writes"));
+                }
+                normal_writes[slot] = true;
+                memory[slot] = value;
+            }
+            if lane.pending_write {
+                return Err(format!("{offset:#x}: multiple output writes"));
+            }
+            lane.pending_write = true;
+            lane.store_executed = true;
+            return Ok(());
+        }
+
         Insn::WaitRead => {
             if let Some(pending) = lane.pending_read.take() {
                 match pending.width {
@@ -3415,6 +3581,45 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             };
             return Ok((insn, 8));
         }
+    }
+    // FLAT (SEG 0) and GLOBAL (SEG 2) dword and dwordx4 loads and stores:
+    // zero immediate offset, null SADDR, every cache-control bit clear.
+    if first & 0xfc00_0000 == 0xdc00_0000 {
+        // SEG is 0 (flat) or 2 (global); OFFSET, DLC, LDS, GLC and SLC clear.
+        if first & 0x0003_3fff != 0 || !matches!(first & 0xc000, 0 | 0x8000) {
+            return Err(fail("flat operand outside the synthetic space"));
+        }
+        let op = (first >> 18) & 0x7f;
+        let (load, dwords) = match op {
+            12 => (true, 1_u8),
+            14 => (true, 4),
+            28 => (false, 1),
+            30 => (false, 4),
+            _ => {
+                return Err(fail("unsupported flat opcode"));
+            }
+        };
+        let second = word(code, offset + 4)?;
+        let bytes = second.to_le_bytes();
+        let (addr, data_field, saddr, vdst) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+        if saddr != 0x7d {
+            return Err(fail("flat scalar address is not null"));
+        }
+        if load && data_field != 0 || !load && vdst != 0 {
+            return Err(fail("malformed flat memory operands"));
+        }
+        let data = if load { vdst } else { data_field };
+        if usize::from(data) + usize::from(dwords) > 256 || addr == u8::MAX {
+            return Err(fail("flat register range exceeds the file"));
+        }
+        return Ok((
+            if load {
+                Insn::FlatLoad { data, addr, dwords }
+            } else {
+                Insn::FlatStore { data, addr, dwords }
+            },
+            8,
+        ));
     }
     if first & 0xfe01_fe00 == 0x7e00_0200 {
         let dst = (first >> 17) as u8;

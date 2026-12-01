@@ -76,6 +76,49 @@ cargo build --release -p xenora-benchmarks
 MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 ./target/release/xenora-bench --reps 7
 ```
 
+## Metal binary32 intrinsic precision probes
+
+On Apple Silicon with macOS 15 or later, Xcode 16 or later and Python 3, run
+the six precision comparisons with 4,096 cases each.
+
+```sh
+sh benchmarks/metal_intrinsics/run-precision.sh 4096
+```
+
+The script compiles each Metal source in a separate process with the same host
+math settings and enables Metal API and shader validation. Both variants of an
+operation read the same little-endian binary32 input pairs. The Python generator
+computes a high-precision reference independently with 160-digit decimal
+arithmetic. The inputs are exact binary32 values. Decimal division and power
+approximate nonterminating or irrational mathematical results. The reference
+precision also preserves exact binary32 boundary values.
+The analyzer divides each absolute error by the binary32 spacing in the binade
+of the expected result's magnitude and reports it in units in the last place
+(ULP). The report counts nonzero errors up to and including one ULP separately
+from errors exceeding one ULP. The high-precision reference stays unrounded
+to binary32. The script prints the directory under `artifacts/` containing the
+corpora, raw GPU outputs, logs and per-kernel JSON reports. The launcher also
+records the Metal device, operating system, compiler math mode, validation
+settings, tool versions and native executable architecture. Set `PYTHON_BIN` to select the
+Python interpreter. Apple documents the safe math mode and precise function
+selection in the [Metal compile options](https://developer.apple.com/documentation/metal/mtlcompileoptions/mathmode).
+
+The reciprocal comparison fixes the numerator to `1.0` and samples both signs
+of binary32 normal denominators with unbiased exponents from −126 through 125.
+It also tests both signs of `2^126` exactly. These limits cover the denominators
+whose exact reciprocals stay in the normal range. The reciprocal invocations
+produce separate readback and report files from the two-input division
+comparisons.
+
+The probe measures accuracy on the sampled finite, normal-range results. It
+excludes a guarantee over all binary32 inputs, special values, or other GPU
+families. The high-precision reference is independent of Metal. Native
+readback on a named host is class A evidence for that host and corpus, and
+independent acceptance requires review of the raw outputs and reference.
+
+Use the benchmark protocol above for throughput measurements. The precision
+run keeps validation enabled and uses the launcher only to capture results.
+
 ## Startup distributions
 
 `xenora-bench startup` measures what it costs to get one fixture result from

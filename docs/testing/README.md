@@ -52,18 +52,20 @@ stack. The commands below run the same original bytes with direct links enabled
 and disabled.
 
 ```sh
-for mode in off on; do
-  MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 \
+MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 \
   XENORA_DBT_BENCH_WORKLOAD=call-return-loop \
-  XENORA_DBT_BENCH_LINKING="$mode" \
-  XENORA_DBT_BENCH_SAMPLES=101 XENORA_DBT_BENCH_WARMUP=10 \
+  XENORA_DBT_BENCH_LINKING=paired \
+  XENORA_DBT_BENCH_SAMPLES=100 XENORA_DBT_BENCH_WARMUP=10 \
   XENORA_DBT_BENCH_BUILD_LABEL=bench \
-  XENORA_DBT_BENCH_JSON="artifacts/call-$mode.json" \
+  XENORA_DBT_BENCH_JSON=artifacts/call \
   cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
-done
-XENORA_DBT_BENCH_COMPARE=artifacts/call-off.json,artifacts/call-on.json \
+XENORA_DBT_BENCH_COMPARE=artifacts/call.off.json,artifacts/call.on.json \
   cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
 ```
+
+Each paired round executes both modes and alternates their order in the next
+round. Exports append `.off.json` and `.on.json` to the supplied path. The
+separate `on` and `off` modes remain available.
 
 Set `XENORA_DBT_BENCH_PROFILE=1` to include a separately instrumented cold and
 warm execution. Translation timing is part of block selection, and native
@@ -74,7 +76,8 @@ An exploratory run against translator revision `f3dbcd58e` used an Apple M1
 Max with macOS 27.2.1, Rust 1.100.0, the bench profile, AC power and validation
 layers off. The machine had substantial concurrent load, so repeat interleaved
 runs on an idle host before drawing elapsed-time conclusions. Both modes
-passed the guest checks for 11 measured samples after two warm-up samples.
+passed the guest checks in separate runs of 11 measured samples after two
+warm-up samples, before the paired mode was added.
 
 | Warm DBT metric | Links off | Links on |
 | --- | ---: | ---: |
@@ -87,6 +90,15 @@ passed the guest checks for 11 measured samples after two warm-up samples.
 
 These modes measure the static linking already present in that translator. The
 benchmark candidate changes measurement and coverage only.
+
+A subsequent alternating run on translator base `5fa288ebf` recorded 100
+samples per mode after 10 warm-up rounds, on the same M1 Max with validation
+off and AC power. The one-minute host load average was 6.82. The interpreter
+control medians differed by 0.13%. Warm DBT medians were 380.625 µs (IQR
+7.197 µs, 39.42 million instructions/s) with links off and 154.292 µs (IQR
+3.041 µs, 97.24 million instructions/s) with links on. The checked dispatch
+and link counts matched the table above. The native execution is local class
+A evidence for these synthetic runs. Host load limits elapsed-time conclusions.
 
 For import dispatch, run `cargo bench --locked -j 4 -p xenora-loader --bench
 service_dispatch`. On the same host, the synthetic registered import verified
@@ -146,7 +158,7 @@ The elapsed time includes startup and any input idle time. The underlying loader
 not yet publish DBT and host-service timing snapshots at frame boundaries,
 so these counters cannot be used to divide a frame interval between the two.
 
-A local Apple M1 Max debug run with both Metal validation layers enabled
+A local Apple M1 Max debug run with both Metal validation layers enabled (class A native readback)
 completed two original 4×3 frames with unchanged frame digests. It reported
 input-to-presentation intervals of 7.384 ms and 2.121 ms, a second presentation
 interval of 2.307 ms, and Metal callback durations of 6.509 ms and 1.942 ms

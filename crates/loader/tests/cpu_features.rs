@@ -19,8 +19,7 @@
 use xenora_loader::cpu::{
     CPUID_BMI1, CPUID_CMOV, CPUID_CMPXCHG16B, CPUID_CX8, CPUID_LAHF_SAHF, CPUID_LONG_MODE,
     CPUID_LZCNT, CPUID_MOVBE, CPUID_POPCNT, CPUID_RDTSCP, CPUID_TSC, CpuState, ExitReason,
-    Interpreter, RFlags,
-    cpuid,
+    Interpreter, RFlags, cpuid,
 };
 use xenora_loader::dbt::DbtEngine;
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 904] = [
+pub static SERVICES: [ServiceMetadata; 905] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -9960,6 +9960,17 @@ pub static SERVICES: [ServiceMetadata; 904] = [
         reference: "synchapi.h SleepEx",
         tests: &["runtime_sysinfo::sleeping_advances_the_injected_clock"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlushProcessWriteBuffers",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll", "api-ms-win-core-processthreads-l1-1-1.dll", "api-ms-win-core-processthreads-l1-1-2.dll", "api-ms-win-core-processthreads-l1-1-3.dll", "api-ms-win-core-processthreads-l1-1-4.dll", "api-ms-win-core-processthreads-l1-1-5.dll", "api-ms-win-core-processthreads-l1-1-6.dll", "api-ms-win-core-processthreads-l1-1-7.dll", "api-ms-win-core-processthreads-l1-1-8.dll", "kernelbase.dll"],
+        failure: "never of its own",
+        reference: "processthreadsapi.h FlushProcessWriteBuffers",
+        tests: &["runtime_process_diagnostics::canonical_services_find_the_main_image_and_record_a_barrier", "runtime_process_diagnostics::documented_api_sets_resolve_to_the_synthetic_services"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -17881,6 +17892,13 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::sleep_ex(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlushProcessWriteBuffers", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::flush_process_write_buffers(&mut context)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

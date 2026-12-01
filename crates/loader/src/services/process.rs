@@ -17,18 +17,6 @@ use crate::memory::GuestMemory;
 use std::sync::Arc;
 
 const PROCESS_THREADS_API: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
-/// API sets listed for `FlushProcessWriteBuffers` on its Microsoft Learn page.
-const FLUSH_WRITE_BUFFERS_APIS: [&str; 9] = [
-    PROCESS_THREADS_API,
-    "api-ms-win-core-processthreads-l1-1-1.dll",
-    "api-ms-win-core-processthreads-l1-1-2.dll",
-    "api-ms-win-core-processthreads-l1-1-3.dll",
-    "api-ms-win-core-processthreads-l1-1-4.dll",
-    "api-ms-win-core-processthreads-l1-1-5.dll",
-    "api-ms-win-core-processthreads-l1-1-6.dll",
-    "api-ms-win-core-processthreads-l1-1-7.dll",
-    "api-ms-win-core-processthreads-l1-1-8.dll",
-];
 const UCRT: &str = "ucrtbase.dll";
 const CRT_RUNTIME_API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
 /// The exit code `abort` ends the process with (Microsoft Learn, "abort").
@@ -354,6 +342,13 @@ fn create_process(
 
 // ---- typed process-query services, one per catalog handler ----
 
+/// FlushProcessWriteBuffers records one synthetic barrier of hardware memory
+/// ordering exactly as documented.
+pub(super) fn flush_process_write_buffers_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    state.flush_process_write_buffers();
+    Ok(0)
+}
+
 /// OpenProcess opens the machine's processes exactly as documented: its one
 /// process and its spawned children; any other id does not exist.
 pub(super) fn open_process_typed(
@@ -519,16 +514,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // sequential-consistency fence and records the request in a generation
     // counter. It is partial, not an interprocessor-interrupt model or a claim
     // of hardware memory ordering.
-    let barrier = Arc::clone(state);
-    registry.register(KERNEL32, "FlushProcessWriteBuffers", move |_, _, _| {
-        barrier.flush_process_write_buffers();
-        Ok(0)
-    });
-    for api_set in FLUSH_WRITE_BUFFERS_APIS {
-        registry.alias(api_set, KERNEL32, "FlushProcessWriteBuffers");
-    }
-    registry.alias("kernelbase.dll", KERNEL32, "FlushProcessWriteBuffers");
-    registry.set_status(KERNEL32, "FlushProcessWriteBuffers", ServiceStatus::Partial);
 
     // TerminateProcess on the current-process pseudo-handle ends the guest with
     // that status, as ExitProcess does, and does not return. There is no other
@@ -757,13 +742,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        FLUSH_WRITE_BUFFERS_APIS, KERNEL32, parse_command_line, read_environment_block, register,
-    };
+    use super::{KERNEL32, parse_command_line, read_environment_block};
     use crate::cpu::CpuState;
     use crate::import_table::ImportName;
     use crate::imports::{ImportRegistry, Win64Args};
     use crate::memory::GuestMemory;
+    use crate::services::register_standard_services;
 
     fn memory_with(block: &[u8]) -> GuestMemory {
         let mut memory = GuestMemory::new();
@@ -916,10 +900,10 @@ mod tests {
     fn flush_process_write_buffers_records_each_synthetic_barrier() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut registry = ImportRegistry::new();
-        register(&mut registry, &state);
+        register_standard_services(&mut registry, state.clone());
         assert_eq!(state.process_barrier_epoch.load(Ordering::SeqCst), 0);
 
-        for module in [KERNEL32, FLUSH_WRITE_BUFFERS_APIS[8]] {
+        for module in [KERNEL32, "api-ms-win-core-processthreads-l1-1-8.dll"] {
             let service = registry
                 .resolve(
                     module,

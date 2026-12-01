@@ -207,6 +207,7 @@ enum Op {
     CarryMask {
         flag: Value,
         exec: u32,
+        exec_runtime: Option<Value>,
     },
     ScalarBranch {
         target: usize,
@@ -227,6 +228,10 @@ enum Op {
         abs: u8,
         neg: u8,
         exec: u32,
+        /// The run-time EXEC mask when the compare executes under one: the
+        /// per-lane gate of the recomputation loop reads this wave-uniform
+        /// value instead of the compile-time `exec` constant.
+        exec_runtime: Option<Value>,
     },
     /// A wave-uniform SOPC or SOPK compare with a run-time operand: the SCC bit.
     ScalarTest {
@@ -1799,7 +1804,11 @@ pub fn compile_with(
                     operation.expression(&thread, "", "(index & 31u)")
                 ),
             ),
-            Op::CarryMask { flag, exec } => {
+            Op::CarryMask {
+                flag,
+                exec,
+                exec_runtime,
+            } => {
                 let _ = writeln!(
                     ir,
                     "{offset:04x}: {dest} = wave.carry {flag} exec=0x{exec:08x}"
@@ -1810,6 +1819,7 @@ pub fn compile_with(
                     &uniform,
                     index,
                     exec,
+                    exec_runtime,
                     vec![flag],
                     |name| name(flag),
                 );
@@ -1825,6 +1835,7 @@ pub fn compile_with(
                 abs,
                 neg,
                 exec,
+                exec_runtime,
             } => {
                 let target = match sdst {
                     None => String::new(),
@@ -1854,6 +1865,7 @@ pub fn compile_with(
                     &uniform,
                     index,
                     exec,
+                    exec_runtime,
                     inputs,
                     |name| {
                         let (left, right) = if let Some((hi0, hi1)) = high {
@@ -1953,12 +1965,14 @@ pub fn compile_with(
 /// recomputes the lane-dependent operands of each lane of its own RDNA wave
 /// (dispatch indices `(index & ~31) + n`) from those lanes' input words.
 /// Absent lanes of a final partial wave contribute 0.
+#[allow(clippy::too_many_arguments)]
 fn emit_lane_mask(
     msl: &mut String,
     operations: &[(usize, Op)],
     uniform: &[bool],
     index: usize,
     exec: u32,
+    exec_runtime: Option<Value>,
     mut pending: Vec<Value>,
     predicate: impl FnOnce(&dyn Fn(Value) -> String) -> String,
 ) {
@@ -1992,9 +2006,13 @@ fn emit_lane_mask(
             );
         }
     }
+    let gate = match exec_runtime {
+        Some(mask) => format!("({mask} >> lane)"),
+        None => format!("(0x{exec:08x}u >> lane)"),
+    };
     let _ = writeln!(
         msl,
-        "        uint pass = {};\n        {dest} |= ((0x{exec:08x}u >> lane) & pass) << lane;\n    }}",
+        "        uint pass = {};\n        {dest} |= ({gate} & pass) << lane;\n    }}",
         predicate(&name)
     );
 }
@@ -3136,22 +3154,6 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         {
             return Err(error("vector memory requires full Wave32 EXEC"));
         }
-        if exec_runtime.is_some() {
-            let writes_lane_mask = match instruction.instruction {
-                Instruction::VectorCompare { .. } | Instruction::VectorCompareVop3 { .. } => true,
-                Instruction::VectorAlu { op, .. } => op.writes_vcc(),
-                Instruction::VectorCarryVop3 { .. } => true,
-                _ => false,
-            };
-            if writes_lane_mask {
-                // Lane-mask production under a run-time EXEC needs the
-                // recomputation gate extended to run-time masks: future work,
-                // documented in docs/shaders/exec-divergence.md.
-                return Err(error(
-                    "lane-mask writes under a run-time EXEC are not yet supported",
-                ));
-            }
-        }
         if let Instruction::BufferLoad { resource, .. }
         | Instruction::BufferStore { resource, .. } = instruction.instruction
         {
@@ -4090,6 +4092,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         abs,
                         neg,
                         exec,
+                        exec_runtime,
                     },
                 ));
                 facts.push(KnownBits::UNKNOWN);
@@ -4248,7 +4251,14 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     ));
                     facts.push(KnownBits::UNKNOWN);
                     lane_vcc = Some(Value(operations.len()));
-                    operations.push((offset, Op::CarryMask { flag, exec }));
+                    operations.push((
+                        offset,
+                        Op::CarryMask {
+                            flag,
+                            exec,
+                            exec_runtime,
+                        },
+                    ));
                     facts.push(KnownBits::UNKNOWN);
                     scalars[VCC_LO] = ScalarValue::Uninitialized;
                     scalars[VCC_HI] = ScalarValue::Uninitialized;
@@ -4312,7 +4322,14 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             ));
                             facts.push(KnownBits::UNKNOWN);
                             lane_vcc = Some(Value(operations.len()));
-                            operations.push((offset, Op::CarryMask { flag, exec }));
+                            operations.push((
+                                offset,
+                                Op::CarryMask {
+                                    flag,
+                                    exec,
+                                    exec_runtime,
+                                },
+                            ));
                             facts.push(KnownBits::UNKNOWN);
                             scalars[VCC_LO] = ScalarValue::Uninitialized;
                             scalars[VCC_HI] = ScalarValue::Uninitialized;
@@ -4650,9 +4667,14 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             mask: map(mask),
             flag,
         },
-        Op::CarryMask { flag, exec } => Op::CarryMask {
+        Op::CarryMask {
+            flag,
+            exec,
+            exec_runtime,
+        } => Op::CarryMask {
             flag: map(flag),
             exec,
+            exec_runtime: exec_runtime.map(&map),
         },
         Op::LaneMask {
             op,
@@ -4664,6 +4686,7 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             abs,
             neg,
             exec,
+            exec_runtime,
         } => Op::LaneMask {
             op,
             name,
@@ -4674,6 +4697,7 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             abs,
             neg,
             exec,
+            exec_runtime: exec_runtime.map(&map),
         },
         Op::RuntimeBranch { test, mask, target } => Op::RuntimeBranch {
             test,

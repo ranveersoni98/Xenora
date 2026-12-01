@@ -90,6 +90,8 @@ exact revision and known limitations.
 
 - Microsoft x64 EH3 now supports distinct synchronous scalar exceptions nested inside active catches. Xenora distinguishes each catch invocation frame from the parent object frame used by compiler funclets, selects the innermost active scalar exception for operandless `throw;`, and releases canonical scalar storage both when a nested handler returns normally and when an escaping exception abandons a catch. Original compiled witnesses cover same-function and cross-function nesting, innermost rethrow selection, same-object nested rethrow returning to a live outer handler, and heap-object release. Nested non-scalar objects, inconsistent scalar destructor metadata, recursive funclet ambiguity and consolidation remain explicit refusals (#2070).
 
+- An original freestanding streaming-archive guest now exercises multi-megabyte chunked I/O end to end: explicit-offset overlapped writes and reads, FIFO completion packets, a paging-backed shared memory view, four cooperative guest threads decompressing disjoint chunks, and independent standard 64-bit FNV-1a and raw-length validation at scheduler quanta 1 and 64. The current overlapped service completes transfers immediately before queueing packets, so this is API/completion integration evidence rather than deferred device-I/O or host-parallel proof (#2331).
+
 ### Fixed
 
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).

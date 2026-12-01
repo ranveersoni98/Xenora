@@ -9,7 +9,7 @@
 //! `CoTaskMemFree`, `CoTaskMemRealloc`), the `COINIT` enumeration, and
 //! `propidl.h` for the `PROPVARIANT` layout and `PropVariantClear`.
 //!
-//! The normal runtime has no class registry. An explicitly enabled synthetic
+//! The runtime exposes a limited WASAPI activation route. An explicitly enabled synthetic
 //! fixture supplies one class for local host-vtable tests. `PropVariantClear`
 //! serves value types and task-allocated strings, GUIDs and binary blobs.
 //! Interface and BSTR ownership need separate release paths.
@@ -335,8 +335,7 @@ pub(crate) fn co_task_mem_realloc(
     }
 }
 
-/// `CoCreateInstance`: no class is registered, so the documented
-/// `REGDB_E_CLASSNOTREG` is the honest answer.
+/// `CoCreateInstance`: activate one of the supported local classes.
 pub(crate) fn co_create_instance(
     context: &mut ServiceContext<'_>,
     clsid: u64,
@@ -366,6 +365,17 @@ pub(crate) fn co_create_instance(
         .memory
         .read_bytes(iid, &mut interface)
         .map_err(fault)?;
+    if let Some(result) = super::wasapi::activate(
+        context.state,
+        context.memory,
+        &class,
+        &interface,
+        outer,
+        class_context,
+        object,
+    ) {
+        return Ok(result as i32);
+    }
     if let Some(result) = super::com_fixture::activate(
         context.state,
         context.memory,
@@ -565,7 +575,7 @@ pub(crate) fn prop_variant_clear(context: &mut ServiceContext<'_>, variant: u64)
 }
 
 /// The task allocator's heap, created on first use.
-fn task_heap(state: &ServicesState, memory: &mut GuestMemory) -> Option<u64> {
+pub(super) fn task_heap(state: &ServicesState, memory: &mut GuestMemory) -> Option<u64> {
     let stored = state.com().task_heap;
     if let Some(heap) = stored
         && memory.has_heap(heap)

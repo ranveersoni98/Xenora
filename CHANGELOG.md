@@ -52,9 +52,12 @@ exact revision and known limitations.
   VOP1 conversion kernels in both interpreters and the compiler. The conversion
   suite grows to 140 CPU cases per interpreter (sixteen VOP3 sweeps per
   direction) and 140 native Metal cases in 108 programs; a new fixture and
-  tracked goldens cover the round trip. The LLVM three-way check is blocked by
-  the decoder test harness corruption on main (#2246/#2281), not by these
-  forms. Independent acceptance remains pending (#2336).
+  tracked goldens cover the round trip. The translated graphics stages accept
+  the same encodings through the VOP3 unary lift; a new pixel fixture narrows
+  0.25 to binary16 and widens it back (64/64/64/255), and all 30 translated
+  graphics tests pass. The LLVM three-way check is blocked by the decoder test
+  harness corruption on main (#2246/#2281), not by these forms. Independent
+  acceptance remains pending (#2336).
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 

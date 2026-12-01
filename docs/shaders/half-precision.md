@@ -208,7 +208,10 @@ native Metal cases in 164 programs; the fixture and three-way comparison reach
 reuse the same exact conversion kernels as the VOP1 forms; SGPR and literal
 sources stay outside the bounded VOP3 rule. The conversion suite grows to 140
 CPU cases per interpreter, including sixteen VOP3 sweeps for each direction,
-and 140 native Metal cases in 108 programs.
+and 140 native Metal cases in 108 programs. The translated graphics stages
+accept the same VOP3 encodings; the render test
+`translated_vop3_conversion_pixel_shader` narrows an interpolated 0.25 to
+binary16 and widens it back (64/64/64/255).
 
 ## Graphics stages
 

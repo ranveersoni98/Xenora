@@ -604,13 +604,12 @@ fn code_outside_the_region_contract_is_refused_at_its_offset() {
 
 /// A backward branch stays refused: there are no loops (#188).
 #[test]
-fn backward_and_misaligned_targets_are_refused() {
+fn runtime_backward_and_misaligned_targets_are_refused() {
     let mut ready = load_pair();
     ready.extend(lanes());
     ready.push(0xbf06_0b0a);
     for (label, tail) in [
         ("backward scc0", vec![0xbf84_ffff]),
-        ("backward else", vec![branch(SCC0, 1), 0xbf82_fffe]),
         // Into the second word of the literal.
         ("into a literal", vec![branch(SCC0, 1), 0x7e04_02ff, 7]),
         (

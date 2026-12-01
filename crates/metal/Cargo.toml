@@ -21,6 +21,11 @@ required-features = ["gpu-tests"]
 name = "sampler_texture"
 path = "tests/sampler_texture.rs"
 
+[[test]]
+name = "heap_resources"
+path = "tests/heap_resources.rs"
+required-features = ["gpu-tests"]
+
 [dev-dependencies]
 xenora-shader = { path = "../shader" }
 
@@ -43,12 +48,14 @@ objc2-metal = { version = "=0.3.2", default-features = false, features = [
     "MTLDepthStencil",
     "MTLDevice",
     "MTLEvent",
+    "MTLHeap",
     "MTLLibrary",
     "MTLPixelFormat",
     "MTLPipeline",
     "MTLRenderCommandEncoder",
     "MTLRenderPass",
     "MTLRenderPipeline",
+    "MTLResidencySet",
     "MTLResource",
     "MTLSampler",
     "MTLTexture",

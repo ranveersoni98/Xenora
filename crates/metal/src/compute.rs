@@ -19,8 +19,8 @@ use objc2_metal::{
     MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction, MTLGPUFamily, MTLLibrary,
     MTLMathFloatingPointFunctions, MTLMathMode, MTLOrigin, MTLPixelFormat, MTLRegion,
-    MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent, MTLSize,
-    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLResidencySet, MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent,
+    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use xenora_texture::{
     AddressMode, Bc1Upload, BcAlphaFormat, BcAlphaUpload, BcChannelFormat, BcChannelUpload,
@@ -237,11 +237,18 @@ impl MetalError {
     /// compression, which is a hardware capability, not an implementation fault.
     pub const BC_UNAVAILABLE: &'static str = "supportsBCTextureCompression";
 
+    /// Operation name when the Metal device or runtime lacks placement heaps or
+    /// `MTLResidencySet` support.
+    pub const RESIDENCY_UNAVAILABLE: &'static str = "residencySetUnsupported";
+
     /// Whether the device lacks a required capability, as opposed to a failure
     /// in Xenora's validation or Metal execution.
     #[must_use]
     pub fn is_capability_unavailable(&self) -> bool {
-        self.operation == Self::BC_UNAVAILABLE
+        matches!(
+            self.operation,
+            Self::BC_UNAVAILABLE | Self::RESIDENCY_UNAVAILABLE
+        )
     }
 
     pub(crate) fn new(operation: &'static str, detail: impl Into<String>) -> Self {
@@ -2010,6 +2017,67 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             .min(pipeline.maxTotalThreadsPerThreadgroup())
     }
 
+    pub(crate) fn run_resident_words(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &ProtocolObject<dyn MTLBuffer>,
+        output: &ProtocolObject<dyn MTLBuffer>,
+        word_count: usize,
+        residency_set: &ProtocolObject<dyn MTLResidencySet>,
+    ) -> Result<(), MetalError> {
+        if word_count == 0 || word_count > MAX_GRID_WORDS {
+            return Err(MetalError::new(
+                "grid bounds",
+                format!("expected 1 to {MAX_GRID_WORDS} resident compute words"),
+            ));
+        }
+        validate_source(source, &[entry])?;
+        let required_bytes = word_count
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| MetalError::new("buffer bounds", "word count byte size overflow"))?;
+        if input.length() < required_bytes || output.length() < required_bytes {
+            return Err(MetalError::new(
+                "buffer bounds",
+                "resident input or output buffer is smaller than the dispatched word count",
+            ));
+        }
+        let (pipeline, _, _) = self.prepare_compute_pipeline(source, entry)?;
+        let width_limit = self.pipeline_group_width_limit(&pipeline);
+        let group_width = MAX_THREADS_PER_GROUP.min(width_limit).max(1);
+        let group_count = word_count.div_ceil(group_width);
+
+        autoreleasepool(|_| {
+            let command = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| MetalError::new("commandBuffer", "failed to create buffer"))?;
+            if !command.respondsToSelector(sel!(useResidencySet:)) {
+                return Err(MetalError::new(
+                    MetalError::RESIDENCY_UNAVAILABLE,
+                    "MTLCommandBuffer lacks useResidencySet:",
+                ));
+            }
+            command.useResidencySet(residency_set);
+
+            let encoder = command.computeCommandEncoder().ok_or_else(|| {
+                MetalError::new("computeCommandEncoder", "failed to create compute encoder")
+            })?;
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: Input and output buffers stay retained on this thread until
+            // complete_command waits for GPU completion; indices 0 and 1 match the
+            // trusted MSL fixture ABI and neither slice aliases.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
+            }
+            encoder
+                .dispatchThreadgroups_threadsPerThreadgroup(size(group_count), size(group_width));
+            encoder.endEncoding();
+            complete_command(&command)
+        })
+    }
+
     fn new_buffer(
         &self,
         words: &[u32],
@@ -2167,7 +2235,9 @@ fn find_function(
         .ok_or_else(|| MetalError::new("newFunctionWithName", format!("missing entry {entry}")))
 }
 
-fn complete_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError> {
+pub(crate) fn complete_command(
+    command: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<(), MetalError> {
     command.commit();
     wait_command(command)
 }

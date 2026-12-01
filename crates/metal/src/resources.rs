@@ -1,0 +1,1048 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Heap-backed resident GPU resources with explicit ownership (`MTLHeap` +
+//! `MTLResidencySet`).
+//!
+//! Provides a bounded `MTLHeapType::Placement` allocator that creates
+//! `MTLBuffer` and `MTLTexture` resources at device-aligned heap offsets, tracks
+//! caller-supplied guest virtual addresses without treating them as host
+//! pointers, adds the backing heap to an `MTLResidencySet`, and releases heap
+//! intervals deterministically when owned handles drop.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::ptr::{NonNull, copy_nonoverlapping};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::sel;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
+    MTLCommandQueue, MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLOrigin, MTLPixelFormat,
+    MTLRegion, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceOptions, MTLSize,
+    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+};
+use xenora_texture::{SamplerError, TextureMetadata};
+
+use crate::texture_pipeline::Rgba8TextureDesc;
+use crate::{MetalError, NativeCompute, Rgba8MipLevel};
+
+/// Upper bound on one placement heap arena in bytes (64 MiB).
+pub const MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on concurrent live allocations tracked in one arena.
+pub const MAX_HEAP_ALLOCATIONS: usize = 1024;
+/// Minimum required alignment for guest virtual addresses recorded with allocations.
+pub const GUEST_ADDRESS_ALIGNMENT: u64 = 4;
+
+/// Opaque caller-supplied guest GPU virtual address. Never dereferenced or
+/// cast to a host pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GuestGpuAddress(pub u64);
+
+impl GuestGpuAddress {
+    /// Validate that the guest virtual address is nonzero and aligned, and
+    /// return its closed end `start + byte_len` without overflow.
+    fn checked_range(self, byte_len: usize) -> Result<u64, MetalError> {
+        if self.0 == 0 || !self.0.is_multiple_of(GUEST_ADDRESS_ALIGNMENT) {
+            return Err(MetalError::new(
+                "guest virtual address",
+                "guest virtual address must be nonzero and 4-byte aligned",
+            ));
+        }
+        let span = u64::try_from(byte_len)
+            .ok()
+            .filter(|&len| len > 0)
+            .ok_or_else(|| MetalError::new("allocation bounds", "invalid resource byte length"))?;
+        self.0.checked_add(span).ok_or_else(|| {
+            MetalError::new("guest virtual address", "guest address range overflows")
+        })
+    }
+}
+
+/// Unique allocation handle issued by [`HeapArena`], checked against release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeapResourceId(u64);
+
+/// Heap placement mode selector. Only [`HeapKind::Placement`] is supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapKind {
+    Placement,
+    Sparse,
+    Automatic,
+}
+
+/// Resource storage mode selector for heap placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapStorageKind {
+    Shared,
+    Private,
+    Managed,
+    Memoryless,
+}
+
+/// Memory contract selector. Console-specific physical/tiled ABIs are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryContract {
+    NativeMetal,
+    ConsoleContiguous,
+}
+
+/// Configuration for creating a bounded placement [`HeapArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapConfig {
+    pub size_bytes: usize,
+    pub kind: HeapKind,
+    pub storage: HeapStorageKind,
+    pub contract: MemoryContract,
+}
+
+impl HeapConfig {
+    /// Default bounded native placement heap with CPU+GPU `Shared` storage.
+    #[must_use]
+    pub const fn native_shared(size_bytes: usize) -> Self {
+        Self {
+            size_bytes,
+            kind: HeapKind::Placement,
+            storage: HeapStorageKind::Shared,
+            contract: MemoryContract::NativeMetal,
+        }
+    }
+
+    /// Bounded native placement heap with GPU-only `Private` storage.
+    #[must_use]
+    pub const fn native_private(size_bytes: usize) -> Self {
+        Self {
+            size_bytes,
+            kind: HeapKind::Placement,
+            storage: HeapStorageKind::Private,
+            contract: MemoryContract::NativeMetal,
+        }
+    }
+
+    fn validate(&self) -> Result<(MTLStorageMode, MTLResourceOptions), MetalError> {
+        match self.contract {
+            MemoryContract::NativeMetal => {}
+            MemoryContract::ConsoleContiguous => {
+                return Err(MetalError::new(
+                    "memory contract",
+                    "console-specific GPU memory ABIs are unsupported",
+                ));
+            }
+        }
+        match self.kind {
+            HeapKind::Placement => {}
+            HeapKind::Sparse => {
+                return Err(MetalError::new(
+                    "heap kind",
+                    "sparse Metal heaps are unsupported",
+                ));
+            }
+            HeapKind::Automatic => {
+                return Err(MetalError::new(
+                    "heap kind",
+                    "automatic heaps do not provide explicit placement offsets",
+                ));
+            }
+        }
+        if self.size_bytes == 0 || self.size_bytes > MAX_HEAP_BYTES {
+            return Err(MetalError::new(
+                "heap size",
+                format!("heap size must be between 1 and {MAX_HEAP_BYTES} bytes"),
+            ));
+        }
+        match self.storage {
+            HeapStorageKind::Shared => Ok((
+                MTLStorageMode::Shared,
+                MTLResourceOptions::StorageModeShared,
+            )),
+            HeapStorageKind::Private => Ok((
+                MTLStorageMode::Private,
+                MTLResourceOptions::StorageModePrivate,
+            )),
+            HeapStorageKind::Managed => Err(MetalError::new(
+                "storage mode",
+                "MTLStorageModeManaged is disallowed on Metal placement heaps",
+            )),
+            HeapStorageKind::Memoryless => Err(MetalError::new(
+                "storage mode",
+                "MTLStorageModeMemoryless is disallowed on Metal placement heaps",
+            )),
+        }
+    }
+}
+
+/// Allocation type recorded inside the heap arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapAllocationKind {
+    Buffer,
+    Texture,
+}
+
+/// Snapshot of live accounting in [`HeapArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapArenaStats {
+    pub capacity_bytes: usize,
+    pub used_bytes: usize,
+    pub available_bytes: usize,
+    pub free_range_count: usize,
+    pub active_allocations: usize,
+    pub residency_allocated_size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FreeRange {
+    offset: usize,
+    len: usize,
+}
+
+#[derive(Debug, Clone)]
+struct LiveAllocation {
+    offset: usize,
+    aligned_size: usize,
+    guest_address: GuestGpuAddress,
+    guest_end: u64,
+    kind: HeapAllocationKind,
+    buffer: Option<SendSync<Retained<ProtocolObject<dyn MTLBuffer>>>>,
+}
+
+#[derive(Debug, Clone)]
+struct SendSync<T>(T);
+
+// SAFETY: Metal heap, residency set, and buffer objects stored behind the
+// arena mutex are retained Objective-C objects; shared CPU buffer mutations
+// and arena bookkeeping occur only while holding the mutex or after GPU wait.
+unsafe impl<T> Send for SendSync<T> {}
+unsafe impl<T> Sync for SendSync<T> {}
+
+struct ArenaState {
+    device: SendSync<Retained<ProtocolObject<dyn MTLDevice>>>,
+    heap: SendSync<Retained<ProtocolObject<dyn MTLHeap>>>,
+    residency_set: SendSync<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    storage: MTLStorageMode,
+    resource_options: MTLResourceOptions,
+    capacity: usize,
+    used_bytes: usize,
+    next_id: u64,
+    free_ranges: Vec<FreeRange>,
+    live: BTreeMap<HeapResourceId, LiveAllocation>,
+    retired: BTreeSet<HeapResourceId>,
+}
+
+impl ArenaState {
+    fn alloc_interval(&mut self, size: usize, align: usize) -> Result<usize, MetalError> {
+        if size == 0 || !align.is_power_of_two() {
+            return Err(MetalError::new(
+                "heap alignment",
+                "allocation size must be nonzero and alignment must be a power of two",
+            ));
+        }
+        if self.live.len() >= MAX_HEAP_ALLOCATIONS {
+            return Err(MetalError::new(
+                "allocation limit",
+                format!("at most {MAX_HEAP_ALLOCATIONS} live allocations may share one heap"),
+            ));
+        }
+        for (index, range) in self.free_ranges.iter().copied().enumerate() {
+            let aligned = align_up(range.offset, align)?;
+            let end = aligned
+                .checked_add(size)
+                .ok_or_else(|| MetalError::new("heap bounds", "aligned offset overflowed"))?;
+            let range_end = range.offset + range.len;
+            if end <= range_end {
+                self.free_ranges.remove(index);
+                let mut insert_at = index;
+                if aligned > range.offset {
+                    self.free_ranges.insert(
+                        insert_at,
+                        FreeRange {
+                            offset: range.offset,
+                            len: aligned - range.offset,
+                        },
+                    );
+                    insert_at += 1;
+                }
+                if end < range_end {
+                    self.free_ranges.insert(
+                        insert_at,
+                        FreeRange {
+                            offset: end,
+                            len: range_end - end,
+                        },
+                    );
+                }
+                self.used_bytes += size;
+                return Ok(aligned);
+            }
+        }
+        Err(MetalError::new(
+            "heap exhausted",
+            format!(
+                "requested {size} bytes aligned to {align} B with {} B used of {} B",
+                self.used_bytes, self.capacity
+            ),
+        ))
+    }
+
+    fn free_interval(&mut self, offset: usize, size: usize) {
+        self.used_bytes = self.used_bytes.saturating_sub(size);
+        let pos = self
+            .free_ranges
+            .partition_point(|range| range.offset < offset);
+        self.free_ranges
+            .insert(pos, FreeRange { offset, len: size });
+        // Coalesce right neighbor, then left neighbor.
+        if pos + 1 < self.free_ranges.len()
+            && self.free_ranges[pos].offset + self.free_ranges[pos].len
+                == self.free_ranges[pos + 1].offset
+        {
+            self.free_ranges[pos].len += self.free_ranges[pos + 1].len;
+            self.free_ranges.remove(pos + 1);
+        }
+        if pos > 0
+            && self.free_ranges[pos - 1].offset + self.free_ranges[pos - 1].len
+                == self.free_ranges[pos].offset
+        {
+            self.free_ranges[pos - 1].len += self.free_ranges[pos].len;
+            self.free_ranges.remove(pos);
+        }
+    }
+
+    fn check_guest_range(
+        &self,
+        guest_addr: GuestGpuAddress,
+        guest_end: u64,
+    ) -> Result<(), MetalError> {
+        for alloc in self.live.values() {
+            if guest_addr.0 < alloc.guest_end && alloc.guest_address.0 < guest_end {
+                return Err(MetalError::new(
+                    "guest virtual address",
+                    format!(
+                        "guest range {:#x}..{:#x} overlaps live allocation at {:#x}..{:#x}",
+                        guest_addr.0, guest_end, alloc.guest_address.0, alloc.guest_end
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn release_id(&mut self, id: HeapResourceId) {
+        if let Some(entry) = self.live.remove(&id) {
+            self.free_interval(entry.offset, entry.aligned_size);
+            self.retired.insert(id);
+        }
+    }
+}
+
+impl Drop for ArenaState {
+    fn drop(&mut self) {
+        self.residency_set.0.endResidency();
+        self.residency_set.0.removeAllAllocations();
+        self.residency_set.0.commit();
+    }
+}
+
+/// Bounded native Metal placement heap paired with a committed `MTLResidencySet`.
+pub struct HeapArena {
+    state: Arc<Mutex<ArenaState>>,
+}
+
+impl HeapArena {
+    /// Allocate a bounded placement `MTLHeap` and bind it into an `MTLResidencySet`.
+    pub fn new(compute: &NativeCompute, config: HeapConfig) -> Result<Self, MetalError> {
+        let (storage, resource_options) = config.validate()?;
+        let device = compute.device();
+        verify_heap_and_residency_capabilities(device)?;
+
+        autoreleasepool(|_| {
+            let heap_desc = MTLHeapDescriptor::new();
+            heap_desc.setType(MTLHeapType::Placement);
+            heap_desc.setStorageMode(storage);
+            heap_desc.setResourceOptions(resource_options);
+            heap_desc.setSize(config.size_bytes);
+
+            let heap = device.newHeapWithDescriptor(&heap_desc).ok_or_else(|| {
+                MetalError::new(
+                    "newHeapWithDescriptor",
+                    "failed to allocate placement MTLHeap",
+                )
+            })?;
+            let actual_capacity = heap.size();
+            if actual_capacity < config.size_bytes {
+                return Err(MetalError::new(
+                    "newHeapWithDescriptor",
+                    "allocated MTLHeap is smaller than requested",
+                ));
+            }
+
+            let residency_desc = MTLResidencySetDescriptor::new();
+            residency_desc.setLabel(Some(&NSString::from_str("xenora.heap.residency")));
+            // SAFETY: capacity 1 is strictly bounded for the heap allocation.
+            unsafe {
+                residency_desc.setInitialCapacity(1);
+            }
+            let residency_set = device
+                .newResidencySetWithDescriptor_error(&residency_desc)
+                .map_err(|error| {
+                    MetalError::new(
+                        "newResidencySetWithDescriptor",
+                        error.localizedDescription().to_string(),
+                    )
+                })?;
+
+            let heap_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*heap);
+            residency_set.addAllocation(heap_alloc);
+            residency_set.commit();
+            residency_set.requestResidency();
+
+            let state = ArenaState {
+                device: SendSync(Retained::from(device)),
+                heap: SendSync(heap),
+                residency_set: SendSync(residency_set),
+                storage,
+                resource_options,
+                capacity: actual_capacity,
+                used_bytes: 0,
+                next_id: 1,
+                free_ranges: vec![FreeRange {
+                    offset: 0,
+                    len: actual_capacity,
+                }],
+                live: BTreeMap::new(),
+                retired: BTreeSet::new(),
+            };
+            Ok(Self {
+                state: Arc::new(Mutex::new(state)),
+            })
+        })
+    }
+
+    /// Snapshot live heap capacity, used bytes, free ranges, and committed residency footprint.
+    #[must_use]
+    pub fn stats(&self) -> HeapArenaStats {
+        let state = self.lock();
+        let available_bytes = state
+            .free_ranges
+            .iter()
+            .map(|range| range.len)
+            .max()
+            .unwrap_or(0);
+        HeapArenaStats {
+            capacity_bytes: state.capacity,
+            used_bytes: state.used_bytes,
+            available_bytes,
+            free_range_count: state.free_ranges.len(),
+            active_allocations: state.live.len(),
+            residency_allocated_size: state.residency_set.0.allocatedSize(),
+        }
+    }
+
+    /// Place an `MTLBuffer` on the heap bound to `guest_address`.
+    pub fn allocate_buffer(
+        &self,
+        guest_address: GuestGpuAddress,
+        byte_len: usize,
+    ) -> Result<HeapBuffer, MetalError> {
+        let guest_end = guest_address.checked_range(byte_len)?;
+        let mut state = self.lock();
+        state.check_guest_range(guest_address, guest_end)?;
+
+        let size_align = state
+            .device
+            .0
+            .heapBufferSizeAndAlignWithLength_options(byte_len, state.resource_options);
+        if size_align.size == 0 || !size_align.align.is_power_of_two() {
+            return Err(MetalError::new(
+                "heapBufferSizeAndAlign",
+                "device returned invalid buffer size or alignment",
+            ));
+        }
+
+        let offset = state.alloc_interval(size_align.size, size_align.align)?;
+        // SAFETY: `offset + size_align.size <= state.capacity` and `offset % size_align.align == 0`
+        // as guaranteed by `alloc_interval` over disjoint ranges of the placement heap, and
+        // `state.resource_options` matches the heap storage mode.
+        let buffer = match unsafe {
+            state.heap.0.newBufferWithLength_options_offset(
+                byte_len,
+                state.resource_options,
+                offset,
+            )
+        } {
+            Some(buffer) => buffer,
+            None => {
+                state.free_interval(offset, size_align.size);
+                return Err(MetalError::new(
+                    "newBufferWithLength_options_offset",
+                    "placement buffer allocation failed on heap",
+                ));
+            }
+        };
+
+        let id = HeapResourceId(state.next_id);
+        state.next_id += 1;
+        state.live.insert(
+            id,
+            LiveAllocation {
+                offset,
+                aligned_size: size_align.size,
+                guest_address,
+                guest_end,
+                kind: HeapAllocationKind::Buffer,
+                buffer: Some(SendSync(buffer.clone())),
+            },
+        );
+
+        Ok(HeapBuffer {
+            id,
+            arena: Arc::clone(&self.state),
+            offset,
+            aligned_size: size_align.size,
+            byte_len,
+            guest_address,
+            storage: state.storage,
+            buffer: Some(SendSync(buffer)),
+        })
+    }
+
+    /// Place an RGBA8 2D `MTLTexture` on the heap bound to `guest_address`.
+    pub fn allocate_rgba8_texture(
+        &self,
+        guest_address: GuestGpuAddress,
+        desc: Rgba8TextureDesc,
+    ) -> Result<HeapTexture, MetalError> {
+        let validated = Rgba8TextureDesc::new(desc.width, desc.height, desc.mips)?;
+        let guest_bytes = validated
+            .width
+            .checked_mul(validated.height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| MetalError::new("texture size", "texture byte footprint overflow"))?;
+        let guest_end = guest_address.checked_range(guest_bytes)?;
+
+        let mut state = self.lock();
+        state.check_guest_range(guest_address, guest_end)?;
+
+        autoreleasepool(|_| {
+            // SAFETY: Dimensions and mip count were validated by `Rgba8TextureDesc::new`.
+            let descriptor = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::RGBA8Unorm,
+                    validated.width,
+                    validated.height,
+                    validated.mips > 1,
+                )
+            };
+            if validated.mips > 1 {
+                // SAFETY: `validated.mips` fits `max_mip_levels`.
+                unsafe {
+                    descriptor.setMipmapLevelCount(validated.mips as usize);
+                }
+            }
+            descriptor.setStorageMode(state.storage);
+            descriptor.setResourceOptions(state.resource_options);
+            descriptor.setUsage(MTLTextureUsage::ShaderRead);
+
+            let size_align = state
+                .device
+                .0
+                .heapTextureSizeAndAlignWithDescriptor(&descriptor);
+            if size_align.size == 0 || !size_align.align.is_power_of_two() {
+                return Err(MetalError::new(
+                    "heapTextureSizeAndAlign",
+                    "device returned invalid texture size or alignment",
+                ));
+            }
+
+            let offset = state.alloc_interval(size_align.size, size_align.align)?;
+            // SAFETY: `offset + size_align.size <= state.capacity` and `offset % size_align.align == 0`
+            // as guaranteed by `alloc_interval`, and `descriptor` storage/options match the heap.
+            let texture = match unsafe {
+                state
+                    .heap
+                    .0
+                    .newTextureWithDescriptor_offset(&descriptor, offset)
+            } {
+                Some(texture) => texture,
+                None => {
+                    state.free_interval(offset, size_align.size);
+                    return Err(MetalError::new(
+                        "newTextureWithDescriptor_offset",
+                        "placement texture allocation failed on heap",
+                    ));
+                }
+            };
+
+            let id = HeapResourceId(state.next_id);
+            state.next_id += 1;
+            state.live.insert(
+                id,
+                LiveAllocation {
+                    offset,
+                    aligned_size: size_align.size,
+                    guest_address,
+                    guest_end,
+                    kind: HeapAllocationKind::Texture,
+                    buffer: None,
+                },
+            );
+
+            Ok(HeapTexture {
+                id,
+                arena: Arc::clone(&self.state),
+                offset,
+                aligned_size: size_align.size,
+                guest_address,
+                desc: validated,
+                storage: state.storage,
+                texture: Some(SendSync(texture)),
+            })
+        })
+    }
+
+    /// Look up the live guest virtual address for a resource handle, refusing
+    /// use-after-release deterministically.
+    pub fn guest_address_of(&self, id: HeapResourceId) -> Result<GuestGpuAddress, MetalError> {
+        let state = self.lock();
+        if let Some(entry) = state.live.get(&id) {
+            return Ok(entry.guest_address);
+        }
+        if state.retired.contains(&id) {
+            return Err(MetalError::new(
+                "use-after-release",
+                format!("heap resource {:?} has already been released", id),
+            ));
+        }
+        Err(MetalError::new(
+            "unknown resource",
+            format!("heap resource {:?} does not belong to this arena", id),
+        ))
+    }
+
+    /// Execute a native Metal compute kernel against two resident buffers in this
+    /// arena using `MTLCommandBuffer::useResidencySet:`.
+    pub fn run_compute_resident(
+        &self,
+        compute: &NativeCompute,
+        source: &str,
+        entry: &str,
+        input: HeapResourceId,
+        output: HeapResourceId,
+        word_count: usize,
+    ) -> Result<(), MetalError> {
+        if input == output {
+            return Err(MetalError::new(
+                "aliasing buffers",
+                "resident compute input and output handles must not alias",
+            ));
+        }
+        let (in_buf, out_buf, residency_set) = {
+            let state = self.lock();
+            if !std::ptr::eq(Retained::as_ptr(&state.device.0), compute.device()) {
+                return Err(MetalError::new(
+                    "device mismatch",
+                    "heap arena belongs to a different Metal device",
+                ));
+            }
+            let in_alloc = lookup_live_buffer(&state, input)?;
+            let out_alloc = lookup_live_buffer(&state, output)?;
+            (in_alloc, out_alloc, state.residency_set.clone())
+        };
+        compute.run_resident_words(
+            source,
+            entry,
+            &in_buf.0,
+            &out_buf.0,
+            word_count,
+            &residency_set.0,
+        )
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ArenaState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn lookup_live_buffer(
+    state: &ArenaState,
+    id: HeapResourceId,
+) -> Result<SendSync<Retained<ProtocolObject<dyn MTLBuffer>>>, MetalError> {
+    if let Some(entry) = state.live.get(&id) {
+        if entry.kind != HeapAllocationKind::Buffer {
+            return Err(MetalError::new(
+                "resource kind",
+                format!("heap resource {:?} is not a buffer", id),
+            ));
+        }
+        return entry
+            .buffer
+            .clone()
+            .ok_or_else(|| MetalError::new("use-after-release", "buffer backing missing"));
+    }
+    if state.retired.contains(&id) {
+        return Err(MetalError::new(
+            "use-after-release",
+            format!("heap buffer {:?} was already released", id),
+        ));
+    }
+    Err(MetalError::new(
+        "unknown resource",
+        format!("heap buffer {:?} was not allocated in this arena", id),
+    ))
+}
+
+/// Owned Metal `MTLBuffer` placed on a [`HeapArena`]. Releases its heap interval
+/// deterministically on drop.
+pub struct HeapBuffer {
+    id: HeapResourceId,
+    arena: Arc<Mutex<ArenaState>>,
+    offset: usize,
+    aligned_size: usize,
+    byte_len: usize,
+    guest_address: GuestGpuAddress,
+    storage: MTLStorageMode,
+    buffer: Option<SendSync<Retained<ProtocolObject<dyn MTLBuffer>>>>,
+}
+
+impl HeapBuffer {
+    #[must_use]
+    pub const fn id(&self) -> HeapResourceId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn guest_address(&self) -> GuestGpuAddress {
+        self.guest_address
+    }
+
+    #[must_use]
+    pub const fn heap_offset(&self) -> usize {
+        self.offset
+    }
+
+    #[must_use]
+    pub const fn aligned_size(&self) -> usize {
+        self.aligned_size
+    }
+
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Write little-endian 32-bit words into a `Shared` heap buffer.
+    pub fn write_words(&mut self, words: &[u32]) -> Result<(), MetalError> {
+        if self.storage != MTLStorageMode::Shared {
+            return Err(MetalError::new(
+                "buffer storage",
+                "CPU writes require a Shared placement heap",
+            ));
+        }
+        let needed = std::mem::size_of_val(words);
+        if needed > self.byte_len {
+            return Err(MetalError::new(
+                "buffer bounds",
+                "word slice exceeds allocated heap buffer length",
+            ));
+        }
+        let buffer = self
+            .buffer
+            .as_ref()
+            .ok_or_else(|| MetalError::new("use-after-release", "heap buffer was released"))?;
+        let src = NonNull::from(words).cast::<u8>();
+        // SAFETY: `self.storage == Shared`, `needed <= self.byte_len <= buffer.length()`,
+        // no GPU command is concurrently executing, and `src` is disjoint from Metal storage.
+        unsafe {
+            copy_nonoverlapping(
+                src.as_ptr(),
+                buffer.0.contents().cast::<u8>().as_ptr(),
+                needed,
+            );
+        }
+        Ok(())
+    }
+
+    /// Read `word_count` 32-bit words from a `Shared` heap buffer.
+    pub fn read_words(&self, word_count: usize) -> Result<Vec<u32>, MetalError> {
+        if self.storage != MTLStorageMode::Shared {
+            return Err(MetalError::new(
+                "buffer storage",
+                "CPU reads require a Shared placement heap",
+            ));
+        }
+        let needed = word_count
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| MetalError::new("buffer bounds", "readback byte count overflow"))?;
+        if needed > self.byte_len {
+            return Err(MetalError::new(
+                "buffer bounds",
+                "readback exceeds allocated heap buffer length",
+            ));
+        }
+        let buffer = self
+            .buffer
+            .as_ref()
+            .ok_or_else(|| MetalError::new("use-after-release", "heap buffer was released"))?;
+        let mut out = vec![0_u32; word_count];
+        // SAFETY: `self.storage == Shared`, `needed <= self.byte_len <= buffer.length()`,
+        // and `out` is a distinct initialized host allocation.
+        unsafe {
+            copy_nonoverlapping(
+                buffer.0.contents().cast::<u8>().as_ptr(),
+                out.as_mut_ptr().cast::<u8>(),
+                needed,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Explicitly drop the Metal handle and return its heap interval to the arena.
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.buffer.take().is_some() {
+            let mut state = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
+            state.release_id(self.id);
+        }
+    }
+}
+
+impl Drop for HeapBuffer {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+/// Owned Metal `MTLTexture` placed on a [`HeapArena`]. Releases its heap
+/// interval deterministically on drop.
+pub struct HeapTexture {
+    id: HeapResourceId,
+    arena: Arc<Mutex<ArenaState>>,
+    offset: usize,
+    aligned_size: usize,
+    guest_address: GuestGpuAddress,
+    desc: Rgba8TextureDesc,
+    storage: MTLStorageMode,
+    texture: Option<SendSync<Retained<ProtocolObject<dyn MTLTexture>>>>,
+}
+
+impl HeapTexture {
+    #[must_use]
+    pub const fn id(&self) -> HeapResourceId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn guest_address(&self) -> GuestGpuAddress {
+        self.guest_address
+    }
+
+    #[must_use]
+    pub const fn heap_offset(&self) -> usize {
+        self.offset
+    }
+
+    #[must_use]
+    pub const fn aligned_size(&self) -> usize {
+        self.aligned_size
+    }
+
+    #[must_use]
+    pub const fn desc(&self) -> Rgba8TextureDesc {
+        self.desc
+    }
+
+    /// Upload one validated RGBA8 mip level into a `Shared` heap texture.
+    pub fn upload_mip(&mut self, mip: &Rgba8MipLevel<'_>) -> Result<(), MetalError> {
+        if self.storage != MTLStorageMode::Shared {
+            return Err(MetalError::new(
+                "texture storage",
+                "CPU texture writes require a Shared placement heap",
+            ));
+        }
+        let meta = TextureMetadata::new(self.desc.width, self.desc.height, self.desc.mips)
+            .map_err(|e: SamplerError| MetalError::new("texture metadata", e.to_string()))?;
+        let _ = meta;
+        let (expected_w, expected_h) = self.desc.mip_extent(mip.level)?;
+        if mip.width != expected_w || mip.height != expected_h {
+            return Err(MetalError::new(
+                "mip bounds",
+                "mip dimensions do not match placed heap texture",
+            ));
+        }
+        let min_row_bytes = mip
+            .width
+            .checked_mul(4)
+            .ok_or_else(|| MetalError::new("mip bounds", "row pitch overflow"))?;
+        if mip.row_pitch < min_row_bytes {
+            return Err(MetalError::new(
+                "mip bounds",
+                "row pitch is smaller than row byte width",
+            ));
+        }
+        let needed = mip
+            .row_pitch
+            .checked_mul(mip.height)
+            .ok_or_else(|| MetalError::new("mip bounds", "mip payload overflow"))?;
+        if mip.bytes.len() < needed {
+            return Err(MetalError::new(
+                "mip bounds",
+                "mip payload slice is shorter than expected",
+            ));
+        }
+        let texture = self
+            .texture
+            .as_ref()
+            .ok_or_else(|| MetalError::new("use-after-release", "heap texture was released"))?;
+
+        autoreleasepool(|_| {
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize {
+                    width: mip.width,
+                    height: mip.height,
+                    depth: 1,
+                },
+            };
+            let bytes = NonNull::from(mip.bytes).cast::<c_void>();
+            // SAFETY: `mip` bounds, dimensions, and `mip.bytes.len() >= needed` are verified above.
+            unsafe {
+                texture.0.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                    region,
+                    mip.level as usize,
+                    bytes,
+                    mip.row_pitch,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// Blit a `Shared` heap texture's level 0 bytes back through a resident staging
+    /// buffer using the arena's residency set.
+    pub fn read_level_zero_rgba8(
+        &self,
+        compute: &NativeCompute,
+        arena: &HeapArena,
+    ) -> Result<Vec<u8>, MetalError> {
+        let byte_len = self
+            .desc
+            .width
+            .checked_mul(self.desc.height)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| MetalError::new("texture size", "readback overflow"))?;
+        let texture = self
+            .texture
+            .as_ref()
+            .ok_or_else(|| MetalError::new("use-after-release", "heap texture was released"))?;
+        let mut staging = arena.allocate_buffer(
+            GuestGpuAddress(0x7000_0000_0000_0000 + self.id.0 * 0x1000_0000),
+            byte_len,
+        )?;
+        let residency = {
+            let state = arena.lock();
+            if state.storage != MTLStorageMode::Shared {
+                return Err(MetalError::new(
+                    "buffer storage",
+                    "staging readback requires a Shared heap",
+                ));
+            }
+            state.residency_set.clone()
+        };
+        autoreleasepool(|_| {
+            let command = compute
+                .queue()
+                .commandBuffer()
+                .ok_or_else(|| MetalError::new("commandBuffer", "failed to create buffer"))?;
+            if !command.respondsToSelector(sel!(useResidencySet:)) {
+                return Err(MetalError::new(
+                    MetalError::RESIDENCY_UNAVAILABLE,
+                    "MTLCommandBuffer lacks useResidencySet:",
+                ));
+            }
+            command.useResidencySet(&residency.0);
+            let blit = command.blitCommandEncoder().ok_or_else(|| {
+                MetalError::new("blitCommandEncoder", "failed to create blit encoder")
+            })?;
+            let staging_buf = staging.buffer.as_ref().expect("live staging buffer");
+            // SAFETY: Dimensions and `byte_len` match the allocated RGBA8 level-0 texture and staging buffer.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    &texture.0,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLSize {
+                        width: self.desc.width,
+                        height: self.desc.height,
+                        depth: 1,
+                    },
+                    &staging_buf.0,
+                    0,
+                    self.desc.width * 4,
+                    byte_len,
+                );
+            }
+            blit.endEncoding();
+            crate::compute::complete_command(&command)
+        })?;
+        let words = staging.read_words(byte_len / 4)?;
+        let _ = &mut staging;
+        Ok(words.into_iter().flat_map(u32::to_le_bytes).collect())
+    }
+
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.texture.take().is_some() {
+            let mut state = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
+            state.release_id(self.id);
+        }
+    }
+}
+
+impl Drop for HeapTexture {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+fn align_up(value: usize, align: usize) -> Result<usize, MetalError> {
+    if !align.is_power_of_two() {
+        return Err(MetalError::new(
+            "heap alignment",
+            "alignment must be a nonzero power of two",
+        ));
+    }
+    let mask = align - 1;
+    value
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| MetalError::new("heap bounds", "alignment rounded past usize::MAX"))
+}
+
+fn verify_heap_and_residency_capabilities(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Result<(), MetalError> {
+    if !device.respondsToSelector(sel!(newHeapWithDescriptor:))
+        || !device.respondsToSelector(sel!(heapBufferSizeAndAlignWithLength:options:))
+        || !device.respondsToSelector(sel!(heapTextureSizeAndAlignWithDescriptor:))
+    {
+        return Err(MetalError::new(
+            MetalError::RESIDENCY_UNAVAILABLE,
+            "MTLDevice lacks placement heap selectors",
+        ));
+    }
+    if !device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:)) {
+        return Err(MetalError::new(
+            MetalError::RESIDENCY_UNAVAILABLE,
+            "MTLDevice lacks newResidencySetWithDescriptor:error:",
+        ));
+    }
+    Ok(())
+}

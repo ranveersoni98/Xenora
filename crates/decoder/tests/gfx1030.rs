@@ -4,11 +4,11 @@ use std::process::{Command, Stdio};
 
 use xenora_decoder::{
     Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DecodeError, DecodeErrorKind,
-    DecodedInstruction, Instruction, PackedSelect, ScalarAluOp, ScalarImmediateOp, ScalarSource,
-    ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
-    VectorIntegerTernaryVop3Op, VectorPackedOp, VectorSource, VectorTernaryVop3Op, VectorUnaryOp,
-    VectorUnaryVop3Op, decode, decode_at,
+    DecodedInstruction, Dpp16Control, DppKind, DppSource, Instruction, PackedSelect, ScalarAluOp,
+    ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op,
+    VectorBinaryVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op,
+    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorPackedOp, VectorSource,
+    VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op, decode, decode_at,
 };
 use xenora_isa::semantics::Signedness;
 use xenora_ref::{
@@ -358,8 +358,8 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0x7d02_047e], "v_cmp_lt_i32_e32"), // EXEC_LO source.
         (&[0x7d02_04f0], "v_cmp_lt_i32_e32"), // Inline 0.5 source.
         (&[0x7d84_04f9, 0x0606_0601], "v_cmp_eq_u32_e32"), // SDWA.
+        // The pinned gfx1030 XML lacks VOPC DPP and llvm-mc rejects this word.
         (&[0x7d84_04fa, 0], "v_cmp_eq_u32_e32"), // DPP16.
-        (&[0x7e04_02fa, 0], "v_mov_b32_e32"),
         (&[0xd525_8001, 0x0202_0501], "v_add_nc_u32_e64"),
         (&[0xd525_0001, 0x0202_0480], "v_add_nc_u32_e64"),
         (&[0xbf81_0001], "s_endpgm"),
@@ -372,12 +372,10 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0x3803_fe80], "v_or_b32_e32"),
         (&[0x3803_fe08], "v_or_b32_e32"),
         (&[0x3803_feff, 0xdead_beef], "v_or_b32_e32"),
-        (&[0x3803_fefa, 0xff00_e401], "v_or_b32_e32"),
         (&[0x3803_fef9, 0x0606_0601], "v_or_b32_e32"),
         (&[0x3402_0480], "v_lshlrev_b32_e32"),
         (&[0x2dff_fe08], "v_lshrrev_b32_e32"),
         (&[0x3402_04ff, 0xdead_beef], "v_lshlrev_b32_e32"),
-        (&[0x2dff_fefa, 0xff00_e401], "v_lshrrev_b32_e32"),
         (&[0x3402_04f9, 0x0606_0601], "v_lshlrev_b32_e32"),
         (&[0x1002_06f2], "v_mul_f32_e32"),
     ];
@@ -399,6 +397,358 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
     );
 }
 
+/// DPP8 and DPP16 on VOP1 and VOP2.
+///
+/// Every word below was assembled by `llvm-mc -mcpu=gfx1030` from the source
+/// line quoted above it, and each expected field is read from AMD's public
+/// RDNA 2 ISA guide: Table 90 for the DPP16 control dword, Table 91 for the
+/// standard `DPP_CTRL` values and Table 92 for the DPP8 lane selectors.
+/// Row-share and row-xmask are identified by LLVM's public modifier syntax
+/// and gfx1030 assembler.
+#[test]
+fn decodes_dpp8_and_dpp16_sources() {
+    // v_mov_b32_dpp v0, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    // 7E0002FA FF00B101
+    let quad_perm = [0x7e00_02fa_u32, 0xff00_b101_u32];
+    let bytes: Vec<u8> = quad_perm
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes).unwrap(),
+        vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 8,
+            instruction: Instruction::MoveB32 {
+                dst: 0,
+                src: VectorSource::Dpp(DppSource {
+                    register: 1,
+                    kind: DppKind::Dpp16 {
+                        // Table 91: 0xB1 packs the four two-bit selectors
+                        // 1, 0, 3, 2 from least-significant pair upwards.
+                        control: Dpp16Control::QuadPerm([1, 0, 3, 2]),
+                        fetch_inactive: false,
+                        bound_control: false,
+                        row_mask: 0xf,
+                        bank_mask: 0xf,
+                    },
+                }),
+            },
+        }]
+    );
+
+    // v_add_f32_dpp v0, v1, v2 row_shl:1 row_mask:0xf bank_mask:0xf
+    // 060004FA FF010101
+    let row_shl = [0x0600_04fa_u32, 0xff01_0101_u32];
+    let bytes: Vec<u8> = row_shl.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes).unwrap(),
+        vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 8,
+            instruction: Instruction::VectorAlu {
+                op: VectorAluOp::AddF32,
+                dst: 0,
+                src0: VectorSource::Dpp(DppSource {
+                    register: 1,
+                    // Table 91: 0x101 is DPP_ROW_SL with cntl[3:0] = 1.
+                    kind: DppKind::Dpp16 {
+                        control: Dpp16Control::RowShiftLeft(1),
+                        fetch_inactive: false,
+                        bound_control: false,
+                        row_mask: 0xf,
+                        bank_mask: 0xf,
+                    },
+                }),
+                src1: 2,
+            },
+        }]
+    );
+
+    // v_mov_b32_dpp v0, v1 dpp8:[1,0,3,2,5,4,7,6]
+    // 7E0002E9 DE54C101
+    let dpp8 = [0x7e00_02e9_u32, 0xde54_c101_u32];
+    let bytes: Vec<u8> = dpp8.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes).unwrap(),
+        vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 8,
+            instruction: Instruction::MoveB32 {
+                dst: 0,
+                src: VectorSource::Dpp(DppSource {
+                    register: 1,
+                    kind: DppKind::Dpp8 {
+                        // Table 92: LANE_SEL0 to LANE_SEL7, three bits each
+                        // starting at control bit 8.
+                        lane_select: [1, 0, 3, 2, 5, 4, 7, 6],
+                        fetch_inactive: false,
+                    },
+                }),
+            },
+        }]
+    );
+
+    // v_mov_b32_dpp v0, v1 dpp8:[1,0,3,2,5,4,7,6] fi:1
+    // 7E0002EA DE54C101 - selector 234 carries FI, the control dword does not.
+    let dpp8_fi = [0x7e00_02ea_u32, 0xde54_c101_u32];
+    let bytes: Vec<u8> = dpp8_fi.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes).unwrap(),
+        vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 8,
+            instruction: Instruction::MoveB32 {
+                dst: 0,
+                src: VectorSource::Dpp(DppSource {
+                    register: 1,
+                    kind: DppKind::Dpp8 {
+                        lane_select: [1, 0, 3, 2, 5, 4, 7, 6],
+                        fetch_inactive: true,
+                    },
+                }),
+            },
+        }]
+    );
+
+    // v_mov_b32_dpp v0, v1 row_share:0 row_mask:0xf bank_mask:0xf
+    // 7E0002FA FF015001
+    let row_share = [0x7e00_02fa_u32, 0xff01_5001_u32];
+    let bytes: Vec<u8> = row_share
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes).unwrap(),
+        vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 8,
+            instruction: Instruction::MoveB32 {
+                dst: 0,
+                src: VectorSource::Dpp(DppSource {
+                    register: 1,
+                    kind: DppKind::Dpp16 {
+                        // LLVM gfx1030 assembles row_share:0 to 0x150.
+                        control: Dpp16Control::RowShare(0),
+                        fetch_inactive: false,
+                        bound_control: false,
+                        row_mask: 0xf,
+                        bank_mask: 0xf,
+                    },
+                }),
+            },
+        }]
+    );
+
+    // v_mov_b32_dpp v0, v1 row_xmask:15 row_mask:0xf bank_mask:0xf
+    // 7E0002FA FF016F01
+    let row_xmask = [0x7e00_02fa_u32, 0xff01_6f01_u32];
+    let bytes: Vec<u8> = row_xmask
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    assert_eq!(
+        decode(Architecture::Gfx1030, &bytes).unwrap(),
+        vec![DecodedInstruction {
+            offset: 0,
+            byte_len: 8,
+            instruction: Instruction::MoveB32 {
+                dst: 0,
+                src: VectorSource::Dpp(DppSource {
+                    register: 1,
+                    kind: DppKind::Dpp16 {
+                        // LLVM gfx1030 assembles row_xmask:15 to 0x16F.
+                        control: Dpp16Control::RowXMask(15),
+                        fetch_inactive: false,
+                        bound_control: false,
+                        row_mask: 0xf,
+                        bank_mask: 0xf,
+                    },
+                }),
+            },
+        }]
+    );
+}
+
+const DPP_REGISTER_ONLY_FORMS: [(&str, VectorAluOp, u32, u32); 6] = [
+    ("v_lshrrev_b32", VectorAluOp::LshrrevB32, 0x2c06_0afa, 0x2c06_0aea),
+    ("v_ashrrev_i32", VectorAluOp::AshrrevI32, 0x3006_0afa, 0x3006_0aea),
+    ("v_lshlrev_b32", VectorAluOp::LshlrevB32, 0x3406_0afa, 0x3406_0aea),
+    ("v_and_b32", VectorAluOp::AndB32, 0x3606_0afa, 0x3606_0aea),
+    ("v_or_b32", VectorAluOp::OrB32, 0x3806_0afa, 0x3806_0aea),
+    ("v_xor_b32", VectorAluOp::XorB32, 0x3a06_0afa, 0x3a06_0aea),
+];
+
+/// The six VOP2 register-only shift and logic forms admit DPP because the
+/// extension itself supplies the VGPR. All words below come from llvm-mc
+/// for gfx1030, with the expected fields derived from Tables 90–92.
+#[test]
+fn decodes_dpp_on_register_only_vop2_forms() {
+    for (_, op, dpp16, dpp8) in DPP_REGISTER_ONLY_FORMS {
+        // v_*_dpp v3, v4, v5 quad_perm:[1,0,3,2] row_mask:0x9
+        // bank_mask:0x6 bound_ctrl:1 fi:1
+        // v_*_dpp v3, v4, v5 dpp8:[1,0,3,2,5,4,7,6] fi:1
+        for (words, kind) in [
+            (
+                [dpp16, 0x960c_b104],
+                DppKind::Dpp16 {
+                    control: Dpp16Control::QuadPerm([1, 0, 3, 2]),
+                    fetch_inactive: true,
+                    bound_control: true,
+                    row_mask: 9,
+                    bank_mask: 6,
+                },
+            ),
+            (
+                [dpp8, 0xde54_c104],
+                DppKind::Dpp8 {
+                    lane_select: [1, 0, 3, 2, 5, 4, 7, 6],
+                    fetch_inactive: true,
+                },
+            ),
+        ] {
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            assert_eq!(
+                decode(Architecture::Gfx1030, &bytes).unwrap(),
+                vec![DecodedInstruction {
+                    offset: 0,
+                    byte_len: 8,
+                    instruction: Instruction::VectorAlu {
+                        op,
+                        dst: 3,
+                        src0: VectorSource::Dpp(DppSource { register: 4, kind }),
+                        src1: 5,
+                    },
+                }]
+            );
+            assert_eq!(xenora_ref::decode(&bytes).unwrap_err().offset, 0);
+        }
+        // An inline constant is still outside the register-only base form.
+        let direct_inline = (dpp16 & !0x1ff) | 129;
+        let error = decode(Architecture::Gfx1030, &direct_inline.to_le_bytes()).unwrap_err();
+        assert_eq!(error.offset, 0);
+        assert!(matches!(error.kind, DecodeErrorKind::UnsupportedForm { .. }));
+    }
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn assembles_dpp_register_only_vop2_forms_against_llvm() {
+    let mut assembly = String::new();
+    let mut expected = Vec::new();
+    for (name, _, dpp16, dpp8) in DPP_REGISTER_ONLY_FORMS {
+        assembly.push_str(&format!(
+            "{name}_dpp v3, v4, v5 quad_perm:[1,0,3,2] row_mask:0x9 bank_mask:0x6 bound_ctrl:1 fi:1\n\
+             {name}_dpp v3, v4, v5 dpp8:[1,0,3,2,5,4,7,6] fi:1\n"
+        ));
+        expected.push([dpp16, 0x960c_b104]);
+        expected.push([dpp8, 0xde54_c104]);
+    }
+    let output = llvm_mc(&[], assembly.as_bytes());
+    assert_llvm_success(&output);
+    let listing = String::from_utf8(output.stdout).unwrap();
+    let encodings: Vec<_> = listing
+        .lines()
+        .filter_map(|line| line.split_once("; encoding: ["))
+        .collect();
+    assert_eq!(encodings.len(), expected.len());
+    for ((assembly, actual), words) in encodings.into_iter().zip(expected) {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        assert_eq!(encoding_bytes(actual), bytes);
+        let decoded = decode(Architecture::Gfx1030, &bytes).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].instruction.to_string(), assembly.trim());
+    }
+}
+
+/// LLVM's public AMDGPU modifier syntax documents these two controls; run its
+/// gfx1030 assembler for every row-local selector in each range.
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn assembles_dpp_row_share_and_xmask_against_llvm() {
+    for (modifier, base) in [("row_share", 0x150_u32), ("row_xmask", 0x160_u32)] {
+        let mut assembly = String::new();
+        for selector in 0..=15 {
+            assembly.push_str(&format!(
+                "v_mov_b32_dpp v0, v1 {modifier}:{selector} row_mask:0xf bank_mask:0xf\n"
+            ));
+        }
+        let output = llvm_mc(&[], assembly.as_bytes());
+        assert_llvm_success(&output);
+        let listing = String::from_utf8(output.stdout).unwrap();
+        let encodings: Vec<_> = listing
+            .lines()
+            .filter_map(|line| line.split_once("; encoding: ["))
+            .collect();
+        assert_eq!(encodings.len(), 16);
+        for (selector, (assembly, encoding)) in encodings.into_iter().enumerate() {
+            let words = [0x7e00_02fa_u32, 0xff00_0001 | ((base + selector as u32) << 8)];
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            assert_eq!(encoding_bytes(encoding), bytes);
+            let decoded = decode(Architecture::Gfx1030, &bytes).unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0].instruction.to_string(), assembly.trim());
+        }
+    }
+}
+
+/// Values AMD's guide reserves rather than defines.
+#[test]
+fn rejects_reserved_dpp_control_values() {
+    let cases: &[(&[u32], &str)] = &[
+        // Table 91 marks 0x100 DPP_UNUSED.
+        (&[0x7e00_02fa, 0x0001_0001], "reserved DPP16 control value"),
+        // Table 91 lists nothing at 0x110, 0x120 or 0x130-0x13F.
+        (&[0x7e00_02fa, 0x0001_1001], "reserved DPP16 control value"),
+        (&[0x7e00_02fa, 0x0001_2001], "reserved DPP16 control value"),
+        (&[0x7e00_02fa, 0x0001_3001], "reserved DPP16 control value"),
+        // 0x142 and 0x143 are the row broadcasts of an earlier target, and
+        // Table 91 stops at 0x141 before them.
+        (&[0x7e00_02fa, 0x0001_4201], "reserved DPP16 control value"),
+        (&[0x7e00_02fa, 0x0001_4301], "reserved DPP16 control value"),
+        // Table 91 leaves 0x144-0x14F unlisted and ends at 0x16F.
+        (&[0x7e00_02fa, 0x0001_4401], "reserved DPP16 control value"),
+        (&[0x7e00_02fa, 0x0001_ff01], "reserved DPP16 control value"),
+        // Table 90 leaves bit 49 unassigned (control-dword bit 17).
+        (&[0x7e00_02fa, 0xff02_b101], "reserved DPP16 control bit"),
+        // Table 90 puts SRC0_NEG, SRC0_ABS, SRC1_NEG and SRC1_ABS at control
+        // bits 20-23; a VOP1 or VOP2 source has nowhere to carry them.
+        (
+            &[0x7e00_02fa, 0xff10_b101],
+            "DPP16 source modifiers are unsupported",
+        ),
+        (
+            &[0x7e00_02fa, 0xff20_b101],
+            "DPP16 source modifiers are unsupported",
+        ),
+        (
+            &[0x7e00_02fa, 0xff40_b101],
+            "DPP16 source modifiers are unsupported",
+        ),
+        (
+            &[0x7e00_02fa, 0xff80_b101],
+            "DPP16 source modifiers are unsupported",
+        ),
+        // The pinned XML has no VOPC DPP form; llvm-mc rejects this word.
+        (&[0x7d84_04fa, 0], "DPP is not available on a VOPC source"),
+    ];
+    for (words, message) in cases {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let error = decode(Architecture::Gfx1030, &bytes).unwrap_err();
+        assert_eq!(error.offset, 0, "{words:?}");
+        assert_eq!(
+            xenora_ref::decode(&bytes).unwrap_err().offset,
+            0,
+            "{words:?}"
+        );
+        let DecodeErrorKind::UnsupportedForm { detail, .. } = &error.kind else {
+            panic!("{words:?} decoded to {:?}", error.kind);
+        };
+        assert_eq!(detail, message, "{words:?}");
+    }
+}
+
+#[test]
 fn decodes_image_sample_lz_and_rejects_malformed_variants() {
     // image_sample_lz v[4:7], v[2:3], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
     // bytes: [0x08, 0x0f, 0x9c, 0xf0, 0x02, 0x04, 0x40, 0x00]
@@ -570,6 +920,7 @@ fn reference_source(vector: VectorSource) -> Source {
         VectorSource::Register(reg) => Source::Register(reg),
         VectorSource::Immediate(bits) => Source::Immediate(bits),
         VectorSource::Scalar(_) => unreachable!("mapped to Op::MoveScalar"),
+        VectorSource::Dpp(_) => panic!("DPP source has no reference Op representation"),
     }
 }
 
@@ -724,6 +1075,9 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
         ),
         Instruction::VectorUnaryVop3 { op, dst, src } => Op::VectorUnary(
@@ -1067,6 +1421,9 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             };
             match op.semantics().width {
                 16 => Op::WideCompare(comparison, CompareWidth::Half, src0, src1),
@@ -1139,6 +1496,9 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             src1,
         ),
@@ -1177,6 +1537,9 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             src1,
         ),
@@ -1199,6 +1562,9 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             src1,
         ),
@@ -1214,6 +1580,9 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             src1,
         ),
@@ -1229,11 +1598,17 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             match src0 {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
         ),
         Instruction::VectorLdexpF16Vop3 {
@@ -1244,11 +1619,17 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             match src1 {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
         ),
         Instruction::VectorPackF16Vop3 {
@@ -1259,11 +1640,17 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             match src1 {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
         ),
         Instruction::VectorF16TernaryVop3 {
@@ -1284,16 +1671,25 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             match src1 {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             match src2 {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
         ),
         Instruction::VectorF16AluVop3 {
@@ -1308,11 +1704,17 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
             match src1 {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             },
         ),
         Instruction::VectorFloatAluVop3 {
@@ -1328,6 +1730,9 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             };
             Op::VectorFloatVop3(
                 VectorFloat::MultiplyLegacy,
@@ -1352,6 +1757,9 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorSource::Register(reg) => CompareSource::Vector(reg),
                 VectorSource::Scalar(reg) => CompareSource::Scalar(reg),
                 VectorSource::Immediate(bits) => CompareSource::Immediate(bits),
+                VectorSource::Dpp(_) => {
+                    panic!("DPP source has no reference Op representation")
+                }
             };
             Op::VectorTernaryVop3(dst, source(src0), source(src1), source(src2), abs, neg)
         }
@@ -1988,12 +2396,10 @@ fn distinguishes_llvm_invalid_encodings_from_xenora_subset_rejections() {
         &[0x3803_fe80],                                        // OR with an inline SRC0
         &[0x3803_fe08],                                        // OR with an SGPR SRC0
         &[0x3803_feff, 0xdead_beef],                           // OR with a literal SRC0
-        &[0x3803_fefa, 0xff00_e401],                           // OR DPP
         &[0x3803_fef9, 0x0606_0601],                           // OR SDWA
         &[0x3402_0480],                                        // Shift with inline SRC0
         &[0x2dff_fe08],                                        // Shift with SGPR SRC0
         &[0x3402_04ff, 0xdead_beef],                           // Shift with literal SRC0
-        &[0x2dff_fefa, 0xff00_e401],                           // Shift DPP
         &[0x3402_04f9, 0x0606_0601],                           // Shift SDWA
         &[0x3602_0680],                                        // VOP2 inline source
         &[0xbf8c_3f71],                                        // Different wait counter

@@ -459,6 +459,9 @@ pub struct ServicesState {
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
+    /// Process-local winpthreads key values and default mutex ownership.
+    pub(crate) pthreads: Mutex<static_cxx::Pthreads>,
+    guest_registry: Mutex<registry::GuestRegistry>,
     /// Lazy guest cells for the four codecvt locale identifiers.
     codecvt_ids: Mutex<[Option<u64>; 4]>,
     /// Lazy guest lock slots shared by the MSVC lock services.
@@ -580,7 +583,6 @@ pub struct ServicesState {
     platform_fixture: Mutex<platform_fixture::PlatformFixture>,
     gdk_queues: Mutex<gdk_queue::QueueHandles>,
     xasync_ops: Mutex<xasync::AsyncOperations>,
-    xasync_changed: Condvar,
     gdk_queue_changed: Condvar,
     winsock_changed: Condvar,
     threadpool: Mutex<threadpool::ThreadpoolState>,
@@ -726,6 +728,8 @@ impl ServicesState {
             startup: Mutex::default(),
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
+            pthreads: Mutex::default(),
+            guest_registry: Mutex::default(),
             codecvt_ids: Mutex::new([None; 4]),
             msvc_lockit_slots: Mutex::new(None),
             msvc_locale_shared: msvc_locale::shared_state(),
@@ -760,7 +764,6 @@ impl ServicesState {
             platform_fixture: Mutex::default(),
             gdk_queues: Mutex::default(),
             xasync_ops: Mutex::default(),
-            xasync_changed: Condvar::new(),
             gdk_queue_changed: Condvar::new(),
             winsock_changed: Condvar::new(),
             threadpool: Mutex::default(),
@@ -947,6 +950,7 @@ impl ServicesState {
             // does on Windows: the pipes the parent created are the child's
             // own descriptors, which the shell redirection needs.
             crt_streams: Mutex::new(self.crt_streams().inherit_for_spawn()),
+            guest_registry: Mutex::default(),
             // The image travels too: a spawn child is itself able to spawn,
             // as any Windows process is. Without it a shell re-executed as a
             // child could not run another command of its own multi-call
@@ -1089,7 +1093,6 @@ impl ServicesState {
             .lock()
             .expect("XAsync operation table")
             .clear();
-        self.xasync_changed.notify_all();
         status
     }
 
@@ -1108,6 +1111,11 @@ impl ServicesState {
 
     fn crt_streams(&self) -> std::sync::MutexGuard<'_, crt_streams::StandardStreams> {
         self.crt_streams.lock().expect("standard streams")
+    }
+
+    /// The process-local synthetic registry. Fresh sessions and spawned children start empty.
+    pub(crate) fn guest_registry(&self) -> &Mutex<registry::GuestRegistry> {
+        &self.guest_registry
     }
 
     fn console(&self) -> std::sync::MutexGuard<'_, ConsoleState> {
@@ -1404,7 +1412,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
     errors::register(registry, &state);
-    registry::register(registry, &state);
     user32::register(registry, &state);
     xinput::register(registry, &state);
     iocp::register(registry, &state);
@@ -2104,7 +2111,9 @@ pub(crate) mod handlers {
     }
 
     pub(crate) use super::static_cxx::{
-        getenv_impl, getenv_s_impl, memchr_impl, putenv_impl, rand_s_impl, strchr_impl,
+        getenv_impl, getenv_s_impl, memchr_impl, pthread_getspecific, pthread_key_create,
+        pthread_mutex_destroy, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock,
+        pthread_setspecific, putenv_impl, rand_s_impl, strchr_impl,
     };
 
     /// strrchr finds the last occurrence.
@@ -4233,6 +4242,240 @@ pub(crate) mod handlers {
         memory: &mut GuestMemory,
     ) -> Result<u64, MemoryError> {
         codecvt_id_data(state, memory, 3)
+    }
+
+    /// CreateFileW opens or creates the wide path through the shared core.
+    pub fn create_file_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            path,
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+            false,
+        )
+    }
+
+    /// CreateFileA opens or creates the narrow path through the shared core.
+    pub fn create_file_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            path,
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+            true,
+        )
+    }
+
+    /// RegOpenKeyW answers the legacy wide open of the current-user hive.
+    pub fn reg_open_key_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_open_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            0,
+            0,
+            output,
+            true,
+            true,
+        )
+    }
+
+    /// RegOpenKeyExW answers the wide open of the current-user hive.
+    pub fn reg_open_key_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        reserved: u64,
+        sam: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_open_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            reserved,
+            sam,
+            output,
+            false,
+            true,
+        )
+    }
+
+    /// RegOpenKeyExA answers the narrow open of the current-user hive.
+    pub fn reg_open_key_ex_a(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        reserved: u64,
+        sam: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_open_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            reserved,
+            sam,
+            output,
+            false,
+            false,
+        )
+    }
+
+    /// RegCreateKeyExW creates the missing keys of the path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reg_create_key_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        reserved: u64,
+        class: u64,
+        options: u64,
+        access: u64,
+        security: u64,
+        output: u64,
+        disposition: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = class;
+        super::registry::reg_create_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            reserved,
+            options,
+            access,
+            security,
+            output,
+            disposition,
+        )
+    }
+
+    /// RegSetValueExW stores the dword value under the canonicalized name.
+    pub fn reg_set_value_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        name: u64,
+        reserved: u64,
+        value_type: u64,
+        data: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_set_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            name,
+            reserved,
+            value_type,
+            data,
+            size,
+        )
+    }
+
+    /// RegQueryValueExW answers the type, size and data of the wide value.
+    pub fn reg_query_value_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        name: u64,
+        reserved: u64,
+        type_out: u64,
+        data: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_query_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            name,
+            reserved,
+            type_out,
+            data,
+            size,
+            true,
+        )
+    }
+
+    /// RegQueryValueExA answers the type, size and data of the narrow value.
+    pub fn reg_query_value_ex_a(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        name: u64,
+        reserved: u64,
+        type_out: u64,
+        data: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_query_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            name,
+            reserved,
+            type_out,
+            data,
+            size,
+            false,
+        )
+    }
+
+    /// RegCloseKey releases the handle and answers the error directly.
+    pub fn reg_close_key(context: &mut ServiceContext<'_>, key: u64) -> Outcome<u64> {
+        Ok(super::registry::reg_close_typed(context.state, key))
     }
 
     /// ReadFile transfers bytes from the file or pipe at its position.

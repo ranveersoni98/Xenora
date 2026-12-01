@@ -11363,13 +11363,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "CreateFileA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetTickCount"
       },
       {
@@ -11656,7 +11649,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegCloseKey"
@@ -11666,7 +11659,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegCreateKeyExW"
@@ -11676,7 +11669,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyExA"
@@ -11686,7 +11679,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyExW"
@@ -11696,7 +11689,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyW"
@@ -11706,7 +11699,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExA"
@@ -11716,7 +11709,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExW"
@@ -11726,7 +11719,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegSetValueExW"
@@ -12176,9 +12169,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateFileA"
     },
     {
@@ -12206,7 +12199,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateFileW"
@@ -15906,7 +15899,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_getspecific"
@@ -15916,7 +15909,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_key_create"
@@ -15926,7 +15919,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_mutex_destroy"
@@ -15936,7 +15929,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_mutex_init"
@@ -15946,7 +15939,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_mutex_lock"
@@ -15956,7 +15949,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_mutex_unlock"
@@ -15976,7 +15969,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_setspecific"
@@ -25318,16 +25311,16 @@
     "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 293,
-    "implicit_status_services": 25,
+    "implemented": 292,
+    "implicit_status_services": 24,
     "libraries": 31,
-    "manual_services": 402,
+    "manual_services": 385,
     "ordinal_aliases": 35,
-    "partial": 1077,
+    "partial": 1078,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 975,
-    "typed_services": 975,
+    "typed_registry_entries": 992,
+    "typed_services": 992,
     "wanted_imports": null,
     "wanted_missing": null
   },

@@ -1710,7 +1710,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
         gfx.cmd_set_render_targets(list, None, clear_color)
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_set_vertex_buffer(list, vb, 0, 48)
+        gfx.cmd_set_vertex_buffer(list, vb, 0, 16)
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
         gfx.cmd_draw_instanced(list, 3, 1, 0, 0)
             .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;

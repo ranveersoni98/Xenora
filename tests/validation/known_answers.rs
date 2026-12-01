@@ -466,6 +466,77 @@ mod review {
         assert_eq!(xenora_ref::execute(FIXTURE, input).unwrap(), expected);
     }
 
+    const DATA_SHARE_FIXTURE: &[u8] = include_bytes!("../../fixtures/rdna2/data-share.bin");
+    const DATA_SHARE_ATOMIC_FIXTURE: &[u8] =
+        include_bytes!("../../fixtures/rdna2/data-share-atomic.bin");
+    const DATA_SHARE_PAIR_FIXTURE: &[u8] =
+        include_bytes!("../../fixtures/rdna2/data-share-pair.bin");
+
+    fn data_share_input() -> Vec<u32> {
+        (0..64).map(|lane| lane * 4).collect()
+    }
+
+    fn data_share_expected() -> Vec<u32> {
+        data_share_input()
+            .iter()
+            .map(|x| if x % 8 == 0 { x + 5 } else { x - 3 })
+            .collect()
+    }
+
+    fn data_share_pair_input() -> Vec<u32> {
+        (0..64).map(|lane| lane * 8).collect()
+    }
+
+    fn data_share_pair_expected() -> Vec<u32> {
+        data_share_pair_input().iter().map(|x| 2 * x + 3).collect()
+    }
+
+    #[test]
+    fn data_share_fixtures_match_known_answers_on_both_interpreters() {
+        let input = data_share_input();
+        let pair_input = data_share_pair_input();
+        verify(DATA_SHARE_FIXTURE, &input, Some(&data_share_expected()));
+        verify(DATA_SHARE_ATOMIC_FIXTURE, &[0; 64], Some(&[64; 64]));
+        verify(
+            DATA_SHARE_PAIR_FIXTURE,
+            &pair_input,
+            Some(&data_share_pair_expected()),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn data_share_fixtures_match_known_answers_on_native_metal() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let metal = xenora_metal::NativeCompute::new().unwrap();
+        let input = data_share_input();
+        let expected = data_share_expected();
+        let atomic_input = [0; 64];
+        let atomic_expected = [64; 64];
+        let pair_input = data_share_pair_input();
+        let pair_expected = data_share_pair_expected();
+        for (code, input, expected) in [
+            (DATA_SHARE_FIXTURE, input.as_slice(), expected.as_slice()),
+            (
+                DATA_SHARE_ATOMIC_FIXTURE,
+                atomic_input.as_slice(),
+                atomic_expected.as_slice(),
+            ),
+            (
+                DATA_SHARE_PAIR_FIXTURE,
+                pair_input.as_slice(),
+                pair_expected.as_slice(),
+            ),
+        ] {
+            let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            let actual = metal
+                .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
     const IMAGE_SAMPLE_LZ_DMASK1: &[u8] =
         include_bytes!("../../fixtures/rdna2/image-sample-lz-dmask1.bin");
     const IMAGE_SAMPLE_LZ_DMASK8: &[u8] =
@@ -684,7 +755,7 @@ mod review {
     }
 
     #[test]
-    fn compiler_and_reference_agree_on_acceptance_of_each_single_bit_mutation() {
+    fn compiler_is_no_more_permissive_than_the_reference_for_each_single_bit_mutation() {
         for bit in 0..FIXTURE.len() * 8 {
             let mut code = FIXTURE.to_vec();
             code[bit / 8] ^= 1 << (bit % 8);
@@ -695,6 +766,41 @@ mod review {
                 bit / 8,
                 bit % 8,
             );
+            let compiled = compile(Architecture::Gfx1030, &code);
+            let reference = xenora_ref::execute(&code, &[42]);
+            if reference
+                .as_ref()
+                .is_err_and(|error| error.detail == "binary32 operand or result outside domain")
+            {
+                // Runtime-domain refusal is distinct from a structural refusal.
+                // The exact acceptance comparison above uses an in-domain value.
+                assert!(compiled.is_ok());
+                continue;
+            }
+            if reference.is_ok() {
+                match compiled {
+                    Ok(_) => {}
+                    Err(xenora_shader::CompileError::Verify { reason, .. }) => assert!(
+                        reason.contains("provably affine")
+                            || reason.contains("statically disjoint"),
+                        "compiler-only rejection at byte {}, bit {}: {reason}",
+                        bit / 8,
+                        bit % 8,
+                    ),
+                    Err(error) => panic!(
+                        "compiler rejected a reference acceptance at byte {}, bit {}: {error}",
+                        bit / 8,
+                        bit % 8,
+                    ),
+                }
+            } else {
+                assert!(
+                    compiled.is_err(),
+                    "compiler accepted a reference rejection at byte {}, bit {}",
+                    bit / 8,
+                    bit % 8,
+                );
+            }
         }
     }
 
@@ -950,7 +1056,6 @@ mod review {
             &[0xbf82_0001u32, 0xbf81_0000][..],       // Early termination.
             &[0xbf82_0001, 0xbeec_0380],              // Privileged TTMP0 destination.
             &[0xbf82_0002, 0xe030_3000, 0x8000_0100], // Unsupported OFFEN with IDXEN.
-            &[0xbf82_0002, 0xe030_2000, 0x8000_0101], // v1 instead of v0 as index.
             &[0xbf82_0002, 0xe030_2000, 0x8001_0100], // Load the wrong buffer.
             &[0xbf82_0002, 0xe070_2000, 0x8000_0100], // Store to the input buffer.
         ] {
@@ -962,6 +1067,11 @@ mod review {
         let mut skipped_move = words(&[0xbf82_0001, 0x7e02_03ff]);
         skipped_move.extend_from_slice(FIXTURE);
         verify(&skipped_move, &[1], Some(&[0x1234_5679]));
+        // Dynamic input indices are now part of the bounded memory subset, even
+        // when the dynamically indexed instruction itself is unreachable.
+        let mut skipped_dynamic_load = words(&[0xbf82_0002, 0xe030_2000, 0x8000_0101]);
+        skipped_dynamic_load.extend_from_slice(FIXTURE);
+        verify(&skipped_dynamic_load, &[1], Some(&[0x1234_5679]));
     }
 
     #[test]
@@ -2222,5 +2332,264 @@ mod review {
         assert_eq!(run(COMPARE_FT_FIXTURE, &input), compare_ft_expected(&input));
         programs += 1;
         eprintln!("{programs} VOPC programs matched on native Metal");
+    }
+    type MubufExpected = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
+
+    fn mubuf_expected_memory() -> MubufExpected {
+        let input: Vec<u32> = (0..64).collect();
+        let mut atomic = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            let base = (lane * 4) as usize;
+            atomic[base + 1] = 1;
+            atomic[base + 2] = lane + 1;
+        }
+        let load_x2: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                input.get(2 * lane).copied().unwrap_or(0)
+                    + input.get(2 * lane + 1).copied().unwrap_or(0)
+            })
+            .collect();
+        let load_x4: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                (0..4)
+                    .map(|component| input.get(4 * lane + component).copied().unwrap_or(0))
+                    .sum()
+            })
+            .collect();
+        let mut store_x2 = vec![0_u32; 64];
+        for lane in 0..32_u32 {
+            store_x2[(2 * lane) as usize] = lane;
+            store_x2[(2 * lane + 1) as usize] = lane + 1;
+        }
+        let mut store_x4 = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            for component in 0..4_u32 {
+                store_x4[(4 * lane + component) as usize] = lane + component;
+            }
+        }
+        (atomic, load_x2, load_x4, store_x2, store_x4)
+    }
+
+    fn mubuf_boundary_cases() -> Vec<(Vec<u8>, Vec<u32>, Vec<u32>)> {
+        vec![
+            (
+                // LLVM gfx1030: the two-word load starts at the maximum
+                // index and writes v254:v255. Neither component is in range;
+                // the second must not wrap to word zero.
+                words(&[
+                    0x7e02_02c1, // v_mov_b32 v1, -1
+                    0xe034_2000,
+                    0x8000_fe01, // buffer_load_dwordx2 v[254:255], v1
+                    0xbf8c_3f70, // s_waitcnt vmcnt(0)
+                    0xd525_0002,
+                    0x0203_fffe, // v_add_nc_u32 v2, v254, v255
+                    0xe070_2000,
+                    0x8001_0200, // buffer_store_dword v2, v0
+                    0xbbfd_0000,
+                    0xbf81_0000,
+                ]),
+                vec![7, 11, 13],
+                vec![0, 0, 0],
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-load-x2.bin").to_vec(),
+                vec![7, 11, 13],
+                vec![18, 13, 0],
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-store-x2.bin").to_vec(),
+                vec![7, 11, 13],
+                vec![0, 1, 1],
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin").to_vec(),
+                vec![0, 0, 0],
+                vec![0, 1, 1],
+            ),
+            (
+                // Indexed input selects the shared ABI even though the
+                // output is a lane-local byte store. Untouched upper bits
+                // retain zero rather than the diagnostic poison pattern.
+                words(&[
+                    0x7e02_0280, // v_mov_b32 v1, 0
+                    0xe034_2000,
+                    0x8000_0201, // buffer_load_dwordx2 v[2:3], v1
+                    0xbf8c_3f70,
+                    0xe060_2000,
+                    0x8001_0200, // buffer_store_byte v2, v0
+                    0xbbfd_0000,
+                    0xbf81_0000,
+                ]),
+                vec![0x1234_5678, 0x89ab_cdef],
+                vec![0x78, 0x78],
+            ),
+            (
+                // The original lane-local ABI keeps the poison fill as a
+                // write-coverage diagnostic for a narrowed output store.
+                words(&[
+                    0xe030_2000,
+                    0x8000_0200, // buffer_load_dword v2, v0
+                    0xbf8c_3f70,
+                    0xe060_2000,
+                    0x8001_0200, // buffer_store_byte v2, v0
+                    0xbbfd_0000,
+                    0xbf81_0000,
+                ]),
+                vec![0x1234_5678, 0x89ab_cdef],
+                vec![0xa5a5_a578, 0xa5a5_a5ef],
+            ),
+        ]
+    }
+
+    #[test]
+    fn mubuf_boundaries_match_both_interpreters() {
+        for (code, input, expected) in mubuf_boundary_cases() {
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn mubuf_rejects_output_indices_without_a_dispatch_wide_disjointness_proof() {
+        let mut input_index = FIXTURE.to_vec();
+        input_index[32] = 1; // The output index is v1 = input + 0x12345678.
+        let colliding_input = 0_u32.wrapping_sub(0x1234_5678);
+        // Two invocations would both write index zero. The one-lane case is
+        // also outside the bounded structural ABI, regardless of its values.
+        verify(&input_index, &[colliding_input, colliding_input], None);
+        verify(&input_index, &[0x3f80_0000], None);
+
+        let mut constant_index = FIXTURE.to_vec();
+        constant_index[32] = 2; // v2 holds the constant 0x12345678.
+        verify(&constant_index, &[42, 42], None);
+
+        let mut atomic = include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin").to_vec();
+        atomic[28] = 3; // First atomic uses the constant v3 as its index.
+        verify(&atomic, &[0, 0], None);
+
+        let mut atomic = include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin").to_vec();
+        atomic[61] = 0; // A returning compare-and-swap would overwrite v0.
+        verify(&atomic, &[0, 0], None);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn mubuf_memory_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let metal = xenora_metal::NativeCompute::new().unwrap();
+        let input: Vec<u32> = (0..64).collect();
+        let (atomic, load_x2, load_x4, store_x2, store_x4) = mubuf_expected_memory();
+        let cases: [(&[u8], &[u32], Vec<u32>); 5] = [
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin"),
+                &vec![0_u32; 64],
+                atomic,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-load-x2.bin"),
+                &input,
+                load_x2,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-load-x4.bin"),
+                &input,
+                load_x4,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-store-x2.bin"),
+                &input,
+                store_x2,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-store-x4.bin"),
+                &input,
+                store_x4,
+            ),
+        ];
+        let run = |code: &[u8], input: &[u32]| {
+            use xenora_shader::ComputeOutputMemory;
+            let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            match compiled.compute_output {
+                Some(ComputeOutputMemory::LaneLocal) => {
+                    metal.run_words(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                }
+                Some(ComputeOutputMemory::SharedIndexed) => {
+                    metal.run_words_zeroed(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                }
+                Some(ComputeOutputMemory::FlatAperture) => {
+                    metal.run_words_flat(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                }
+                None => panic!("graphics pipeline returned for a compute fixture"),
+            }
+            .unwrap()
+        };
+        for (code, input, expected) in cases {
+            let actual = run(code, input);
+            assert_eq!(actual, expected);
+        }
+        let boundaries = mubuf_boundary_cases();
+        for (code, input, expected) in &boundaries {
+            let actual = run(code, input);
+            assert_eq!(&actual, expected);
+        }
+        eprintln!(
+            "{} MUBUF memory programs matched on native Metal",
+            5 + boundaries.len()
+        );
+    }
+
+    #[test]
+    fn mubuf_atomic_fixture_matches_interleaved_memory_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin");
+        let input = vec![0_u32; 64];
+        let mut expected = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            let base = (lane * 4) as usize;
+            expected[base] = 0;
+            expected[base + 1] = 1;
+            expected[base + 2] = lane + 1;
+        }
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn mubuf_multiword_loads_and_stores_match_on_both_interpreters() {
+        let input: Vec<u32> = (0..64).collect();
+
+        let load_x2 = include_bytes!("../../fixtures/rdna2/mubuf-load-x2.bin");
+        let expected_x2_load: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                input.get(2 * lane).copied().unwrap_or(0)
+                    + input.get(2 * lane + 1).copied().unwrap_or(0)
+            })
+            .collect();
+        verify(load_x2, &input, Some(&expected_x2_load));
+
+        let load_x4 = include_bytes!("../../fixtures/rdna2/mubuf-load-x4.bin");
+        let expected_x4_load: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                (0..4)
+                    .map(|component| input.get(4 * lane + component).copied().unwrap_or(0))
+                    .sum()
+            })
+            .collect();
+        verify(load_x4, &input, Some(&expected_x4_load));
+
+        let store_x2 = include_bytes!("../../fixtures/rdna2/mubuf-store-x2.bin");
+        let mut expected_x2_store = vec![0_u32; 64];
+        for lane in 0..32_u32 {
+            expected_x2_store[(2 * lane) as usize] = lane;
+            expected_x2_store[(2 * lane + 1) as usize] = lane + 1;
+        }
+        verify(store_x2, &input, Some(&expected_x2_store));
+
+        let store_x4 = include_bytes!("../../fixtures/rdna2/mubuf-store-x4.bin");
+        let mut expected_x4_store = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            for component in 0..4_u32 {
+                expected_x4_store[(4 * lane + component) as usize] = lane + component;
+            }
+        }
+        verify(store_x4, &input, Some(&expected_x4_store));
     }
 }

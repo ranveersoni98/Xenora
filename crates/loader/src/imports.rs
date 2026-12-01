@@ -411,7 +411,7 @@ pub struct ImportRegistry {
     /// Services that are data objects, not functions: binding writes the
     /// variable cell's address into the IAT slot instead of a trampoline.
     data_providers: HashMap<usize, DataProvider>,
-    pub(crate) dynamic_trampolines: DynamicTrampolines,
+    dynamic_trampolines: DynamicTrampolines,
     trampoline_to_service: HashMap<u64, usize>, // Trampoline VA -> service_index
     /// Module identity/export catalog owned by this service registry. Kernel32
     /// initializes its built-in portion during service registration; the

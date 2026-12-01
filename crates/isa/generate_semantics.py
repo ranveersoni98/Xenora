@@ -58,7 +58,9 @@ CONTROL_OPERATIONS = {
     "branch_scc_zero": ("BranchSccZero", "sopp_branch", None),
     "branch_vcc_zero": ("BranchVccZero", "sopp_branch", "OPR_VCC"),
     "branch_exec_zero": ("BranchExecZero", "sopp_branch", "OPR_SDST_EXEC"),
+    "branch_exec_nonzero": ("BranchExecNonzero", "sopp_branch", "OPR_SDST_EXEC"),
     "wait_load": ("WaitLoad", "sopp_wait", None),
+    "barrier_threadgroup": ("Barrier", "sopp_end", None),
 }
 
 # VOP1 integer to binary32 conversions (guide 12.8, pages 138-139; #785).
@@ -96,6 +98,11 @@ OPERATIONS = {
     # and MSL lowering implement.
     "image_sample_lz": "ImageSampleLz",
     "image_sample_l": "ImageSampleL",
+    "ds_write": "DataShareWrite",
+    "ds_write2": "DataShareWrite2",
+    "ds_read": "DataShareRead",
+    "ds_read2": "DataShareRead2",
+    "ds_atomic_add": "DataShareAtomicAdd",
     # VOP1 integer to binary32 conversions (#785, coordination note on #215).
     **CONVERSIONS,
     # VOP1 half-precision conversions (#2201).
@@ -109,6 +116,8 @@ OPERATIONS = {
     # VOP1 binary32 to integer and 4-bit offset conversions (#2209).
     "cvt_u32_f32": "ConvertF32ToU32",
     "cvt_i32_f32": "ConvertF32ToI32",
+    "cvt_rpi_i32_f32": "ConvertRpiF32ToI32",
+    "cvt_flr_i32_f32": "ConvertFlrF32ToI32",
     "cvt_off_f32_i4": "ConvertI4ToF32",
     # VOP1 binary16 rounding and packed saturation (#2219).
     "trunc_f16": "TruncateF16",
@@ -148,7 +157,8 @@ UNARY = {
     "trunc", "ceil", "rndne", "floor",
     *CONVERSIONS,
     "cvt_f32_f16", "cvt_f16_f32", "cvt_f16_u16", "cvt_f16_i16",
-    "cvt_u16_f16", "cvt_i16_f16", "cvt_u32_f32", "cvt_i32_f32", "cvt_off_f32_i4",
+    "cvt_u16_f16", "cvt_i16_f16", "cvt_u32_f32", "cvt_i32_f32",
+    "cvt_rpi_i32_f32", "cvt_flr_i32_f32", "cvt_off_f32_i4",
     "trunc_f16", "floor_f16", "ceil_f16", "rndne_f16", "sat_pk_u8_i16",
     "fract_f16", "frexp_mant_f16", "frexp_exp_i16_f16",
     "fract_f32", "frexp_mant_f32", "frexp_exp_i32_f32",
@@ -202,7 +212,8 @@ VOPC_F32_RULE = "vopc_vcc_f32"
 FLOAT_RULE_OPERATIONS = {
     "vop1_f32": FLOAT_ROUNDING
     | {
-        "cvt_f16_f32", "cvt_u32_f32", "cvt_i32_f32",
+        "cvt_f16_f32", "cvt_u32_f32", "cvt_i32_f32", "cvt_rpi_i32_f32",
+        "cvt_flr_i32_f32",
         "fract_f32", "frexp_mant_f32", "frexp_exp_i32_f32",
     },
     "vop1_half_to_f32": {"cvt_f32_f16"},
@@ -341,12 +352,15 @@ EXEC_COMBINE = {"and", "or", "xor", "andn2", "orn2", "nand", "nor", "xnor", "and
 WAVE = {"any": "Any", "wave32": "Wave32"}
 # The synthetic compute fixture ABI fixes the wave size for these operand-rule
 # kinds and for the VCC-reading VOP2 rule. Other forms declare "any".
+DS_OPERATIONS = {"ds_write", "ds_write2", "ds_read", "ds_read2", "ds_atomic_add"}
+
 WAVE_BY_KIND = {
     "control": "wave32",
     "vector_compare": "wave32",
     "vector_unary": "wave32",
     "vector_swap": "wave32",
     "image": "wave32",
+    "data_share": "wave32",
     "vector_packed": "wave32",
 }
 VCC_VECTOR_PRIMITIVES = {
@@ -600,6 +614,8 @@ VECTOR_UNARY_PRIMITIVES = {
     ("cvt_i16_f16", "signed"): "ConvertF16ToI16",
     ("cvt_u32_f32", "float"): "ConvertF32ToU32",
     ("cvt_i32_f32", "float"): "ConvertF32ToI32",
+    ("cvt_rpi_i32_f32", "float"): "ConvertRpiF32ToI32",
+    ("cvt_flr_i32_f32", "float"): "ConvertFlrF32ToI32",
     ("cvt_off_f32_i4", "signed"): "ConvertI4ToF32",
     ("trunc_f16", "float"): "TruncateF16",
     ("floor_f16", "float"): "FloorF16",
@@ -1471,6 +1487,36 @@ OPERAND_RULES = {
     # modifier fields) does not fit the src/dst shape of the ALU rules, so the
     # shape declares no fields and the decoder validates the image encoding. The
     # generator emits a dedicated `from_word` for the split OP field.
+    "ds_write": {
+        "rust": "DsWrite", "enum": "DataShareOp",
+        "shape": {"family": "DS", "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_write2": {
+        "rust": "DsWrite2", "enum": "DataShareOp",
+        "shape": {"family": "DS", "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}, {"field": "DATA1", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_read": {
+        "rust": "DsRead", "enum": "DataShareOp",
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_read2": {
+        "rust": "DsRead2", "enum": "DataShareOp",
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 254}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_atomic_return": {
+        "rust": "DsAtomicReturn", "enum": "DataShareOp",
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255}, "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    # MIMG image sample (IMAGE_SAMPLE_LZ and IMAGE_SAMPLE_L). The image operand
+    # structure (VDATA, VADDR, SRSRC, SSAMP, plus the DMASK, DIM, R128 and
+    # modifier fields) does not fit the src/dst shape of the ALU rules, so the
+    # shape declares no fields and the decoder validates the image encoding. The
+    # generator emits a dedicated `from_word` for the split OP field.
     "mimg_2d": {
         "rust": "Mimg2D",
         "enum": "ImageSampleOp",
@@ -1642,6 +1688,7 @@ def _check_xml(form, rule, snapshot, errors):
     implicit = set()
     vcc_operands = []
     exec_operands = []
+    dsmem = []
     control_mask = CONTROL_OPERATIONS.get(form["operation"], (None, None, None))[2]
     mask_inputs = 0
     for field, data_format, kind, size, is_input, is_output, is_implicit, encoded in variant["operands"]:
@@ -1660,6 +1707,8 @@ def _check_xml(form, rule, snapshot, errors):
             # The EXEC mask is an implicit operand: the XML lists it as a read
             # and a write for the forms that update it.
             exec_operands.append((is_input, is_output))
+        elif kind == "OPR_DSMEM" and _rule_kind(form) == "data_share":
+            dsmem.append((is_input, is_output))
         else:
             implicit.add(kind)
     def exact_vcc(field):
@@ -1720,6 +1769,28 @@ def _check_xml(form, rule, snapshot, errors):
         errors.append(
             f"{label}: exec {form['exec']} needs one implicit EXEC read and one implicit EXEC write"
         )
+    if _rule_kind(form) == "data_share":
+        expected_memory = {
+            "ds_write": [(False, True)], "ds_write2": [(False, True)],
+            "ds_read": [(True, False)], "ds_read2": [(True, False)],
+            "ds_atomic_add": [(False, True), (True, False)],
+        }[form["operation"]]
+        if sorted(dsmem) != sorted(expected_memory):
+            errors.append(f"{label}: XML DSMEM direction does not match {form['operation']}")
+        def vgpr(fmt, size, direction):
+            return (fmt, "OPR_VGPR", size, *direction)
+        expected_operands = {
+            "ds_write": {"ADDR": vgpr("FMT_NUM_B32", 32, (True, False)), "DATA0": vgpr("FMT_NUM_B32", 32, (True, False))},
+            "ds_write2": {"ADDR": vgpr("FMT_NUM_B32", 32, (True, False)), "DATA0": vgpr("FMT_NUM_B32", 32, (True, False)), "DATA1": vgpr("FMT_NUM_B32", 32, (True, False))},
+            "ds_read": {"VDST": vgpr("FMT_NUM_B32", 32, (False, True)), "ADDR": vgpr("FMT_NUM_B32", 32, (True, False))},
+            "ds_read2": {"VDST": vgpr("FMT_NUM_PK2_B32", 64, (False, True)), "ADDR": vgpr("FMT_NUM_B32", 32, (True, False))},
+            "ds_atomic_add": {"ADDR": vgpr("FMT_NUM_B32", 32, (True, False)), "DATA0": vgpr("FMT_NUM_U32", 32, (True, False))},
+        }[form["operation"]]
+        if form["operation"] == "ds_atomic_add" and "dst" in rule:
+            expected_operands["VDST"] = vgpr("FMT_NUM_U32", 32, (False, True))
+        if operands != expected_operands:
+            errors.append(f"{label}: XML explicit operands do not match the DS operand rule")
+        return
     if _rule_kind(form) == "image":
         # The MIMG operand set is fixed by the image contract: a written VDATA,
         # a read address tuple and the read resource and sampler descriptors.
@@ -2103,6 +2174,24 @@ def validate(registry, snapshot):
             if form["carry_in"] != "none":
                 errors.append(f"{label}: carry_in {form['carry_in']} contradicts bit-test")
             primitive = ("relation", None, False)
+        elif _rule_kind(form) == "data_share":
+            if RELATION_KEY in form:
+                errors.append(f"{label}: {RELATION_KEY} on a data-share operation")
+            if form["operation"] not in DS_OPERATIONS:
+                errors.append(f"{label}: data-share rule requires a DS memory operation")
+            expected_signedness = "unsigned" if form["operation"] == "ds_atomic_add" else "bitwise"
+            if form["signedness"] != expected_signedness:
+                errors.append(f"{label}: data-share operation requires {expected_signedness} signedness")
+            primitive = ("unchanged", None, False)
+        elif _rule_kind(form) == "data_share":
+            if RELATION_KEY in form:
+                errors.append(f"{label}: {RELATION_KEY} on a data-share operation")
+            if form["operation"] not in DS_OPERATIONS:
+                errors.append(f"{label}: data-share rule requires a DS memory operation")
+            expected_signedness = "unsigned" if form["operation"] == "ds_atomic_add" else "bitwise"
+            if form["signedness"] != expected_signedness:
+                errors.append(f"{label}: data-share operation requires {expected_signedness} signedness")
+            primitive = ("unchanged", None, False)
         elif _rule_kind(form) == "image":
             if RELATION_KEY in form:
                 errors.append(f"{label}: {RELATION_KEY} on an image sample operation")
@@ -2151,6 +2240,7 @@ def validate(registry, snapshot):
             else "control" if form["operation"] in CONTROL_OPERATIONS
             else "immediate" if _rule_kind(form) == "immediate"
             else "image" if form["operation"] in IMAGE_OPERATIONS
+            else "data_share" if form["operation"] in DS_OPERATIONS
             else "alu"
         ):
             errors.append(f"{label}: operation {form['operation']} does not fit rule {form['operands']}")
@@ -2724,6 +2814,8 @@ def _render_enum(rule_name, forms, snapshot, positions):
             out.append(f"            Self::{variant}{fields} => Some({enum}::{variant}),")
         out += ["            _ => None,", "        }", "    }", "}"]
         return out
+    if kind == "data_share":
+        return out + ["}"]
     if kind in ("vector_unary", "vector_swap"):
         out += [
             "",

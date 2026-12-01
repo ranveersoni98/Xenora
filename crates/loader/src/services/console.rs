@@ -308,214 +308,103 @@ pub(super) fn fill_console_output_typed(
     Ok(1)
 }
 
-pub(super) fn register(registry: &mut crate::imports::ImportRegistry, state: &Arc<ServicesState>) {
-    use super::{
-        ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
-        ERROR_NOT_SUPPORTED, GuestObject, KERNEL32,
-    };
+// ---- typed console output transfer core, one per catalog handler ----
+
+/// The shared transfer of ReadConsoleOutput and WriteConsoleOutput: the
+/// A/W variants share a four-byte CHAR_INFO layout, with a one-byte
+/// character for ANSI writes. Intersect the screen and caller-buffer
+/// rectangles, keeping the requested rectangle's origin for indexing; the
+/// clipped rectangle is written back to the caller's region, or the empty
+/// answer when nothing intersects.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn console_output_transfer_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut crate::memory::GuestMemory,
+    handle: u64,
+    caller_buffer: u64,
+    dimensions: u64,
+    origin: u64,
+    region: u64,
+    to_screen: bool,
+    ansi_write: bool,
+) -> Result<u64, crate::cpu::ExitReason> {
+    use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS};
     use crate::cpu::ExitReason;
-
-    // The console input buffer is empty and stays empty: the machine has no
-    // keyboard. Counting its events is exact.
-    let count_events = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetNumberOfConsoleInputEvents",
-        move |args, cpu, memory| {
-            if !is_input(args.rcx) {
-                return count_events.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            if args.rdx == 0 {
-                return count_events.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            memory
-                .write_u32(args.rdx, 0)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
-
-    // Peeking an empty input buffer succeeds and reads nothing, as
-    // documented for an empty buffer.
-    for name in ["PeekConsoleInputA", "PeekConsoleInputW"] {
-        let peek = Arc::clone(state);
-        registry.register(KERNEL32, name, move |args, cpu, memory| {
-            if !is_input(args.rcx) {
-                return peek.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            if args.r9 == 0 || !memory.can_write(args.r9, 4) {
-                return peek.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            memory
-                .write_u32(args.r9, 0)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        });
+    let buffer = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
+            _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    if caller_buffer == 0 || region == 0 {
+        return state.fail(teb, ERROR_NOACCESS, 0);
     }
-
-    // Reading console input would block forever on a machine with no
-    // keyboard, and blocking the only executor deadlocks it: the read is
-    // honestly unsupported rather than a silent hang.
-    let read_input = Arc::clone(state);
-    for (name, _) in [("ReadConsoleInputA", ()), ("ReadConsoleInputW", ())] {
-        let read_input = Arc::clone(&read_input);
-        registry.register(KERNEL32, name, move |_args, cpu, memory| {
-            let _ = memory;
-            read_input.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
-        });
+    let signed = |value: u64| i64::from(value as i16);
+    let width = signed(dimensions);
+    let height = signed(dimensions >> 16);
+    if width <= 0 || height <= 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
+    let x = signed(origin);
+    let y = signed(origin >> 16);
+    let mut rect = [0; 8];
+    memory
+        .read_bytes(region, &mut rect)
+        .map_err(ExitReason::MemoryFault)?;
+    let (coords, _) = rect.as_chunks::<2>();
+    let [left, top, right, bottom] =
+        std::array::from_fn(|i| i64::from(i16::from_le_bytes(coords[i])));
+    let mut buffer = buffer.lock().expect("screen buffer");
+    let screen_width = i64::from(buffer.width);
+    let screen_height = i64::from(buffer.height);
+    let clip_left = left.max(0).max(left - x);
+    let clip_top = top.max(0).max(top - y);
+    let clip_right = right.min(screen_width - 1).min(left - x + width - 1);
+    let clip_bottom = bottom.min(screen_height - 1).min(top - y + height - 1);
 
-    // The console code pages are UTF-8. Setting UTF-8 is a correct no-op;
-    // anything else would contradict the capture, which stays UTF-8.
-    let set_cp = Arc::clone(state);
-    for (name, _) in [("SetConsoleCP", ()), ("SetConsoleOutputCP", ())] {
-        let set_cp = Arc::clone(&set_cp);
-        registry.register(KERNEL32, name, move |args, cpu, memory| {
-            let _ = memory;
-            if args.rcx == 65001 {
-                Ok(1)
-            } else {
-                set_cp.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
-            }
-        });
-    }
-
-    // Control handlers are stored and never fire: the machine generates no
-    // control events, so never firing is the correct behavior rather than a
-    // missing feature. The machine keeps no list beyond the count, since
-    // nothing reads the list back.
-    let ctrl = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SetConsoleCtrlHandler",
-        move |args, cpu, memory| {
-            let _ = memory;
-            if args.rcx == 0 && args.rdx != 0 {
-                return ctrl.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            Ok(1)
-        },
-    );
-
-    // Generating a control event would need asynchronous delivery to the
-    // one process, machinery the machine does not have: honestly unsupported.
-    let generate = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GenerateConsoleCtrlEvent",
-        move |_args, cpu, memory| {
-            let _ = memory;
-            generate.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
-        },
-    );
-
-    // The A/W variants share a four-byte CHAR_INFO layout, with a one-byte
-    // character for ANSI writes. Intersect the screen and caller-buffer
-    // rectangles, keeping the requested rectangle's origin for indexing.
-    for (symbol, to_screen, ansi_write) in [
-        ("WriteConsoleOutputW", true, false),
-        ("WriteConsoleOutputA", true, true),
-        ("ReadConsoleOutputW", false, false),
-        ("ReadConsoleOutputA", false, false),
-    ] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let buffer = {
-                let objects = state.objects.lock().expect("guest object state");
-                match objects.handles.get(&args.rcx) {
-                    Some(GuestObject::ConsoleBuffer(buffer)) => Arc::clone(buffer),
-                    _ => return state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
+    let transferred = if clip_left <= clip_right && clip_top <= clip_bottom {
+        for row in clip_top..=clip_bottom {
+            let caller_row = y + row - top;
+            for column in clip_left..=clip_right {
+                let caller_column = x + column - left;
+                let offset = (caller_row * width + caller_column) as u64 * 4;
+                let addr = caller_buffer
+                    .checked_add(offset)
+                    .ok_or(ExitReason::MemoryFault(
+                        crate::memory::MemoryError::Overflow,
+                    ))?;
+                let cell = &mut buffer.cells[(row * screen_width + column) as usize];
+                if to_screen {
+                    let packed = memory.read_u32(addr).map_err(ExitReason::MemoryFault)?;
+                    cell.ch = if ansi_write {
+                        u16::from(packed as u8)
+                    } else {
+                        packed as u16
+                    };
+                    cell.attr = (packed >> 16) as u16;
+                } else {
+                    let packed = u32::from(cell.ch) | (u32::from(cell.attr) << 16);
+                    memory
+                        .write_u32(addr, packed)
+                        .map_err(ExitReason::MemoryFault)?;
                 }
-            };
-            let region = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            if args.rdx == 0 || region == 0 {
-                return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
             }
-            let signed = |value: u64| i64::from(value as i16);
-            let width = signed(args.r8);
-            let height = signed(args.r8 >> 16);
-            if width <= 0 || height <= 0 {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let x = signed(args.r9);
-            let y = signed(args.r9 >> 16);
-            let mut rect = [0; 8];
-            memory
-                .read_bytes(region, &mut rect)
-                .map_err(ExitReason::MemoryFault)?;
-            let (coords, _) = rect.as_chunks::<2>();
-            let [left, top, right, bottom] =
-                std::array::from_fn(|i| i64::from(i16::from_le_bytes(coords[i])));
-            let mut buffer = buffer.lock().expect("screen buffer");
-            let screen_width = i64::from(buffer.width);
-            let screen_height = i64::from(buffer.height);
-            let clip_left = left.max(0).max(left - x);
-            let clip_top = top.max(0).max(top - y);
-            let clip_right = right.min(screen_width - 1).min(left - x + width - 1);
-            let clip_bottom = bottom.min(screen_height - 1).min(top - y + height - 1);
+        }
+        [clip_left, clip_top, clip_right, clip_bottom]
+    } else {
+        [0, 0, -1, -1]
+    };
 
-            let transferred = if clip_left <= clip_right && clip_top <= clip_bottom {
-                for row in clip_top..=clip_bottom {
-                    let caller_row = y + row - top;
-                    for column in clip_left..=clip_right {
-                        let caller_column = x + column - left;
-                        let offset = (caller_row * width + caller_column) as u64 * 4;
-                        let addr = args.rdx.checked_add(offset).ok_or(ExitReason::MemoryFault(
-                            crate::memory::MemoryError::Overflow,
-                        ))?;
-                        let cell = &mut buffer.cells[(row * screen_width + column) as usize];
-                        if to_screen {
-                            let packed = memory.read_u32(addr).map_err(ExitReason::MemoryFault)?;
-                            cell.ch = if ansi_write {
-                                u16::from(packed as u8)
-                            } else {
-                                packed as u16
-                            };
-                            cell.attr = (packed >> 16) as u16;
-                        } else {
-                            let packed = u32::from(cell.ch) | (u32::from(cell.attr) << 16);
-                            memory
-                                .write_u32(addr, packed)
-                                .map_err(ExitReason::MemoryFault)?;
-                        }
-                    }
-                }
-                [clip_left, clip_top, clip_right, clip_bottom]
-            } else {
-                [0, 0, -1, -1]
-            };
-
-            for (dst, coord) in rect.as_chunks_mut::<2>().0.iter_mut().zip(transferred) {
-                *dst = (coord as i16).to_le_bytes();
-            }
-            memory
-                .write_bytes(region, &rect)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        });
+    for (dst, coord) in rect.as_chunks_mut::<2>().0.iter_mut().zip(transferred) {
+        *dst = (coord as i16).to_le_bytes();
     }
-
-    for symbol in [
-        "WriteConsoleOutputA",
-        "WriteConsoleOutputW",
-        "ReadConsoleOutputA",
-        "ReadConsoleOutputW",
-        "GetNumberOfConsoleInputEvents",
-        "PeekConsoleInputA",
-        "PeekConsoleInputW",
-        "ReadConsoleInputA",
-        "ReadConsoleInputW",
-        "SetConsoleCP",
-        "SetConsoleOutputCP",
-        "SetConsoleCtrlHandler",
-        "GenerateConsoleCtrlEvent",
-    ] {
-        registry.alias(CONSOLE_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, crate::imports::ServiceStatus::Partial);
-    }
+    memory
+        .write_bytes(region, &rect)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
 }
-
-const CONSOLE_API: &str = "api-ms-win-core-console-l2-1-0.dll";
 
 /// CONSOLE_SCREEN_BUFFER_INFO: two COORDs, the attributes, the window rect
 /// and the largest window, all packed. The window is the whole buffer.

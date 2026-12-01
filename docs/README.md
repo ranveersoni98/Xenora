@@ -12,7 +12,7 @@ retired prototype's fixture and coverage record is in
 ## Architecture and technical design
 
 - [Interface contracts](interfaces.md) — Translated shader stages, guest services, native command submission, and synthetic textures.
-- [Fixture memory model](adr/0003-demo-memory-model.md) and [CPU boundary](adr/0004-cpu-boundary.md) — Buffer bindings, guest address translation, and dependency direction.
+- [Fixture memory model](adr/0003-demo-memory-model.md), [shared MUBUF output memory](adr/0005-mubuf-shared-output-memory.md), [bounded FLAT/GLOBAL memory](adr/0006-flat-virtual-address-space.md) and [CPU boundary](adr/0004-cpu-boundary.md) — Buffer bindings, bounded multi-word access, atomics, guest address translation, and dependency direction.
 
 ## Native Metal graphics
 
@@ -29,10 +29,13 @@ retired prototype's fixture and coverage record is in
 - [gfx1030 semantic campaign](coordination/rdna2-campaign.md) — P0 family backlog, ownership, and verification checkpoints.
 - [MIMG explicit-LOD 2D sampling](shaders/mimg.md) — `IMAGE_SAMPLE_LZ` and `IMAGE_SAMPLE_L`, their T#/S# contract, refusals and Metal binding.
 - [RDNA 2 execution-semantics preparation](shaders/rdna2-preparation.md) — Research-only vectors, contracts and syntax fixtures for packed dot products, EXEC-writing compares, FMA, image loads, DS, multi-word MUBUF, loops and DPP.
+- [Indexed buffer memory and atomics](shaders/buffer-memory.md) — Multi-word MUBUF accesses, disjoint output memory, atomic wait rules and the Metal mapping.
 - [SOP1 EXEC-writing forms](shaders/sop1-saveexec.md) — The twelve Wave32 forms that read, combine and rewrite the execution mask.
 - [SOP2 scalar ALU](shaders/scalar-alu.md) — Supported scalar add, subtract and bitwise forms, their SCC rules and sources.
 - [Semantic registry](shaders/semantic-registry.md) — How to add an instruction form: registry fields, validation, generation and the independence rule.
 - [Scalar buffer loads](shaders/scalar-memory.md) — SMEM loads, their bounds and wait rules, and where a loaded SGPR may be used.
+- [Local Data Share](shaders/data-share.md) — Bounded per-wave LDS, DS reads/writes/atomics, wait rules and the threadgroup memory contract.
+- [Run-time EXEC divergence](shaders/exec-divergence.md) — Wave32 mask composition, predicated integer writes, structured branches and bounded loops.
 - [Run-time uniform branches](shaders/runtime-branches.md) — `s_cbranch_scc0` on a loaded value, if/else regions and their limits.
 - [VOP1 vector unary and swap](shaders/vector-unary.md) — Wave32 integer bit operations, register exchange, and operand limits.
 - [VOP3P packed 16-bit integer arithmetic](shaders/packed-math.md) — The fourteen packed signed and unsigned add, subtract, min, max, multiply-add and shift forms, their element-wise encoding and their wrapping results.

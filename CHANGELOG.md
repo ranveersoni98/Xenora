@@ -356,6 +356,8 @@ exact revision and known limitations.
 
 - The pointer encoding pair `EncodePointer` and `DecodePointer` now generates from the runtime catalog, preserving the contract exactly: a deterministic synthetic cookie derived from the guest process id, exactly invertible inside one process without claiming Windows cookie compatibility. Verified locally against the synthetic fixtures of `runtime_services`.
 
+- The four kernel32 hard-link and symbolic-link creation services now generate from the typed runtime catalog. Links remain confined to the synthetic drive, with the existing name resolution, shared file contents and reparse-text behavior. The runtime link fixtures cover both supported forms (#2149).
+
 - The kernel32 file information and compressed-size queries now generate from the typed runtime catalog. `GetFileInformationByHandle` also places the synthetic volume serial and link count in their documented separate fields; the file index remains unmodeled. No compression is modeled (#2144).
 
 - The kernel32 path resolution services `GetFullPathNameW` and `GetFullPathNameA` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: a relative input resolves against the working directory of the synthetic drive and answers the `c:\` form in either width, the drive canonicalizes lowercase with dot segments folded the way it does everywhere, and the buffer-too-small answer counts the terminator as the pages document. The synthetic `runtime_fullpath` fixtures cover the bounded resolution and buffer sizing behavior. The optional file-part output remains unused.

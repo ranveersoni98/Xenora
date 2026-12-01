@@ -281,6 +281,63 @@ impl RegionData {
         new_pages
     }
 
+    /// Count additional page payloads for a constant fill without building a buffer.
+    fn wave51_fill_new_pages(&self, offset: usize, len: usize, byte: u8) -> u64 {
+        if len == 0 || byte == 0 {
+            return 0;
+        }
+        match self {
+            Self::Dense(_) => 0,
+            Self::Wave49 { pages, .. } => {
+                let first = offset / W49_PAGE;
+                let last = (offset + len - 1) / W49_PAGE;
+                (last - first + 1 - pages.range(first..=last).count()) as u64
+            }
+        }
+    }
+
+    /// Called only after complete address, permission and backing-budget checks.
+    fn wave51_fill(&mut self, offset: usize, len: usize, byte: u8) {
+        debug_assert!(offset <= self.len() && len <= self.len() - offset);
+        if len == 0 {
+            return;
+        }
+        let end = offset + len;
+        match self {
+            Self::Dense(bytes) => bytes[offset..end].fill(byte),
+            Self::Wave49 { pages, .. } if byte == 0 => {
+                // Inspect existing pages only. An untouched gigabyte of zeros
+                // needs neither a temporary buffer nor new backing pages.
+                let first = offset / W49_PAGE;
+                let last = (end - 1) / W49_PAGE;
+                pages.retain(|&key, page| {
+                    if key < first || key > last {
+                        return true;
+                    }
+                    let start = key * W49_PAGE;
+                    let lo = offset.saturating_sub(start);
+                    let hi = (end - start).min(W49_PAGE);
+                    if lo == 0 && hi == W49_PAGE {
+                        return false;
+                    }
+                    page[lo..hi].fill(0);
+                    page.iter().any(|&b| b != 0)
+                });
+            }
+            Self::Wave49 { pages, .. } => {
+                let first = offset / W49_PAGE;
+                let last = (end - 1) / W49_PAGE;
+                for key in first..=last {
+                    let start = key * W49_PAGE;
+                    let lo = offset.saturating_sub(start);
+                    let hi = (end - start).min(W49_PAGE);
+                    let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
+                    page[lo..hi].fill(byte);
+                }
+            }
+        }
+    }
+
     fn dense_mut(&mut self) -> &mut Vec<u8> {
         match self {
             Self::Dense(bytes) => bytes,
@@ -1446,6 +1503,45 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Fill guest memory without allocating a temporary buffer of guest-selected size.
+    /// Validate every destination byte and preflight new sparse backing before
+    /// modifying anything, including when the fill crosses region boundaries.
+    pub(crate) fn wave51_fill_bytes(
+        &mut self,
+        address: u64,
+        len: u64,
+        byte: u8,
+    ) -> Result<(), MemoryError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let len = usize::try_from(len).map_err(|_| MemoryError::Overflow)?;
+        let pieces = match self.resolve(address, len, Some("write")) {
+            Ok(pieces) => pieces,
+            Err(error) => {
+                if let MemoryError::UnmappedAddress(at) = error {
+                    self.write_fault = Some(at);
+                }
+                return Err(error);
+            }
+        };
+        let mut needed = 0u64;
+        for &(index, offset, take) in &pieces {
+            needed = needed
+                .checked_add(
+                    self.regions[index]
+                        .data
+                        .wave51_fill_new_pages(offset, take, byte),
+                )
+                .ok_or(MemoryError::Overflow)?;
+        }
+        self.wave50_check_new_pages(needed)?;
+        for (index, offset, take) in pieces {
+            self.regions[index].data.wave51_fill(offset, take, byte);
+        }
+        Ok(())
+    }
+
     /// Write raw bytes into guest memory at the specified address, checking permissions.
     pub fn write_bytes(&mut self, address: u64, src: &[u8]) -> Result<(), MemoryError> {
         if let Some((index, range)) = self.contiguous_region(address, src.len())
@@ -1861,6 +1957,65 @@ mod tests {
         );
         assert!(m.wave49_release_gpu_va(c));
         assert_eq!(m.wave49_commit_gpu_va(W49_ALIGN), Ok(c));
+    }
+
+    #[test]
+    fn wave51_large_zero_fill_reclaims_pages_and_preserves_edges() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 4u64 << 30,
+            resident: 4 * W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let size = 2u64 << 30;
+        let p = m.wave49_commit_gpu_va(size).unwrap();
+        m.write_u8(p, 1).unwrap();
+        m.write_u8(p + 10, 2).unwrap();
+        m.write_u8(p + 65536, 3).unwrap();
+        m.write_u8(p + size - 1, 4).unwrap();
+        m.wave51_fill_bytes(p + 1, size - 2, 0).unwrap();
+        assert_eq!(m.read_u8(p), Ok(1));
+        assert_eq!(m.read_u8(p + 10), Ok(0));
+        assert_eq!(m.read_u8(p + 65536), Ok(0));
+        assert_eq!(m.read_u8(p + size - 1), Ok(4));
+        assert_eq!(m.wave50_xmem_usage(), (size, 2 * W49_PAGE as u64));
+        m.wave51_fill_bytes(p, size, 0).unwrap();
+        assert_eq!(m.wave50_xmem_usage(), (size, 0));
+    }
+
+    #[test]
+    fn wave51_fill_preflights_permissions_and_resident_budget() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 2 * W49_ALIGN,
+            resident: W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let p = m.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        m.wave51_fill_bytes(p + 3, 10, 0xab).unwrap();
+        assert_eq!(m.read_u8(p + 2), Ok(0));
+        assert_eq!(m.read_u8(p + 3), Ok(0xab));
+        assert_eq!(m.read_u8(p + 12), Ok(0xab));
+        assert_eq!(m.read_u8(p + 13), Ok(0));
+        assert_eq!(
+            m.wave51_fill_bytes(p, 2 * W49_PAGE as u64, 0xcd),
+            Err(MemoryError::AllocationFailed)
+        );
+        assert_eq!(m.read_u8(p + 3), Ok(0xab));
+        assert_eq!(m.read_u8(p + W49_PAGE as u64), Ok(0));
+        assert!(m.wave51_fill_bytes(p, W49_ALIGN + 1, 0).is_err());
+        assert_eq!(m.read_u8(p + 3), Ok(0xab));
+        assert!(m.wave51_fill_bytes(u64::MAX, 2, 0).is_err());
+        assert_eq!(m.wave51_fill_bytes(0, 0, 0xff), Ok(()));
+        m.map_region(0x10000, 16, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.map_region(0x10010, 16, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        m.write_u8(0x10000, 9).unwrap();
+        assert!(m.wave51_fill_bytes(0x10000, 32, 1).is_err());
+        assert_eq!(m.read_u8(0x10000), Ok(9));
+        m.wave51_fill_bytes(0x10000, 16, 5).unwrap();
+        assert_eq!(m.read_u8(0x1000f), Ok(5));
     }
 
     #[test]

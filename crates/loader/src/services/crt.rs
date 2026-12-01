@@ -186,12 +186,15 @@ pub(super) fn register(registry: &mut ImportRegistry) {
     }
 
     registry.register(UCRT, "memset", |args, _, memory| {
-        if args.r8 != 0 {
-            let buffer = transfer_buffer(args.r8, args.rdx as u8)?;
-            memory
-                .write_bytes(args.rcx, &buffer)
-                .map_err(ExitReason::MemoryFault)?;
+        if std::env::var_os("XENORA_MEMORY_TRACE").is_some() {
+            eprintln!(
+                "[memset] dest={:#x} byte={:#x} count={:#x}",
+                args.rcx, args.rdx as u8, args.r8
+            );
         }
+        memory
+            .wave51_fill_bytes(args.rcx, args.r8, args.rdx as u8)
+            .map_err(ExitReason::MemoryFault)?;
         Ok(args.rcx)
     });
 

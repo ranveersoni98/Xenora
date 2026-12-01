@@ -4379,3 +4379,34 @@ fn wave50_two_committed_xmem_modes() {
         assert_eq!(g.call("ReleaseSparseReservation", &[addr]), 1);
     }
 }
+
+#[test]
+fn wave51_large_guest_memset() {
+    let mut g = Guest::new(
+        &[
+            ("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX"),
+            ("xmem.dll", "XMemVirtualAlloc"),
+            ("ucrtbase.dll", "memset"),
+            ("xenora_d3d12_xs_fixture.dll", "ReleaseSparseReservation"),
+        ],
+        &[],
+    );
+    let mut cfg = [0u8; 32];
+    cfg[4..8].copy_from_slice(&4u32.to_le_bytes());
+    g.memory.write_bytes(SCRATCH, &cfg).unwrap();
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[SCRATCH]), 0);
+    let size = 8u64 << 20;
+    let p = g.call("XMemVirtualAlloc", &[0, size, 0x20003000, 0x183, 0x22004]);
+    assert_ne!(p, 0);
+    assert_eq!(g.call("memset", &[p + 4093, 0x1ab, 10]), p + 4093);
+    assert_eq!(g.memory.read_u8(p + 4092), Ok(0));
+    assert_eq!(g.memory.read_u8(p + 4093), Ok(0xab));
+    assert_eq!(g.memory.read_u8(p + 4102), Ok(0xab));
+    assert_eq!(g.memory.read_u8(p + 4103), Ok(0));
+    g.memory.write_u8(p + size - 1, 0x22).unwrap();
+    assert_eq!(g.call("memset", &[p, 0, size]), p);
+    assert_eq!(g.memory.read_u8(p + 4093), Ok(0));
+    assert_eq!(g.memory.read_u8(p + size - 1), Ok(0));
+    assert_eq!(g.call("memset", &[0, 0, 0]), 0);
+    assert_eq!(g.call("ReleaseSparseReservation", &[p]), 1);
+}

@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1374 |
-| Typed registry services | 822 |
-| Manual code registrations | 552 |
+| Canonical services | 1379 |
+| Typed registry services | 831 |
+| Manual code registrations | 548 |
 | Canonical libraries | 32 |
 | Implemented | 309 |
-| Partial | 1061 |
+| Partial | 1066 |
 | Stub | 4 |
 | Data-import services | 20 |
-| Aliases of every kind | 1110 |
-| API-set aliases | 898 |
+| Aliases of every kind | 1119 |
+| API-set aliases | 903 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 43 |
 | Duplicate canonical registrations | 0 |
@@ -37,7 +37,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 371 | 227 | 144 | 0 | 34 | 333 | 4 | 18 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 228 | 144 | 0 | 34 | 334 | 4 | 18 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -47,7 +47,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 40 | 24 | 16 | 7 | 14 | 26 | 0 | 10 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 347 | 282 | 65 | 0 | 118 | 229 | 0 | 4 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 290 | 61 | 0 | 118 | 233 | 0 | 4 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 5 | 1 | 4 | 0 | 0 | 5 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -71,9 +71,9 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 898 |
+| API-set | 903 |
 | Ordinal | 35 |
-| Other module | 177 |
+| Other module | 181 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 

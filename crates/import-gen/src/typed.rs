@@ -320,9 +320,6 @@ fn validate(
                         .into(),
                 );
             }
-            if service.result == "void" {
-                return fail("a callback task answers a value even when it is zero".into());
-            }
             for parameter in &service.parameters {
                 if matches!(parameter.kind.as_str(), "f32" | "f64")
                     || parameter.kind.starts_with("out<")
@@ -487,9 +484,10 @@ pub fn generate_rust(services: &[Service]) -> String {
             // receives the pieces the task machinery works with. Parameters
             // extract straight from the argument positions, since the task
             // path carries no CPU for the XMM-reading Call adapter.
+            let args_name = if count == 0 { "_args" } else { "args" };
             let _ = writeln!(
                 out,
-                "    let s = state.clone();\n    registry.register_callback_task({:?}, {:?}, ServiceStatus::{}, move |args, teb, memory, scratch| {{",
+                "    let s = state.clone();\n    registry.register_callback_task({:?}, {:?}, ServiceStatus::{}, move |{args_name}, teb, memory, scratch| {{",
                 service.library,
                 service.symbol,
                 status_variant(&service.status),
@@ -919,7 +917,6 @@ mod tests {
             &entry("before run_pending_writer_for_fd(x)\n", "i32", "u32"),
             "no before hook",
         );
-        rejects(&entry("", "u32", "void"), "answers a value");
     }
 
     #[test]

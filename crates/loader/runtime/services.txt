@@ -6796,3 +6796,82 @@ service kernel32.dll GlobalFree(handle: ptr) -> u64
     ref winbase.h GlobalFree
     test runtime_heap::the_legacy_allocations_are_fixed_zeroed_and_freeable
     test runtime_heap::the_obsolete_api_set_aliases_resolve
+
+callback kernel32.dll FlsFree(index: u32) -> u32
+    handler fls_free
+    status partial
+    alias api-ms-win-core-fibers-l1-1-0.dll
+    fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot
+    ref fibersapi.h FlsFree
+    test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
+callback ucrtbase.dll qsort(base: ptr, count: u64, width: u64, compare: ptr) -> void
+    handler qsort
+    status partial
+    alias api-ms-win-crt-utility-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: a null comparison shape matches the legacy CRT behaviour
+    ref search.h qsort
+    test runtime_synch::qsort_orders_elements_with_a_guest_comparator
+
+callback ucrtbase.dll qsort_s(base: ptr, count: u64, width: u64, compare: ptr, context: ptr) -> void
+    handler qsort_s
+    status partial
+    alias api-ms-win-crt-utility-l1-1-0.dll
+    alias msvcrt.dll
+    fails via invalid-parameter handler with errno EINVAL when parameters are invalid
+    ref search.h qsort_s
+    test guest_crt_secure_search_sort::compiled_secure_search_and_sort_validate_arguments_before_comparison
+
+callback ucrtbase.dll bsearch(key: ptr, base: ptr, count: u64, width: u64, compare: ptr) -> ptr
+    handler bsearch
+    status partial
+    alias api-ms-win-crt-utility-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: missing elements answer null
+    ref search.h bsearch
+    test runtime_synch::bsearch_returns_the_matching_element_or_null
+
+callback ucrtbase.dll bsearch_s(key: ptr, base: ptr, count: u64, width: u64, compare: ptr, context: ptr) -> ptr
+    handler bsearch_s
+    status partial
+    alias api-ms-win-crt-utility-l1-1-0.dll
+    alias msvcrt.dll
+    fails via invalid-parameter handler returning null with errno EINVAL when parameters are invalid
+    ref search.h bsearch_s
+    test guest_crt_secure_search_sort::compiled_secure_search_and_sort_validate_arguments_before_comparison
+
+callback ucrtbase.dll _cexit() -> void
+    handler cexit
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: a failing exit function is the guest's own fault
+    ref corecrt.h _cexit
+    test runtime_synch::onexit_tables_run_registered_functions_in_reverse_order
+
+callback ucrtbase.dll exit(status: u32) -> void
+    handler exit
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own; the service does not return at all
+    ref corecrt.h exit
+    test runtime_synch::onexit_tables_run_registered_functions_in_reverse_order
+
+callback ucrtbase.dll _initterm(first: ptr, last: ptr) -> void
+    handler initterm
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: initializer failures are ignored, exactly as the non-e contract documents
+    ref corecrt.h _initterm
+    test msvc_package_crt_lifecycle::cpp_global_initializers_and_module_exit_tables_run_in_order
+
+callback ucrtbase.dll _initterm_e(first: ptr, last: ptr) -> u32
+    handler initterm_e
+    status partial
+    alias api-ms-win-crt-runtime-l1-1-0.dll
+    fails with the failing initializer's answer, stopping the walk at the first failure
+    ref corecrt.h _initterm_e
+    test msvc_package_crt_lifecycle::cpp_global_initializers_and_module_exit_tables_run_in_order

@@ -8728,4 +8728,115 @@ pub(crate) mod handlers {
             returned,
         )
     }
+
+    pub fn fls_free(
+        state: &Arc<ServicesState>,
+        _memory: &mut GuestMemory,
+        teb: u64,
+        _scratch: u64,
+        index: u32,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::synch::fls_free(state, teb, index)
+    }
+
+    pub fn qsort(
+        _state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        base: u64,
+        count: u64,
+        width: u64,
+        compare: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::qsort_typed(memory, base, count, width, compare)
+    }
+
+    pub fn qsort_s(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        teb: u64,
+        scratch: u64,
+        base: u64,
+        count: u64,
+        width: u64,
+        compare: u64,
+        context: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::qsort_s_typed(
+            state, memory, teb, scratch, base, count, width, compare, context,
+        )
+    }
+
+    pub fn bsearch(
+        _state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        key: u64,
+        base: u64,
+        count: u64,
+        width: u64,
+        compare: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::bsearch_typed(memory, key, base, count, width, compare)
+    }
+
+    pub fn bsearch_s(
+        state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        teb: u64,
+        scratch: u64,
+        key: u64,
+        base: u64,
+        count: u64,
+        width: u64,
+        compare: u64,
+        context: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::bsearch_s_typed(
+            state, memory, teb, scratch, key, base, count, width, compare, context,
+        )
+    }
+
+    pub fn cexit(
+        state: &Arc<ServicesState>,
+        _memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::cexit_typed(state)
+    }
+
+    pub fn exit(
+        state: &Arc<ServicesState>,
+        _memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        status: u32,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::exit_typed(state, status)
+    }
+
+    pub fn initterm(
+        _state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        first: u64,
+        last: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::initterm_typed(memory, first, last, false)
+    }
+
+    pub fn initterm_e(
+        _state: &Arc<ServicesState>,
+        memory: &mut GuestMemory,
+        _teb: u64,
+        _scratch: u64,
+        first: u64,
+        last: u64,
+    ) -> Result<crate::imports::CallbackStart, ExitReason> {
+        super::crt_callbacks::initterm_typed(memory, first, last, true)
+    }
 }

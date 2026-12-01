@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 822] = [
+pub static SERVICES: [ServiceMetadata; 831] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -9057,6 +9057,105 @@ pub static SERVICES: [ServiceMetadata; 822] = [
         reference: "winbase.h GlobalFree",
         tests: &["runtime_heap::the_legacy_allocations_are_fixed_zeroed_and_freeable", "runtime_heap::the_obsolete_api_set_aliases_resolve"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlsFree",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-fibers-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot",
+        reference: "fibersapi.h FlsFree",
+        tests: &["runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "qsort",
+        parameters: &[Parameter { name: "base", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "width", kind: "u64" }, Parameter { name: "compare", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never of its own: a null comparison shape matches the legacy CRT behaviour",
+        reference: "search.h qsort",
+        tests: &["runtime_synch::qsort_orders_elements_with_a_guest_comparator"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "qsort_s",
+        parameters: &[Parameter { name: "base", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "width", kind: "u64" }, Parameter { name: "compare", kind: "ptr" }, Parameter { name: "context", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll", "msvcrt.dll"],
+        failure: "via invalid-parameter handler with errno EINVAL when parameters are invalid",
+        reference: "search.h qsort_s",
+        tests: &["guest_crt_secure_search_sort::compiled_secure_search_and_sort_validate_arguments_before_comparison"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "bsearch",
+        parameters: &[Parameter { name: "key", kind: "ptr" }, Parameter { name: "base", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "width", kind: "u64" }, Parameter { name: "compare", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never of its own: missing elements answer null",
+        reference: "search.h bsearch",
+        tests: &["runtime_synch::bsearch_returns_the_matching_element_or_null"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "bsearch_s",
+        parameters: &[Parameter { name: "key", kind: "ptr" }, Parameter { name: "base", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "width", kind: "u64" }, Parameter { name: "compare", kind: "ptr" }, Parameter { name: "context", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll", "msvcrt.dll"],
+        failure: "via invalid-parameter handler returning null with errno EINVAL when parameters are invalid",
+        reference: "search.h bsearch_s",
+        tests: &["guest_crt_secure_search_sort::compiled_secure_search_and_sort_validate_arguments_before_comparison"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_cexit",
+        parameters: &[],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never of its own: a failing exit function is the guest's own fault",
+        reference: "corecrt.h _cexit",
+        tests: &["runtime_synch::onexit_tables_run_registered_functions_in_reverse_order"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "exit",
+        parameters: &[Parameter { name: "status", kind: "u32" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never of its own; the service does not return at all",
+        reference: "corecrt.h exit",
+        tests: &["runtime_synch::onexit_tables_run_registered_functions_in_reverse_order"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_initterm",
+        parameters: &[Parameter { name: "first", kind: "ptr" }, Parameter { name: "last", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never of its own: initializer failures are ignored, exactly as the non-e contract documents",
+        reference: "corecrt.h _initterm",
+        tests: &["msvc_package_crt_lifecycle::cpp_global_initializers_and_module_exit_tables_run_in_order"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_initterm_e",
+        parameters: &[Parameter { name: "first", kind: "ptr" }, Parameter { name: "last", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-runtime-l1-1-0.dll"],
+        failure: "with the failing initializer's answer, stopping the walk at the first failure",
+        reference: "corecrt.h _initterm_e",
+        tests: &["msvc_package_crt_lifecycle::cpp_global_initializers_and_module_exit_tables_run_in_order"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -16288,6 +16387,68 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::global_free(&mut context, a0)?;
         Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_callback_task("kernel32.dll", "FlsFree", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)? as u32;
+        handlers::fls_free(&s, memory, teb, scratch, a0)
+    });
+    let s = state.clone();
+    registry.register_callback_task("ucrtbase.dll", "qsort", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a2 = args.get(2, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a3 = args.get(3, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        handlers::qsort(&s, memory, teb, scratch, a0, a1, a2, a3)
+    });
+    let s = state.clone();
+    registry.register_callback_task("ucrtbase.dll", "qsort_s", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a2 = args.get(2, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a3 = args.get(3, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a4 = args.get(4, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        handlers::qsort_s(&s, memory, teb, scratch, a0, a1, a2, a3, a4)
+    });
+    let s = state.clone();
+    registry.register_callback_task("ucrtbase.dll", "bsearch", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a2 = args.get(2, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a3 = args.get(3, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a4 = args.get(4, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        handlers::bsearch(&s, memory, teb, scratch, a0, a1, a2, a3, a4)
+    });
+    let s = state.clone();
+    registry.register_callback_task("ucrtbase.dll", "bsearch_s", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a2 = args.get(2, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a3 = args.get(3, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a4 = args.get(4, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a5 = args.get(5, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        handlers::bsearch_s(&s, memory, teb, scratch, a0, a1, a2, a3, a4, a5)
+    });
+    let s = state.clone();
+    registry.register_callback_task("ucrtbase.dll", "_cexit", ServiceStatus::Partial, move |_args, teb, memory, scratch| {
+        handlers::cexit(&s, memory, teb, scratch)
+    });
+    let s = state.clone();
+    registry.register_callback_task("ucrtbase.dll", "exit", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)? as u32;
+        handlers::exit(&s, memory, teb, scratch, a0)
+    });
+    let s = state.clone();
+    registry.register_callback_task("ucrtbase.dll", "_initterm", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        handlers::initterm(&s, memory, teb, scratch, a0, a1)
+    });
+    let s = state.clone();
+    registry.register_callback_task("ucrtbase.dll", "_initterm_e", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        handlers::initterm_e(&s, memory, teb, scratch, a0, a1)
     });
     for service in &SERVICES {
         for alias in service.aliases {

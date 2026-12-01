@@ -12,20 +12,20 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1374 |
-| Typed registry services | 822 |
-| Manual code registrations | 552 |
-| Canonical libraries | 32 |
-| Implemented | 309 |
-| Partial | 1061 |
-| Stub | 4 |
+| Canonical services | 1377 |
+| Typed registry services | 953 |
+| Manual code registrations | 424 |
+| Canonical libraries | 31 |
+| Implemented | 293 |
+| Partial | 1077 |
+| Stub | 7 |
 | Data-import services | 20 |
-| Aliases of every kind | 1110 |
-| API-set aliases | 898 |
+| Aliases of every kind | 1132 |
+| API-set aliases | 915 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 43 |
+| Statuses never explicitly set | 25 |
 | Duplicate canonical registrations | 0 |
-| Structural consistency findings | 5 |
+| Structural consistency findings | 4 |
 
 ## Canonical services by library
 
@@ -34,20 +34,19 @@ independent acceptance or compatibility claims.
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 16 | 8 | 0 | 1 | 23 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
-| <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| <code>bcrypt.dll</code> | <code>other</code> | 3 | 3 | 0 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 371 | 227 | 144 | 0 | 34 | 333 | 4 | 18 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 290 | 82 | 0 | 21 | 344 | 7 | 5 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 248 | 196 | 52 | 9 | 51 | 197 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 248 | 213 | 35 | 9 | 51 | 197 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 12 | 2 | 10 | 0 | 2 | 10 | 0 | 0 |
-| <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
-| <code>msvcrt.dll</code> | <code>c-runtime</code> | 40 | 24 | 16 | 7 | 14 | 26 | 0 | 10 |
+| <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 347 | 282 | 65 | 0 | 118 | 229 | 0 | 4 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 322 | 29 | 0 | 116 | 235 | 0 | 2 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 5 | 1 | 4 | 0 | 0 | 5 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -71,9 +70,9 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 898 |
+| API-set | 915 |
 | Ordinal | 35 |
-| Other module | 177 |
+| Other module | 182 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 
@@ -88,36 +87,18 @@ before analysis; structurally valid discrepancies remain visible here.
 | Service | Status | Source |
 | --- | --- | --- |
 | <code>kernel32.dll!CreateFileA (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateHardLinkA (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateHardLinkW (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateSymbolicLinkA (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateSymbolicLinkW (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateToolhelp32Snapshot (name)</code> | implemented | manual |
-| <code>kernel32.dll!FindFirstFileExA (name)</code> | implemented | manual |
-| <code>kernel32.dll!FindFirstFileExW (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetCompressedFileSizeA (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
-| <code>kernel32.dll!MapViewOfFileEx (name)</code> | implemented | manual |
-| <code>kernel32.dll!Process32First (name)</code> | implemented | manual |
-| <code>kernel32.dll!Process32FirstW (name)</code> | implemented | manual |
-| <code>kernel32.dll!Process32Next (name)</code> | implemented | manual |
-| <code>kernel32.dll!Process32NextW (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceFrequency (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_onexit (name)</code> | implemented | manual |
-| <code>msvcrt.dll!_umask (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_vscprintf (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_vsnprintf (name)</code> | implemented | manual |
 | <code>msvcrt.dll!fprintf (name)</code> | implemented | manual |
-| <code>msvcrt.dll!rand (name)</code> | implemented | manual |
 | <code>msvcrt.dll!sprintf (name)</code> | implemented | manual |
-| <code>msvcrt.dll!srand (name)</code> | implemented | manual |
 | <code>msvcrt.dll!sscanf (name)</code> | implemented | manual |
 | <code>msvcrt.dll!vfprintf (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_c_exit (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!_chdir (name)</code> | implemented | manual |
-| <code>ucrtbase.dll!_getcwd (name)</code> | implemented | manual |
 | <code>ucrtbase.dll!_onexit (name)</code> | implemented | manual |
 | <code>ws2_32.dll!WSAGetLastError (name)</code> | implemented | manual |
 | <code>ws2_32.dll!WSASetLastError (name)</code> | implemented | manual |
@@ -175,7 +156,6 @@ None.
 | 2 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppStateChangeNotification"}</code> |
 | 3 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppConstrainedChangeNotification"}</code> |
 | 4 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppConstrainedChangeNotification"}</code> |
-| 5 | <code>{"kind": "name", "library": "api-ms-win-crt-process-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "_cwait"}</code> |
 
 ## Wanted imports
 

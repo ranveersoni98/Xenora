@@ -120,3 +120,28 @@ fn inherited_wrapped_file_survives_child_close_and_preserves_position() {
     );
     assert_eq!(state.open_handle_count(), 0);
 }
+
+/// `_P_NOWAIT` answers a process handle instead of the exit status, and
+/// `_cwait` collects the finished child once: the status lands in the
+/// caller's variable, the return is the handle itself, and a second collect
+/// of the same handle is the documented EINVAL failure. The child output is
+/// the same "child ran" line the `_P_WAIT` flow produces, forwarded into the
+/// parent's capture at the spawn.
+#[test]
+fn nowait_children_are_collected_through_cwait_exactly_once() {
+    let (result, state) = run(&["guest-spawn.exe", "nowait-parent"]);
+    assert_eq!(
+        result.execution.exit_reason,
+        ExitReason::ProcessExit(0),
+        "output so far:\n{}",
+        output(&state)
+    );
+    assert_eq!(
+        output(&state),
+        concat!(
+            "guest spawn: child ran\r\n",
+            "guest spawn: cwait collected status 42\r\n",
+            "guest spawn: second collect failed as documented\r\n",
+        )
+    );
+}

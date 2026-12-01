@@ -99,7 +99,7 @@ fn the_reference_samples_each_address_mode_on_both_axes() {
 }
 
 #[test]
-fn create_sampler_accepts_four_modes_and_still_rejects_border() {
+fn create_sampler_accepts_five_modes_and_rejects_values_outside_the_enumeration() {
     let mut ctx = GraphicsContext::new();
     let device = ctx.create_device().unwrap();
     // D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER is 1.
@@ -115,8 +115,9 @@ fn create_sampler_accepts_four_modes_and_still_rejects_border() {
         };
         assert_eq!(ctx.create_sampler(&desc, dest), Ok(()), "mode {mode}");
     }
-    // BORDER (4) and values outside the enumeration.
-    for mode in [0, 4, 6, u32::MAX] {
+    // Values outside the enumeration. BORDER (4) is covered by
+    // `sampler_border.rs`.
+    for mode in [0, 6, u32::MAX] {
         for axis in 0..3 {
             let mut desc = point;
             match axis {

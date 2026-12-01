@@ -93,7 +93,10 @@ kernel void copy_plus_one(device const uint *input [[buffer(0)]],
 ";
 
 fn error(operation: &'static str, message: impl Into<String>) -> MetalError {
-    MetalError::new(operation, message)
+    MetalError {
+        operation,
+        detail: message.into(),
+    }
 }
 
 fn library(

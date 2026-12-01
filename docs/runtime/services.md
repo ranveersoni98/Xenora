@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 461 |
+| Services with a declared ABI | 465 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 446 |
-| Unique handler implementations | 402 |
+| Generated adapters | 450 |
+| Unique handler implementations | 406 |
 | Implemented | 141 |
-| Partial | 320 |
+| Partial | 324 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 461 |
-| API-set aliases (not services) | 423 |
+| Conformance-tested through guest dispatch | 465 |
+| API-set aliases (not services) | 427 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -480,3 +480,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!wcsnlen` | `(text: ptr, bound: u64) -> u64` | partial | never of its own: the answer is the length in 16-bit units capped at the bound; an unmappable guest pointer stops the guest with the memory fault |
 | `ucrtbase.dll!wcscmp` | `(left: ptr, right: ptr) -> u64` | partial | never of its own: the answer orders the first mismatching 16-bit unit pair; an unmappable guest pointer stops the guest with the memory fault |
 | `ucrtbase.dll!wcsncmp` | `(left: ptr, right: ptr, bound: u64) -> u64` | partial | never of its own: the answer orders the first mismatching 16-bit unit pair within the bound; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

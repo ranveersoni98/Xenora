@@ -8,9 +8,7 @@
 //! process id. The pair is exactly invertible inside one process, which is the
 //! contract callers rely on, without claiming Windows cookie compatibility.
 
-use super::{KERNEL32, ServicesState};
-use crate::imports::{ImportRegistry, ServiceStatus};
-use std::sync::Arc;
+use super::ServicesState;
 
 const COOKIE_BASE: u64 = 0x9E37_79B9_7F4A_7C15;
 const COOKIE_MIX: u64 = 0xD6E8_FEB8_6659_FD93;
@@ -28,17 +26,15 @@ fn decode(value: u64, process_id: u32) -> u64 {
     value.rotate_right(ROTATION) ^ cookie(process_id)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let process_id = state.process_id;
-    registry.register(KERNEL32, "EncodePointer", move |args, _, _| {
-        Ok(encode(args.rcx, process_id))
-    });
-    registry.register(KERNEL32, "DecodePointer", move |args, _, _| {
-        Ok(decode(args.rcx, process_id))
-    });
-    for symbol in ["EncodePointer", "DecodePointer"] {
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
+/// EncodePointer answers the reversibly encoded form with the process
+/// cookie, exactly invertible inside one process.
+pub(super) fn encode_pointer_typed(state: &ServicesState, value: u64) -> u64 {
+    encode(value, state.process_id)
+}
+
+/// DecodePointer reverses the encoding of the process cookie.
+pub(super) fn decode_pointer_typed(state: &ServicesState, value: u64) -> u64 {
+    decode(value, state.process_id)
 }
 
 #[cfg(test)]

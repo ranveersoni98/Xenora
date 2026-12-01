@@ -24,6 +24,11 @@
 //! Writes a process makes while another process's view of the same object
 //! stays mapped do not propagate until those points, which is exact for
 //! the spawn-then-wait hand-off shells use and documented as the limit.
+//! A `FILE_MAP_COPY` view starts from that same snapshot model, but its
+//! writes are private and never reconcile into the backing store. Because
+//! Xenora cannot fault and copy individual pages, the unwritten part of a
+//! copy view does not track later shared writes either; that is the remaining
+//! copy-on-write approximation.
 
 use super::{CURRENT_PROCESS, GuestObject, KERNEL32, ServicesState, handlers};
 use crate::cpu::ExitReason;
@@ -39,7 +44,10 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const INVALID_HANDLE_VALUE_FILE: u64 = u64::MAX;
+const PAGE_WRITECOPY: u32 = 0x8;
 const PAGE_PROTECTIONS: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
+/// FILE_MAP_COPY: a copy-on-write view. Copy access never writes through.
+const FILE_MAP_COPY: u64 = 1;
 /// Paging-file-backed memory commits lazily on Windows; Xenora allocates
 /// the backing eagerly, so an upper bound keeps a hostile size from
 /// exhausting the host. 256 MiB is far beyond any shared-memory hand-off.
@@ -48,15 +56,19 @@ const MAX_BACKING_SIZE: u64 = 256 * 1024 * 1024;
 /// The shared content of one mapping object.
 type Backing = Arc<std::sync::Mutex<Vec<u8>>>;
 /// A live view: guest base, length and backing store.
-type ViewEntry = (u64, u64, Backing);
+type ViewEntry = (u64, u64, Backing, bool);
 
 fn backing_of(
     state: &Arc<ServicesState>,
     object: u64,
-) -> Option<(u64, Arc<std::sync::Mutex<Vec<u8>>>)> {
+) -> Option<(u64, Arc<std::sync::Mutex<Vec<u8>>>, u32)> {
     let objects = state.objects.lock().expect("guest object state");
     match objects.handles.get(&object) {
-        Some(GuestObject::FileMapping { size, backing }) => Some((*size, Arc::clone(backing))),
+        Some(GuestObject::FileMapping {
+            size,
+            backing,
+            protection,
+        }) => Some((*size, Arc::clone(backing), *protection)),
         _ => None,
     }
 }
@@ -75,23 +87,27 @@ fn copy_view_to_backing(memory: &GuestMemory, base: u64, length: u64, backing: &
 
 /// Every live view belongs to the running process, since only one process
 /// executes at a time: copy them all out before a spawn suspends it.
-pub(super) fn sync_views_to_backings(state: &Arc<ServicesState>, memory: &GuestMemory) {
+pub(super) fn sync_views_to_backings(state: &ServicesState, memory: &GuestMemory) {
     let views: Vec<ViewEntry> = {
         let objects = state.objects.lock().expect("guest object state");
         objects
             .mapping_views
             .iter()
-            .map(|(&base, (length, backing))| (base, *length, Arc::clone(backing)))
+            .map(|(&base, (length, backing, copy_on_write))| {
+                (base, *length, Arc::clone(backing), *copy_on_write)
+            })
             .collect()
     };
-    for (base, length, backing) in views {
-        copy_view_to_backing(memory, base, length, &backing);
+    for (base, length, backing, copy_on_write) in views {
+        if !copy_on_write {
+            copy_view_to_backing(memory, base, length, &backing);
+        }
     }
 }
 
 /// The addresses of the live views, for a spawn to tell apart what the
 /// child creates from what the parent already held.
-pub(super) fn live_view_addresses(state: &Arc<ServicesState>) -> Vec<u64> {
+pub(super) fn live_view_addresses(state: &ServicesState) -> Vec<u64> {
     state
         .objects
         .lock()
@@ -106,7 +122,7 @@ pub(super) fn live_view_addresses(state: &Arc<ServicesState>) -> Vec<u64> {
 /// never unmaps cleanly - its shell memory is sticky - and its guest
 /// memory no longer exists, so its entries would only collide with the
 /// next process's allocations.
-pub(super) fn drop_views_except(state: &Arc<ServicesState>, keep: &[u64]) {
+pub(super) fn drop_views_except(state: &ServicesState, keep: &[u64]) {
     let mut objects = state.objects.lock().expect("guest object state");
     objects.mapping_views.retain(|base, _| keep.contains(base));
 }
@@ -142,6 +158,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 GuestObject::FileMapping {
                     size,
                     backing: Arc::new(std::sync::Mutex::new(vec![0u8; size as usize])),
+                    protection: protect,
                 },
             );
             Ok(handle)
@@ -151,12 +168,19 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     for (symbol, all_access) in [("MapViewOfFile", false), ("MapViewOfFileEx", true)] {
         let state = Arc::clone(state);
         registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let (object, _access, offset_high, offset_low) =
+            let (object, access, offset_high, offset_low) =
                 (args.rcx, args.rdx, args.r8 as u32, args.r9 as u32);
             let requested = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let Some((size, backing)) = backing_of(&state, object) else {
+            let Some((size, backing, protection)) = backing_of(&state, object) else {
                 return state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
             };
+            if protection == PAGE_WRITECOPY && access != FILE_MAP_COPY {
+                // PAGE_WRITECOPY permits read or copy views. This model
+                // cannot enforce read-only memory, so only the exact copy
+                // access is accepted rather than guessing a write-through.
+                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+            }
+            let copy_on_write = access == FILE_MAP_COPY;
             let offset = (u64::from(offset_high) << 32) | u64::from(offset_low);
             if offset != 0
                 || (all_access && args.get(5, memory).map_err(ExitReason::MemoryFault)? != 0)
@@ -188,7 +212,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 .lock()
                 .expect("guest object state")
                 .mapping_views
-                .insert(address, (length, backing));
+                .insert(address, (length, backing, copy_on_write));
             Ok(address)
         });
     }
@@ -203,16 +227,18 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 .mapping_views
                 .range(..=args.rcx)
                 .next_back()
-                .and_then(|(&base, (length, backing))| {
+                .and_then(|(&base, (length, backing, copy_on_write))| {
                     let offset = args.rcx - base;
                     (offset < *length && args.rdx <= length - offset)
-                        .then(|| (base, *length, Arc::clone(backing)))
+                        .then(|| (base, *length, Arc::clone(backing), *copy_on_write))
                 })
         };
-        let Some((base, length, backing)) = found else {
+        let Some((base, length, backing, copy_on_write)) = found else {
             return flush_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
         };
-        copy_view_to_backing(memory, base, length, &backing);
+        if !copy_on_write {
+            copy_view_to_backing(memory, base, length, &backing);
+        }
         Ok(1)
     });
     registry.set_status(
@@ -231,8 +257,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             .mapping_views
             .remove(&address);
         match view {
-            Some((length, backing)) => {
-                copy_view_to_backing(memory, address, length, &backing);
+            Some((length, backing, copy_on_write)) => {
+                if !copy_on_write {
+                    copy_view_to_backing(memory, address, length, &backing);
+                }
                 memory.release_heap_allocation(PROCESS_HEAP, address);
                 Ok(1)
             }

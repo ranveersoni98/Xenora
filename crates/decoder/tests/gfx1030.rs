@@ -29,7 +29,6 @@ const OR_FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/or.bin");
 const FLOAT_FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/float-exact.bin");
 
 #[test]
-
 fn decodes_each_fixture_instruction_with_offset_and_length() {
     let instructions = decode(Architecture::Gfx1030, FIXTURE).unwrap();
     let wanted = [
@@ -1441,7 +1440,6 @@ fn reference_op(instruction: Instruction) -> Op {
 }
 
 /// The reference interpreter's selection type for a decoded VOP3P form.
-
 fn reference_select(select: PackedSelect) -> xenora_ref::PackedSelect {
     xenora_ref::PackedSelect {
         low: select.low,
@@ -1451,7 +1449,6 @@ fn reference_select(select: PackedSelect) -> xenora_ref::PackedSelect {
 }
 
 /// The reference interpreter's binary16 operation for a decoded VOP3P form.
-
 fn reference_packed_f16(op: VectorPackedOp) -> PackedF16 {
     use xenora_isa::semantics::VectorPacked;
     match op.lowering() {
@@ -1464,7 +1461,6 @@ fn reference_packed_f16(op: VectorPackedOp) -> PackedF16 {
 }
 
 /// The reference interpreter's dot product for a decoded VOP3P form.
-
 fn reference_packed_dot(op: VectorPackedOp) -> PackedDot {
     use xenora_isa::semantics::VectorPacked;
     match op.lowering() {
@@ -1479,7 +1475,6 @@ fn reference_packed_dot(op: VectorPackedOp) -> PackedDot {
 }
 
 /// The reference interpreter's packed operation for a decoded VOP3P form.
-
 fn reference_packed(op: VectorPackedOp) -> PackedAlu {
     use xenora_isa::semantics::VectorPacked;
     match op.lowering() {
@@ -1502,9 +1497,7 @@ fn reference_packed(op: VectorPackedOp) -> PackedAlu {
 }
 
 /// RDNA 2 ISA guide 7.1, 7.5 and Table 73. Words from llvm-mc, then changed by
-
 /// hand where LLVM refuses the operand.
-
 fn scalar_buffer_load_operands_are_checked_when_decoding() {
     let decode_words = |first: u32, second: u32| {
         let bytes = [first.to_le_bytes(), second.to_le_bytes()].concat();

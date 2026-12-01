@@ -28,7 +28,6 @@ pub use xenora_isa::semantics::{
 /// the semantic registry ([`xenora_isa::semantics::FORM_IDS`]). Operand
 /// restrictions are listed in docs/status.toml; every other form in
 /// [`xenora_isa::meta::FORMS`] is rejected as unsupported.
-
 pub const SEMANTIC_FORMS: [(&str, EncodingFamily); HANDWRITTEN_FORMS.len() + FORM_IDS.len()] =
     concat_forms();
 
@@ -47,11 +46,8 @@ const fn concat_forms<const N: usize>() -> [(&'static str, EncodingFamily); N] {
 }
 
 /// Decoded forms not yet described by the semantic registry.
-
 /// A successfully decoded instruction and its location in the input stream.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-
 pub struct DecodedInstruction {
     /// Byte offset from the start of the stream.
     pub offset: usize,
@@ -83,7 +79,6 @@ impl fmt::Display for DecodedInstruction {
 }
 
 /// Decoder failures classified for callers.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeErrorKind {
     /// An instruction, second word or literal extends past the available input.
@@ -113,7 +108,6 @@ pub enum DecodeErrorKind {
 }
 
 /// A decoder error and the offset of the offending instruction.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeError {
     /// Byte offset from the start of the stream.
@@ -151,19 +145,12 @@ impl fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 /// Decodes a stream of instructions. Program termination, memory hazards and
-
 /// register initialization are checked by later stages.
-
 ///
-
 /// # Errors
-
 /// Returns the failing byte offset for a truncated instruction, unsupported
-
 /// opcode, unsupported form or invalid branch target. An empty stream
-
 /// decodes to an empty list.
-
 pub fn decode(
     architecture: Architecture,
     bytes: &[u8],
@@ -191,15 +178,10 @@ pub fn decode(
 }
 
 /// Decodes the one instruction that starts at `offset` in `bytes`. Branch
-
 /// targets are stream offsets, but whether they land on an instruction
-
 /// boundary is left to the caller, which knows the rest of the stream.
-
 /// Returns `offset` with a truncated instruction, unsupported opcode or
-
 /// unsupported form. An `offset` at or past the end is truncated.
-
 pub fn decode_at(
     architecture: Architecture,
     bytes: &[u8],
@@ -692,9 +674,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
 }
 
 /// SOP2: SSRC0 in bits 0-7, SSRC1 in bits 8-15, SDST in bits 16-22.
-
 /// Other SOP2 opcodes stay unsupported.
-
 fn scalar_alu(
     op: ScalarAluOp,
     first: u32,
@@ -835,13 +815,10 @@ fn image_sample_operands(
 }
 
 /// SOPP `s_waitcnt lgkmcnt(0)` alone: the other counters at their maximum.
-
 const S_WAITCNT_LGKMCNT_0: u32 = 0xbf8c_c07f;
 
 /// Words loaded by an SMEM `s_buffer_load_dword`, `_x2` or `_x4` (guide Tables
-
 /// 73 and 74: encoding in bits 26-31, opcode in bits 18-25).
-
 fn scalar_buffer_load_dwords(first: u32) -> Option<u8> {
     match first >> 18 {
         0x3d08 => Some(1),
@@ -852,9 +829,7 @@ fn scalar_buffer_load_dwords(first: u32) -> Option<u8> {
 }
 
 /// Guide 7.1 and 7.5: SBASE names an SGPR pair and must be even, SDATA is
-
 /// aligned to the number of words, and the offset must be positive.
-
 fn scalar_buffer_load(first: u32, second: u32, dwords: u8) -> Result<Instruction, DecodeErrorKind> {
     const NULL: u8 = 125;
     let mnemonic = match dwords {
@@ -942,11 +917,8 @@ fn buffer_operands(
 }
 
 /// VOPC: SRC0 in bits 0-8, VSRC1 in bits 9-16 (RDNA 2 ISA section 12.9). The
-
 /// destination is implicitly `vcc_lo`. SRC0 excludes inline float constants,
-
 /// `vcc_hi`, EXEC, M0, TTMPs and the condition selectors (SDWA 249, DPP 250/233).
-
 fn vector_compare(
     op: VectorCompareOp,
     first: u32,
@@ -981,9 +953,7 @@ fn vector_compare(
 }
 
 /// The 9-bit SRC0 of a VOP1, VOP2 or VOPC word: a VGPR, `s0-s105`, `vcc_lo`, an
-
 /// inline integer -16..64 or a literal word; everything else is unsupported.
-
 fn vector_src0(
     first: u32,
     bytes: &[u8],
@@ -1043,9 +1013,7 @@ fn move_b32(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), DecodeErrorKi
 }
 
 /// VOP3 three-input binary32 form. OP_SEL, CLAMP and OMOD are refused;
-
 /// all three ABS/NEG source modifier bits are meaningful.
-
 fn vop3_f32_ternary(
     op: VectorTernaryVop3Op,
     first: u32,
@@ -1102,19 +1070,12 @@ fn vop3_f32_ternary(
 }
 
 /// VOP3P packed 16-bit operation (RDNA 2 ISA section 13.3.6, printed pages
-
 /// 263-265). VDST is the low byte of the first word. The first batch keeps the
-
 /// default element-wise pairing: OP_SEL is 0 for the low result half and
-
 /// OP_SEL_HI (with OP_SEL_HI2 for SRC2) is 1 for the high half, so every result
-
 /// half reads the same half of each source. CLAMP, NEG and NEG_HI are clear,
-
 /// every source is a VGPR, and a two-source form requires its unused SRC2 field
-
 /// to select inline integer zero.
-
 fn vop3p_packed(
     op: VectorPackedOp,
     first: u32,
@@ -1224,9 +1185,7 @@ fn vop3p_packed(
 }
 
 /// VOP3 encoding of the DX9 legacy binary32 multiply. OP_SEL, CLAMP, OMOD
-
 /// and the unused SRC2 are refused; ABS/NEG are transported per source.
-
 fn vop3_f32_legacy(
     op: VectorFloatAluVop3Op,
     first: u32,
@@ -1305,13 +1264,9 @@ fn vop3_vgpr2(
 }
 
 /// VOP3A compare source and modifier checks (RDNA 2 ISA section 13.3.4).
-
 /// SRC0 and SRC1 are VGPRs, the unused SRC2 is inline zero, and OP_SEL,
-
 /// CLAMP and OMOD are clear. ABS/NEG are decoded separately so the compare's
-
 /// operand kind can decide whether they are meaningful.
-
 fn vop3_cmp_vgpr2_sources(
     mnemonic: &'static str,
     first: u32,
@@ -1334,11 +1289,8 @@ fn vop3_cmp_vgpr2_sources(
 }
 
 /// Common VOP3A source and modifier checks (RDNA 2 ISA section 13.3.4).
-
 /// SRC0 and SRC1 are VGPRs, the unused SRC2 is inline zero, and ABS, OP_SEL,
-
 /// CLAMP, OMOD and NEG are clear.
-
 fn vop3_vgpr2_sources(
     mnemonic: &'static str,
     first: u32,

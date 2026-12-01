@@ -7552,7 +7552,6 @@ fn the_locale_is_en_us_and_answers_its_strings() {
 
 /// Writes args 5 and 6 to the guest stack above the shadow space, then calls
 /// with the first four in registers: the Microsoft x64 calling convention.
-
 #[test]
 fn the_string_comparison_services_answer_in_byte_order() {
     let mut guest = Guest::new();

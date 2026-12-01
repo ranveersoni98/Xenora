@@ -84,7 +84,6 @@ const MAX_INPUT_WORDS: usize = 4096;
 const EXEC_LO: usize = 126;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-
 enum Src {
     Reg(u8),
     Imm(u32),
@@ -92,7 +91,6 @@ enum Src {
 
 /// A VOPC SRC0 operand (contract 2 allowlist).
 #[derive(Clone, Copy, Debug)]
-
 enum CmpSrc {
     Sgpr(u8),
     Vcc,
@@ -4248,7 +4246,6 @@ fn vector_f16_independent(opcode: u32, a: u16, b: u16, accumulator: u16) -> Opti
 
 /// Width and extension behavior of a sub-dword or dword buffer load.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-
 enum LoadWidth {
     U8,
     S8,

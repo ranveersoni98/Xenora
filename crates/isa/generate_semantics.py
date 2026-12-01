@@ -261,9 +261,6 @@ SHIFTS = {"lshl", "lshr", "ashr"}
 # Operations whose S1 is an unsigned control word (a shift count, bit-field
 # descriptor or bit index), so the XML gives it FMT_NUM_U32 whatever S0's width.
 CONTROL_S1 = SHIFTS | {"bfe", "bitcmp0", "bitcmp1"}
-# Operations whose S1 is an unsigned control word (a shift count or a bit-field
-# descriptor), so the XML gives it FMT_NUM_U32 whatever the form's signedness.
-CONTROL_S1 = SHIFTS | {"bfe"}
 # Width-limited control inputs whose XML operand is narrower than the data
 # inputs. The alignment forms read only the low bits of SRC2, so requiring the
 # XML U8 format keeps the reduced width explicit instead of silently widening it.
@@ -1596,13 +1593,10 @@ def load_snapshot(path=SNAPSHOT):
     return {"source": source or {}, "encodings": encodings, "variants": variants}
 
 def _family_encoding(family):
-    return "ENC_" + family
-
     return "VOP3_SDST_ENC" if family == "VOP3SDST" else "ENC_" + family
 
-def _rust_family(family):
-    return family[0] + family[1:].lower()
 
+def _rust_family(family):
     return "Vop3Sdst" if family == "VOP3SDST" else family[0] + family[1:].lower()
 
 def _check_rule(name, rule, errors):
@@ -1789,9 +1783,8 @@ def _check_xml(form, rule, snapshot, errors):
         field_spec = field_specs[field]
         mask_field = exact_vcc(field_spec)
         bits = form.get(SOURCE_BITS_KEY) if is_source else None
-        expected = 32 if field == count_field else (bits if type(bits) is int else form["width"])
         control_bits = CONTROL_FIELD_BITS.get(form["operation"], {}).get(field)
-        expected = 64 if mask_field else (control_bits or (bits if type(bits) is int else form["width"]))
+        expected = 64 if mask_field else (32 if field in control_fields else (control_bits or (bits if type(bits) is int else form["width"])))
 
         if not is_source and form["vcc"] == "sdst_lane_mask":
             # The XML describes the Wave64 pair. The Wave32 ABI writes one SGPR.
@@ -1825,21 +1818,16 @@ def _check_xml(form, rule, snapshot, errors):
         elif is_source and data_format not in (
             {f"FMT_NUM_{'I' if form['signedness'] == 'signed' else 'U'}{form['width']}"}
             if form["operands"]
-            in ("vopc_vcc_half", "vopc_vcc_pair", "sopc_sgpr_pair", "sopc_sgpr_pair_bit")
-            if form["operands"] in ("vopc_vcc_half", "vopc_vcc_pair")
-            if form["operands"] in ("vopc_vcc_half", "vopc_vcc_pair", "vop3_cmp_vgpr2", "vop3_cmp_pair") and form["signedness"] in ("signed", "unsigned")
-
+            in ("vopc_vcc_half", "vopc_vcc_pair", "sopc_sgpr_pair", "sopc_sgpr_pair_bit", "vop3_cmp_vgpr2", "vop3_cmp_pair")
+            and form["signedness"] in ("signed", "unsigned", "bitwise")
             else SOURCE_FORMATS_BY_OPERATION.get(form["operation"], set())
             if form["operation"] in SOURCE_FORMATS_BY_OPERATION
-
             else {DOT_ACCUMULATOR_FORMATS[form["signedness"]]}
             if _rule_kind(form) == "vector_packed"
             and form["operation"] in DOT_OPERATIONS
             and field == "SRC2"
             else PACKED_SOURCE_FORMATS.get(form["signedness"], ())
-            else SOURCE_FORMATS_BY_OPERATION.get(form["operation"], set())
-            if form["operation"] in SOURCE_FORMATS_BY_OPERATION
-
+            if _rule_kind(form) == "vector_packed"
             else SOURCE_FORMATS.get(form["signedness"], ())
         ):
             errors.append(

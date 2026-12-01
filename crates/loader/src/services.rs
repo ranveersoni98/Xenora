@@ -45,6 +45,7 @@ pub mod gaming_runtime;
 mod gdk_queue;
 mod graphics;
 mod heap;
+mod iocp;
 mod locale;
 pub(crate) mod modules;
 mod msvc_basic_ios;
@@ -233,7 +234,9 @@ enum GuestObject {
     FileMapping {
         size: u64,
         backing: Arc<Mutex<Vec<u8>>>,
+        protection: u32,
     },
+    CompletionPort(Arc<Mutex<iocp::CompletionPort>>),
     Pipe {
         state: Arc<Mutex<files::PipeState>>,
         write: bool,
@@ -269,8 +272,8 @@ impl ChildProcess {
 }
 
 /// The live views of file mappings machine-wide: guest base address to
-/// view length and the object's backing store.
-type MappingViews = BTreeMap<u64, (u64, Arc<Mutex<Vec<u8>>>)>;
+/// view length, the object's backing store and whether the view is copy-on-write.
+type MappingViews = BTreeMap<u64, (u64, Arc<Mutex<Vec<u8>>>, bool)>;
 
 #[derive(Default)]
 struct ObjectState {
@@ -459,6 +462,37 @@ pub struct ServicesState {
     /// Lazy guest cells for the four codecvt locale identifiers.
     codecvt_ids: Mutex<[Option<u64>; 4]>,
     /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// The shared scan position of `strtok`, one per CRT instance exactly as
+    /// the CRT documents — the reason the CRT later grew `strtok_s`.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live cryptographic provider tokens of the process, as a token
+    /// lifecycle in the process table exactly as the API models it.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// The shared scan position of `strtok`, one per CRT instance exactly as
+    /// the CRT documents — the reason the CRT later grew `strtok_s`.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The private backing heap behind the movable local-memory handles,
+    /// shared with the public heap services so they never accept it.
+    pub(crate) local_heap_backing: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) crypto_providers: Mutex<advapi::CryptoProviders>,
+    pub(crate) crt_strtok_position: Mutex<u64>,
+    pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
     /// Per-process locale and sparse iostream state.
     pub(crate) msvc_locale_shared: msvc_locale::Shared,
@@ -630,6 +664,10 @@ impl ServicesState {
                 };
                 Arc::new(Mutex::new(objects))
             },
+            local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
+            crt_strtok_position: Mutex::new(0),
+            safer_levels: Mutex::new(advapi::SaferLevels::default()),
             provisioned_modules: Mutex::new(None),
             last_errors: Mutex::default(),
             error_mode: Mutex::new(0),
@@ -1160,21 +1198,12 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crate::runtime_table::register(registry, &state);
     xaudio2::register(registry, &state);
     registry.hooks = Some(Arc::clone(&state.hooks));
-    threads::register(registry, &state);
-    static_cxx::register(registry, &state);
-    msvc_stl::register(registry, &state);
-    msvc_thread::register(registry, &state);
-    msvc_mutex::register(registry, &state);
-    msvc_condition::register(registry, &state);
-    msvc_thread_create::register(registry, &state);
-    msvc_xnotify::register(registry, &state);
     let locale_state = Arc::clone(&state.msvc_locale_shared);
     let ios_storage = Arc::clone(&state.msvc_ios_storage);
     msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
-    msvc_streambuf::register(registry, locale_state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
@@ -1253,6 +1282,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 Some(GuestObject::ChildProcess(process)) => {
                     (0, GuestObject::ChildProcess(Arc::clone(process)))
                 }
+                Some(GuestObject::CompletionPort(port)) => {
+                    (0, GuestObject::CompletionPort(Arc::clone(port)))
+                }
                 Some(
                     GuestObject::Search(_)
                     | GuestObject::FileMapping { .. }
@@ -1286,7 +1318,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             // what the handle can do, not the duplication rights. An exited
             // child's rights are as fixed: terminated processes stay waitable
             // and readable however the handle is duplicated.
-            GuestObject::Pipe { .. } | GuestObject::ChildProcess(_) => {}
+            GuestObject::Pipe { .. }
+            | GuestObject::ChildProcess(_)
+            | GuestObject::CompletionPort(_) => {}
             GuestObject::Search(_)
             | GuestObject::FileMapping { .. }
             | GuestObject::Snapshot
@@ -1299,13 +1333,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.alias(HANDLE_API, KERNEL32, "DuplicateHandle");
     registry.set_status(KERNEL32, "DuplicateHandle", ServiceStatus::Partial);
 
-    events::register(registry, &state);
-    synch::register(registry, &state);
-    sysinfo::register(registry, &state);
-    pointer::register(registry, &state);
-    files::register(registry, &state);
-    console::register(registry, &state);
-    graphics::register(registry, &state);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
     crt::register_errno(registry);
@@ -1315,23 +1342,13 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
     crt::register_directories(registry, &state);
-    crt_callbacks::register(registry, &state);
-    environment::register(registry, &state);
-    errors::register(registry, &state);
-    registry::register(registry, &state);
-    file_mapping::register(registry, &state);
-    user32::register(registry, &state);
-    xinput::register(registry, &state);
-    advapi::register(registry, &state);
+    iocp::register(registry, &state);
     advapi::register_tokens(registry, &state);
     advapi::register_safer(registry, &state);
     advapi::register_security_query(registry, &state);
     // The legacy CRT's printf family, which the variadic calling convention
     // keeps out of the typed table (#459).
     crt_streams::register_legacy(registry, &state);
-    crt_legacy::register(registry, &state);
-    heap::register(registry, &state);
-    cxx::register(registry, &state);
 
     let s = state.clone();
     registry.register(
@@ -1653,14 +1670,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         "SubmitGuestDraw",
         ServiceStatus::Implemented,
     );
-    winsock::register(registry, &state);
-    winhttp::register(registry, &state);
-    task_fixture::register(registry, &state);
-    platform_fixture::register(registry, &state);
-    gdk_queue::register(registry, &state);
-    xasync::register(registry, &state);
-    process::register(registry, &state);
-    threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
     modules::register(registry, &state);
 }
@@ -1669,100 +1678,693 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
-    /// WriteConsoleOutputW transfers wide caller cells into the clipped screen rectangle.
-    pub fn write_console_output_w(
+    /// GetProcessHeap answers the process heap handle.
+    pub fn get_process_heap(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::heap::get_process_heap_typed()
+    }
+
+    /// HeapAlloc allocates from a public heap.
+    pub fn heap_alloc(
         context: &mut ServiceContext<'_>,
-        console: u64,
-        buffer: u64,
-        dimensions: u64,
-        origin: u64,
-        region: u64,
+        handle: u64,
+        flags: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_alloc_typed(context.state, context.memory, handle, flags, size)
+    }
+
+    /// HeapReAlloc resizes a live allocation of a public heap.
+    pub fn heap_realloc(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        address: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_realloc_typed(context.state, context.memory, handle, flags, address, size)
+    }
+
+    /// HeapCompact answers zero: there is no free-block list to compact.
+    pub fn heap_compact(
+        _context: &mut ServiceContext<'_>,
+        _handle: u64,
+        _flags: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_compact_typed()
+    }
+
+    /// HeapValidate checks the heap handle or the exact live block.
+    pub fn heap_validate(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        _flags: u64,
+        address: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_validate_typed(context.state, context.memory, handle, address)
+    }
+
+    /// HeapSize answers the size of a live allocation.
+    pub fn heap_size(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        address: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_size_typed(context.state, context.memory, handle, flags, address)
+    }
+
+    /// HeapCreate creates a private heap.
+    pub fn heap_create(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        initial: u64,
+        maximum: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        super::console::console_output_transfer_typed(
+        super::heap::heap_create_typed(context.state, context.memory, teb, flags, initial, maximum)
+    }
+
+    /// HeapDestroy destroys a private heap.
+    pub fn heap_destroy(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::heap::heap_destroy_typed(context.state, context.memory, teb, handle)
+    }
+
+    /// HeapFree releases a live allocation of a public heap.
+    pub fn heap_free(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        address: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::heap::heap_free_typed(context.state, context.memory, teb, handle, flags, address)
+    }
+
+    /// GlobalAlloc allocates a fixed block of the process heap.
+    pub fn global_alloc(context: &mut ServiceContext<'_>, flags: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::heap::global_alloc_typed(context.state, context.memory, teb, flags, size)
+    }
+
+    /// GlobalFree releases a fixed process-heap block.
+    pub fn global_free(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::heap::global_free_typed(context.state, context.memory, teb, handle)
+    }
+
+    /// EncodePointer answers the reversibly encoded form of the process cookie.
+    pub fn encode_pointer(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {
+        Ok(super::pointer::encode_pointer_typed(context.state, value))
+    }
+
+    /// DecodePointer reverses the encoding of the process cookie.
+    pub fn decode_pointer(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {
+        Ok(super::pointer::decode_pointer_typed(context.state, value))
+    }
+
+    /// OpenFixturePlatform: flip the lifecycle flag open.
+    pub fn open_fixture_platform(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::set_fixture_platform_active(context.state, context.teb, true)
+    }
+
+    /// CloseFixturePlatform: flip the lifecycle flag closed.
+    pub fn close_fixture_platform(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::set_fixture_platform_active(context.state, context.teb, false)
+    }
+
+    /// GetFixtureApplicationId: the fixture application identifier while open.
+    pub fn get_fixture_application_id(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_application_id(context.state, context.teb)
+    }
+
+    /// SetFixtureSetting: store one setting value.
+    pub fn set_fixture_setting(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        value: u64,
+    ) -> Outcome<u64> {
+        super::platform_fixture::set_fixture_setting(context.state, context.teb, key, value)
+    }
+
+    /// GetFixtureSetting: read one setting value through the out pointer.
+    pub fn get_fixture_setting(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_setting(
             context.state,
-            teb,
             context.memory,
-            console,
-            buffer,
-            dimensions,
-            origin,
-            region,
-            true,
-            false,
+            context.teb,
+            key,
+            output,
         )
     }
 
-    /// WriteConsoleOutputA transfers narrow caller cells into the clipped screen rectangle.
-    pub fn write_console_output_a(
-        context: &mut ServiceContext<'_>,
-        console: u64,
-        buffer: u64,
-        dimensions: u64,
-        origin: u64,
-        region: u64,
-    ) -> Outcome<u64> {
-        let teb = context.teb;
-        super::console::console_output_transfer_typed(
+    /// GetFixturePlatformCapabilities: the local capability bits while open.
+    pub fn get_fixture_platform_capabilities(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_platform_capabilities(context.state, context.teb)
+    }
+
+    /// GetFixtureSaveQuota: the byte quota and the bytes in use.
+    pub fn get_fixture_save_quota(context: &mut ServiceContext<'_>, output: u64) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_save_quota(
             context.state,
-            teb,
             context.memory,
-            console,
-            buffer,
-            dimensions,
-            origin,
-            region,
-            true,
-            true,
+            context.teb,
+            output,
         )
     }
 
-    /// ReadConsoleOutputW transfers the clipped screen rectangle into wide caller cells.
-    pub fn read_console_output_w(
+    /// WriteFixtureSave: store one slot payload within the quotas.
+    pub fn write_fixture_save(
         context: &mut ServiceContext<'_>,
-        console: u64,
-        buffer: u64,
-        dimensions: u64,
-        origin: u64,
-        region: u64,
+        slot: u64,
+        source: u64,
+        size: u64,
     ) -> Outcome<u64> {
-        let teb = context.teb;
-        super::console::console_output_transfer_typed(
+        super::platform_fixture::write_fixture_save(
             context.state,
-            teb,
             context.memory,
-            console,
-            buffer,
-            dimensions,
-            origin,
-            region,
-            false,
-            false,
+            context.teb,
+            slot,
+            source,
+            size,
         )
     }
 
-    /// ReadConsoleOutputA transfers the clipped screen rectangle into narrow caller cells.
-    pub fn read_console_output_a(
+    /// GetFixtureSaveSize: the payload byte count.
+    pub fn get_fixture_save_size(context: &mut ServiceContext<'_>, slot: u64) -> Outcome<u64> {
+        super::platform_fixture::get_fixture_save_size(context.state, context.teb, slot)
+    }
+
+    /// ReadFixtureSave: copy the slot payload into the caller's buffer.
+    pub fn read_fixture_save(
         context: &mut ServiceContext<'_>,
-        console: u64,
-        buffer: u64,
-        dimensions: u64,
-        origin: u64,
-        region: u64,
+        slot: u64,
+        output: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        super::platform_fixture::read_fixture_save(
+            context.state,
+            context.memory,
+            context.teb,
+            slot,
+            output,
+            capacity,
+        )
+    }
+
+    /// DeleteFixtureSave: drop the slot.
+    pub fn delete_fixture_save(context: &mut ServiceContext<'_>, slot: u64) -> Outcome<u64> {
+        super::platform_fixture::delete_fixture_save(context.state, context.teb, slot)
+    }
+
+    /// CreateFixtureProfile: mint the next profile identifier.
+    pub fn create_fixture_profile(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::create_fixture_profile(context.state, context.teb)
+    }
+
+    /// SelectFixtureProfile: select an existing profile.
+    pub fn select_fixture_profile(context: &mut ServiceContext<'_>, next: u64) -> Outcome<u64> {
+        super::platform_fixture::select_fixture_profile(context.state, context.teb, next)
+    }
+
+    /// GetSelectedFixtureProfile: the current selection.
+    pub fn get_selected_fixture_profile(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::platform_fixture::get_selected_fixture_profile(context.state, context.teb)
+    }
+
+    /// PollFixtureProfileChange: deliver the oldest queued change record.
+    pub fn poll_fixture_profile_change(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        super::platform_fixture::poll_fixture_profile_change(
+            context.state,
+            context.memory,
+            context.teb,
+            output,
+        )
+    }
+
+    pub fn crypt_acquire_context_a(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+        _container: u64,
+        _provider: u64,
+        provider_type: u64,
+        flags: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        super::console::console_output_transfer_typed(
+        super::advapi::crypt_acquire_context_a_typed(
             context.state,
-            teb,
             context.memory,
-            console,
-            buffer,
-            dimensions,
-            origin,
-            region,
-            false,
-            false,
+            teb,
+            output,
+            provider_type,
+            flags,
         )
+    }
+
+    /// CryptReleaseContext destroys a live provider token.
+    pub fn crypt_release_context(context: &mut ServiceContext<'_>, provider: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::crypt_release_context_typed(context.state, teb, provider)
+    }
+
+    /// CryptGenRandom fills the buffer with real host entropy.
+    pub fn crypt_gen_random(
+        context: &mut ServiceContext<'_>,
+        provider: u64,
+        length: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::crypt_gen_random_typed(
+            context.state,
+            context.memory,
+            teb,
+            provider,
+            length,
+            buffer,
+        )
+    }
+
+    /// SystemFunction036 is RtlGenRandom, the unexported-by-name form.
+    pub fn system_function_036(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        length: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::system_function_036_typed(context.state, context.memory, teb, buffer, length)
+    }
+
+    /// GetUserNameA answers the machine's one fixed user.
+    pub fn get_user_name_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::get_user_name_a_typed(context.state, context.memory, teb, buffer, size)
+    }
+
+    /// SetErrorMode exchanges the error mode, answering the previous one.
+    pub fn set_error_mode(context: &mut ServiceContext<'_>, mode: u64) -> Outcome<u64> {
+        super::errors::set_error_mode_typed(context.state, mode)
+    }
+
+    /// IsDebuggerPresent answers false: no debugger is attached.
+    pub fn is_debugger_present(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let _ = context;
+        super::errors::is_debugger_present_typed()
+    }
+
+    /// OutputDebugStringA drops the narrow text with no debugger attached.
+    pub fn output_debug_string_a(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::errors::output_debug_string_typed(context.memory, text, 1)
+    }
+
+    /// OutputDebugStringW drops the wide text with no debugger attached.
+    pub fn output_debug_string_w(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::errors::output_debug_string_typed(context.memory, text, 2)
+    }
+
+    /// wcsrchr: the last occurrence of the wide character, scanning the
+    /// string once within its unit budget.
+    pub fn wcsrchr(context: &mut ServiceContext<'_>, input: u64, wanted: u32) -> Outcome<u64> {
+        super::crt_legacy::wcsrchr_typed(context.memory, input, wanted)
+    }
+
+    /// __iob_func: the legacy CRT's array of three stream objects.
+    pub fn iob_func(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::iob_func_typed(context.state, context.memory)
+    }
+
+    /// _time64 (msvcrt): the seconds since the Unix epoch, optionally stored.
+    pub fn time64_legacy(context: &mut ServiceContext<'_>, destination: u64) -> Outcome<u64> {
+        super::crt_legacy::time64_legacy_typed(context.state, context.memory, destination)
+    }
+
+    /// _time64 (UCRT): the same read, clamped at the documented maximum.
+    pub fn time64_ucrt(context: &mut ServiceContext<'_>, destination: u64) -> Outcome<u64> {
+        super::crt_legacy::time64_ucrt_typed(context.state, context.memory, destination)
+    }
+
+    /// _mkgmtime64: compose a UTC calendar value from a caller-owned `tm`.
+    pub fn mkgmtime64(context: &mut ServiceContext<'_>, time: u64) -> Outcome<u64> {
+        super::crt_legacy::mkgmtime64_typed(context.state, context.memory, context.teb, time)
+    }
+
+    /// _tzset: nothing to compute in the hosted UTC environment.
+    pub fn tzset(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::tzset_typed()
+    }
+
+    /// _getpid: the same identifier as GetCurrentProcessId.
+    pub fn getpid(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::getpid_typed(context.state)
+    }
+
+    pub(crate) use super::static_cxx::{
+        getenv_impl, getenv_s_impl, memchr_impl, putenv_impl, rand_s_impl, strchr_impl,
+    };
+
+    /// strrchr finds the last occurrence.
+    pub fn crt_strrchr(context: &mut ServiceContext<'_>, text: u64, wanted: u64) -> Outcome<u64> {
+        super::crt::crt_strrchr(context.memory, text, wanted)
+    }
+
+    /// _strlwr folds to lowercase in place.
+    pub fn crt_strlwr(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_strcase(context.memory, text, false)
+    }
+
+    /// _strupr folds to uppercase in place.
+    pub fn crt_strupr(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_strcase(context.memory, text, true)
+    }
+
+    /// _strrev reverses in place.
+    pub fn crt_strrev(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_strrev(context.memory, text)
+    }
+
+    /// strcoll collates byte-wise in the C locale.
+    pub fn crt_strcoll(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_strcoll(context.memory, left, right)
+    }
+
+    /// wcscoll collates unit-wise in the C locale.
+    pub fn crt_wcscoll(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_wcscoll(context.memory, left, right)
+    }
+
+    /// strxfrm is the identity transformation in the C locale.
+    pub fn crt_strxfrm(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strxfrm(context.memory, dest, source, count)
+    }
+
+    /// wcsxfrm is the wide identity transformation in the C locale.
+    pub fn crt_wcsxfrm(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_wcsxfrm(context.memory, dest, source, count)
+    }
+
+    /// memcpy_s copies with the Annex K constraints.
+    pub fn crt_memcpy_s(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        dest_size: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_memcpy_s(context.memory, teb, dest, dest_size, source, count, false)
+    }
+
+    /// memmove_s copies with overlap tolerance and the Annex K constraints.
+    pub fn crt_memmove_s(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        dest_size: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_memcpy_s(context.memory, teb, dest, dest_size, source, count, true)
+    }
+
+    /// _itoa formats the 32-bit signed integer.
+    pub fn crt_itoa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 32, true)
+    }
+
+    /// _ltoa formats the 32-bit signed long.
+    pub fn crt_ltoa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 32, true)
+    }
+
+    /// _i64toa formats the 64-bit signed integer.
+    pub fn crt_i64toa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 64, true)
+    }
+
+    /// _ultoa formats the 32-bit unsigned integer.
+    pub fn crt_ultoa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 32, false)
+    }
+
+    /// _ui64toa formats the 64-bit unsigned integer.
+    pub fn crt_ui64toa(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_format_integer(context.memory, teb, value, buffer, radix, 64, false)
+    }
+
+    /// _itoa_s formats with the Annex K buffer constraint.
+    pub fn crt_itoa_s(
+        context: &mut ServiceContext<'_>,
+        value: u64,
+        buffer: u64,
+        size: u64,
+        radix: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_itoa_s(context.memory, teb, value, buffer, size, radix)
+    }
+
+    /// strcpy copies with the terminator.
+    pub fn crt_strcpy(context: &mut ServiceContext<'_>, dest: u64, source: u64) -> Outcome<u64> {
+        super::crt::crt_strcpy(context.memory, dest, source)
+    }
+
+    /// strncpy copies zero-padded to the count.
+    pub fn crt_strncpy(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strncpy(context.memory, dest, source, count)
+    }
+
+    /// strcat appends at the end.
+    pub fn crt_strcat(context: &mut ServiceContext<'_>, dest: u64, source: u64) -> Outcome<u64> {
+        super::crt::crt_strcat(context.memory, dest, source)
+    }
+
+    /// strncat appends at most the count and always terminates.
+    pub fn crt_strncat(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strncat(context.memory, dest, source, count)
+    }
+
+    /// strstr finds the needle.
+    pub fn crt_strstr(
+        context: &mut ServiceContext<'_>,
+        haystack: u64,
+        needle: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strstr(context.memory, haystack, needle)
+    }
+
+    /// strcspn measures the leading run outside the reject set.
+    pub fn crt_strcspn(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        reject_set: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strcspn(context.memory, text, reject_set)
+    }
+
+    /// strspn measures the leading run inside the accept set.
+    pub fn crt_strspn(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        accept_set: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strspn(context.memory, text, accept_set)
+    }
+
+    /// strpbrk finds the first byte inside the accept set.
+    pub fn crt_strpbrk(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        accept_set: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strpbrk(context.memory, text, accept_set)
+    }
+
+    /// strtok tokenizes with the shared scan position.
+    pub fn crt_strtok(
+        context: &mut ServiceContext<'_>,
+        text: u64,
+        delimiters: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strtok(context.state, context.memory, text, delimiters)
+    }
+
+    /// _stricmp compares case-folded.
+    pub fn crt_stricmp(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_stricmp(context.memory, left, right, u64::MAX)
+    }
+
+    /// _strnicmp compares case-folded up to the count.
+    pub fn crt_strnicmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_stricmp(context.memory, left, right, count)
+    }
+
+    /// XNetworkingGetConnectivityHint answers the bounded loopback truth.
+    pub fn xnetworking_get_connectivity_hint(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(super::xnetworking::connectivity_hint_typed(
+            context.memory,
+            output,
+        ))
+    }
+
+    /// XNetworkingQueryStatistics answers the honestly zeroed counters.
+    pub fn xnetworking_query_statistics(
+        context: &mut ServiceContext<'_>,
+        statistics_type: u32,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(super::xnetworking::query_statistics_typed(
+            context.memory,
+            statistics_type,
+            output,
+        ))
+    }
+
+    /// XNetworkingQueryConfigurationSetting answers the exact machine limit.
+    pub fn xnetworking_query_configuration_setting(
+        context: &mut ServiceContext<'_>,
+        setting: u32,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(super::xnetworking::query_configuration_setting_typed(
+            context.memory,
+            setting,
+            output,
+        ))
+    }
+
+    /// XNetworkingQueryPreferredLocalUdpMultiplayerPort answers the fixed loopback default.
+    pub fn xnetworking_query_preferred_local_udp_multiplayer_port(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(
+            super::xnetworking::query_preferred_local_udp_multiplayer_port_typed(
+                context.memory,
+                output,
+            ),
+        )
+    }
+
+    pub(crate) use super::gdk_queue::{
+        xtask_queue_close_handle, xtask_queue_create, xtask_queue_create_composite,
+        xtask_queue_duplicate_handle, xtask_queue_get_current_process, xtask_queue_get_port,
+        xtask_queue_set_current_process,
+    };
+
+    pub fn safer_create_level(
+        context: &mut ServiceContext<'_>,
+        scope: u64,
+        level: u64,
+        flags: u64,
+        output: u64,
+        reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::safer_create_level_typed(
+            context.state,
+            context.memory,
+            teb,
+            scope,
+            level,
+            flags,
+            output,
+            reserved,
+        )
+    }
+
+    /// SaferComputeTokenFromLevel answers the machine's one token.
+    pub fn safer_compute_token_from_level(
+        context: &mut ServiceContext<'_>,
+        level: u64,
+        token: u64,
+        output: u64,
+        _flags: u64,
+        _reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::safer_compute_token_from_level_typed(
+            context.state,
+            context.memory,
+            teb,
+            level,
+            token,
+            output,
+        )
+    }
+
+    /// SaferCloseLevel ends the handle's life.
+    pub fn safer_close_level(context: &mut ServiceContext<'_>, level: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::safer_close_level_typed(context.state, teb, level)
     }
 
     /// AreFileApisANSI answers the selected file API mode.
@@ -7401,6 +8003,499 @@ pub(crate) mod handlers {
             length_low,
             length_high,
             overlapped,
+        )
+    }
+
+    pub fn peek_named_pipe(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        buffer: u64,
+        buffer_size: u64,
+        copied_out: u64,
+        total_out: u64,
+        left_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::peek_named_pipe_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            buffer,
+            buffer_size,
+            copied_out,
+            total_out,
+            left_out,
+        )
+    }
+
+    pub fn set_file_pointer(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        low: u64,
+        high_ptr: u64,
+        method: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_pointer_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            low,
+            high_ptr,
+            method,
+        )
+    }
+
+    pub fn set_file_pointer_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        distance: u64,
+        output: u64,
+        method: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_pointer_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            distance,
+            output,
+            method,
+        )
+    }
+
+    pub fn set_end_of_file(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_end_of_file_typed(context.state, teb, handle)
+    }
+
+    pub fn set_console_cursor_position(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        position: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cursor_position_typed(context.state, teb, handle, position)
+    }
+
+    pub fn set_console_active_screen_buffer(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_active_screen_buffer_typed(context.state, teb, handle)
+    }
+
+    pub fn get_console_screen_buffer_info(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::get_console_screen_buffer_info_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    pub fn fill_console_output_attribute(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        value: u64,
+        count: u64,
+        position: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::fill_console_output_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            value,
+            count,
+            position,
+            output,
+            true,
+        )
+    }
+
+    pub fn set_console_text_attribute(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        attribute: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_text_attribute_typed(context.state, teb, handle, attribute)
+    }
+
+    pub fn set_console_screen_buffer_size(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_screen_buffer_size_typed(context.state, teb, handle, size)
+    }
+
+    pub fn fill_console_output_character(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        value: u64,
+        count: u64,
+        position: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::fill_console_output_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            value,
+            count,
+            position,
+            output,
+            false,
+        )
+    }
+
+    pub fn create_console_screen_buffer(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        share: u64,
+        security: u64,
+        flags: u64,
+        reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (access, share);
+        super::console::create_console_screen_buffer_typed(
+            context.state,
+            context.memory,
+            teb,
+            security,
+            flags,
+            reserved,
+        )
+    }
+
+    pub fn set_console_cp(context: &mut ServiceContext<'_>, codepage: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cp_typed(context.state, teb, codepage)
+    }
+
+    pub fn peek_console_input(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        buffer: u64,
+        length: u64,
+        count_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (buffer, length);
+        super::console::peek_console_input_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            count_out,
+        )
+    }
+
+    pub fn set_console_ctrl_handler(
+        context: &mut ServiceContext<'_>,
+        handler: u64,
+        add: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_ctrl_handler_typed(context.state, teb, handler, add)
+    }
+
+    pub fn set_console_output_cp(context: &mut ServiceContext<'_>, codepage: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cp_typed(context.state, teb, codepage)
+    }
+
+    pub fn generate_console_ctrl_event(
+        context: &mut ServiceContext<'_>,
+        event: u64,
+        process_group: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (event, process_group);
+        super::console::generate_console_ctrl_event_typed(context.state, teb)
+    }
+
+    pub fn get_number_of_console_input_events(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::get_number_of_console_input_events_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    pub fn read_console_input(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        buffer: u64,
+        length: u64,
+        count_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (handle, buffer, length, count_out);
+        super::console::read_console_input_typed(context.state, teb)
+    }
+
+    pub fn get_thread_group_affinity(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::get_thread_group_affinity_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    pub fn set_thread_group_affinity(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        requested: u64,
+        previous: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::set_thread_group_affinity_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            requested,
+            previous,
+        )
+    }
+
+    pub fn get_process_id_of_thread(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::get_process_id_of_thread_typed(context.state, teb, handle)
+    }
+
+    pub fn get_current_thread_stack_limits(
+        context: &mut ServiceContext<'_>,
+        low_out: u64,
+        high_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::get_current_thread_stack_limits_typed(
+            context.memory,
+            teb,
+            low_out,
+            high_out,
+        )
+    }
+
+    pub fn open_process(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        inherit: u64,
+        pid: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (access, inherit);
+        super::process::open_process_typed(context.state, teb, pid)
+    }
+
+    pub fn get_process_times(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        creation_out: u64,
+        exit_out: u64,
+        kernel_out: u64,
+        user_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::get_process_times_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            creation_out,
+            exit_out,
+            kernel_out,
+            user_out,
+        )
+    }
+
+    pub fn read_process_memory(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        source: u64,
+        dest: u64,
+        count: u64,
+        read_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::read_process_memory_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            source,
+            dest,
+            count,
+            read_out,
+        )
+    }
+
+    pub fn is_wow64_process(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = handle;
+        super::process::is_wow64_process_typed(context.state, context.memory, teb, output)
+    }
+
+    pub fn duplicate_token(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        _access: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::duplicate_token_typed(context.state, context.memory, teb, token, output)
+    }
+
+    pub fn open_process_token(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        _access: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::open_process_token_typed(context.state, context.memory, teb, process, output)
+    }
+
+    pub fn check_token_membership(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        sid: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::check_token_membership_typed(
+            context.state,
+            context.memory,
+            teb,
+            token,
+            sid,
+            output,
+        )
+    }
+
+    pub fn set_token_information(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        _class: u64,
+        _info: u64,
+        _length: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::set_token_information_typed(context.state, teb, token)
+    }
+
+    pub fn access_check(
+        context: &mut ServiceContext<'_>,
+        descriptor: u64,
+        token: u64,
+        desired: u64,
+        mapping: u64,
+        privilege_set: u64,
+        privilege_length: u64,
+        granted_out: u64,
+        status_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::access_check_typed(
+            context.state,
+            context.memory,
+            teb,
+            descriptor,
+            token,
+            desired,
+            mapping,
+            privilege_set,
+            privilege_length,
+            granted_out,
+            status_out,
+        )
+    }
+
+    pub fn get_token_information(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        class: u64,
+        output: u64,
+        length: u64,
+        return_length: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::get_token_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            token,
+            class,
+            output,
+            length,
+            return_length,
+        )
+    }
+
+    pub fn equal_sid(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::advapi::equal_sid_typed(context.memory, left, right)
+    }
+
+    pub fn device_io_control(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        code: u64,
+        in_buffer: u64,
+        in_size: u64,
+        out_buffer: u64,
+        out_size: u64,
+        returned: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (in_buffer, in_size, overlapped);
+        super::files::device_io_control_typed(
+            context.state,
+            teb,
+            context.memory,
+            handle,
+            code,
+            out_buffer,
+            out_size,
+            returned,
         )
     }
 }

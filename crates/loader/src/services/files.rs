@@ -4509,3 +4509,265 @@ fn range_lock_validate(objects: &super::ObjectState, handle: u64) -> Result<Stri
         _ => Err(ERROR_INVALID_HANDLE),
     }
 }
+
+pub(super) fn set_file_pointer_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    low: u64,
+    high_ptr: u64,
+    method: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, u32::MAX as u64);
+    };
+    let low = low as u32;
+    let high_in = if high_ptr == 0 {
+        0i32
+    } else {
+        memory.read_u32(high_ptr).unwrap_or(0) as i32
+    };
+    let distance = ((high_in as i64) << 32) | (low as i64 & 0xFFFF_FFFF);
+    let position = file.position.load(Ordering::Relaxed) as i64;
+    let length = objects
+        .files
+        .get(&file.path)
+        .map(|data| data.len() as i64)
+        .unwrap_or(0);
+    let base = match method as u32 {
+        0 => 0,
+        1 => position,
+        2 => length,
+        _ => return state.fail(teb, ERROR_INVALID_PARAMETER, u32::MAX as u64),
+    };
+    let Some(new_position) = base.checked_add(distance) else {
+        return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
+    };
+    if new_position < 0 {
+        return state.fail(teb, NEGATIVE_SEEK, u32::MAX as u64);
+    }
+    file.position.store(new_position as u64, Ordering::Relaxed);
+    if high_ptr != 0 {
+        let _ = memory.write_u32(high_ptr, (new_position >> 32) as u32);
+    }
+    Ok(new_position as u64 & 0xFFFF_FFFF)
+}
+
+pub(super) fn peek_named_pipe_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    buffer: u64,
+    buffer_size: u64,
+    copied_out: u64,
+    total_out: u64,
+    left_out: u64,
+) -> Result<u64, ExitReason> {
+    let pipe_end = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::Pipe { state, write }) => Some((Arc::clone(state), *write)),
+            Some(_) => None,
+            None => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
+    };
+    let Some((pipe_state, is_write_end)) = pipe_end else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if is_write_end {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let pipe = pipe_state.lock().expect("pipe state");
+    if pipe.buffer.is_empty() {
+        drop(pipe);
+        return state.fail(teb, 109, 0); // ERROR_BROKEN_PIPE
+    }
+    let available = pipe.buffer.len() as u32;
+    let copied = if buffer != 0 && buffer_size != 0 {
+        let take = (buffer_size as u32).min(available) as usize;
+        let bytes: Vec<u8> = pipe.buffer.iter().take(take).copied().collect();
+        if memory.write_bytes(buffer, &bytes).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        take as u32
+    } else {
+        0
+    };
+    if copied_out != 0 {
+        memory
+            .write_u32(copied_out, copied)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if total_out != 0 {
+        memory
+            .write_u32(total_out, available)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    if left_out != 0 {
+        memory
+            .write_u32(left_out, 0)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}
+
+pub(super) fn set_end_of_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let now = state
+        .objects
+        .lock()
+        .expect("guest object state")
+        .stamp_now();
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState {
+        handles,
+        files,
+        file_times,
+        hardlinks,
+        ..
+    } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let position = file.position.load(Ordering::Relaxed);
+    if position > MAX_BYTES as u64 {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    let used = files.values().map(Vec::len).sum::<usize>();
+    let data = files.get_mut(&file.path).expect("open file exists");
+    let length = position as usize;
+    let growth = length.saturating_sub(data.len());
+    if growth > MAX_BYTES - used {
+        return state.fail(teb, DISK_FULL, 0);
+    }
+    data.try_reserve_exact(growth)
+        .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
+    if length < data.len() {
+        data.truncate(length);
+        data.shrink_to_fit();
+    } else {
+        data.resize(length, 0);
+    }
+    let canonical = hardlinks
+        .get(&file.path)
+        .map_or(file.path.as_str(), String::as_str);
+    let times = file_times.entry(canonical.to_owned()).or_insert([now; 3]);
+    times[2] = now;
+    Ok(1)
+}
+
+pub(super) fn set_file_pointer_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    distance: u64,
+    output: u64,
+    method: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let super::ObjectState { handles, files, .. } = &mut *objects;
+    let Some(GuestObject::File(file)) = handles.get_mut(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.access & (READ | WRITE) == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let origin = match method as u32 {
+        0 => None,
+        1 => Some(file.position.load(Ordering::Relaxed)),
+        2 => Some(files.get(&file.path).expect("open file exists").len() as u64),
+        _ => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
+    };
+    let position = match origin {
+        None => distance,
+        Some(origin) => {
+            let distance = distance as i64;
+            if distance.is_negative() && distance.unsigned_abs() > origin {
+                return state.fail(teb, NEGATIVE_SEEK, 0);
+            }
+            let Some(position) = origin.checked_add_signed(distance) else {
+                return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+            };
+            position
+        }
+    };
+    if output != 0 && memory.write_u64(output, position).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    file.position.store(position, Ordering::Relaxed);
+    Ok(1)
+}
+
+pub(super) fn device_io_control_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    code: u64,
+    out: u64,
+    capacity: u64,
+    returned: u64,
+) -> Result<u64, ExitReason> {
+    let target = {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(object) = objects.handles.get(&handle) else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        if code as u32 != 0x0009_00a8 {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        let GuestObject::File(file) = object else {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        };
+        if !file.reparse {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
+        let Some(target) = objects.drive_readlink(&file.path) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0);
+        };
+        target.to_owned()
+    };
+    let capacity = capacity as usize;
+    // The substitute and print names sit in the path buffer back to back,
+    // both in the target text exactly as the link was written: offset 0
+    // for the substitute, the substitute length for the print.
+    let wide: Vec<u16> = target.encode_utf16().collect();
+    let name_bytes = wide.len() * 2;
+    let total = 20 + name_bytes * 2;
+    if out == 0 || capacity < total {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut block = vec![0u8; total];
+    block[0..4].copy_from_slice(&0xa000_000cu32.to_le_bytes()); // IO_REPARSE_TAG_SYMLINK
+    block[4..6].copy_from_slice(&((total - 8) as u16).to_le_bytes());
+    block[8..10].copy_from_slice(&0u16.to_le_bytes()); // substitute offset
+    block[10..12].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+    block[12..14].copy_from_slice(&(name_bytes as u16).to_le_bytes()); // print offset
+    block[14..16].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+    let relative = u32::from(!target.starts_with('\\'));
+    block[16..20].copy_from_slice(&relative.to_le_bytes());
+    for (index, unit) in wide.iter().enumerate() {
+        block[20 + index * 2..22 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        block[20 + name_bytes + index * 2..22 + name_bytes + index * 2]
+            .copy_from_slice(&unit.to_le_bytes());
+    }
+    memory
+        .write_bytes(out, &block)
+        .map_err(ExitReason::MemoryFault)?;
+    if returned != 0 {
+        memory
+            .write_bytes(returned, &(total as u32).to_le_bytes())
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(1)
+}

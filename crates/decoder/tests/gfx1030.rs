@@ -3,39 +3,20 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use xenora_decoder::{
-    Architecture, CompareRelation, DecodeError, DecodeErrorKind, DecodedInstruction, Instruction,
-    PackedSelect, ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp,
-    VectorAluVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorFloatAluVop3Op, VectorPackedOp,
-    VectorSource, VectorTernaryVop3Op, VectorUnaryOp, decode, decode_at,
-};
-use xenora_isa::semantics::Signedness;
-use xenora_ref::{
-    BranchCondition, CompareSource, CompareWidth, Comparison, Op, PackedAlu, PackedDot, PackedF16,
-    ScalarAlu, ScalarImmediate, ScalarUnary, Source, VectorAlu, VectorFloat, VectorInteger,
-    VectorUnary,
-};
-
-    VectorAluVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op,
-    VectorFloatAluVop3Op, VectorPackedOp, VectorSource, VectorTernaryVop3Op, VectorUnaryOp, decode,
-    decode_at,
-    ScalarAlu, ScalarImmediate, ScalarUnary, Source, VectorAlu, VectorF16, VectorF16Triple,
-    VectorFloat, VectorInteger, VectorUnary,
-
-    ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op,
-    VectorCompareOp, VectorCompareVop3Op, VectorFloatAluVop3Op, VectorSource, VectorTernaryVop3Op,
-    VectorUnaryOp, decode, decode_at,
-    BranchCondition, CompareSource, CompareWidth, Comparison, Op, ScalarAlu, ScalarImmediate,
-    ScalarUnary, Source, VectorAlu, VectorFloat, VectorInteger, VectorUnary,
     Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DecodeError, DecodeErrorKind,
     DecodedInstruction, Instruction, PackedSelect, ScalarAluOp, ScalarImmediateOp, ScalarSource,
     ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCompareOp,
     VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
     VectorIntegerTernaryVop3Op, VectorPackedOp, VectorSource, VectorTernaryVop3Op, VectorUnaryOp,
     VectorUnaryVop3Op, decode, decode_at,
+};
+use xenora_isa::semantics::Signedness;
+use xenora_ref::{
     BranchCondition, BufferLoadWidth as RefLoadWidth, BufferStoreWidth as RefStoreWidth,
     CompareSource, CompareWidth, Comparison, Op, PackedAlu, PackedDot, PackedF16, ScalarAlu,
     ScalarImmediate, ScalarUnary, Source, VectorAlu, VectorF16, VectorF16Triple, VectorFloat,
     VectorInteger, VectorIntegerTernary, VectorUnary,
+};
 
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
 
@@ -2244,31 +2225,6 @@ fn decode_at_resolves_branch_targets_from_the_stream_offset() {
 }
 
 // llvm-mc -triple=amdgcn -mcpu=gfx1030 -show-encoding
-
-const VOP3_INTEGER_ENCODINGS: [(VectorAluVop3Op, u32); 11] = [
-    // v_mul_i32_i24_e64 v255, v0, v127        ; encoding: [0xff,0x00,0x09,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::MulI32I24, 0xd50900ff),
-    // v_mul_hi_i32_i24_e64 v255, v0, v127     ; encoding: [0xff,0x00,0x0a,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::MulHiI32I24, 0xd50a00ff),
-    // v_mul_u32_u24_e64 v255, v0, v127        ; encoding: [0xff,0x00,0x0b,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::MulU32U24, 0xd50b00ff),
-    // v_mul_hi_u32_u24_e64 v255, v0, v127     ; encoding: [0xff,0x00,0x0c,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::MulHiU32U24, 0xd50c00ff),
-    // v_min_i32_e64 v255, v0, v127            ; encoding: [0xff,0x00,0x11,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::MinI32, 0xd51100ff),
-    // v_max_i32_e64 v255, v0, v127            ; encoding: [0xff,0x00,0x12,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::MaxI32, 0xd51200ff),
-    // v_min_u32_e64 v255, v0, v127            ; encoding: [0xff,0x00,0x13,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::MinU32, 0xd51300ff),
-    // v_max_u32_e64 v255, v0, v127            ; encoding: [0xff,0x00,0x14,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::MaxU32, 0xd51400ff),
-    // v_xnor_b32_e64 v255, v0, v127           ; encoding: [0xff,0x00,0x1e,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::XnorB32, 0xd51e00ff),
-    // v_sub_nc_u32_e64 v255, v0, v127         ; encoding: [0xff,0x00,0x26,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::SubNcU32, 0xd52600ff),
-    // v_subrev_nc_u32_e64 v255, v0, v127      ; encoding: [0xff,0x00,0x27,0xd5,0x00,0xff,0x02,0x02]
-    (VectorAluVop3Op::SubrevNcU32, 0xd52700ff),
-];
 
 const VOP3_INTEGER_SOURCE_WORD: u32 = 0x0202_ff00;
 

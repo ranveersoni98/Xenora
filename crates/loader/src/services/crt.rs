@@ -1406,481 +1406,491 @@ fn copy_string(
     Ok(())
 }
 
-/// The remaining small CRT utilities of the survey: string reversal and
-/// case conversion in place, duplication, the C-locale collation forms,
-/// the Annex K copy forms, the missing character classes, the integer
-/// formatting family and `getenv_s` over the empty environment.
-pub(super) fn register_utilities(registry: &mut ImportRegistry) {
-    // strrchr: the last occurrence, the terminator included in the scan.
-    registry.register(UCRT, "strrchr", |args, _, memory| {
-        let wanted = args.rdx as u8;
-        let mut address = args.rcx;
-        let mut last = 0u64;
-        loop {
-            let byte = memory.read_u8(address).map_err(ExitReason::MemoryFault)?;
-            if byte == wanted {
-                last = address;
-            }
-            if byte == 0 {
-                return Ok(last);
-            }
-            address = address
-                .checked_add(1)
-                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+// The remaining small CRT utilities of the survey: string reversal and
+// case conversion in place, duplication, the C-locale collation forms,
+// the Annex K copy forms, the missing character classes, the integer
+// formatting family and `getenv_s` over the empty environment.
+// ---- typed string utilities, one per catalog handler ----
+
+/// strrchr finds the last occurrence, the terminator included in the scan.
+pub(super) fn crt_strrchr(
+    memory: &mut GuestMemory,
+    text: u64,
+    wanted: u64,
+) -> Result<u64, ExitReason> {
+    let wanted = wanted as u8;
+    let mut address = text;
+    let mut last = 0u64;
+    loop {
+        let byte = memory.read_u8(address).map_err(ExitReason::MemoryFault)?;
+        if byte == wanted {
+            last = address;
         }
-    });
-
-    // `_strdup` is served by the typed registry since #655.
-
-    // `_strdup` is served by the typed registry since #655.
-    // Case conversion and reversal in place, ASCII like the C locale.
-    for (symbol, upper) in [("_strlwr", false), ("_strupr", true)] {
-        registry.register(UCRT, symbol, move |args, _, memory| {
-            let mut address = args.rcx;
-            loop {
-                let byte = memory.read_u8(address).map_err(ExitReason::MemoryFault)?;
-                if byte == 0 {
-                    return Ok(args.rcx);
-                }
-                let converted = if upper {
-                    byte.to_ascii_uppercase()
-                } else {
-                    byte.to_ascii_lowercase()
-                };
-                if converted != byte {
-                    memory
-                        .write_u8(address, converted)
-                        .map_err(ExitReason::MemoryFault)?;
-                }
-                address = address
-                    .checked_add(1)
-                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-            }
-        });
-    }
-
-    registry.register(UCRT, "_strrev", |args, _, memory| {
-        let length = string_length(memory, args.rcx, u64::MAX, StringUnit::Byte)?;
-        if length > 1 {
-            let mut bytes = transfer_buffer(length, 0)?;
-            memory
-                .read_bytes(args.rcx, &mut bytes)
-                .map_err(ExitReason::MemoryFault)?;
-            bytes.reverse();
-            memory
-                .write_bytes(args.rcx, &bytes)
-                .map_err(ExitReason::MemoryFault)?;
+        if byte == 0 {
+            return Ok(last);
         }
-        Ok(args.rcx)
-    });
-
-    // The C locale collates by code unit: strcoll is strcmp, wcscoll is
-    // wcscmp, and both transformation forms are the identity copy with the
-    // documented length semantics. Named locales are outside this service.
-    registry.register(UCRT, "strcoll", |args, _, memory| {
-        compare_strings(memory, args.rcx, args.rdx, u64::MAX, StringUnit::Byte)
-    });
-    registry.register(UCRT, "wcscoll", |args, _, memory| {
-        compare_strings(memory, args.rcx, args.rdx, u64::MAX, StringUnit::Wide)
-    });
-
-    registry.register(UCRT, "strxfrm", |args, _, memory| {
-        transform_collated_string(memory, args.rcx, args.rdx, args.r8, StringUnit::Byte)
-    });
-    registry.register(UCRT, "wcsxfrm", |args, _, memory| {
-        transform_collated_string(memory, args.rcx, args.rdx, args.r8, StringUnit::Wide)
-    });
-
-    // The Annex K copy forms: null pointers are invalid, a count over the
-    // destination size zeroes the destination and answers ERANGE.
-    for (symbol, overlapping) in [("memcpy_s", false), ("memmove_s", true)] {
-        registry.register(UCRT, symbol, move |args, cpu, memory| {
-            let (dest, dest_size, source, count) = (args.rcx, args.rdx, args.r8, args.r9);
-            if dest == 0 || source == 0 {
-                set_errno(memory, cpu.gs_base, EINVAL)?;
-                return Ok(u64::from(EINVAL));
-            }
-            if count > dest_size {
-                // The constraint violation zeroes the destination, as
-                // documented, before answering the range error.
-                if dest_size != 0 {
-                    let zeroes = transfer_buffer(dest_size, 0)?;
-                    memory
-                        .write_bytes(dest, &zeroes)
-                        .map_err(ExitReason::MemoryFault)?;
-                }
-                set_errno(memory, cpu.gs_base, ERANGE)?;
-                return Ok(u64::from(ERANGE));
-            }
-            if count != 0 {
-                if !overlapping {
-                    // memcpy_s also rejects actual overlap; the ranges are
-                    // half-open, the documented test.
-                    let dest_end = dest.wrapping_add(count);
-                    let source_end = source.wrapping_add(count);
-                    if dest < source_end && source < dest_end {
-                        let zeroes = transfer_buffer(dest_size.max(1), 0)?;
-                        memory
-                            .write_bytes(dest, &zeroes[..dest_size as usize])
-                            .map_err(ExitReason::MemoryFault)?;
-                        set_errno(memory, cpu.gs_base, EINVAL)?;
-                        return Ok(u64::from(EINVAL));
-                    }
-                }
-                let mut bytes = transfer_buffer(count, 0)?;
-                memory
-                    .read_bytes(source, &mut bytes)
-                    .map_err(ExitReason::MemoryFault)?;
-                memory
-                    .write_bytes(dest, &bytes)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(0)
-        });
-    }
-
-    // The integer formatting family: radix 2 through 36, lowercase digits,
-    // a minus sign for signed negative input in radix ten only, as
-    // documented. The _s forms check the buffer size.
-    for (symbol, bits, signed) in [
-        ("_itoa", 32u32, true),
-        ("_ltoa", 32, true),
-        ("_i64toa", 64, true),
-        ("_ultoa", 32, false),
-        ("_ui64toa", 64, false),
-    ] {
-        registry.register(UCRT, symbol, move |args, cpu, memory| {
-            format_integer(
-                memory,
-                cpu.gs_base,
-                args.rcx,
-                args.rdx,
-                args.r8 as u32,
-                0,
-                bits,
-                signed,
-            )
-        });
-    }
-    registry.register(UCRT, "_itoa_s", |args, cpu, memory| {
-        format_integer(
-            memory,
-            cpu.gs_base,
-            args.rcx,
-            args.rdx,
-            args.r9 as u32,
-            args.r8,
-            32,
-            true,
-        )
-    });
-
-    // The copying and concatenation forms mingw inlines least often.
-    registry.register(UCRT, "strcpy", |args, _, memory| {
-        copy_string(memory, args.rcx, args.rdx, u64::MAX)?;
-        Ok(args.rcx)
-    });
-    registry.register(UCRT, "strncpy", |args, _, memory| {
-        copy_string(memory, args.rcx, args.rdx, args.r8)?;
-        Ok(args.rcx)
-    });
-    registry.register(UCRT, "strcat", |args, _, memory| {
-        let length = string_length(memory, args.rcx, u64::MAX, StringUnit::Byte)?;
-        let end = args
-            .rcx
-            .checked_add(length)
+        address = address
+            .checked_add(1)
             .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-        copy_string(memory, end, args.rdx, u64::MAX)?;
-        Ok(args.rcx)
-    });
-    registry.register(UCRT, "strncat", |args, _, memory| {
-        let length = string_length(memory, args.rcx, u64::MAX, StringUnit::Byte)?;
-        let end = args
-            .rcx
-            .checked_add(length)
-            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-        copy_string(memory, end, args.rdx, args.r8)?;
-        memory
-            .write_u8(
-                end.checked_add(string_length(memory, args.rdx, args.r8, StringUnit::Byte)?)
-                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?,
-                0,
-            )
-            .map_err(ExitReason::MemoryFault)?;
-        Ok(args.rcx)
-    });
-
-    // The string search family. All of it scans byte strings within the
-    // scan budget, one unit at a time across block boundaries.
-    registry.register(UCRT, "strstr", |args, _, memory| {
-        let needle = string_length(memory, args.rdx, u64::MAX, StringUnit::Byte)?;
-        if needle == 0 {
-            return Ok(args.rcx);
-        }
-        let haystack = string_length(memory, args.rcx, u64::MAX, StringUnit::Byte)?;
-        let first = memory.read_u8(args.rdx).map_err(ExitReason::MemoryFault)?;
-        let mut offset = 0u64;
-        while offset + needle <= haystack {
-            let candidate = memory
-                .read_u8(args.rcx + offset)
-                .map_err(ExitReason::MemoryFault)?;
-            if candidate == first {
-                let mut matched = true;
-                for index in 1..needle {
-                    let a = memory
-                        .read_u8(args.rcx + offset + index)
-                        .map_err(ExitReason::MemoryFault)?;
-                    let b = memory
-                        .read_u8(args.rdx + index)
-                        .map_err(ExitReason::MemoryFault)?;
-                    if a != b {
-                        matched = false;
-                        break;
-                    }
-                }
-                if matched {
-                    return Ok(args.rcx + offset);
-                }
-            }
-            offset += 1;
-        }
-        Ok(0)
-    });
-
-    registry.register(UCRT, "strcspn", |args, _, memory| {
-        let length = string_length(memory, args.rcx, u64::MAX, StringUnit::Byte)?;
-        let reject = string_length(memory, args.rdx, u64::MAX, StringUnit::Byte)?;
-        let mut rejects = [false; 256];
-        for index in 0..reject {
-            let byte = memory
-                .read_u8(args.rdx + index)
-                .map_err(ExitReason::MemoryFault)?;
-            rejects[usize::from(byte)] = true;
-        }
-        for index in 0..length {
-            let byte = memory
-                .read_u8(args.rcx + index)
-                .map_err(ExitReason::MemoryFault)?;
-            if rejects[usize::from(byte)] {
-                return Ok(index);
-            }
-        }
-        Ok(length)
-    });
-
-    registry.register(UCRT, "strspn", |args, _, memory| {
-        let length = string_length(memory, args.rcx, u64::MAX, StringUnit::Byte)?;
-        let accept = string_length(memory, args.rdx, u64::MAX, StringUnit::Byte)?;
-        let mut accepts = [false; 256];
-        for index in 0..accept {
-            let byte = memory
-                .read_u8(args.rdx + index)
-                .map_err(ExitReason::MemoryFault)?;
-            accepts[usize::from(byte)] = true;
-        }
-        for index in 0..length {
-            let byte = memory
-                .read_u8(args.rcx + index)
-                .map_err(ExitReason::MemoryFault)?;
-            if !accepts[usize::from(byte)] {
-                return Ok(index);
-            }
-        }
-        Ok(length)
-    });
-
-    registry.register(UCRT, "strpbrk", |args, _, memory| {
-        let length = string_length(memory, args.rcx, u64::MAX, StringUnit::Byte)?;
-        let accept = string_length(memory, args.rdx, u64::MAX, StringUnit::Byte)?;
-        let mut accepts = [false; 256];
-        for index in 0..accept {
-            let byte = memory
-                .read_u8(args.rdx + index)
-                .map_err(ExitReason::MemoryFault)?;
-            accepts[usize::from(byte)] = true;
-        }
-        for index in 0..length {
-            let byte = memory
-                .read_u8(args.rcx + index)
-                .map_err(ExitReason::MemoryFault)?;
-            if accepts[usize::from(byte)] {
-                return Ok(args.rcx + index);
-            }
-        }
-        Ok(0)
-    });
-
-    // strtok keeps its scan position in CRT state shared by every thread of
-    // the CRT instance - which is exactly why the CRT later grew strtok_s.
-    let position = std::sync::Arc::new(std::sync::Mutex::new(0u64));
-    registry.register(UCRT, "strtok", move |args, _, memory| {
-        let start = if args.rcx != 0 {
-            args.rcx
-        } else {
-            *position.lock().expect("strtok scan position")
-        };
-        if start == 0 {
-            return Ok(0);
-        }
-        let length = string_length(memory, start, u64::MAX, StringUnit::Byte)?;
-        let delimiters = string_length(memory, args.rdx, u64::MAX, StringUnit::Byte)?;
-        let mut delims = [false; 256];
-        for index in 0..delimiters {
-            let byte = memory
-                .read_u8(args.rdx + index)
-                .map_err(ExitReason::MemoryFault)?;
-            delims[usize::from(byte)] = true;
-        }
-        let mut index = 0u64;
-        while index < length {
-            let byte = memory
-                .read_u8(start + index)
-                .map_err(ExitReason::MemoryFault)?;
-            if !delims[usize::from(byte)] {
-                break;
-            }
-            index += 1;
-        }
-        if index >= length {
-            *position.lock().expect("strtok scan position") = 0;
-            return Ok(0);
-        }
-        let token = start + index;
-        while index < length {
-            let byte = memory
-                .read_u8(start + index)
-                .map_err(ExitReason::MemoryFault)?;
-            if delims[usize::from(byte)] {
-                memory
-                    .write_u8(start + index, 0)
-                    .map_err(ExitReason::MemoryFault)?;
-                *position.lock().expect("strtok scan position") = start + index + 1;
-                return Ok(token);
-            }
-            index += 1;
-        }
-        *position.lock().expect("strtok scan position") = 0;
-        Ok(token)
-    });
-
-    // The case-insensitive comparisons fold the ASCII letters; bytes outside
-    // ASCII compare as themselves, which is the invariant the CRT documents
-    // for the POSIX-compatible behavior of these forms.
-    for (symbol, limit) in [("_stricmp", u64::MAX), ("_strnicmp", u64::MAX)] {
-        registry.register(UCRT, symbol, move |args, _, memory| {
-            let bounded = if symbol == "_strnicmp" {
-                args.r8
-            } else {
-                limit
-            };
-            let fold = |byte: u8| -> u8 {
-                if byte.is_ascii_uppercase() {
-                    byte + 32
-                } else {
-                    byte
-                }
-            };
-            let budget = SCAN_BUDGET.min(bounded);
-            for offset in 0..budget {
-                let a = fold(
-                    memory
-                        .read_u8(args.rcx + offset)
-                        .map_err(ExitReason::MemoryFault)?,
-                );
-                let b = fold(
-                    memory
-                        .read_u8(args.rdx + offset)
-                        .map_err(ExitReason::MemoryFault)?,
-                );
-                if a != b || a == 0 {
-                    return Ok(u64::from((i32::from(a) - i32::from(b)) as u32));
-                }
-            }
-            Ok(0)
-        });
-    }
-
-    // The Universal CRT string API set forwards these canonical UCRT
-    // exports. Keep the forwarding spellings exact so a static import binds
-    // to the same bounded implementation instead of creating another handler.
-    for symbol in ["_stricmp", "_strnicmp", "strcspn", "strpbrk", "strtok"] {
-        registry.alias(CRT_STRING_API, UCRT, symbol);
-    }
-
-    registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "strrchr");
-    registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "strcpy");
-    registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "strncpy");
-    registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "strcat");
-    registry.alias("api-ms-win-crt-private-l1-1-0.dll", UCRT, "strncat");
-
-    // Legacy binaries link the string surface straight out of msvcrt.dll
-    // rather than the api-ms-win-crt forwarding surface.
-    for symbol in [
-        "strcpy",
-        "strncpy",
-        "strcat",
-        "strncat",
-        "strrchr",
-        "strlen",
-        "strcmp",
-        "strncmp",
-        "strnlen",
-        "strstr",
-        "strtok",
-        "strcspn",
-        "strspn",
-        "strpbrk",
-        "_stricmp",
-        "_strnicmp",
-        "_strdup",
-        "_strlwr",
-        "_strupr",
-        "_strrev",
-        "memcpy",
-        "memmove",
-        "memset",
-        "memcmp",
-        "memchr",
-        "strchr",
-    ] {
-        registry.alias(MSVCRT, UCRT, symbol);
-    }
-
-    for (symbol, api) in [
-        ("_stricmp", CRT_STRING_API),
-        ("_strnicmp", CRT_STRING_API),
-        ("strcspn", CRT_STRING_API),
-        ("strpbrk", CRT_STRING_API),
-        ("strtok", CRT_STRING_API),
-        ("strcpy", CRT_STRING_API),
-        ("strncpy", CRT_STRING_API),
-        ("strcat", CRT_STRING_API),
-        ("strncat", CRT_STRING_API),
-        ("strrchr", CRT_STRING_API),
-        ("_strdup", CRT_STRING_API),
-        ("_strlwr", CRT_STRING_API),
-        ("_strupr", CRT_STRING_API),
-        ("_strrev", CRT_STRING_API),
-        ("strcoll", CRT_STRING_API),
-        ("wcscoll", CRT_STRING_API),
-        ("strxfrm", CRT_STRING_API),
-        ("wcsxfrm", CRT_STRING_API),
-        ("memcpy_s", CRT_STRING_API),
-        ("memmove_s", CRT_STRING_API),
-        ("_itoa", "api-ms-win-crt-convert-l1-1-0.dll"),
-        ("_ltoa", "api-ms-win-crt-convert-l1-1-0.dll"),
-        ("_i64toa", "api-ms-win-crt-convert-l1-1-0.dll"),
-        ("_ultoa", "api-ms-win-crt-convert-l1-1-0.dll"),
-        ("_ui64toa", "api-ms-win-crt-convert-l1-1-0.dll"),
-        ("_itoa_s", "api-ms-win-crt-convert-l1-1-0.dll"),
-    ] {
-        registry.alias(api, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
     }
 }
 
-/// The shared integer formatting core: radix 2 through 36, lowercase
-/// digits, the sign only for negative signed input in radix ten.
+/// The ASCII case conversion in place answers the input, C locale exact.
+pub(super) fn crt_strcase(
+    memory: &mut GuestMemory,
+    text: u64,
+    upper: bool,
+) -> Result<u64, ExitReason> {
+    let mut address = text;
+    loop {
+        let byte = memory.read_u8(address).map_err(ExitReason::MemoryFault)?;
+        if byte == 0 {
+            return Ok(text);
+        }
+        let converted = if upper {
+            byte.to_ascii_uppercase()
+        } else {
+            byte.to_ascii_lowercase()
+        };
+        if converted != byte {
+            memory
+                .write_u8(address, converted)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        address = address
+            .checked_add(1)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    }
+}
+
+/// _strrev reverses the string in place and answers the input.
+pub(super) fn crt_strrev(memory: &mut GuestMemory, text: u64) -> Result<u64, ExitReason> {
+    let length = string_length(memory, text, u64::MAX, StringUnit::Byte)?;
+    for index in 0..length / 2 {
+        let a = memory
+            .read_u8(text + index)
+            .map_err(ExitReason::MemoryFault)?;
+        let b = memory
+            .read_u8(text + length - 1 - index)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u8(text + index, b)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u8(text + length - 1 - index, a)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(text)
+}
+
+/// strcoll is strcmp in the C locale.
+pub(super) fn crt_strcoll(
+    memory: &mut GuestMemory,
+    left: u64,
+    right: u64,
+) -> Result<u64, ExitReason> {
+    compare_strings(memory, left, right, u64::MAX, StringUnit::Byte)
+}
+
+/// wcscoll is wcscmp in the C locale.
+pub(super) fn crt_wcscoll(
+    memory: &mut GuestMemory,
+    left: u64,
+    right: u64,
+) -> Result<u64, ExitReason> {
+    compare_strings(memory, left, right, u64::MAX, StringUnit::Wide)
+}
+
+/// strxfrm is the identity transformation in the C locale.
+pub(super) fn crt_strxfrm(
+    memory: &mut GuestMemory,
+    dest: u64,
+    source: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    transform_collated_string(memory, dest, source, count, StringUnit::Byte)
+}
+
+/// wcsxfrm is the wide identity transformation in the C locale.
+pub(super) fn crt_wcsxfrm(
+    memory: &mut GuestMemory,
+    dest: u64,
+    source: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    transform_collated_string(memory, dest, source, count, StringUnit::Wide)
+}
+
+/// The Annex K bounded copy: null pointers are invalid, a count over the
+/// destination size zeroes the destination and answers ERANGE, and the
+/// non-overlapping form rejects actual overlap, exactly as documented.
+pub(super) fn crt_memcpy_s(
+    memory: &mut GuestMemory,
+    teb: u64,
+    dest: u64,
+    dest_size: u64,
+    source: u64,
+    count: u64,
+    overlapping: bool,
+) -> Result<u64, ExitReason> {
+    if dest == 0 || source == 0 {
+        set_errno(memory, teb, EINVAL)?;
+        return Ok(u64::from(EINVAL));
+    }
+    if count > dest_size {
+        if dest_size != 0 {
+            let zeroes = transfer_buffer(dest_size, 0)?;
+            memory
+                .write_bytes(dest, &zeroes)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        set_errno(memory, teb, ERANGE)?;
+        return Ok(u64::from(ERANGE));
+    }
+    if count != 0 {
+        if !overlapping {
+            let dest_end = dest.wrapping_add(count);
+            let source_end = source.wrapping_add(count);
+            if dest < source_end && source < dest_end {
+                let zeroes = transfer_buffer(dest_size.max(1), 0)?;
+                memory
+                    .write_bytes(dest, &zeroes[..dest_size as usize])
+                    .map_err(ExitReason::MemoryFault)?;
+                set_errno(memory, teb, EINVAL)?;
+                return Ok(u64::from(EINVAL));
+            }
+        }
+        let mut bytes = transfer_buffer(count, 0)?;
+        memory
+            .read_bytes(source, &mut bytes)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_bytes(dest, &bytes)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(0)
+}
+
+/// The integer formatting family: radix 2 through 36, lowercase digits, a
+/// minus sign for signed negative input in radix ten only.
+pub(super) fn crt_format_integer(
+    memory: &mut GuestMemory,
+    teb: u64,
+    value: u64,
+    buffer: u64,
+    radix: u64,
+    bits: u32,
+    signed: bool,
+) -> Result<u64, ExitReason> {
+    format_integer(memory, teb, value, buffer, radix as u32, 0, bits, signed)
+}
+
+/// The Annex K integer formatting form checks the buffer size.
+pub(super) fn crt_itoa_s(
+    memory: &mut GuestMemory,
+    teb: u64,
+    value: u64,
+    buffer: u64,
+    size: u64,
+    radix: u64,
+) -> Result<u64, ExitReason> {
+    format_integer(memory, teb, value, buffer, radix as u32, size, 32, true)
+}
+
+/// strcpy copies with the terminator and answers the destination.
+pub(super) fn crt_strcpy(
+    memory: &mut GuestMemory,
+    dest: u64,
+    source: u64,
+) -> Result<u64, ExitReason> {
+    copy_string(memory, dest, source, u64::MAX)?;
+    Ok(dest)
+}
+
+/// strncpy copies zero-padded to the count and answers the destination.
+pub(super) fn crt_strncpy(
+    memory: &mut GuestMemory,
+    dest: u64,
+    source: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    copy_string(memory, dest, source, count)?;
+    Ok(dest)
+}
+
+/// strcat appends at the end and answers the destination.
+pub(super) fn crt_strcat(
+    memory: &mut GuestMemory,
+    dest: u64,
+    source: u64,
+) -> Result<u64, ExitReason> {
+    let length = string_length(memory, dest, u64::MAX, StringUnit::Byte)?;
+    let end = dest
+        .checked_add(length)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    copy_string(memory, end, source, u64::MAX)?;
+    Ok(dest)
+}
+
+/// strncat appends at most the count and always terminates.
+pub(super) fn crt_strncat(
+    memory: &mut GuestMemory,
+    dest: u64,
+    source: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    let length = string_length(memory, dest, u64::MAX, StringUnit::Byte)?;
+    let end = dest
+        .checked_add(length)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    copy_string(memory, end, source, count)?;
+    memory
+        .write_u8(
+            end.checked_add(string_length(memory, source, count, StringUnit::Byte)?)
+                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?,
+            0,
+        )
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(dest)
+}
+
+/// strstr finds the needle in the haystack, the empty needle answering the
+/// haystack itself exactly as documented.
+pub(super) fn crt_strstr(
+    memory: &mut GuestMemory,
+    haystack_text: u64,
+    needle_text: u64,
+) -> Result<u64, ExitReason> {
+    let needle = string_length(memory, needle_text, u64::MAX, StringUnit::Byte)?;
+    if needle == 0 {
+        return Ok(haystack_text);
+    }
+    let haystack = string_length(memory, haystack_text, u64::MAX, StringUnit::Byte)?;
+    let first = memory
+        .read_u8(needle_text)
+        .map_err(ExitReason::MemoryFault)?;
+    let mut offset = 0u64;
+    while offset + needle <= haystack {
+        let candidate = memory
+            .read_u8(haystack_text + offset)
+            .map_err(ExitReason::MemoryFault)?;
+        if candidate == first {
+            let mut matched = true;
+            for index in 1..needle {
+                let a = memory
+                    .read_u8(haystack_text + offset + index)
+                    .map_err(ExitReason::MemoryFault)?;
+                let b = memory
+                    .read_u8(needle_text + index)
+                    .map_err(ExitReason::MemoryFault)?;
+                if a != b {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Ok(haystack_text + offset);
+            }
+        }
+        offset += 1;
+    }
+    Ok(0)
+}
+
+/// strcspn measures the leading run of bytes outside the reject set.
+pub(super) fn crt_strcspn(
+    memory: &mut GuestMemory,
+    text: u64,
+    reject_set: u64,
+) -> Result<u64, ExitReason> {
+    let length = string_length(memory, text, u64::MAX, StringUnit::Byte)?;
+    let reject = string_length(memory, reject_set, u64::MAX, StringUnit::Byte)?;
+    let mut rejects = [false; 256];
+    for index in 0..reject {
+        let byte = memory
+            .read_u8(reject_set + index)
+            .map_err(ExitReason::MemoryFault)?;
+        rejects[usize::from(byte)] = true;
+    }
+    for index in 0..length {
+        let byte = memory
+            .read_u8(text + index)
+            .map_err(ExitReason::MemoryFault)?;
+        if rejects[usize::from(byte)] {
+            return Ok(index);
+        }
+    }
+    Ok(length)
+}
+
+/// strspn measures the leading run of bytes inside the accept set.
+pub(super) fn crt_strspn(
+    memory: &mut GuestMemory,
+    text: u64,
+    accept_set: u64,
+) -> Result<u64, ExitReason> {
+    let length = string_length(memory, text, u64::MAX, StringUnit::Byte)?;
+    let accept = string_length(memory, accept_set, u64::MAX, StringUnit::Byte)?;
+    let mut accepts = [false; 256];
+    for index in 0..accept {
+        let byte = memory
+            .read_u8(accept_set + index)
+            .map_err(ExitReason::MemoryFault)?;
+        accepts[usize::from(byte)] = true;
+    }
+    for index in 0..length {
+        let byte = memory
+            .read_u8(text + index)
+            .map_err(ExitReason::MemoryFault)?;
+        if !accepts[usize::from(byte)] {
+            return Ok(index);
+        }
+    }
+    Ok(length)
+}
+
+/// strpbrk finds the first byte inside the accept set.
+pub(super) fn crt_strpbrk(
+    memory: &mut GuestMemory,
+    text: u64,
+    accept_set: u64,
+) -> Result<u64, ExitReason> {
+    let length = string_length(memory, text, u64::MAX, StringUnit::Byte)?;
+    let accept = string_length(memory, accept_set, u64::MAX, StringUnit::Byte)?;
+    let mut accepts = [false; 256];
+    for index in 0..accept {
+        let byte = memory
+            .read_u8(accept_set + index)
+            .map_err(ExitReason::MemoryFault)?;
+        accepts[usize::from(byte)] = true;
+    }
+    for index in 0..length {
+        let byte = memory
+            .read_u8(text + index)
+            .map_err(ExitReason::MemoryFault)?;
+        if accepts[usize::from(byte)] {
+            return Ok(text + index);
+        }
+    }
+    Ok(0)
+}
+
+/// strtok tokenizes in place, keeping its scan position in the CRT-instance
+/// state shared by every thread exactly as documented.
+pub(super) fn crt_strtok(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    text: u64,
+    delimiters_text: u64,
+) -> Result<u64, ExitReason> {
+    let start = if text != 0 {
+        text
+    } else {
+        *state
+            .crt_strtok_position
+            .lock()
+            .expect("strtok scan position")
+    };
+    if start == 0 {
+        return Ok(0);
+    }
+    let length = string_length(memory, start, u64::MAX, StringUnit::Byte)?;
+    let delimiters = string_length(memory, delimiters_text, u64::MAX, StringUnit::Byte)?;
+    let mut delims = [false; 256];
+    for index in 0..delimiters {
+        let byte = memory
+            .read_u8(delimiters_text + index)
+            .map_err(ExitReason::MemoryFault)?;
+        delims[usize::from(byte)] = true;
+    }
+    let mut index = 0u64;
+    while index < length {
+        let byte = memory
+            .read_u8(start + index)
+            .map_err(ExitReason::MemoryFault)?;
+        if !delims[usize::from(byte)] {
+            break;
+        }
+        index += 1;
+    }
+    if index >= length {
+        *state
+            .crt_strtok_position
+            .lock()
+            .expect("strtok scan position") = 0;
+        return Ok(0);
+    }
+    let token = start + index;
+    while index < length {
+        let byte = memory
+            .read_u8(start + index)
+            .map_err(ExitReason::MemoryFault)?;
+        if delims[usize::from(byte)] {
+            memory
+                .write_u8(start + index, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            *state
+                .crt_strtok_position
+                .lock()
+                .expect("strtok scan position") = start + index + 1;
+            return Ok(token);
+        }
+        index += 1;
+    }
+    *state
+        .crt_strtok_position
+        .lock()
+        .expect("strtok scan position") = 0;
+    Ok(token)
+}
+
+/// The case-insensitive comparison folds the ASCII letters; bytes outside
+/// ASCII compare as themselves.
+pub(super) fn crt_stricmp(
+    memory: &mut GuestMemory,
+    left: u64,
+    right: u64,
+    bounded: u64,
+) -> Result<u64, ExitReason> {
+    let fold = |byte: u8| -> u8 {
+        if byte.is_ascii_uppercase() {
+            byte + 32
+        } else {
+            byte
+        }
+    };
+    let budget = SCAN_BUDGET.min(bounded);
+    for offset in 0..budget {
+        let a = fold(
+            memory
+                .read_u8(left + offset)
+                .map_err(ExitReason::MemoryFault)?,
+        );
+        let b = fold(
+            memory
+                .read_u8(right + offset)
+                .map_err(ExitReason::MemoryFault)?,
+        );
+        if a != b || a == 0 {
+            return Ok(u64::from((i32::from(a) - i32::from(b)) as u32));
+        }
+    }
+    Ok(0)
+}
+
+pub(super) fn register_utilities(registry: &mut ImportRegistry) {
+    // The string utilities are served by the typed registry; the aliases of
+    // the forms still handwritten elsewhere stay handwritten with them.
+    for symbol in [
+        "strlen", "strcmp", "strncmp", "strnlen", "_strdup", "memcpy", "memmove", "memset",
+        "memcmp", "memchr", "strchr",
+    ] {
+        registry.alias(MSVCRT, UCRT, symbol);
+    }
+    registry.alias(CRT_STRING_API, UCRT, "_strdup");
+    registry.set_status(UCRT, "_strdup", ServiceStatus::Partial);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_integer(
     memory: &mut GuestMemory,

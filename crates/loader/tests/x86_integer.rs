@@ -155,6 +155,16 @@ fn truncate(value: u128, bits: u32) -> u128 {
     value % (1u128 << bits)
 }
 
+/// Reverse the bytes of the low `bits`, following MOVBE's memory ordering.
+fn reverse_bytes(value: u128, bits: u32) -> u128 {
+    let bytes = bits / 8;
+    let mut out = 0u128;
+    for index in 0..bytes {
+        out += ((value >> (8 * index)) & 0xFF) << (8 * (bytes - 1 - index));
+    }
+    out
+}
+
 fn bit(value: u128, index: u32) -> bool {
     (value / (1u128 << index)) % 2 == 1
 }
@@ -360,6 +370,12 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
         return Outcome::Done(none);
     }
     match name {
+        "movbe" => {
+            let bits = bits_of(places[0]);
+            let value = reverse_bytes(read(m, places[1], bits), bits);
+            write(m, places[0], value);
+            Outcome::Done(none)
+        }
         "add" | "adc" | "sub" | "sbb" | "cmp" => {
             let (a, b) = (read(m, places[0], bits), read(m, places[1], bits));
             let carry = m.flags.cf && matches!(name, "adc" | "sbb");
@@ -1045,14 +1061,14 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             // Xenora's guest CPUID contract, restated: leaf 0 reports basic
             // leaf 7 and the vendor "Xenora guest"; leaf 1 reports TSC (EDX
             // bit 4), CX8 (EDX bit 8), CMOV (EDX bit 15), CMPXCHG16B (ECX bit
-            // 13) and POPCNT (ECX bit 23); leaf 7 subleaf 0 reports only the
-            // complete BMI1 family (EBX bit 3), with EAX zero as the highest
+            // 13), MOVBE (ECX bit 22) and POPCNT (ECX bit 23); leaf 7 subleaf
+            // 0 reports only the complete BMI1 family (EBX bit 3), with EAX zero as the highest
             // subleaf; leaves 2 through 6 are zero; LAHF/SAHF, LZCNT and long
             // mode appear in leaf 0x8000_0001.
             let word = |text: &[u8; 4]| u32::from_le_bytes(*text);
             let values = match m.gpr[RAX] as u32 {
                 0 => [7, word(b"Xeno"), word(b"uest"), word(b"ra g")],
-                1 => [0, 0, 1 << 13 | 1 << 23, 1 << 4 | 1 << 8 | 1 << 15],
+                1 => [0, 0, 1 << 13 | 1 << 22 | 1 << 23, 1 << 4 | 1 << 8 | 1 << 15],
                 7 if m.gpr[RCX] as u32 == 0 => [0, 1 << 3, 0, 0],
                 0x8000_0000 => [0x8000_0001, 0, 0, 0],
                 0x8000_0001 => [0, 0, 1 | 1 << 5, 1 << 29],
@@ -2391,8 +2407,6 @@ fn crc32_reads_exactly_its_source_and_changes_only_its_destination() {
 #[test]
 fn crc32_neighbours_are_rejected() {
     let rejected: &[&[u8]] = &[
-        &[0x0F, 0x38, 0xF0, 0x03],             // movbe eax, [rbx]
-        &[0x66, 0x0F, 0x38, 0xF1, 0x03],       // movbe [rbx], ax
         &[0xF3, 0x0F, 0x38, 0xF1, 0xC1],       // F3 selects no such form
         &[0xF2, 0xF3, 0x0F, 0x38, 0xF1, 0xC1], // both repeat prefixes
         &[0xF0, 0xF2, 0x0F, 0x38, 0xF1, 0x03], // LOCK

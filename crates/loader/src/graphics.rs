@@ -2717,6 +2717,10 @@ impl GraphicsContext {
                     draw_count += 1;
                     let v_res_handle =
                         vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                    // A target write must not change the preflighted vertices.
+                    if target_handle == Some(v_res_handle) {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
                     let v_res = self
                         .resources
                         .get(&v_res_handle)

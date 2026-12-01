@@ -417,8 +417,10 @@ exact revision and known limitations.
 - A flat (untextured) draw accepts any instance count. The bounded flat
   pipeline has no per-instance inputs or instance-dependent shader behavior,
   so each positive count draws the same image as one instance and is counted
-  once. The host command API also accepts any start instance. Zero instances
-  draw nothing. Textured and indexed draws retain their instance limits.
+  once. The host command API also accepts any start instance. A flat draw
+  refuses a resource bound simultaneously as its vertex buffer and target,
+  preserving the vertex input. Zero instances draw nothing. Textured and
+  indexed draws retain their instance limits.
   Synthetic pixel and range/rejection tests passed locally, including
   native Apple Silicon Metal with validation enabled, and the guest service
   round trip passed for instance counts 1, 3 and the largest `u32` (#2106).

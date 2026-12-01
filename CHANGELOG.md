@@ -684,6 +684,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Shader planning now marks forms with no single eligible operand layout as needing operand rules, making that unsupported planning case explicit (#2245).
 - The DBT now treats `PUSHFQ` and `POPFQ` as stack instructions that can leave a block, like `PUSH` and `POP`. A `POPFQ` that faulted on an unmapped stack had let dead-flag elimination drop the previous instruction's flags, so the DBT and the interpreter stopped with different RFLAGS. The x86 integer fixture now executes both forms against an independent reference, which restores `every_declared_form_is_executed_by_a_fixture` on `main` (#2049).
 - The VOP3 registry dispatch test now checks binary16 arithmetic, ternary,
   exponent scaling and packing alongside the forms it already covers.

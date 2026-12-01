@@ -92,6 +92,8 @@ exact revision and known limitations.
   version.dll queries, and bounded per-thread manifest activation contexts.
   Original x64 import calls and five-argument language callbacks run through
   native ARM64 DBT with exact guest payload, handle and lifetime checks.
+  A compiled EXE/DLL package additionally binds real PE imports, rebases
+  both images and detects a changed French resource byte at guest exit.
   Automatic registry and loader lifecycle integration remain pending
   (#2376, #2372).
 

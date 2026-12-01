@@ -788,3 +788,136 @@ fn activation_context_handles_references_and_thread_cookies() {
     assert_eq!(guest.call("ActivateActCtx", [exe, cookie, 0, 0]), 0);
     assert_eq!(guest.error(), 6);
 }
+
+/// Unlike the in-memory call-site witness above, this package starts an
+/// independently compiled PE entry point. The loader resolves the guest's
+/// actual resource API imports and the sibling DLL's own exported function.
+fn run_compiled_resource_package(
+    executable: &[u8],
+    library: &[u8],
+) -> xenora_loader::PackageStartupResult {
+    use xenora_loader::module_graph::PackageModule;
+    use xenora_loader::module_layout::{ModuleImageDescriptor, ModuleLayoutPlan};
+    use xenora_loader::{PackageStartupLayout, ParsedPe, run_package_startup};
+
+    let runtime = Arc::new(ResourceRuntime::new());
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    let mut registry = ImportRegistry::new();
+    register_standard_services(&mut registry, Arc::clone(&state));
+    runtime.register(&mut registry, &state);
+    let package = [
+        PackageModule {
+            file_name: "resource-api.exe",
+            bytes: executable,
+        },
+        PackageModule {
+            file_name: "resource-api.dll",
+            bytes: library,
+        },
+    ];
+    let arena = ModuleLayoutArena {
+        base: 0x1_a000_0000,
+        size: 0x40000,
+    };
+    let descriptors: Vec<_> = package
+        .iter()
+        .map(|module| {
+            ModuleImageDescriptor::from_parsed_pe(&ParsedPe::parse(module.bytes).unwrap())
+        })
+        .collect();
+    let planned = ModuleLayoutPlan::build(arena, &[], &descriptors)
+        .unwrap()
+        .base_addresses()
+        .unwrap();
+
+    let mut store = ProvisionedModuleStore::new();
+    for (index, module) in package.iter().enumerate() {
+        store
+            .insert(module.file_name, module.bytes, &registry)
+            .unwrap();
+        // Explicit hooks pending automatic loader admission in #2372.
+        runtime
+            .mount_image(
+                planned[index],
+                module.file_name,
+                Arc::from(module.bytes),
+                index == 0,
+            )
+            .unwrap();
+    }
+    state.set_provisioned_modules(store);
+
+    let result = run_package_startup(
+        &package,
+        PackageStartupLayout {
+            arena,
+            stack_top: 0x2_0001_0000,
+            thread_tls_base: 0x3_0000_0000,
+        },
+        0,
+        registry,
+        500_000,
+        Some((Arc::clone(&state), 64)),
+    )
+    .expect("authored package maps, binds imports and runs");
+    assert_eq!(result.diagnostics.unresolved_imports().count(), 0);
+    assert_eq!(
+        result
+            .reservations
+            .iter()
+            .map(|module| module.base)
+            .collect::<Vec<_>>(),
+        planned,
+    );
+    for (index, image) in package.iter().enumerate() {
+        assert_ne!(
+            result.reservations[index].base,
+            ParsedPe::parse(image.bytes).unwrap().image_base
+        );
+        assert_eq!(result.relocations[index].applied_dir64, 1);
+    }
+    assert!(result.dbt_metrics.native_bytes_emitted > 0);
+    assert!(result.dbt_metrics.dbt_dispatches > 0);
+    assert!(result.dbt_metrics.service_calls > 0);
+    // The independently compiled C guest is allowed to exercise the
+    // DBT's supported fallback boundary. The hand-authored ABI witnesses
+    // above separately require zero fallbacks for every call.
+    assert!(result.dbt_metrics.instructions_executed > result.dbt_metrics.interpreter_fallbacks);
+    eprintln!(
+        "compiled resource package DBT metrics: {:?}",
+        result.dbt_metrics
+    );
+    result
+}
+
+#[test]
+fn compiled_resource_guest_binds_real_pe_imports_and_calls_the_dll() {
+    let executable = include_bytes!("../../../fixtures/pe/resources/api/resource-api.exe");
+    let library = include_bytes!("../../../fixtures/pe/resources/api/resource-api.dll");
+    let result = run_compiled_resource_package(executable, library);
+    assert_eq!(
+        result.execution.exit_reason,
+        ExitReason::ProcessExit(0),
+        "numbered checks in the source-authored resource API package"
+    );
+}
+
+#[test]
+fn compiled_resource_guest_detects_wrong_language_payload() {
+    let executable = include_bytes!("../../../fixtures/pe/resources/api/resource-api.exe");
+    let mut library =
+        include_bytes!("../../../fixtures/pe/resources/api/resource-api.dll").to_vec();
+    // The DLL contains the literal French RCDATA payload exactly once.
+    // Mutating the final independent data byte must trigger the guest's
+    // corresponding numbered check, not a loader/import refusal.
+    let expected = b"DLL\0French\xfe";
+    let offsets: Vec<_> = library
+        .windows(expected.len())
+        .enumerate()
+        .filter_map(|(index, bytes)| (bytes == expected).then_some(index))
+        .collect();
+    assert_eq!(offsets.len(), 1);
+    library[offsets[0] + expected.len() - 1] = 0xfd;
+    let result = run_compiled_resource_package(executable, &library);
+    assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(9));
+}

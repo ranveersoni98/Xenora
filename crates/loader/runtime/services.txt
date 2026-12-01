@@ -6688,3 +6688,20 @@ service xenora_fixture.dll PollFixtureProfileChange(output: ptr) -> u64
     ref xenora fixture — the process-local platform contract
     test runtime_x15::guest_platform_profile_changes_are_delivered_in_order
 
+
+
+service kernel32.dll EncodePointer(value: u64) -> u64
+    handler encode_pointer
+    status partial
+    fails never
+    ref winbase.h EncodePointer
+    test runtime_services::pointer_encoding_services_round_trip_through_bound_imports
+
+
+service kernel32.dll DecodePointer(value: u64) -> u64
+    handler decode_pointer
+    status partial
+    fails never
+    ref winbase.h DecodePointer
+    test runtime_services::pointer_encoding_services_round_trip_through_bound_imports
+

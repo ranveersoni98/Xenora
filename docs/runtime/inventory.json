@@ -4474,11 +4474,41 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitOnAddress",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WaitOnAddress"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "WakeAllConditionVariable",
       "kind": "name",
       "library": "api-ms-win-core-synch-l1-2-0.dll",
       "status": "partial",
       "symbol": "WakeAllConditionVariable"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WakeByAddressAll",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WakeByAddressAll"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WakeByAddressSingle",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "WakeByAddressSingle"
     },
     {
       "api_set": true,
@@ -6199,6 +6229,16 @@
       "library": "api-ms-win-crt-math-l1-1-0.dll",
       "status": "partial",
       "symbol": "nextafterf"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "nexttowardf",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "nexttowardf"
     },
     {
       "api_set": true,
@@ -11114,38 +11154,10 @@
       },
       {
         "kind": "name",
-        "library": "api-ms-win-core-synch-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WaitOnAddress"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-synch-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WakeByAddressAll"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-synch-l1-2-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WakeByAddressSingle"
-      },
-      {
-        "kind": "name",
         "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
         "source": "manual",
         "status": "partial",
         "symbol": "WerRegisterFile"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-math-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "nexttowardf"
       },
       {
         "kind": "name",
@@ -11592,6 +11604,27 @@
         "library": "xenora_fixture.dll",
         "source": "manual",
         "status": "implemented",
+        "symbol": "CloseFixturePlatform"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "CreateFixtureProfile"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "DeleteFixtureSave"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
         "symbol": "DispatchFixtureBackground"
       },
       {
@@ -11613,7 +11646,91 @@
         "library": "xenora_fixture.dll",
         "source": "manual",
         "status": "implemented",
+        "symbol": "GetFixtureApplicationId"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "GetFixturePlatformCapabilities"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "GetFixtureSaveQuota"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "GetFixtureSaveSize"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "GetFixtureSetting"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "GetSelectedFixtureProfile"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "OpenFixturePlatform"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "PollFixtureProfileChange"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "ReadFixtureSave"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "SelectFixtureProfile"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "SetFixtureSetting"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
         "symbol": "SubmitFixtureTask"
+      },
+      {
+        "kind": "name",
+        "library": "xenora_fixture.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "WriteFixtureSave"
       }
     ],
     "source_mismatches": [],
@@ -11907,51 +12024,11 @@
       "data_import": false,
       "family": "windows-system",
       "kind": "name",
-      "library": "api-ms-win-core-synch-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WaitOnAddress"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-synch-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WakeByAddressAll"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-synch-l1-2-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WakeByAddressSingle"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
       "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WerRegisterFile"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-math-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "nexttowardf"
     },
     {
       "data_import": false,
@@ -12608,7 +12685,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DecodePointer"
@@ -12658,7 +12735,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "EncodePointer"
@@ -13048,7 +13125,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineA"
@@ -13058,7 +13135,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineW"
@@ -13718,7 +13795,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoA"
@@ -13728,7 +13805,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoW"
@@ -15658,10 +15735,40 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WaitOnAddress"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WakeAllConditionVariable"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WakeByAddressAll"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WakeByAddressSingle"
     },
     {
       "data_import": false,
@@ -19848,7 +19955,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_narrow_winmain_command_line"
@@ -19878,7 +19985,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_wide_winmain_command_line"
@@ -21881,6 +21988,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "nexttowardf"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "perror"
     },
     {
@@ -23868,9 +23985,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "CloseFixturePlatform"
     },
     {
@@ -23878,9 +23995,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "CreateFixtureProfile"
     },
     {
@@ -23898,9 +24015,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "DeleteFixtureSave"
     },
     {
@@ -23938,9 +24055,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "GetFixtureApplicationId"
     },
     {
@@ -23948,9 +24065,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "GetFixturePlatformCapabilities"
     },
     {
@@ -23958,9 +24075,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "GetFixtureSaveQuota"
     },
     {
@@ -23968,9 +24085,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "GetFixtureSaveSize"
     },
     {
@@ -23978,9 +24095,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "GetFixtureSetting"
     },
     {
@@ -23988,9 +24105,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "GetSelectedFixtureProfile"
     },
     {
@@ -23998,9 +24115,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "OpenFixturePlatform"
     },
     {
@@ -24008,9 +24125,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "PollFixtureProfileChange"
     },
     {
@@ -24018,9 +24135,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "ReadFixtureSave"
     },
     {
@@ -24028,9 +24145,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "SelectFixtureProfile"
     },
     {
@@ -24038,9 +24155,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "SetFixtureSetting"
     },
     {
@@ -24068,9 +24185,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
-      "status_explicit": true,
+      "status_explicit": false,
       "symbol": "WriteFixtureSave"
     },
     {
@@ -25158,7 +25275,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25168,7 +25285,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25178,7 +25295,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25188,7 +25305,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetDSoundAudioDeviceGuids"
@@ -25198,7 +25315,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25208,7 +25325,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25218,7 +25335,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25238,7 +25355,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25248,7 +25365,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetAudioDeviceIds"
@@ -25258,7 +25375,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25268,7 +25385,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25278,7 +25395,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25288,7 +25405,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25298,7 +25415,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput1_4.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25318,7 +25435,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25328,7 +25445,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetDSoundAudioDeviceGuids"
@@ -25338,7 +25455,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25348,7 +25465,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinput9_1_0.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25358,7 +25475,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputEnable"
@@ -25368,7 +25485,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetAudioDeviceIds"
@@ -25378,7 +25495,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetBatteryInformation"
@@ -25388,7 +25505,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetCapabilities"
@@ -25398,7 +25515,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetKeystroke"
@@ -25408,7 +25525,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputGetState"
@@ -25418,7 +25535,7 @@
       "family": "other",
       "kind": "name",
       "library": "xinputuap.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
@@ -25545,21 +25662,21 @@
     }
   ],
   "summary": {
-    "aliases": 1108,
-    "api_set_aliases": 893,
+    "aliases": 1112,
+    "api_set_aliases": 897,
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 322,
-    "implicit_status_services": 63,
-    "libraries": 35,
-    "manual_services": 953,
+    "implicit_status_services": 78,
+    "libraries": 33,
+    "manual_services": 931,
     "ordinal_aliases": 35,
     "partial": 1070,
-    "structural_consistency_findings": 12,
+    "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 439,
-    "typed_services": 439,
+    "typed_registry_entries": 461,
+    "typed_services": 461,
     "wanted_imports": null,
     "wanted_missing": null
   },

@@ -11490,41 +11490,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "ntohs"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "CancelFixtureTask"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DispatchFixtureBackground"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DispatchFixtureCompletion"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DispatchFixtureWork"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "SubmitFixtureTask"
       }
     ],
     "source_mismatches": [],
@@ -11649,7 +11614,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegCloseKey"
@@ -11659,7 +11624,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegCreateKeyExW"
@@ -11669,7 +11634,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyExA"
@@ -11679,7 +11644,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyExW"
@@ -11689,7 +11654,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegOpenKeyW"
@@ -11699,7 +11664,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExA"
@@ -11709,7 +11674,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegQueryValueExW"
@@ -11719,7 +11684,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RegSetValueExW"
@@ -15899,7 +15864,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_getspecific"
@@ -15909,7 +15874,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_key_create"
@@ -15919,7 +15884,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_mutex_destroy"
@@ -15929,7 +15894,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_mutex_init"
@@ -15939,7 +15904,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "pthread_mutex_lock"
@@ -15949,7 +15914,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_mutex_unlock"
@@ -15969,7 +15934,7 @@
       "family": "c++-support",
       "kind": "name",
       "library": "libwinpthread-1.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "pthread_setspecific"
@@ -16683,6 +16648,136 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@F@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@G@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@H@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@I@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@K@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@M@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@O@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@PEBX@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@_J@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@_K@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@_N@Z"
     },
     {
       "data_import": false,
@@ -23619,9 +23714,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "CancelFixtureTask"
     },
     {
@@ -23669,9 +23764,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DispatchFixtureBackground"
     },
     {
@@ -23679,9 +23774,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DispatchFixtureCompletion"
     },
     {
@@ -23689,9 +23784,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DispatchFixtureWork"
     },
     {
@@ -23809,9 +23904,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "SubmitFixtureTask"
     },
     {
@@ -24263,6 +24358,366 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Incref@facet@locale@std@@UEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.GetBufferSize"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.GetCurrentPadding"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.GetDevicePeriod"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.GetMixFormat"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.GetService"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.GetStreamLatency"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.Initialize"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.IsFormatSupported"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.Reset"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.SetEventHandle"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.Start"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioClient.Stop"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioRenderClient.AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioRenderClient.GetBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioRenderClient.QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioRenderClient.Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IAudioRenderClient.ReleaseBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDevice.Activate"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDevice.AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDevice.GetId"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDevice.GetState"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDevice.OpenPropertyStore"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDevice.QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDevice.Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDeviceEnumerator.AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDeviceEnumerator.EnumAudioEndpoints"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDeviceEnumerator.GetDefaultAudioEndpoint"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDeviceEnumerator.GetDevice"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDeviceEnumerator.QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDeviceEnumerator.RegisterEndpointNotificationCallback"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDeviceEnumerator.Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wasapi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "IMMDeviceEnumerator.UnregisterEndpointNotificationCallback"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_xaudio2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AudioPump"
     },
     {
       "data_import": false,
@@ -25308,19 +25763,19 @@
   "summary": {
     "aliases": 1132,
     "api_set_aliases": 915,
-    "canonical_services": 1377,
+    "canonical_services": 1426,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 292,
-    "implicit_status_services": 24,
-    "libraries": 31,
-    "manual_services": 400,
+    "implicit_status_services": 19,
+    "libraries": 32,
+    "manual_services": 429,
     "ordinal_aliases": 35,
-    "partial": 1078,
+    "partial": 1127,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 977,
-    "typed_services": 977,
+    "typed_registry_entries": 997,
+    "typed_services": 997,
     "wanted_imports": null,
     "wanted_missing": null
   },

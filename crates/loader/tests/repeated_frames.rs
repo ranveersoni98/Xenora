@@ -159,7 +159,7 @@ fn record(rig: &mut Rig, draw: &Draw) -> Result<(), GraphicsError> {
     )?;
     ctx.cmd_set_viewport(rig.list, WIDTH, HEIGHT)?;
     ctx.cmd_set_render_targets(rig.list, Some(rig.target), draw.clear)?;
-    ctx.cmd_set_vertex_buffer(rig.list, rig.vertices, draw.offset, 48)?;
+    ctx.cmd_set_vertex_buffer(rig.list, rig.vertices, draw.offset, 16)?;
     ctx.cmd_draw_instanced(
         rig.list,
         draw.vertex_count,
@@ -239,21 +239,15 @@ fn unsupported_draw_parameters_fail_and_the_next_frame_recovers() {
     write_triangle(&mut rig.memory, 1, FULL);
     let clear = [0, 0, 0, 255];
     frame(&mut rig, &Draw::one(clear)).unwrap();
+    // A start vertex and a longer triangle list are drawn since #2101; only
+    // instancing is still refused.
     let rejected = [
-        Draw {
-            start_vertex: 3,
-            ..Draw::one(clear)
-        },
         Draw {
             instance_count: 2,
             ..Draw::one(clear)
         },
         Draw {
             start_instance: 1,
-            ..Draw::one(clear)
-        },
-        Draw {
-            vertex_count: 6,
             ..Draw::one(clear)
         },
     ];

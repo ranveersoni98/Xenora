@@ -583,7 +583,6 @@ pub struct ServicesState {
     platform_fixture: Mutex<platform_fixture::PlatformFixture>,
     gdk_queues: Mutex<gdk_queue::QueueHandles>,
     xasync_ops: Mutex<xasync::AsyncOperations>,
-    xasync_changed: Condvar,
     gdk_queue_changed: Condvar,
     winsock_changed: Condvar,
     threadpool: Mutex<threadpool::ThreadpoolState>,
@@ -765,7 +764,6 @@ impl ServicesState {
             platform_fixture: Mutex::default(),
             gdk_queues: Mutex::default(),
             xasync_ops: Mutex::default(),
-            xasync_changed: Condvar::new(),
             gdk_queue_changed: Condvar::new(),
             winsock_changed: Condvar::new(),
             threadpool: Mutex::default(),
@@ -1095,7 +1093,6 @@ impl ServicesState {
             .lock()
             .expect("XAsync operation table")
             .clear();
-        self.xasync_changed.notify_all();
         status
     }
 

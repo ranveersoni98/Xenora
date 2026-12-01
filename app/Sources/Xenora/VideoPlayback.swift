@@ -151,7 +151,9 @@ final class VideoPlayback {
             nextReader.timeRange = CMTimeRange(start: time, duration: CMTimeSubtract(duration, time))
         }
         let settings: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
         ]
         let nextOutput = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
         guard nextReader.canAdd(nextOutput) else {

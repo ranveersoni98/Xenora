@@ -1651,13 +1651,13 @@ impl GraphicsContext {
     }
 
     /// Record a flat draw: a triangle list of `vertex_count_per_instance`
-    /// vertices drawn in one instance, starting at `start_vertex_location`.
+    /// vertices per instance, starting at `start_vertex_location`.
     /// Each vertex is a `float4` position read from the bound vertex buffer
     /// view at the view's stride, and every complete triangle of the list is
     /// drawn in order; a trailing partial triangle is discarded. A draw with
-    /// fewer than three vertices or with no instance draws nothing. At
-    /// execution the instance count must be one and the start instance zero;
-    /// anything else is refused with `GraphicsError::Unsupported`.
+    /// fewer than three vertices or with no instance draws nothing. The flat
+    /// path has no per-instance data, so every instance draws the same
+    /// triangles and any instance count above zero gives the image of one.
     pub fn cmd_draw_instanced(
         &mut self,
         list: GraphicsHandle,
@@ -2710,11 +2710,10 @@ impl GraphicsContext {
                     if *vertex_count_per_instance < 3 || *instance_count == 0 {
                         continue;
                     }
-                    if *instance_count != 1 || *start_instance_location != 0 {
-                        return Err(GraphicsError::Unsupported(
-                            "flat draw other than one instance",
-                        ));
-                    }
+                    // The bounded flat pipeline has no per-instance inputs or
+                    // instance-dependent shader behavior. Its opaque writes
+                    // compose identically for every positive count, so render
+                    // the list once regardless of the count or start instance.
                     draw_count += 1;
                     let v_res_handle =
                         vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;

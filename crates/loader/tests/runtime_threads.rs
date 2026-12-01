@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use xenora_loader::cpu::{CpuState, ExitReason, Register};
 use xenora_loader::dbt::{DbtEngine, DbtMetrics};
-use xenora_loader::imports::ImportRegistry;
+use xenora_loader::imports::{ENTRY_RETURN, ImportRegistry};
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
 use xenora_loader::pe::ParsedPe;
 use xenora_loader::scheduler::{DEFAULT_QUANTUM, Outcome, ScheduleReport, Scheduler};
@@ -212,7 +212,15 @@ struct Guest {
     clock: Arc<MockClock>,
 }
 
-fn guest(main: &str) -> Guest {
+fn prepare_guest(
+    main: &str,
+) -> (
+    GuestMemory,
+    ImportRegistry,
+    CpuState,
+    Arc<ServicesState>,
+    Arc<MockClock>,
+) {
     let bytes = image(main);
     let pe = ParsedPe::parse(&bytes).unwrap();
     let mut loaded = pe.load_into_memory(&bytes).unwrap();
@@ -227,6 +235,13 @@ fn guest(main: &str) -> Guest {
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));
     registry.bind_imports(&pe, &bytes, BASE, memory).unwrap();
+    let mut cpu = CpuState::new(loaded.entry_point, STACK + STACK_LEN as u64 - 0x100);
+    cpu.gs_base = TEB;
+    (loaded.memory, registry, cpu, state, clock)
+}
+
+fn guest(main: &str) -> Guest {
+    let (memory, registry, cpu, state, clock) = prepare_guest(main);
     let mut engine = DbtEngine::new(1024 * 1024).unwrap();
     engine.set_import_registry(registry);
     let time = clock.clone();
@@ -234,10 +249,8 @@ fn guest(main: &str) -> Guest {
         time.advance(cpu.get(Register::Rcx) * 10_000);
         return_to_guest(cpu, memory)
     });
-    let mut cpu = CpuState::new(loaded.entry_point, STACK + STACK_LEN as u64 - 0x100);
-    cpu.gs_base = TEB;
     Guest {
-        memory: loaded.memory,
+        memory,
         engine,
         cpu,
         state,
@@ -296,6 +309,142 @@ fn threads_run_independent_functions_and_report_exit_codes() {
         );
         assert_eq!(run.report.peak_threads, 3);
     }
+}
+
+#[test]
+fn interpreter_scheduler_runs_workers_and_retries_import_waits() {
+    for quantum in [1, 64, 1024] {
+        let (mut memory, registry, cpu, state, _) = prepare_guest("main_producer");
+        let report = Scheduler::new(state, quantum)
+            .run_interpreter(&registry, &mut memory, &cpu, BUDGET)
+            .unwrap();
+        assert_eq!(report.outcome, Outcome::Halted);
+        assert_eq!(report.peak_threads, 2);
+        let expected =
+            (1..=50u64).fold(0u64, |sum, value| sum.wrapping_mul(31).wrapping_add(value));
+        assert_eq!(memory.read_u64(SHARED).unwrap(), expected);
+        assert_eq!(memory.read_u64(SHARED + 8).unwrap(), 1);
+    }
+}
+
+#[test]
+fn interpreter_scheduler_yields_while_holding_a_mutex() {
+    let (mut memory, registry, cpu, state, _) = prepare_guest("main_mutex");
+    let report = Scheduler::new(state, 64)
+        .run_interpreter(&registry, &mut memory, &cpu, BUDGET)
+        .unwrap();
+    assert_eq!(report.outcome, Outcome::Halted);
+    assert_eq!(report.peak_threads, 5);
+    assert_eq!(memory.read_u64(SHARED).unwrap(), 0);
+    assert_eq!(memory.read_u64(SHARED + 8).unwrap(), 800);
+}
+
+#[test]
+fn interpreter_scheduler_runs_worker_return_cleanup() {
+    let (mut memory, registry, cpu, state, _) = prepare_guest("main_fls_return");
+    let report = Scheduler::new(state, 64)
+        .run_interpreter(&registry, &mut memory, &cpu, BUDGET)
+        .unwrap();
+    assert_eq!(report.outcome, Outcome::Halted);
+    let worker = u64::from(MAIN_ID + 4);
+    let output: Vec<u64> = (0..14)
+        .map(|index| memory.read_u64(SHARED + 8 * index).unwrap())
+        .collect();
+    assert_eq!(
+        output,
+        [
+            worker, 0, 0xCAFE, 0x12345, worker, 0x67890, worker, 2, 0, 0, 1, 1, 1, 2
+        ]
+    );
+}
+
+#[test]
+fn interpreter_scheduler_preserves_faulting_worker_identity() {
+    let (mut memory, registry, cpu, state, _) = prepare_guest("main_worker_halts");
+    let report = Scheduler::new(state, 64)
+        .run_interpreter(&registry, &mut memory, &cpu, BUDGET)
+        .unwrap();
+    assert!(matches!(report.outcome, Outcome::Fault {
+        thread, reason: ExitReason::Halt, ..
+    } if thread == MAIN_ID + 4));
+}
+
+#[test]
+fn interpreter_scheduler_honors_budget_and_process_exit() {
+    let (mut memory, registry, cpu, state, _) = prepare_guest("main_producer");
+    let scheduler = Scheduler::new(Arc::clone(&state), 64);
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &cpu, 1)
+        .unwrap();
+    assert_eq!(report.outcome, Outcome::BudgetExhausted);
+    assert_eq!(report.instructions, 1);
+    assert_ne!(report.main.rip, cpu.rip);
+
+    let mut returning = report.main;
+    returning.rip = ENTRY_RETURN;
+    returning.set(Register::Rax, 0x1234);
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &returning, 64)
+        .unwrap();
+    assert_eq!(state.exit_status(), Some(0x1234));
+    assert!(matches!(
+        report.outcome,
+        Outcome::Fault {
+            thread: MAIN_ID,
+            reason: ExitReason::ProcessExit(0x1234),
+            ..
+        }
+    ));
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &cpu, 64)
+        .unwrap();
+    assert_eq!(report.instructions, 0);
+    assert_eq!(report.main, cpu);
+    assert!(matches!(
+        report.outcome,
+        Outcome::Fault {
+            thread: MAIN_ID,
+            reason: ExitReason::ProcessExit(0x1234),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn interpreter_scheduler_latches_exit_without_a_service_state_exit() {
+    let (mut memory, _, cpu, state, _) = prepare_guest("main_producer");
+    let registry = ImportRegistry::new();
+    let scheduler = Scheduler::new(state.clone(), 64);
+    let mut returning = cpu.clone();
+    returning.rip = ENTRY_RETURN;
+    returning.set(Register::Rax, 0x4321);
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &returning, 64)
+        .unwrap();
+    assert_eq!(
+        state.exit_status(),
+        None,
+        "the registry has no ExitProcess service"
+    );
+    assert!(matches!(
+        report.outcome,
+        Outcome::Fault {
+            reason: ExitReason::ProcessExit(0x4321),
+            ..
+        }
+    ));
+    let report = scheduler
+        .run_interpreter(&registry, &mut memory, &cpu, 64)
+        .unwrap();
+    assert_eq!(report.instructions, 0);
+    assert_eq!(report.main, cpu);
+    assert!(matches!(
+        report.outcome,
+        Outcome::Fault {
+            reason: ExitReason::ProcessExit(0x4321),
+            ..
+        }
+    ));
 }
 
 #[test]

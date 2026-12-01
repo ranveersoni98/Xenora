@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 821] = [
+pub static SERVICES: [ServiceMetadata; 822] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -5686,7 +5686,7 @@ pub static SERVICES: [ServiceMetadata; 821] = [
         parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-file-l2-1-0.dll"],
         failure: "0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive",
         reference: "fileapi.h MoveFileExW",
         tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
@@ -7867,7 +7867,7 @@ pub static SERVICES: [ServiceMetadata; 821] = [
         aliases: &["api-ms-win-core-windowserrorreporting-l1-1-0.dll"],
         failure: "never: registration is accepted and forgotten, since no host WER integration exists",
         reference: "werapi.h WerRegisterFile",
-        tests: &[],
+        tests: &["runtime_services::wer_register_file_accepts_and_forgets_the_registration"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -8088,6 +8088,17 @@ pub static SERVICES: [ServiceMetadata; 821] = [
         failure: "0 with ERROR_INVALID_HANDLE for a handle this process never opened or already closed, exactly as documented",
         reference: "winsafer.h SaferCloseLevel",
         tests: &["advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token"],
+    },
+    ServiceMetadata {
+        library: "xgameruntime.dll",
+        symbol: "XTaskQueueCreate",
+        parameters: &[Parameter { name: "work_mode", kind: "u32" }, Parameter { name: "completion_mode", kind: "u32" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "HRESULT 0x80070032 for unsupported dispatch modes and 0x80070057 for modes outside the documented range",
+        reference: "Microsoft GameCore XTaskQueueCreate",
+        tests: &["runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes"],
     },
     ServiceMetadata {
         library: "xgameruntime.dll",
@@ -15499,6 +15510,16 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::safer_close_level(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xgameruntime.dll", "XTaskQueueCreate", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::xtask_queue_create(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 821 |
+| Services with a declared ABI | 822 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 806 |
-| Unique handler implementations | 736 |
+| Generated adapters | 807 |
+| Unique handler implementations | 737 |
 | Implemented | 196 |
-| Partial | 621 |
+| Partial | 622 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 820 |
-| API-set aliases (not services) | 673 |
+| Conformance-tested through guest dispatch | 822 |
+| API-set aliases (not services) | 674 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -753,6 +753,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `advapi32.dll!SaferCreateLevel` | `(scope: u64, level: u64, flags: u64, output: ptr, reserved: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a scope outside user and machine, a level outside the five documented trust steps, unknown flags, a nonzero reserved parameter or a null output, and with ERROR_NOT_SUPPORTED beyond the process table, exactly as documented |
 | `advapi32.dll!SaferComputeTokenFromLevel` | `(level: ptr, token: ptr, output: ptr, flags: u64, reserved: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null output and ERROR_INVALID_HANDLE for a foreign level handle or an input token other than the machine's one, exactly as documented |
 | `advapi32.dll!SaferCloseLevel` | `(level: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle this process never opened or already closed, exactly as documented |
+| `xgameruntime.dll!XTaskQueueCreate` | `(work_mode: u32, completion_mode: u32, output: ptr) -> u32` | partial | HRESULT 0x80070032 for unsupported dispatch modes and 0x80070057 for modes outside the documented range |
 | `xgameruntime.dll!XTaskQueueDuplicateHandle` | `(handle: ptr, output: ptr) -> u32` | partial | HRESULT 0x80070006 for a handle no live queue owns; the duplicate shares the object and its modes |
 | `xgameruntime.dll!XTaskQueueCloseHandle` | `(handle: ptr) -> void` | implemented | never; closing is unconditional and waiters observe the change |
 | `xgameruntime.dll!XTaskQueueGetPort` | `(handle: ptr, port_index: u32, output: ptr) -> u32` | partial | HRESULT 0x80070006 for a dead handle, 0x80070057 for a port index outside the pair or a null output |

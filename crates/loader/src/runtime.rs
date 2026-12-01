@@ -12,10 +12,11 @@ use crate::cpu::{CpuState, ExitReason};
 use crate::imports::{ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
 use crate::services::ServicesState;
+use std::sync::Arc;
 
 /// What a service may use.
 pub struct ServiceContext<'a> {
-    pub state: &'a ServicesState,
+    pub state: &'a Arc<ServicesState>,
     pub teb: u64,
     pub memory: &'a mut GuestMemory,
 }

@@ -1,0 +1,7 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = fract.f32 t0
+0010: t2 = frexp.mant.f32 t0
+0014: t3 = frexp.exp.i32.f32 t0
+0018: t4 = xor.b32 t1, t2
+001c: t5 = xor.b32 t3, t4
+0020: store.u32 output[index], t5

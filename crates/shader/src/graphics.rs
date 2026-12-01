@@ -82,7 +82,8 @@ enum Op {
         high_neg: u8,
         select: PackedSelect,
     },
-    SampleLodZero {
+    Sample2d {
+        lod: Option<Value>,
         u: Value,
         v: Value,
         texture_index: u8,
@@ -161,7 +162,7 @@ pub fn compile_graphics(
     let has_sampling = pixel
         .values
         .iter()
-        .any(|(_, op)| matches!(op, Op::SampleLodZero { .. }));
+        .any(|(_, op)| matches!(op, Op::Sample2d { .. }));
 
     let mut disassembly = String::new();
     for (name, instructions) in [("vertex", vertex_decoded), ("pixel", pixel_decoded)] {
@@ -845,6 +846,13 @@ fn lift(
                 resource,
                 sampler,
                 dmask,
+            }
+            | Instruction::ImageSampleL {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
             } if stage == Stage::Pixel && dst >= 2 && !exporting => {
                 // In synthetic binding ABI:
                 // resource s[0:7] maps to texture(0)
@@ -865,9 +873,18 @@ fn lift(
                     .ok_or_else(|| error("image sample result span exceeds v255"))?;
                 let u = read(coord)?;
                 let v = read(coord_end)?;
+                let lod = if matches!(instruction, Instruction::ImageSampleL { .. }) {
+                    let register = coord
+                        .checked_add(2)
+                        .ok_or_else(|| error("image sample coordinate triple exceeds v255"))?;
+                    Some(read(register)?)
+                } else {
+                    None
+                };
                 let sample = ir.push(
                     Some(offset),
-                    Op::SampleLodZero {
+                    Op::Sample2d {
+                        lod,
                         u,
                         v,
                         texture_index: 0,
@@ -1094,17 +1111,28 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
                 format!("interpolate.center_perspective.f32 attr0[{component}]"),
                 format!("input.parameter[{component}]"),
             ),
-            Op::SampleLodZero {
+            Op::Sample2d {
                 u,
                 v,
+                lod,
                 texture_index,
                 sampler_index,
-            } => (
-                format!("sample_lz.2d.f32 tex{texture_index}, samp{sampler_index}, ({u}, {v})"),
-                format!(
-                    "tex{texture_index}.sample(samp{sampler_index}, float2({u}, {v}), level(0.0f))"
-                ),
-            ),
+            } => {
+                let operands = format!("tex{texture_index}, samp{sampler_index}, ({u}, {v})");
+                let (description, level) = match lod {
+                    Some(value) => (
+                        format!("sample_l.2d.f32 {operands}, {value}"),
+                        value.to_string(),
+                    ),
+                    None => (format!("sample_lz.2d.f32 {operands}"), String::from("0.0f")),
+                };
+                (
+                    description,
+                    format!(
+                        "tex{texture_index}.sample(samp{sampler_index}, float2({u}, {v}), level({level}))"
+                    ),
+                )
+            }
             Op::SampleChannel { sample, component } => (
                 format!("extract.f32 {sample}[{component}]"),
                 format!("{sample}[{component}]"),
@@ -1114,7 +1142,7 @@ fn emit_values(stage: &StageIr, ir: &mut String, msl: &mut String) {
             let _ = write!(ir, "{offset:04x}: ");
         }
         let _ = writeln!(ir, "{value} = {operation}");
-        let ty = if matches!(op, Op::SampleLodZero { .. }) {
+        let ty = if matches!(op, Op::Sample2d { .. }) {
             "float4"
         } else {
             "float"
@@ -1501,7 +1529,8 @@ mod tests {
             ir.values[2],
             (
                 Some(SAMPLE_OFFSET),
-                Op::SampleLodZero {
+                Op::Sample2d {
+                    lod: None,
                     u: Value(0),
                     v: Value(1),
                     texture_index: 0,

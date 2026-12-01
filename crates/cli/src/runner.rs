@@ -58,9 +58,10 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
+       --system-fixture explicitly admits an independently authored DLL to the guest-only system fixture scope; it shares the module store limits and never searches host directories
        --env supplies one variable to the isolated guest environment and may be repeated
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
@@ -71,21 +72,49 @@ const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--packa
 struct ProvisionedModuleArg {
     name: String,
     path: PathBuf,
+    system_fixture: bool,
 }
 
-fn parse_provisioned_module(argument: &OsString) -> Result<ProvisionedModuleArg, String> {
+impl ProvisionedModuleArg {
+    fn flag(&self) -> &'static str {
+        if self.system_fixture {
+            "--system-fixture"
+        } else {
+            "--module"
+        }
+    }
+
+    /// Preserve the host's explicit admission scope across the worker boundary.
+    fn forward(&self, command: &mut Command) {
+        let mut argument = OsString::from(&self.name);
+        argument.push("=");
+        argument.push(&self.path);
+        command.arg(self.flag()).arg(argument);
+    }
+}
+
+fn parse_provisioned_module(
+    argument: &OsString,
+    system_fixture: bool,
+) -> Result<ProvisionedModuleArg, String> {
+    let flag = if system_fixture {
+        "--system-fixture"
+    } else {
+        "--module"
+    };
     let text = argument
         .to_str()
-        .ok_or("--module needs a UTF-8 name=path argument")?;
+        .ok_or_else(|| format!("{flag} needs a UTF-8 name=path argument"))?;
     let (name, path) = text
         .split_once('=')
-        .ok_or("--module needs a name=path argument")?;
+        .ok_or_else(|| format!("{flag} needs a name=path argument"))?;
     if name.is_empty() || path.is_empty() {
-        return Err("--module needs nonempty name and path".into());
+        return Err(format!("{flag} needs nonempty name and path"));
     }
     Ok(ProvisionedModuleArg {
         name: name.to_owned(),
         path: PathBuf::from(path),
+        system_fixture,
     })
 }
 
@@ -166,10 +195,19 @@ impl Options {
                     }
                     package.push(PathBuf::from(module));
                 }
-                Some("--module") => {
-                    modules.push(parse_provisioned_module(
-                        &args.next().ok_or("missing --module name=path")?,
-                    )?);
+                Some("--module") | Some("--system-fixture") => {
+                    let system_fixture = arg.to_str() == Some("--system-fixture");
+                    let argument = args.next().ok_or_else(|| {
+                        format!(
+                            "missing {} name=path",
+                            if system_fixture {
+                                "--system-fixture"
+                            } else {
+                                "--module"
+                            }
+                        )
+                    })?;
+                    modules.push(parse_provisioned_module(&argument, system_fixture)?);
                 }
                 Some("--max-steps") if max_steps.is_none() => {
                     max_steps = Some(
@@ -264,6 +302,9 @@ impl Options {
         }
         if !package.is_empty() && worker && !program {
             return Err("--package applies to a program".into());
+        }
+        if worker && !program && !modules.is_empty() {
+            return Err("--module and --system-fixture apply to a hosted program".into());
         }
         if worker && !program && !environment.is_empty() {
             return Err("--env applies to a hosted program".into());
@@ -487,10 +528,7 @@ fn launch_worker(
             command.arg("--package").arg(module);
         }
         for module in &options.modules {
-            let mut argument = OsString::from(&module.name);
-            argument.push("=");
-            argument.push(&module.path);
-            command.arg("--module").arg(argument);
+            module.forward(&mut command);
         }
         options.environment.forward(&mut command);
         command.arg("--").args(&options.arguments);
@@ -706,7 +744,7 @@ fn check_module_counts(options: &Options) -> Result<(), Box<dyn Error>> {
     }
     if options.modules.len() > MAX_PROVISIONED_MODULES {
         return Err(format!(
-            "--module accepts at most {MAX_PROVISIONED_MODULES} provisioned modules"
+            "--module and --system-fixture together accept at most {MAX_PROVISIONED_MODULES} provisioned modules"
         )
         .into());
     }
@@ -750,7 +788,11 @@ fn read_modules<'a>(
             .executable_budget
             .min(provisioned.remaining_budget());
         let bytes = read_program(&module.path, None, limit)?;
-        provisioned.insert(module.name.clone(), bytes, imports)?;
+        if module.system_fixture {
+            provisioned.insert_system_fixture(module.name.clone(), bytes, imports)?;
+        } else {
+            provisioned.insert(module.name.clone(), bytes, imports)?;
+        }
     }
 
     // Explicit companions use the same raw-snapshot budget as the provisioned store.
@@ -875,9 +917,13 @@ fn run_program(
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     if options.trace && !provisioned.is_empty() {
         eprintln!(
-            "trace provisioned-modules={} store-bytes={}",
+            "trace provisioned-modules={} store-bytes={} system-fixtures={}",
             provisioned.len(),
-            provisioned.total_bytes()
+            provisioned.total_bytes(),
+            provisioned
+                .modules()
+                .filter(|module| provisioned.is_system_fixture(module.canonical_name()))
+                .count()
         );
     }
     state.set_provisioned_modules(provisioned);
@@ -1014,6 +1060,12 @@ fn run_program(
     }
     let execution = execution?;
     if options.trace {
+        eprintln!("trace guest_rip={:#x}", execution.final_state.rip);
+
+        eprintln!("trace guest_rip={:#x}", execution.final_state.rip);
+
+        eprintln!("trace guest_rip={:#x}", execution.final_state.rip);
+
         eprintln!(
             "trace stage=exit entry_steps={} exit={:?}",
             execution.instructions_executed, execution.exit_reason
@@ -1292,6 +1344,126 @@ mod tests {
         read_program_snapshot,
     };
     use std::ffi::OsString;
+
+    // Wave 62 covers the actual command-line and supervisor/worker seams.
+    // All snapshots in these tests are independently authored repository fixtures.
+    fn wave62_parse(extra: &[&str]) -> Result<Options, String> {
+        Options::parse(
+            ["--pe", "fixture.exe", "--experimental"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(OsString::from),
+        )
+    }
+
+    #[test]
+    fn wave62_cli_preserves_fixture_scope() {
+        let options = wave62_parse(&[
+            "--module",
+            "app.dll=app path.dll",
+            "--system-fixture",
+            "system.dll=system path.dll",
+            "--",
+            "--system-fixture",
+            "guest-argument",
+        ])
+        .unwrap();
+        assert_eq!(options.modules.len(), 2);
+        assert!(!options.modules[0].system_fixture);
+        assert!(options.modules[1].system_fixture);
+        assert_eq!(options.arguments, ["--system-fixture", "guest-argument"]);
+
+        let mut worker = std::process::Command::new("unused-worker");
+        for module in &options.modules {
+            module.forward(&mut worker);
+        }
+        let forwarded: Vec<OsString> = worker.get_args().map(|arg| arg.to_os_string()).collect();
+        let expected = [
+            "--module",
+            "app.dll=app path.dll",
+            "--system-fixture",
+            "system.dll=system path.dll",
+        ]
+        .map(OsString::from);
+        assert_eq!(forwarded.as_slice(), &expected[..]);
+        let reparsed = Options::parse(
+            [
+                "--pe",
+                "fixture.exe",
+                "--experimental",
+                "--worker",
+                "--program",
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .chain(forwarded),
+        )
+        .unwrap();
+        assert_eq!(reparsed.modules, options.modules);
+    }
+
+    #[test]
+    fn wave62_bad_arguments_and_shared_count_limit() {
+        for extra in [
+            &["--system-fixture"][..],
+            &["--system-fixture", "missing-equals"][..],
+            &["--system-fixture", "=file.dll"][..],
+            &["--system-fixture", "name.dll="][..],
+            &["--worker", "--system-fixture", "a.dll=a.dll"][..],
+        ] {
+            assert!(wave62_parse(extra).is_err(), "{extra:?}");
+        }
+        let mut options =
+            wave62_parse(&["--module", "a.dll=a.dll", "--system-fixture", "b.dll=b.dll"]).unwrap();
+        let templates = options.modules.clone();
+        options.modules = (0..=super::MAX_PROVISIONED_MODULES)
+            .map(|i| templates[i % 2].clone())
+            .collect();
+        assert!(super::check_module_counts(&options).is_err());
+    }
+
+    #[test]
+    fn wave62_snapshot_admission_keeps_scopes_and_collisions() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pe");
+        let app = format!(
+            "xenora_math.dll={}",
+            root.join("multidll/xenora_math.dll").display()
+        );
+        let system = format!(
+            "xenora_loadlib.dll={}",
+            root.join("loadlib/xenora_loadlib.dll").display()
+        );
+        let options = wave62_parse(&["--module", &app, "--system-fixture", &system]).unwrap();
+        let state = std::sync::Arc::new(xenora_loader::ServicesState::new(std::sync::Arc::new(
+            xenora_loader::services::MockClock::new(0),
+        )));
+        let mut imports = xenora_loader::ImportRegistry::new();
+        xenora_loader::register_standard_services(&mut imports, state);
+        let snapshots = super::read_modules(&options, "fixture.exe", &imports).unwrap();
+        assert_eq!(snapshots.provisioned.len(), 2);
+        assert!(!snapshots.provisioned.is_system_fixture("xenora_math.dll"));
+        assert!(
+            snapshots
+                .provisioned
+                .is_system_fixture("XENORA_LOADLIB.DLL")
+        );
+        assert!(snapshots.provisioned.get("xenora_math.dll").is_some());
+        assert!(snapshots.provisioned.get("xenora_loadlib.dll").is_some());
+        assert!(!snapshots.provisioned.is_system_fixture("absent.dll"));
+
+        let duplicate = format!(
+            "XENORA_MATH.DLL={}",
+            root.join("multidll/xenora_math.dll").display()
+        );
+        let bad = wave62_parse(&["--module", &app, "--system-fixture", &duplicate]).unwrap();
+        assert!(super::read_modules(&bad, "fixture.exe", &imports).is_err());
+        let collision = format!(
+            "fixture.exe={}",
+            root.join("loadlib/xenora_loadlib.dll").display()
+        );
+        let bad = wave62_parse(&["--system-fixture", &collision]).unwrap();
+        assert!(super::read_modules(&bad, "fixture.exe", &imports).is_err());
+    }
 
     #[test]
     fn guest_export_options_keep_supervisor_worker_and_guest_arguments_distinct() {

@@ -128,6 +128,9 @@ pub(crate) enum RuntimeLoadError {
         symbol: String,
         detail: String,
     },
+    Registration {
+        detail: String,
+    },
     Memory(crate::memory::MemoryError),
 }
 
@@ -175,6 +178,9 @@ impl fmt::Display for RuntimeLoadError {
                 f,
                 "import {module}!{symbol} is structurally unbindable: {detail}"
             ),
+            Self::Registration { detail } => {
+                write!(f, "catalog registration rejected before mutation: {detail}")
+            }
             Self::Memory(error) => write!(f, "memory error: {error}"),
         }
     }
@@ -262,6 +268,7 @@ pub(crate) fn prepare_runtime_module_load(
     store: &ProvisionedModuleStore,
     root: &str,
     services: &RuntimeServiceKeys,
+    catalog: &crate::services::modules::Modules,
     thread_tls_base: u64,
     memory: &mut GuestMemory,
 ) -> Result<RuntimeLoadPreparation, RuntimeLoadError> {
@@ -413,6 +420,32 @@ pub(crate) fn prepare_runtime_module_load(
         }
     }
 
+    // Validate every catalog registration before the memory transaction, so
+    // a registration failure can never strand prepared memory or a partially
+    // published batch. Execution is single-threaded and cooperative, so the
+    // validation stays exact through the registration itself.
+    let registration_metadata: Vec<_> = graph
+        .modules()
+        .iter()
+        .enumerate()
+        .map(
+            |(index, node)| crate::services::modules::DynamicModuleRegistration {
+                name: node.file_name.clone(),
+                base: bases[index],
+                size: parsed[index].size_of_image,
+                exports: node.exports.clone(),
+                // Validation-only metadata: the registration closure captures
+                // the real detach initializers from the attach sequence.
+                detach: None,
+            },
+        )
+        .collect();
+    if let Err(error) = catalog.validate_dynamic_batch(&registration_metadata) {
+        return Err(RuntimeLoadError::Registration {
+            detail: error.to_string(),
+        });
+    }
+
     let before = memory.clone();
     let prepared = (|| {
         let reservations =
@@ -481,16 +514,14 @@ pub(crate) fn prepare_runtime_module_load(
         }
     }
 
-    let registrations = graph
-        .modules()
-        .iter()
-        .enumerate()
-        .map(|(index, node)| {
+    let registrations = registration_metadata
+        .into_iter()
+        .map(|registration| {
             (
-                node.file_name.clone(),
-                bases[index],
-                parsed[index].size_of_image,
-                node.exports.clone(),
+                registration.name,
+                registration.base,
+                registration.size,
+                registration.exports,
             )
         })
         .collect();
@@ -701,10 +732,14 @@ mod tests {
         memory
             .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
             .unwrap();
-        let first = prepare_runtime_module_load(&store, "aaa.dll", &keys, 0x30000, &mut memory)
-            .expect("first runtime load prepares");
-        let second = prepare_runtime_module_load(&store, "bbb.dll", &keys, 0x30000, &mut memory)
-            .expect("second concurrent runtime load prepares");
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().expect("built-in module catalog");
+        let first =
+            prepare_runtime_module_load(&store, "aaa.dll", &keys, modules, 0x30000, &mut memory)
+                .expect("first runtime load prepares");
+        let second =
+            prepare_runtime_module_load(&store, "bbb.dll", &keys, modules, 0x30000, &mut memory)
+                .expect("second concurrent runtime load prepares");
         assert_ne!(first.root_handle, second.root_handle);
         let intervals = memory.occupied_intervals();
         for pair in intervals.windows(2) {

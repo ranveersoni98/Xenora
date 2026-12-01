@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Generate the module-query, procedure-address and `LoadLibraryExA/W` services from the typed runtime catalog. The adapters retain each import registry’s module catalog and dynamic service trampolines, preserving module-reference behavior, existing API-set aliases and independent registry instances. The callback-based `LoadLibraryA/W` and `FreeLibrary` retain guest attach and detach handling. The QA inventory identifies module-service entries separately from callback tasks.
+
 - Microsoft x64 EH3 supports scalar rethrows through direct and helper calls with one active catch, preserving reference identity, mutations and deterministic cleanup ordering on the original compiler-linked witnesses. Canonical heap ownership transfers between catches and retires when the catch ends (#2064).
 
 - Added seven original compiled PE32+ witnesses for ordinary and 64-bit file I/O, sector-aligned unbuffered reads, recursive directory traversal, high-resolution counter and condition-variable timing, waitable timers, and the multimedia clock (#2357). The ordinary-file, recursive-directory and condition-variable controls exited zero through the native Xenora CLI on upstream `869338b8e` and again on the local integration with `e8ba545b2`. The >4 GiB write and unbuffered open reached guest diagnostics 23 and 45. The waitable timer and multimedia clock refused the unresolved imports `CreateWaitableTimerW` and `timeGetTime` before entry.

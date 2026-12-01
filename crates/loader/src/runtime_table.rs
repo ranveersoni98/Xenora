@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 457] = [
+pub static SERVICES: [ServiceMetadata; 462] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4956,47 +4956,102 @@ pub static SERVICES: [ServiceMetadata; 457] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "SetFilePointer",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "low", kind: "u64" }, Parameter { name: "high", kind: "ptr" }, Parameter { name: "method", kind: "u64" }],
+        symbol: "CreateConsoleScreenBuffer",
+        parameters: &[Parameter { name: "access", kind: "u64" }, Parameter { name: "share", kind: "u64" }, Parameter { name: "security", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "reserved", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_INVALID_PARAMETER for an unknown method and ERROR_NEGATIVE_SEEK for a negative result, answering the documented low word of -1 with the last error telling it apart from a real position",
-        reference: "fileapi.h SetFilePointer",
-        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "with the invalid handle value: ERROR_INVALID_PARAMETER for security attributes, a type other than CONSOLE_TEXTMODE_BUFFER or a nonzero reserved parameter, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented",
+        reference: "consoleapi.h CreateConsoleScreenBuffer",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "SetFilePointerEx",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "distance", kind: "u64" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "method", kind: "u64" }],
+        symbol: "GetConsoleScreenBufferInfo",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, ERROR_INVALID_PARAMETER for an unknown method or an overflowing result, ERROR_NEGATIVE_SEEK for a negative result and ERROR_NOACCESS for an unwritable output, exactly as documented",
-        reference: "fileapi.h SetFilePointerEx",
-        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented",
+        reference: "consoleapi.h GetConsoleScreenBufferInfo",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "SetEndOfFile",
+        symbol: "SetConsoleCursorPosition",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "position", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented",
+        reference: "consoleapi.h SetConsoleCursorPosition",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleTextAttribute",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "attribute", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented",
+        reference: "consoleapi.h SetConsoleTextAttribute",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleScreenBufferSize",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a zero dimension, exactly as documented",
+        reference: "consoleapi.h SetConsoleScreenBufferSize",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleActiveScreenBuffer",
         parameters: &[Parameter { name: "handle", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write access and ERROR_DISK_FULL beyond the drive budget, exactly as documented",
-        reference: "fileapi.h SetEndOfFile",
-        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer, exactly as documented",
+        reference: "consoleapi.h SetConsoleActiveScreenBuffer",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "PeekNamedPipe",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "buffer_size", kind: "u64" }, Parameter { name: "copied_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }, Parameter { name: "left_out", kind: "ptr" }],
+        symbol: "FillConsoleOutputCharacterA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "value", kind: "u64" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "position", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented",
-        reference: "namedpipeapi.h PeekNamedPipe",
-        tests: &["runtime_pipes::peek_reports_without_taking"],
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented",
+        reference: "consoleapi.h FillConsoleOutputCharacterA",
+        tests: &["runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FillConsoleOutputCharacterW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "value", kind: "u64" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "position", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented",
+        reference: "consoleapi.h FillConsoleOutputCharacterW",
+        tests: &["runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FillConsoleOutputAttribute",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "value", kind: "u64" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "position", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented",
+        reference: "consoleapi.h FillConsoleOutputAttribute",
+        tests: &["runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -8901,46 +8956,95 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SetFilePointer", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_file_pointer(&mut context, a0, a1, a2, a3)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SetFilePointerEx", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let a3 = call.u64(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_file_pointer_ex(&mut context, a0, a1, a2, a3)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SetEndOfFile", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_end_of_file(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "PeekNamedPipe", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "CreateConsoleScreenBuffer", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let a4 = call.u64(4)?;
-        let a5 = call.u64(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::peek_named_pipe(&mut context, a0, a1, a2, a3, a4, a5)?;
+        let result: u64 = handlers::create_console_screen_buffer(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetConsoleScreenBufferInfo", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_console_screen_buffer_info(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleCursorPosition", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_cursor_position(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleTextAttribute", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_text_attribute(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleScreenBufferSize", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_screen_buffer_size(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleActiveScreenBuffer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_active_screen_buffer(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FillConsoleOutputCharacterA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fill_console_output_character(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FillConsoleOutputCharacterW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fill_console_output_character(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FillConsoleOutputAttribute", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fill_console_output_attribute(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

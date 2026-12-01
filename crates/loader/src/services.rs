@@ -7373,4 +7373,118 @@ pub(crate) mod handlers {
         let teb = context.teb;
         super::files::set_end_of_file_typed(context.state, teb, handle)
     }
+
+    pub fn set_console_cursor_position(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        position: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cursor_position_typed(context.state, teb, handle, position)
+    }
+
+    pub fn set_console_active_screen_buffer(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_active_screen_buffer_typed(context.state, teb, handle)
+    }
+
+    pub fn get_console_screen_buffer_info(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::get_console_screen_buffer_info_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    pub fn fill_console_output_attribute(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        value: u64,
+        count: u64,
+        position: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::fill_console_output_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            value,
+            count,
+            position,
+            output,
+            true,
+        )
+    }
+
+    pub fn set_console_text_attribute(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        attribute: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_text_attribute_typed(context.state, teb, handle, attribute)
+    }
+
+    pub fn set_console_screen_buffer_size(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_screen_buffer_size_typed(context.state, teb, handle, size)
+    }
+
+    pub fn fill_console_output_character(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        value: u64,
+        count: u64,
+        position: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::fill_console_output_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            value,
+            count,
+            position,
+            output,
+            false,
+        )
+    }
+
+    pub fn create_console_screen_buffer(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        share: u64,
+        security: u64,
+        flags: u64,
+        reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (access, share);
+        super::console::create_console_screen_buffer_typed(
+            context.state,
+            context.memory,
+            teb,
+            security,
+            flags,
+            reserved,
+        )
+    }
 }

@@ -310,3 +310,67 @@ fn guest_range_covers_each_mip_but_not_metal_placement_padding() {
     assert_eq!(error.operation, "guest virtual address");
     assert_eq!(arena.stats(), before);
 }
+
+#[test]
+fn resident_readback_selects_mips_and_keeps_staging_in_the_owning_arena() {
+    let compute = context();
+    let arena = native(HeapArena::new(
+        &compute,
+        HeapConfig::native_shared(64 * 1024),
+    ));
+    let desc = MetalRgba8TextureDesc::new(5, 3, 3).unwrap();
+    let mut texture = native(arena.allocate_rgba8_texture(GuestGpuAddress(0x8000), desc));
+    // Specify the source extents independently; guard bytes at each row end
+    // must never appear in the tightly packed result.
+    let mut expected = Vec::new();
+    for (level, (w, h)) in [(5, 3), (2, 1), (1, 1)].into_iter().enumerate() {
+        let pitch = (w + 1) * 4;
+        let mut padded = vec![0xee; pitch * h];
+        let mut packed = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let pixel = [level as u8 + 1, x as u8 + 11, y as u8 + 21, 255];
+                let start = y * pitch + x * 4;
+                padded[start..start + 4].copy_from_slice(&pixel);
+                packed.extend_from_slice(&pixel);
+            }
+        }
+        native(texture.upload_mip(&Rgba8MipLevel {
+            level: level as u32,
+            width: w,
+            height: h,
+            row_pitch: pitch,
+            bytes: &padded,
+        }));
+        expected.push(packed);
+    }
+    let before = arena.stats();
+    for level in [2, 0, 1, 2] {
+        assert_eq!(
+            native(texture.read_mip_rgba8(&compute, &arena, level)),
+            expected[level as usize]
+        );
+        assert_eq!(arena.stats(), before);
+    }
+    assert_eq!(
+        texture
+            .read_mip_rgba8(&compute, &arena, 3)
+            .unwrap_err()
+            .operation,
+        "mip level bounds"
+    );
+    let foreign = native(HeapArena::new(
+        &compute,
+        HeapConfig::native_shared(64 * 1024),
+    ));
+    let foreign_before = foreign.stats();
+    assert_eq!(
+        texture
+            .read_mip_rgba8(&compute, &foreign, 0)
+            .unwrap_err()
+            .operation,
+        "heap ownership"
+    );
+    assert_eq!(foreign.stats(), foreign_before);
+    assert_eq!(arena.stats(), before);
+}

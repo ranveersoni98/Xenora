@@ -933,20 +933,24 @@ impl HeapTexture {
         compute: &NativeCompute,
         arena: &HeapArena,
     ) -> Result<Vec<u8>, MetalError> {
-        let byte_len = self
-            .desc
-            .width
-            .checked_mul(self.desc.height)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| MetalError::new("texture size", "readback overflow"))?;
-        let texture = self
-            .texture
-            .as_ref()
-            .ok_or_else(|| MetalError::new("use-after-release", "heap texture was released"))?;
-        let mut staging = arena.allocate_buffer(
-            GuestGpuAddress(0x7000_0000_0000_0000 + self.id.0 * 0x1000_0000),
-            byte_len,
-        )?;
+        self.read_mip_rgba8(compute, arena, 0)
+    }
+
+    /// Read one mip of a shared placement texture as tightly packed RGBA8 rows.
+    /// The staging buffer and texture must use the same resident heap.
+    pub fn read_mip_rgba8(
+        &self,
+        compute: &NativeCompute,
+        arena: &HeapArena,
+        level: u32,
+    ) -> Result<Vec<u8>, MetalError> {
+        let (width, height) = self.desc.mip_extent(level)?;
+        if !Arc::ptr_eq(&self.arena, &arena.state) {
+            return Err(MetalError::new(
+                "heap ownership",
+                "texture belongs to a different placement heap",
+            ));
+        }
         let residency = {
             let state = arena.lock();
             if state.storage != MTLStorageMode::Shared {
@@ -955,8 +959,28 @@ impl HeapTexture {
                     "staging readback requires a Shared heap",
                 ));
             }
+            if state.device.0.registryID() != compute.device().registryID() {
+                return Err(MetalError::new(
+                    "heap device",
+                    "command queue and texture must use the same device",
+                ));
+            }
             state.residency_set.clone()
         };
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or_else(|| MetalError::new("texture size", "readback row overflow"))?;
+        let byte_len = row_bytes
+            .checked_mul(height)
+            .ok_or_else(|| MetalError::new("texture size", "readback overflow"))?;
+        let texture = self
+            .texture
+            .as_ref()
+            .ok_or_else(|| MetalError::new("use-after-release", "heap texture was released"))?;
+        let staging = arena.allocate_buffer(
+            GuestGpuAddress(0x7000_0000_0000_0000 + self.id.0 * 0x1000_0000),
+            byte_len,
+        )?;
         autoreleasepool(|_| {
             let command = compute
                 .queue()
@@ -973,21 +997,21 @@ impl HeapTexture {
                 MetalError::new("blitCommandEncoder", "failed to create blit encoder")
             })?;
             let staging_buf = staging.buffer.as_ref().expect("live staging buffer");
-            // SAFETY: Dimensions and `byte_len` match the allocated RGBA8 level-0 texture and staging buffer.
+            // SAFETY: Dimensions and `byte_len` match the selected RGBA8 mip and staging buffer.
             unsafe {
                 blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                     &texture.0,
                     0,
-                    0,
+                    level as usize,
                     MTLOrigin { x: 0, y: 0, z: 0 },
                     MTLSize {
-                        width: self.desc.width,
-                        height: self.desc.height,
+                        width,
+                        height,
                         depth: 1,
                     },
                     &staging_buf.0,
                     0,
-                    self.desc.width * 4,
+                    row_bytes,
                     byte_len,
                 );
             }
@@ -995,7 +1019,6 @@ impl HeapTexture {
             crate::compute::complete_command(&command)
         })?;
         let words = staging.read_words(byte_len / 4)?;
-        let _ = &mut staging;
         Ok(words.into_iter().flat_map(u32::to_le_bytes).collect())
     }
 

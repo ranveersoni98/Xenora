@@ -5308,3 +5308,100 @@ service ucrtbase.dll wcsncpy(dst: ptr, src: ptr, count: u64) -> u64
     fails never of its own: the copy zero-pads the remaining width exactly as the CRT documents; stops the guest for memory it cannot read or write
     ref wchar.h wcsncpy
     test crt_probe_strings::wcsncpy_pads_the_remaining_width_with_zeroes
+
+
+service kernel32.dll FindFirstVolumeW(buffer: ptr, capacity: u64) -> u64
+    handler find_first_volume_w
+    status partial
+    fails with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit, exactly as documented
+    ref fileapi.h FindFirstVolumeW
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+
+service kernel32.dll FindFirstVolumeA(buffer: ptr, capacity: u64) -> u64
+    handler find_first_volume_a
+    status partial
+    fails with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit, exactly as documented
+    ref fileapi.h FindFirstVolumeA
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+
+service kernel32.dll FindNextVolumeW(handle: ptr) -> u64
+    handler find_next_volume
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume, exactly as documented
+    ref fileapi.h FindNextVolumeW
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+
+service kernel32.dll FindNextVolumeA(handle: ptr) -> u64
+    handler find_next_volume
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume, exactly as documented
+    ref fileapi.h FindNextVolumeA
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+
+service kernel32.dll GetVolumeInformationW(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64
+    handler get_volume_information_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref fileapi.h GetVolumeInformationW
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+
+service kernel32.dll GetVolumeInformationA(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64
+    handler get_volume_information_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref fileapi.h GetVolumeInformationA
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+
+service kernel32.dll GetVolumeNameForVolumeMountPointW(point: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_name_for_mount_point_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit, exactly as documented
+    ref fileapi.h GetVolumeNameForVolumeMountPointW
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+
+service kernel32.dll GetVolumeNameForVolumeMountPointA(point: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_name_for_mount_point_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit, exactly as documented
+    ref fileapi.h GetVolumeNameForVolumeMountPointA
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+
+service kernel32.dll GetVolumePathNamesForVolumeNameW(name: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_path_names_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit, exactly as documented
+    ref fileapi.h GetVolumePathNamesForVolumeNameW
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+
+service kernel32.dll GetVolumePathNamesForVolumeNameA(name: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_path_names_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit, exactly as documented
+    ref fileapi.h GetVolumePathNamesForVolumeNameA
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+
+service kernel32.dll GetDiskFreeSpaceA(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64
+    handler get_disk_free_space_a
+    status partial
+    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for an unreadable root and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref fileapi.h GetDiskFreeSpaceA
+    test runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs
+
+
+service kernel32.dll GetDiskFreeSpaceW(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64
+    handler get_disk_free_space_w
+    status partial
+    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for an unreadable root and ERROR_NOACCESS for an unwritable output, exactly as documented
+    ref fileapi.h GetDiskFreeSpaceW
+    test runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs
+

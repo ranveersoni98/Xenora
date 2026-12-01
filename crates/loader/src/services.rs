@@ -1669,6 +1669,224 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// FindFirstVolumeW opens the volume enumeration in the wide width.
+    pub fn find_first_volume_w(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_volume_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            capacity,
+            true,
+        )
+    }
+
+    /// FindFirstVolumeA opens the volume enumeration in the narrow width.
+    pub fn find_first_volume_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_volume_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            capacity,
+            false,
+        )
+    }
+
+    /// FindNextVolume ends the one-volume enumeration.
+    pub fn find_next_volume(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_volume_typed(context.state, teb, handle)
+    }
+
+    pub fn get_volume_information_w(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        label: u64,
+        label_capacity: u64,
+        serial_out: u64,
+        component_out: u64,
+        flags_out: u64,
+        fs: u64,
+        fs_capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            label,
+            label_capacity,
+            serial_out,
+            component_out,
+            flags_out,
+            fs,
+            fs_capacity,
+            true,
+        )
+    }
+
+    pub fn get_volume_information_a(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        label: u64,
+        label_capacity: u64,
+        serial_out: u64,
+        component_out: u64,
+        flags_out: u64,
+        fs: u64,
+        fs_capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            label,
+            label_capacity,
+            serial_out,
+            component_out,
+            flags_out,
+            fs,
+            fs_capacity,
+            false,
+        )
+    }
+
+    /// GetVolumeNameForVolumeMountPointW translates the mount point in the wide width.
+    pub fn get_volume_name_for_mount_point_w(
+        context: &mut ServiceContext<'_>,
+        point: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_name_for_mount_point_typed(
+            context.state,
+            context.memory,
+            teb,
+            point,
+            out,
+            capacity,
+            true,
+        )
+    }
+
+    /// GetVolumeNameForVolumeMountPointA translates the mount point in the narrow width.
+    pub fn get_volume_name_for_mount_point_a(
+        context: &mut ServiceContext<'_>,
+        point: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_name_for_mount_point_typed(
+            context.state,
+            context.memory,
+            teb,
+            point,
+            out,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetVolumePathNamesForVolumeNameW answers the one mounting in the wide width.
+    pub fn get_volume_path_names_w(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_path_names_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            out,
+            capacity,
+            true,
+        )
+    }
+
+    /// GetVolumePathNamesForVolumeNameA answers the one mounting in the narrow width.
+    pub fn get_volume_path_names_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_path_names_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            out,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetDiskFreeSpaceA answers the volume budget in the narrow width.
+    pub fn get_disk_free_space_a(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        sectors_out: u64,
+        bytes_out: u64,
+        free_out: u64,
+        total_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            sectors_out,
+            bytes_out,
+            free_out,
+            total_out,
+            true,
+        )
+    }
+
+    /// GetDiskFreeSpaceW answers the volume budget in the wide width.
+    pub fn get_disk_free_space_w(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        sectors_out: u64,
+        bytes_out: u64,
+        free_out: u64,
+        total_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            sectors_out,
+            bytes_out,
+            free_out,
+            total_out,
+            false,
+        )
+    }
+
     // The probe string and conversion services; `crt_probe_strings.rs`
     // documents the secure-copy and tokenizing contracts.
     pub use super::crt_probe_strings::{

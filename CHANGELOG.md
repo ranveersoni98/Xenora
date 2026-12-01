@@ -29,6 +29,12 @@ exact revision and known limitations.
   blanket "loader-lock reentrancy unsupported" claim was wrong about
   merged behavior.
 
+- `docs/interfaces.md` now describes the implemented bounded
+  `CreateProcessA/W` re-execution contract instead of the obsolete blanket
+  refusal: deferred child execution, redirected standard handles,
+  `CREATE_UNICODE_ENVIRONMENT`, the 32,768-byte environment-block cap and
+  null-block inheritance (#1823).
+
 
 ### Added
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).

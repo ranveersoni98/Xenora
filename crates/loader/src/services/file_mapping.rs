@@ -55,10 +55,7 @@ type Backing = Arc<std::sync::Mutex<Vec<u8>>>;
 /// A live view: guest base, length and backing store.
 type ViewEntry = (u64, u64, Backing, bool);
 
-fn backing_of(
-    state: &ServicesState,
-    object: u64,
-) -> Option<(u64, Arc<std::sync::Mutex<Vec<u8>>>, u32)> {
+fn backing_of(state: &ServicesState, object: u64) -> Option<(u64, Backing, u32)> {
     let objects = state.objects.lock().expect("guest object state");
     match objects.handles.get(&object) {
         Some(GuestObject::FileMapping {

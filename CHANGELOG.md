@@ -8,7 +8,7 @@ exact revision and known limitations.
 
 ### Added
 
-- Generate the module-query, procedure-address and `LoadLibraryExA/W` services from the typed runtime catalog. The adapters retain each import registry’s module catalog and dynamic service trampolines, preserving module-reference behavior, existing API-set aliases and independent registry instances. The callback-based `LoadLibraryA/W` and `FreeLibrary` retain guest attach and detach handling.
+- Generate the module-query, procedure-address and `LoadLibraryExA/W` services from the typed runtime catalog. The adapters retain each import registry’s module catalog and dynamic service trampolines, preserving module-reference behavior, existing API-set aliases and independent registry instances. The callback-based `LoadLibraryA/W` and `FreeLibrary` retain guest attach and detach handling. The QA inventory recognizes module-service and callback entries.
 
 - Add structured Wave32 execution-mask divergence for gfx1030. `s_and_saveexec_b32`, `s_or_saveexec_b32` and `s_xor_saveexec_b32` combine a lane-derived comparison mask with EXEC, and `s_mov_b32 exec_lo, sD` restores saved masks. The compiler predicates bounded integer writes per lane, gates recomputed compare and carry masks, supports forward run-time EXEC branches, and statically unrolls bounded scalar countdown loops with a lifting budget. Input-dependent backward branches and backward else targets remain controlled refusals even when the actual execution mask is empty, as do runtime-mask memory access and wave-mask recomputation of mutable memory. The known-answer cases cover empty, full and partial masks, carry results, saved run-time mask restore, bounded loops and the new assembled `s_cbranch_execnz` fixture. Local Apple M1 Max readback passed 29 programs with API and shader validation. Independent acceptance is pending (#2254).
 
@@ -82,7 +82,11 @@ exact revision and known limitations.
 - The ARM64 dynamic binary translator now lowers legacy SSE4.1 PTEST directly for XMM register and checked memory operands. The scalar two-qword lowering preserves the unchanged destination, computes ZF from `destination AND source` and CF from `(NOT destination) AND source`, clears OF/SF/AF/PF, and commits no flags when the memory source faults. VEX and 256-bit forms remain outside this lowering; CPUID reporting is unchanged (#2353).
 - The ARM64 dynamic binary translator now lowers register-destination CMPXCHG directly for byte through qword widths. The lowering preserves exact comparison flags, high-byte access, partial-register rules, operand aliasing and the rule that equality does not write the accumulator; memory destinations and locked forms deliberately remain on the shared semantics pending a sound atomic guest-memory backing (#2324).
 
+- An original freestanding streaming-archive guest now exercises multi-megabyte chunked I/O end to end: explicit-offset overlapped writes and reads, FIFO completion packets, a paging-backed shared memory view, four cooperative guest threads decompressing disjoint chunks, and independently derived RFC 9923 64-bit FNV-1a checksum validation at scheduler quanta 1 and 64. The reader validates the archive header before using its chunk lengths and checks for extra completion packets after each transfer batch. Both quanta passed locally on Apple Silicon, along with the file, completion-port, mapping and thread regressions. The current overlapped service completes transfers immediately before queueing packets, so this is API/completion integration evidence rather than deferred device-I/O or host-parallel proof (#2331).
+
 ### Fixed
+
+- `XAsyncGetStatus` with `wait=TRUE` now blocks only the calling guest thread. A waiting query returns `GuestBlocked` and the scheduler retries it when `XAsyncComplete` signals, allowing another guest thread to complete the operation. The synthetic two-thread fixture exercises this path at three scheduler quanta (#2156).
 
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).
 
@@ -344,6 +348,8 @@ exact revision and known limitations.
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 
 ### Changed
+
+- Move seven winpthreads key and default-mutex services into the typed runtime catalog, preserving per-thread key values, bounded key allocation and the existing mutex ownership rules.
 
 - Move eight registry services into the typed runtime catalog, retaining the process-local synthetic registry, DWORD-only value storage and existing registry API-set aliases.
 

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 997] = [
+pub static SERVICES: [ServiceMetadata; 1004] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10855,13 +10855,90 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         tests: &["runtime_registry::registry_failures_return_the_selected_windows_status"],
     },
     ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_key_create",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "destructor", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 when the key is minted, 11 (EAGAIN) when the bounded table of 1024 keys is full; destructors are accepted and never called; unwritable output can fault",
+        reference: "winpthreads pthread_key_create; statically linked mingw guests use keys for CRT and C++ thread-local state",
+        tests: &["pthread_services::keys_mint_in_order_and_thread_values_are_independent", "pthread_services::key_budget_returns_mingw_eagain_and_fresh_process_starts_empty"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_getspecific",
+        parameters: &[Parameter { name: "key", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never; a key never set answers zero",
+        reference: "winpthreads pthread_getspecific; the value belongs to the calling thread",
+        tests: &["pthread_services::keys_mint_in_order_and_thread_values_are_independent"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_setspecific",
+        parameters: &[Parameter { name: "key", kind: "u32" }, Parameter { name: "value", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "22 (EINVAL) for a key the table does not know",
+        reference: "winpthreads pthread_setspecific",
+        tests: &["pthread_services::keys_mint_in_order_and_thread_values_are_independent"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_init",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }, Parameter { name: "attributes", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "stops the guest for a non-null attribute pointer: recursive and error-checking types are not modelled",
+        reference: "winpthreads pthread_mutex_init",
+        tests: &["pthread_services::mutex_attributes_stop_the_guest", "pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_lock",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest",
+        reference: "winpthreads pthread_mutex_lock",
+        tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_unlock",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "1 (EPERM) when the calling thread does not own the mutex",
+        reference: "winpthreads pthread_mutex_unlock",
+        tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_destroy",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "16 (EBUSY) while the mutex is locked",
+        reference: "winpthreads pthread_mutex_destroy",
+        tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
         library: "kernel32.dll",
         symbol: "GetModuleHandleA",
         parameters: &[Parameter { name: "name", kind: "ptr" }],
         result: "handle",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-libraryloader-l1-1-0.dll", "api-ms-win-core-libraryloader-l1-1-1.dll", "api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_MOD_NOT_FOUND when no loaded module has the name",
+        failure: "0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault",
         reference: "libloaderapi.h GetModuleHandleA",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -10872,7 +10949,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "handle",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-libraryloader-l1-1-0.dll", "api-ms-win-core-libraryloader-l1-1-1.dll", "api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_MOD_NOT_FOUND when no loaded module has the name",
+        failure: "0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault",
         reference: "libloaderapi.h GetModuleHandleW",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -10883,7 +10960,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-libraryloader-l1-1-0.dll", "api-ms-win-core-libraryloader-l1-1-1.dll", "api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated",
+        failure: "0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated; guest writes can fault",
         reference: "libloaderapi.h GetModuleFileNameA",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -10894,7 +10971,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-libraryloader-l1-1-0.dll", "api-ms-win-core-libraryloader-l1-1-1.dll", "api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated",
+        failure: "0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated; guest writes can fault",
         reference: "libloaderapi.h GetModuleFileNameW",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -10905,7 +10982,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "bool32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-libraryloader-l1-1-0.dll", "api-ms-win-core-libraryloader-l1-1-1.dll", "api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches",
+        failure: "0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault",
         reference: "libloaderapi.h GetModuleHandleExA",
         tests: &["modules::get_module_handle_ex_clears_the_handle_on_failure_and_needs_a_place_for_it"],
     },
@@ -10916,7 +10993,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "bool32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-libraryloader-l1-1-0.dll", "api-ms-win-core-libraryloader-l1-1-1.dll", "api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches",
+        failure: "0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault",
         reference: "libloaderapi.h GetModuleHandleExW",
         tests: &["modules::get_module_handle_ex_clears_the_handle_on_failure_and_needs_a_place_for_it"],
     },
@@ -10927,7 +11004,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "ptr",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-rtlsupport-l1-1-0.dll", "api-ms-win-core-rtlsupport-l1-2-0.dll", "api-ms-win-core-rtlsupport-l1-2-1.dll", "api-ms-win-core-rtlsupport-l1-2-2.dll"],
-        failure: "never; an address outside every image answers zero",
+        failure: "guest writes can fault when a nonnull output is supplied; an address outside every image answers zero",
         reference: "rtl.h RtlPcToFileHeader",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -10938,7 +11015,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "bool32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-psapi-l1-1-0.dll", "api-ms-win-core-psapi-obsolete-l1-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a built-in image, ERROR_INSUFFICIENT_BUFFER below the documented size",
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output",
         reference: "psapi.h K32GetModuleInformation",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -10949,7 +11026,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "bool32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-psapi-l1-1-0.dll", "api-ms-win-core-psapi-obsolete-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a built-in image, ERROR_INSUFFICIENT_BUFFER below the documented size",
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output",
         reference: "psapi.h GetModuleInformation",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -10960,7 +11037,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "ptr",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-libraryloader-l1-1-0.dll", "api-ms-win-core-libraryloader-l1-1-1.dll", "api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-downlevel-kernel32-l1-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name",
+        failure: "0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name; unreadable guest names can fault",
         reference: "libloaderapi.h GetProcAddress",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -10971,7 +11048,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "handle",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-core-kernel32-legacy-l1-1-6.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a nonzero file handle, ERROR_MOD_NOT_FOUND when the module is neither built in nor already loaded",
+        failure: "0 with ERROR_INVALID_PARAMETER for a nonzero file handle, ERROR_MOD_NOT_FOUND when the module is neither built in nor already loaded, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault",
         reference: "libloaderapi.h LoadLibraryExA; the catalog is not a search path, so the flags do not alter resolution here",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -10982,7 +11059,7 @@ pub static SERVICES: [ServiceMetadata; 997] = [
         result: "handle",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-core-kernel32-legacy-l1-1-6.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a nonzero file handle, ERROR_MOD_NOT_FOUND when the module is neither built in nor already loaded",
+        failure: "0 with ERROR_INVALID_PARAMETER for a nonzero file handle, ERROR_MOD_NOT_FOUND when the module is neither built in nor already loaded, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault",
         reference: "libloaderapi.h LoadLibraryExW; the catalog is not a search path, so the flags do not alter resolution here",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
@@ -19765,6 +19842,65 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::reg_close_key(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_key_create", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_key_create(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_getspecific", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::pthread_getspecific(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_setspecific", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_setspecific(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_init", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_init(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_lock", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_lock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_unlock", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_unlock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_destroy", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_destroy(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let module_context = crate::services::modules::ModuleServiceContext::new(registry);

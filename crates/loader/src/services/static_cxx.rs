@@ -22,7 +22,7 @@ use crate::cpu::ExitReason;
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const PTHREAD: &str = "libwinpthread-1.dll";
 const UCRT: &str = "ucrtbase.dll";
@@ -63,7 +63,7 @@ fn rand_s_result(
 }
 
 #[derive(Default)]
-struct Pthreads {
+pub(crate) struct Pthreads {
     next_key: u32,
     keys: BTreeSet<u32>,
     values: HashMap<(u64, u32), u64>,
@@ -114,9 +114,6 @@ fn crt_environment_lookup(
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, crt_state: &Arc<ServicesState>) {
-    let state = Arc::new(Mutex::new(Pthreads::default()));
-    let lock = move || Arc::clone(&state);
-
     // ponytail: the flag is set before the routine runs, so a thread that
     // gets a turn during the routine returns before it has finished.
     registry.register_callback_task(
@@ -132,116 +129,6 @@ pub(super) fn register(registry: &mut ImportRegistry, crt_state: &Arc<ServicesSt
                 task: Box::new(Once),
                 entry: args.rdx,
                 args: [0; 4],
-            })
-        },
-    );
-
-    // Destructors are accepted and never called.
-    let s = lock();
-    registry.register_with_status(
-        PTHREAD,
-        "pthread_key_create",
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            let mut s = s.lock().expect("pthread state");
-            if s.next_key == MAX_KEYS {
-                return Ok(EAGAIN);
-            }
-            memory.write_u32(args.rcx, s.next_key).map_err(fault)?;
-            let key = s.next_key;
-            s.keys.insert(key);
-            s.next_key += 1;
-            Ok(0)
-        },
-    );
-    let s = lock();
-    registry.register_with_status(
-        PTHREAD,
-        "pthread_getspecific",
-        ServiceStatus::Implemented,
-        move |args, cpu, _| {
-            let s = s.lock().expect("pthread state");
-            Ok(s.values
-                .get(&(cpu.gs_base, args.rcx as u32))
-                .copied()
-                .unwrap_or(0))
-        },
-    );
-    let s = lock();
-    registry.register_with_status(
-        PTHREAD,
-        "pthread_setspecific",
-        ServiceStatus::Implemented,
-        move |args, cpu, _| {
-            let mut s = s.lock().expect("pthread state");
-            let key = args.rcx as u32;
-            if !s.keys.contains(&key) {
-                return Ok(EINVAL);
-            }
-            s.values.insert((cpu.gs_base, key), args.rdx);
-            Ok(0)
-        },
-    );
-
-    let s = lock();
-    registry.register_with_status(
-        PTHREAD,
-        "pthread_mutex_init",
-        ServiceStatus::Partial,
-        move |args, _, memory| {
-            if args.rdx != 0 {
-                // Mutex attributes (recursive and error-checking types) are not modelled.
-                return Err(UNSUPPORTED);
-            }
-            memory.check_write(args.rcx, 8).map_err(fault)?;
-            s.lock().expect("pthread state").owners.remove(&args.rcx);
-            Ok(0)
-        },
-    );
-    let s = lock();
-    registry.register_with_status(
-        PTHREAD,
-        "pthread_mutex_lock",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            memory.check_write(args.rcx, 8).map_err(fault)?;
-            let mut s = s.lock().expect("pthread state");
-            match s.owners.get(&args.rcx) {
-                None => {
-                    s.owners.insert(args.rcx, cpu.gs_base);
-                    Ok(0)
-                }
-                // A default mutex locked twice by its owner deadlocks; report it.
-                Some(&owner) if owner == cpu.gs_base => Ok(EDEADLK),
-                Some(_) => Err(ExitReason::GuestBlocked),
-            }
-        },
-    );
-    let s = lock();
-    registry.register_with_status(
-        PTHREAD,
-        "pthread_mutex_unlock",
-        ServiceStatus::Implemented,
-        move |args, cpu, _| {
-            let mut s = s.lock().expect("pthread state");
-            if s.owners.get(&args.rcx) != Some(&cpu.gs_base) {
-                return Ok(EPERM);
-            }
-            s.owners.remove(&args.rcx);
-            Ok(0)
-        },
-    );
-    let s = lock();
-    registry.register_with_status(
-        PTHREAD,
-        "pthread_mutex_destroy",
-        ServiceStatus::Implemented,
-        move |args, _, _| {
-            let s = s.lock().expect("pthread state");
-            Ok(if s.owners.contains_key(&args.rcx) {
-                EBUSY
-            } else {
-                0
             })
         },
     );
@@ -639,4 +526,117 @@ fn putenv_maintains_the_crt_copy_getenv_reads() {
     assert_eq!(call(&mut memory, "_putenv", &[0x6100]) as u32, u32::MAX);
     write(&mut memory, 0x6100, b"=empty");
     assert_eq!(call(&mut memory, "_putenv", &[0x6100]) as u32, u32::MAX);
+}
+
+// Catalog handlers. `pthread_once` stays handwritten: running the routine is
+// a callback task.
+
+use crate::runtime::ServiceContext;
+
+/// pthread_key_create: mint the next key within the bounded table, answering
+/// EAGAIN at the bound. Destructors are accepted and never called.
+pub fn pthread_key_create(
+    context: &mut ServiceContext<'_>,
+    output: u64,
+    _destructor: u64,
+) -> Result<u32, ExitReason> {
+    let mut s = context.state.pthreads.lock().expect("pthread state");
+    if s.next_key == MAX_KEYS {
+        return Ok(EAGAIN as u32);
+    }
+    context
+        .memory
+        .write_u32(output, s.next_key)
+        .map_err(fault)?;
+    let key = s.next_key;
+    s.keys.insert(key);
+    s.next_key += 1;
+    Ok(0)
+}
+
+/// pthread_getspecific: the calling thread's value for the key, zero when
+/// never set.
+pub fn pthread_getspecific(context: &mut ServiceContext<'_>, key: u32) -> Result<u64, ExitReason> {
+    let s = context.state.pthreads.lock().expect("pthread state");
+    Ok(s.values.get(&(context.teb, key)).copied().unwrap_or(0))
+}
+
+/// pthread_setspecific: set the calling thread's value, EINVAL for a key the
+/// table does not know.
+pub fn pthread_setspecific(
+    context: &mut ServiceContext<'_>,
+    key: u32,
+    value: u64,
+) -> Result<u32, ExitReason> {
+    let mut s = context.state.pthreads.lock().expect("pthread state");
+    if !s.keys.contains(&key) {
+        return Ok(EINVAL as u32);
+    }
+    s.values.insert((context.teb, key), value);
+    Ok(0)
+}
+
+/// pthread_mutex_init: clear any owner the word carried. Mutex attributes
+/// (recursive and error-checking types) are not modelled; a non-null
+/// attribute pointer stops the guest.
+pub fn pthread_mutex_init(
+    context: &mut ServiceContext<'_>,
+    mutex: u64,
+    attributes: u64,
+) -> Result<u32, ExitReason> {
+    if attributes != 0 {
+        return Err(UNSUPPORTED);
+    }
+    context.memory.check_write(mutex, 8).map_err(fault)?;
+    context
+        .state
+        .pthreads
+        .lock()
+        .expect("pthread state")
+        .owners
+        .remove(&mutex);
+    Ok(0)
+}
+
+/// pthread_mutex_lock: take the mutex for the calling thread. A default
+/// mutex locked twice by its owner answers EDEADLK rather than deadlocking;
+/// a mutex another thread owns blocks the guest.
+pub fn pthread_mutex_lock(context: &mut ServiceContext<'_>, mutex: u64) -> Result<u32, ExitReason> {
+    context.memory.check_write(mutex, 8).map_err(fault)?;
+    let mut s = context.state.pthreads.lock().expect("pthread state");
+    match s.owners.get(&mutex) {
+        None => {
+            s.owners.insert(mutex, context.teb);
+            Ok(0)
+        }
+        Some(&owner) if owner == context.teb => Ok(EDEADLK as u32),
+        Some(_) => Err(ExitReason::GuestBlocked),
+    }
+}
+
+/// pthread_mutex_unlock: release the caller's mutex, EPERM when the caller
+/// does not own it.
+pub fn pthread_mutex_unlock(
+    context: &mut ServiceContext<'_>,
+    mutex: u64,
+) -> Result<u32, ExitReason> {
+    let mut s = context.state.pthreads.lock().expect("pthread state");
+    if s.owners.get(&mutex) != Some(&context.teb) {
+        return Ok(EPERM as u32);
+    }
+    s.owners.remove(&mutex);
+    Ok(0)
+}
+
+/// pthread_mutex_destroy: EBUSY while the mutex is locked.
+pub fn pthread_mutex_destroy(
+    context: &mut ServiceContext<'_>,
+    mutex: u64,
+) -> Result<u32, ExitReason> {
+    let s = context.state.pthreads.lock().expect("pthread state");
+    Ok(if s.owners.contains_key(&mutex) {
+        EBUSY as u32
+    } else {
+        0
+    })
 }

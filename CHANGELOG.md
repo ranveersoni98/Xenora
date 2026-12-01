@@ -230,6 +230,8 @@ exact revision and known limitations.
   catalog, with new direct-invocation witness coverage written first. The
   dead `strtok` static fallback is gone: the registration always passed the
   caller-owned context the CRT documents. Guest-visible behavior is unchanged.
+- Moved the statically linked winpthreads key and default-mutex services (`pthread_key_create`, `pthread_getspecific`, `pthread_setspecific`, `pthread_mutex_init`, `pthread_mutex_lock`, `pthread_mutex_unlock`, `pthread_mutex_destroy`) into the runtime catalog, with direct-invocation witnesses for the key/ownership contracts; `pthread_once` stays handwritten because running the routine is a callback task.
+
 
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 

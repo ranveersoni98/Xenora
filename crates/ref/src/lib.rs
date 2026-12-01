@@ -3427,7 +3427,10 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     0xd5 if modifiers_valid
                         && abs == 0
                         && neg == 0
-                        && matches!(op, 133 | 134 | 138 | 139 | 145..=148 | 161..=164 | 183..=187)
+                        && matches!(
+                            op,
+                            133 | 134 | 138 | 139 | 145..=148 | 161..=164 | 183..=187 | 208..=211
+                        )
                         && middle >> 1 == 0
                         && hi & 3 == 1 =>
                     {

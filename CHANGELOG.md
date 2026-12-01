@@ -47,11 +47,12 @@ exact revision and known limitations.
   graphics tests pass on the local Apple M1 Max with API and shader validation
   (#2334).
 
-- The VOP3 `_e64` encodings of `V_CVT_F32_F16` (395) and `V_CVT_F16_F32`
-  (394) now decode through the VGPR-only VOP3 unary rule and reuse the exact
-  VOP1 conversion kernels in both interpreters and the compiler. The conversion
-  suite grows to 140 CPU cases per interpreter (sixteen VOP3 sweeps per
-  direction) and 140 native Metal cases in 108 programs; a new fixture and
+- The VOP3 `_e64` encodings of the six binary16 conversions — `V_CVT_F32_F16`
+  (395), `V_CVT_F16_F32` (394) and the four integer forms (464-467) — now
+  decode through the VGPR-only VOP3 unary rule and reuse the exact VOP1
+  conversion kernels in both interpreters and the compiler. The conversion
+  suite grows to 204 CPU cases per interpreter (sixteen VOP3 sweeps per form)
+  and 204 native Metal cases in 108 programs; a new fixture and
   tracked goldens cover the round trip. The translated graphics stages accept
   the same encodings through the VOP3 unary lift; a new pixel fixture narrows
   0.25 to binary16 and widens it back (64/64/64/255), and all 30 translated

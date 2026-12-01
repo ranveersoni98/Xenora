@@ -294,6 +294,70 @@ fn write_directory(
     Ok(bytes.len() as u64)
 }
 
+// ---- typed time services, one per catalog handler ----
+
+/// FileTimeToSystemTime decomposes the file time into the system-time
+/// fields, failing with ERROR_INVALID_PARAMETER for a value out of range
+/// exactly as documented.
+pub(super) fn filetime_to_system_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    filetime_address: u64,
+    system_time_address: u64,
+) -> Result<u64, ExitReason> {
+    let filetime = memory
+        .read_u64(filetime_address)
+        .map_err(ExitReason::MemoryFault)?;
+    let Some(time) = filetime_to_system_time(filetime) else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    };
+    memory
+        .write_bytes(system_time_address, &time.to_bytes())
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// SystemTimeToFileTime composes the file time from the system-time fields,
+/// failing with ERROR_INVALID_PARAMETER for fields out of range exactly as
+/// documented.
+pub(super) fn system_time_to_filetime_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    system_time_address: u64,
+    filetime_address: u64,
+) -> Result<u64, ExitReason> {
+    let mut bytes = [0; 16];
+    memory
+        .read_bytes(system_time_address, &mut bytes)
+        .map_err(ExitReason::MemoryFault)?;
+    let Some(filetime) = system_time_to_filetime(SystemTime::from_bytes(bytes)) else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    };
+    memory
+        .write_u64(filetime_address, filetime)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// QueryUnbiasedInterruptTime answers the elapsed unbiased interrupt time in
+/// 100-nanosecond units exactly as documented.
+pub(super) fn query_unbiased_interrupt_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    let elapsed = state
+        .clock
+        .performance_count()
+        .saturating_sub(state.clock_origin);
+    memory
+        .write_u64(out, elapsed)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     for symbol in ["GetSystemInfo", "GetNativeSystemInfo"] {
         let s = Arc::clone(state);
@@ -351,38 +415,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             mem.write_u64(args.rcx, s.clock.now_filetime())
                 .map_err(fault)?;
             Ok(0)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "FileTimeToSystemTime", move |args, cpu, mem| {
-        let filetime = mem.read_u64(args.rcx).map_err(fault)?;
-        let Some(time) = filetime_to_system_time(filetime) else {
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        };
-        mem.write_bytes(args.rdx, &time.to_bytes()).map_err(fault)?;
-        Ok(1)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "SystemTimeToFileTime", move |args, cpu, mem| {
-        let mut bytes = [0; 16];
-        mem.read_bytes(args.rcx, &mut bytes).map_err(fault)?;
-        let Some(filetime) = system_time_to_filetime(SystemTime::from_bytes(bytes)) else {
-            return s.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        };
-        mem.write_u64(args.rdx, filetime).map_err(fault)?;
-        Ok(1)
-    });
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "QueryUnbiasedInterruptTime",
-        move |args, _, mem| {
-            let elapsed = s.clock.performance_count().saturating_sub(s.clock_origin);
-            mem.write_u64(args.rcx, elapsed).map_err(fault)?;
-            Ok(1)
         },
     );
 

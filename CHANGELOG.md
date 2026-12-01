@@ -6,6 +6,17 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Added
+
+- Move the XInput controller-state services to the runtime catalog. The named
+  state, vibration, capabilities, enable, keystroke, battery and audio-device
+  boundaries across the four XInput library surfaces are generated entries,
+  with the per-module export matrix expressed as per-module entries sharing
+  handlers; the undocumented ordinal-100 form stays handwritten. Eleven new
+  direct-invocation integration witnesses pin the connection gating, packet
+  numbering, enable-neutrality, guide-bit hiding, vibration sequencing,
+  capabilities shape, charge-evidence bands and no-headset results.
+
 ### Changed
 
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).

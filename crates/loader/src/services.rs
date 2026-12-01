@@ -3181,6 +3181,57 @@ pub(crate) mod handlers {
         )
     }
 
+    pub fn create_remote_thread(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        security: u64,
+        stack: u64,
+        start: u64,
+        parameter: u64,
+        flags: u64,
+        id_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (process, security, stack, start, parameter, flags, id_out);
+        super::process::cross_process_unsupported_typed(context.state, teb)
+    }
+
+    pub fn read_directory_changes_w(
+        context: &mut ServiceContext<'_>,
+        directory: u64,
+        buffer: u64,
+        length: u64,
+        subtree: u64,
+        filter: u64,
+        returned: u64,
+        overlapped: u64,
+        completion: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (
+            directory, buffer, length, subtree, filter, returned, overlapped, completion,
+        );
+        super::process::cross_process_unsupported_typed(context.state, teb)
+    }
+
+    pub fn create_named_pipe_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        open_mode: u64,
+        pipe_mode: u64,
+        instances: u64,
+        out_buffer: u64,
+        in_buffer: u64,
+        timeout: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (
+            name, open_mode, pipe_mode, instances, out_buffer, in_buffer, timeout, security,
+        );
+        super::process::cross_process_unsupported_typed(context.state, teb)
+    }
+
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
     pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::synch::tls_alloc(context.state, context.teb)

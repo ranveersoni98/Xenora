@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Bounded cross-queue GPU timelines built from Metal shared events.
+//!
+//! The scheduler is deliberately small: it orders trusted command encoding
+//! already validated by callers; it does not interpret guest commands and it
+//! is not a benchmark or display-timing claim.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLSharedEvent};
+
+use crate::compute::{MetalError, NativeCompute, check_command_status, is_terminal};
+
+/// Maximum number of event dependencies accepted for one command buffer.
+pub const MAX_TIMELINE_DEPENDENCIES: usize = 8;
+/// Maximum number of committed timeline command buffers not yet complete.
+pub const MAX_TIMELINE_IN_FLIGHT: usize = 16;
+const TIMELINE_WAIT_LIMIT: Duration = Duration::from_secs(1);
+
+static SCHEDULER_IDS: AtomicU64 = AtomicU64::new(1);
+
+/// A named timeline queue. The labels describe the caller's intended work;
+/// dependencies, values and accounting are enforced identically for each.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum MetalTimelineQueue {
+    Compute,
+    Render,
+    Copy,
+}
+
+/// A dependency on a value already submitted to this scheduler. Values are
+/// per-queue, monotonically increasing and start at one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MetalTimelineDependency {
+    scheduler: u64,
+    queue: MetalTimelineQueue,
+    value: u64,
+}
+
+impl MetalTimelineDependency {
+    /// Queue whose event must reach the value.
+    pub fn queue(&self) -> MetalTimelineQueue {
+        self.queue
+    }
+
+    /// Monotonic value on that queue.
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+}
+
+/// Correctness-gated timing for one completed command buffer. The GPU span is
+/// absent when Metal does not publish usable timestamps; it is a hook for
+/// controlled benchmarks, not itself a benchmark result.
+#[derive(Clone, Copy, Debug)]
+pub struct MetalTimelineCompletion {
+    pub queue: MetalTimelineQueue,
+    pub value: u64,
+    pub gpu_seconds: Option<f64>,
+    pub host_seconds: f64,
+    pub wait_seconds: f64,
+}
+
+struct TimelineEntry {
+    command: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    result: Option<Result<MetalTimelineCompletion, MetalError>>,
+    queue: MetalTimelineQueue,
+    value: u64,
+    submitted_at: Instant,
+    pending: bool,
+    abandoned: bool,
+}
+
+// SAFETY: Metal command buffers may be queried and released on a thread other
+// than the committing thread when access is synchronized. Every access to an
+// entry is under the scheduler mutex or after ownership was consumed by wait.
+unsafe impl Send for TimelineEntry {}
+
+#[derive(Default)]
+struct TimelineState {
+    next_submission: u64,
+    next_values: [u64; 3],
+    entries: BTreeMap<u64, TimelineEntry>,
+}
+
+impl TimelineState {
+    fn in_flight(&self) -> usize {
+        self.entries.values().filter(|entry| entry.pending).count()
+    }
+}
+
+/// A bounded scheduler with one shared-event timeline per named queue.
+///
+/// Every successful submission first waits for the previous value on its own
+/// queue and for the caller's waits, then runs trusted commands and signals a
+/// monotonic value on the selected queue timeline.
+/// At most [`MAX_TIMELINE_IN_FLIGHT`] committed buffers may be incomplete.
+pub struct MetalTimeline {
+    scheduler: u64,
+    compute_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    render_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    copy_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    compute_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    render_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    copy_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    compute_order: Mutex<()>,
+    render_order: Mutex<()>,
+    copy_order: Mutex<()>,
+    state: Mutex<TimelineState>,
+}
+
+// SAFETY: MTLDevice-created queues and shared events are documented as objects
+// usable across threads; mutable scheduler bookkeeping is inside a mutex. User
+// command encoding happens only inside the submission call that owns the local
+// command buffer. This implementation exposes no unsynchronized mutable state.
+unsafe impl Send for MetalTimeline {}
+// SAFETY: See the Send implementation. Immutable Metal objects are shared only
+// through synchronized scheduler methods.
+unsafe impl Sync for MetalTimeline {}
+
+impl NativeCompute {
+    /// Create independent compute, render and copy timelines on this device.
+    ///
+    /// The queues are separate from the compute context's submission queue, so
+    /// tests and later graphics backends can encode true cross-queue producer
+    /// and consumer dependencies rather than ordering everything on one queue.
+    pub fn new_timeline_scheduler(&self) -> Result<MetalTimeline, MetalError> {
+        autoreleasepool(|_| {
+            let scheduler = SCHEDULER_IDS.fetch_add(1, Ordering::Relaxed);
+            if scheduler == u64::MAX {
+                return Err(MetalError::new("timeline", "scheduler ids exhausted"));
+            }
+            let mut events = Vec::new();
+            for operation in ["compute", "render", "copy"] {
+                let event = self.device().newSharedEvent().ok_or_else(|| {
+                    MetalError::new(
+                        "newSharedEvent",
+                        format!("{operation} timeline unavailable"),
+                    )
+                })?;
+                events.push(event);
+            }
+            let mut queues = Vec::new();
+            for operation in ["compute", "render", "copy"] {
+                queues.push(self.device().newCommandQueue().ok_or_else(|| {
+                    MetalError::new("newCommandQueue", format!("{operation} queue unavailable"))
+                })?);
+            }
+            let mut events = events.into_iter();
+            let mut queues = queues.into_iter();
+            Ok(MetalTimeline {
+                scheduler,
+                compute_event: events.next().expect("three events"),
+                render_event: events.next().expect("three events"),
+                copy_event: events.next().expect("three events"),
+                compute_queue: queues.next().expect("three queues"),
+                render_queue: queues.next().expect("three queues"),
+                copy_queue: queues.next().expect("three queues"),
+                compute_order: Mutex::default(),
+                render_order: Mutex::default(),
+                copy_order: Mutex::default(),
+                state: Mutex::default(),
+            })
+        })
+    }
+}
+
+impl MetalTimeline {
+    /// Submit one trusted command buffer on `queue` after all `waits` complete.
+    ///
+    /// `encode` is called exactly once before commit. It must create and end
+    /// any command encoders it needs and must not commit the command buffer.
+    /// The scheduler uses a normal retained-reference Metal command buffer.
+    /// Dependencies copied from another scheduler, reserved values, too many
+    /// dependencies and a full in-flight table are explicit errors.
+    pub fn submit<F>(
+        &self,
+        queue: MetalTimelineQueue,
+        waits: &[MetalTimelineDependency],
+        encode: F,
+    ) -> Result<MetalTimelineSubmission<'_>, MetalError>
+    where
+        F: FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError>,
+    {
+        validate_timeline_dependencies(self.scheduler, waits)?;
+
+        // Hold the selected queue's ordering mutex until commit. Values are
+        // scalar and monotonic, so same-queue reservation order must also be
+        // commit order; otherwise a later signal could incorrectly satisfy a
+        // wait for an earlier, still-incomplete command buffer. Encoding for
+        // different queues remains concurrent. Do not reenter submit for the
+        // same queue from inside an encode closure.
+        let _order = self
+            .order_lock(queue)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        autoreleasepool(|_| {
+            let (id, value) = {
+                let mut state = self.state();
+                self.retire_locked(&mut state);
+                if state.in_flight() >= MAX_TIMELINE_IN_FLIGHT {
+                    return Err(MetalError::new(
+                        "timeline in-flight limit",
+                        format!("at most {MAX_TIMELINE_IN_FLIGHT} commands may be in flight"),
+                    ));
+                }
+                let id = state.next_submission;
+                state.next_submission = id
+                    .checked_add(1)
+                    .ok_or_else(|| MetalError::new("timeline", "submission ids exhausted"))?;
+                let slot = queue_slot(queue);
+                let value = state.next_values[slot]
+                    .checked_add(1)
+                    .ok_or_else(|| MetalError::new("timeline", "timeline values exhausted"))?;
+                if value == u64::MAX {
+                    return Err(MetalError::new("timeline", "reserved timeline value"));
+                }
+                state.next_values[slot] = value;
+                state.entries.insert(
+                    id,
+                    TimelineEntry {
+                        command: None,
+                        result: None,
+                        queue,
+                        value,
+                        submitted_at: Instant::now(),
+                        pending: true,
+                        abandoned: false,
+                    },
+                );
+                (id, value)
+            };
+
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                self.encode_submission(queue, waits, value, encode)
+            }));
+            let result = match result {
+                Ok(result) => result,
+                Err(payload) => {
+                    self.state().entries.remove(&id);
+                    resume_unwind(payload);
+                }
+            };
+            let mut state = self.state();
+            let entry = state.entries.get_mut(&id).expect("reserved submission");
+            match result {
+                Ok(command) => {
+                    entry.command = Some(command);
+                    entry
+                        .command
+                        .as_ref()
+                        .expect("command just installed")
+                        .commit();
+                    drop(state);
+                    Ok(MetalTimelineSubmission {
+                        scheduler: self,
+                        id,
+                        queue,
+                        value,
+                        collected: Cell::new(false),
+                    })
+                }
+                Err(error) => {
+                    state.entries.remove(&id);
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    /// Completed value currently visible on a queue's shared event.
+    pub fn completed_value(&self, queue: MetalTimelineQueue) -> u64 {
+        let mut state = self.state();
+        self.retire_locked(&mut state);
+        drop(state);
+        self.event(queue).signaledValue()
+    }
+
+    /// Number of committed or reserved command buffers not known complete.
+    pub fn in_flight(&self) -> usize {
+        self.state().in_flight()
+    }
+
+    /// Number of entries still owned by the scheduler, including completed
+    /// results waiting for collection.
+    pub fn tracked(&self) -> usize {
+        self.state().entries.len()
+    }
+
+    /// Wait up to one second for the submission and return its timing hook.
+    /// This consuming form is the common terminal case; use
+    /// [`Self::wait_timeout`] when a caller needs retryable deadline control.
+    pub fn wait(
+        &self,
+        submission: MetalTimelineSubmission<'_>,
+    ) -> Result<MetalTimelineCompletion, MetalError> {
+        self.wait_timeout(&submission, TIMELINE_WAIT_LIMIT)
+    }
+
+    /// Wait with an explicit retryable budget, capped at one second so callers
+    /// cannot hide a dead dependency graph behind an unbounded host sleep. A
+    /// timeout leaves the token valid and retryable. A completed result is
+    /// collected exactly once.
+    pub fn wait_timeout(
+        &self,
+        submission: &MetalTimelineSubmission<'_>,
+        timeout: Duration,
+    ) -> Result<MetalTimelineCompletion, MetalError> {
+        if !std::ptr::eq(self, submission.scheduler) {
+            return Err(MetalError::new(
+                "timeline submission",
+                "token belongs to another scheduler",
+            ));
+        }
+        if submission.collected.get() {
+            return Err(MetalError::new(
+                "timeline submission",
+                "result has already been collected",
+            ));
+        }
+        let id = submission.id;
+        let queue = submission.queue;
+        let value = submission.value;
+        let budget = timeout.min(TIMELINE_WAIT_LIMIT);
+        let started = Instant::now();
+        loop {
+            {
+                let mut state = self.state();
+                self.retire_locked(&mut state);
+                if state
+                    .entries
+                    .get(&id)
+                    .and_then(|entry| entry.result.as_ref())
+                    .is_some()
+                {
+                    let mut entry = state.entries.remove(&id).expect("entry checked above");
+                    let result = entry.result.take().expect("result checked above");
+                    submission.collected.set(true);
+                    let mut result = result?;
+                    result.wait_seconds = started.elapsed().as_secs_f64();
+                    return Ok(result);
+                }
+            }
+            if started.elapsed() >= budget {
+                return Err(MetalError::new(
+                    "timeline wait",
+                    format!("submission did not complete within {budget:?}"),
+                ));
+            }
+            let remaining = budget.saturating_sub(started.elapsed());
+            let millis = u64::try_from(remaining.max(Duration::from_millis(1)).as_millis())
+                .unwrap_or(1)
+                .min(10);
+            self.event(queue)
+                .waitUntilSignaledValue_timeoutMS(value, millis);
+        }
+    }
+
+    fn encode_submission<F>(
+        &self,
+        queue: MetalTimelineQueue,
+        waits: &[MetalTimelineDependency],
+        value: u64,
+        encode: F,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, MetalError>
+    where
+        F: FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError>,
+    {
+        let command = self.queue(queue).commandBuffer().ok_or_else(|| {
+            MetalError::new("commandBuffer", "timeline command buffer creation failed")
+        })?;
+        // Metal does not expose a D3D-style queue timestamp command outside a
+        // command buffer, and independent command buffers may overlap after
+        // their start order is established. A scalar timeline must nevertheless
+        // mean that every lower value on the same queue is complete. Chain each
+        // command to the previous value on its own event before applying the
+        // caller's cross-queue dependencies. Value zero is the shared event's
+        // initial state, so the first submission proceeds immediately.
+        command.encodeWaitForEvent_value((*self.event(queue)).as_ref(), value - 1);
+        for wait in waits {
+            command.encodeWaitForEvent_value((*self.event(wait.queue)).as_ref(), wait.value);
+        }
+        encode(&command)?;
+        command.encodeSignalEvent_value((*self.event(queue)).as_ref(), value);
+        Ok(command)
+    }
+
+    fn retire_locked(&self, state: &mut TimelineState) {
+        let mut remove = Vec::new();
+        for (&id, entry) in &mut state.entries {
+            if !entry.pending {
+                if entry.abandoned && entry.result.is_some() {
+                    remove.push(id);
+                }
+                continue;
+            }
+            let Some(command) = entry.command.as_ref() else {
+                continue;
+            };
+            let status = command.status();
+            if !is_terminal(status) {
+                continue;
+            }
+            let host_seconds = entry.submitted_at.elapsed().as_secs_f64();
+            let result = check_command_status(command, status).map(|()| {
+                let gpu_start = command.GPUStartTime();
+                let gpu_seconds = command.GPUEndTime() - gpu_start;
+                MetalTimelineCompletion {
+                    queue: entry.queue,
+                    value: entry.value,
+                    gpu_seconds: (gpu_start > 0.0 && gpu_seconds.is_finite() && gpu_seconds > 0.0)
+                        .then_some(gpu_seconds),
+                    host_seconds,
+                    wait_seconds: 0.0,
+                }
+            });
+            entry.pending = false;
+            entry.command = None;
+            entry.result = Some(result);
+            if entry.abandoned {
+                remove.push(id);
+            }
+        }
+        for id in remove {
+            state.entries.remove(&id);
+        }
+    }
+
+    fn queue(&self, queue: MetalTimelineQueue) -> &ProtocolObject<dyn MTLCommandQueue> {
+        match queue {
+            MetalTimelineQueue::Compute => &self.compute_queue,
+            MetalTimelineQueue::Render => &self.render_queue,
+            MetalTimelineQueue::Copy => &self.copy_queue,
+        }
+    }
+
+    fn event(&self, queue: MetalTimelineQueue) -> &ProtocolObject<dyn MTLSharedEvent> {
+        match queue {
+            MetalTimelineQueue::Compute => &self.compute_event,
+            MetalTimelineQueue::Render => &self.render_event,
+            MetalTimelineQueue::Copy => &self.copy_event,
+        }
+    }
+
+    fn order_lock(&self, queue: MetalTimelineQueue) -> &Mutex<()> {
+        match queue {
+            MetalTimelineQueue::Compute => &self.compute_order,
+            MetalTimelineQueue::Render => &self.render_order,
+            MetalTimelineQueue::Copy => &self.copy_order,
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, TimelineState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn validate_timeline_dependencies(
+    scheduler: u64,
+    waits: &[MetalTimelineDependency],
+) -> Result<(), MetalError> {
+    if waits.len() > MAX_TIMELINE_DEPENDENCIES {
+        return Err(MetalError::new(
+            "timeline dependencies",
+            format!("at most {MAX_TIMELINE_DEPENDENCIES} dependencies are allowed"),
+        ));
+    }
+    for wait in waits {
+        if wait.scheduler != scheduler || wait.value == 0 || wait.value == u64::MAX {
+            return Err(MetalError::new(
+                "timeline dependencies",
+                "foreign, reserved or unsubmitted dependency value",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn queue_slot(queue: MetalTimelineQueue) -> usize {
+    match queue {
+        MetalTimelineQueue::Compute => 0,
+        MetalTimelineQueue::Render => 1,
+        MetalTimelineQueue::Copy => 2,
+    }
+}
+
+/// Ownership token for one submitted timeline command buffer.
+#[must_use]
+pub struct MetalTimelineSubmission<'a> {
+    scheduler: &'a MetalTimeline,
+    id: u64,
+    queue: MetalTimelineQueue,
+    value: u64,
+    collected: Cell<bool>,
+}
+
+impl MetalTimelineSubmission<'_> {
+    /// Dependency usable by a later command buffer in this scheduler.
+    pub fn dependency(&self) -> MetalTimelineDependency {
+        MetalTimelineDependency {
+            scheduler: self.scheduler.scheduler,
+            queue: self.queue,
+            value: self.value,
+        }
+    }
+
+    /// Queue selected at submission.
+    pub fn queue(&self) -> MetalTimelineQueue {
+        self.queue
+    }
+
+    /// Monotonic value this submission signals on its queue.
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+}
+
+impl Drop for MetalTimelineSubmission<'_> {
+    fn drop(&mut self) {
+        let mut state = self.scheduler.state();
+        if let Some(entry) = state.entries.get_mut(&self.id) {
+            if entry.result.is_some() {
+                state.entries.remove(&self.id);
+            } else {
+                entry.abandoned = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_TIMELINE_DEPENDENCIES, MetalTimelineDependency, MetalTimelineQueue,
+        validate_timeline_dependencies,
+    };
+
+    fn dependency(scheduler: u64, value: u64) -> MetalTimelineDependency {
+        MetalTimelineDependency {
+            scheduler,
+            queue: MetalTimelineQueue::Compute,
+            value,
+        }
+    }
+
+    #[test]
+    fn dependency_validation_accepts_same_scheduler_nonzero_values() {
+        validate_timeline_dependencies(7, &[dependency(7, 1), dependency(7, u64::MAX - 1)])
+            .expect("valid same-scheduler dependencies");
+    }
+
+    #[test]
+    fn dependency_validation_rejects_foreign_and_reserved_values() {
+        for dependency in [dependency(6, 1), dependency(7, 0), dependency(7, u64::MAX)] {
+            let error = validate_timeline_dependencies(7, &[dependency])
+                .expect_err("invalid dependency accepted");
+            assert_eq!(error.operation, "timeline dependencies");
+        }
+    }
+
+    #[test]
+    fn dependency_validation_rejects_excess_waits() {
+        let waits = vec![dependency(7, 1); MAX_TIMELINE_DEPENDENCIES + 1];
+        let error =
+            validate_timeline_dependencies(7, &waits).expect_err("excess dependency list accepted");
+        assert_eq!(error.operation, "timeline dependencies");
+    }
+}

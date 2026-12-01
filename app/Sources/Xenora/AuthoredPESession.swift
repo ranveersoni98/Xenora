@@ -27,8 +27,11 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
     var replayInputFile: URL? = nil
     var programArguments: [String] = []
     var standardInputFile: URL? = nil
+    /// Stream the bounded binary presentation framing (`--present`) instead of
+    /// the line transcript (`--pixels`). The live display consumes that framing.
+    var binaryFrames = false
 
-    fileprivate var images: [AuthoredPESessionImage] { [executable] + companions }
+    var images: [AuthoredPESessionImage] { [executable] + companions }
 
     func arguments() throws -> [String] {
         guard companions.count <= 255 else {
@@ -39,7 +42,8 @@ struct AuthoredPESessionConfiguration: Equatable, Sendable {
         }
         var result = [
             "--experimental", "--pe", executable.url.path,
-            "--graphics-backend", backend.rawValue, "--pixels",
+            "--graphics-backend", backend.rawValue,
+            binaryFrames ? "--present" : "--pixels",
         ]
         for companion in companions {
             result += ["--package", companion.url.path]

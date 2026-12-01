@@ -94,10 +94,12 @@ of the expected result's magnitude and reports it in units in the last place
 (ULP). The script prints the directory under `artifacts/` containing the
 corpora, raw GPU outputs, logs and per-kernel JSON reports.
 
-The reciprocal comparison fixes the numerator to `1.0` and uses both signs
-of normal binary32 denominators with unbiased exponents from −125 through 125.
-The results stay in the normal range. The reciprocal invocations produce
-separate readback and report files from the two-input division comparisons.
+The reciprocal comparison fixes the numerator to `1.0` and samples both signs
+of binary32 normal denominators with unbiased exponents from −126 through 125.
+It also tests both signs of `2^126` exactly. These limits cover the denominators
+whose exact reciprocals stay in the normal range. The reciprocal invocations
+produce separate readback and report files from the two-input division
+comparisons.
 
 The following precision measurements were recorded on an Apple M1 Max with
 Metal API and shader validation enabled. They are evidence class A for this

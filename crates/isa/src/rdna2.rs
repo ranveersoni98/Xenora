@@ -15,6 +15,46 @@ pub const BUFFER_STORE_DWORD: Opcode = Opcode {
     bits: 0xe0700000,
     bytes: 8,
 };
+pub const FLAT_LOAD_DWORD: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc300000,
+    bytes: 8,
+};
+pub const FLAT_LOAD_DWORDX4: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc380000,
+    bytes: 8,
+};
+pub const FLAT_STORE_DWORD: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc700000,
+    bytes: 8,
+};
+pub const FLAT_STORE_DWORDX4: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc780000,
+    bytes: 8,
+};
+pub const GLOBAL_LOAD_DWORD: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc308000,
+    bytes: 8,
+};
+pub const GLOBAL_LOAD_DWORDX4: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc388000,
+    bytes: 8,
+};
+pub const GLOBAL_STORE_DWORD: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc708000,
+    bytes: 8,
+};
+pub const GLOBAL_STORE_DWORDX4: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc788000,
+    bytes: 8,
+};
 pub const S_WAITCNT: Opcode = Opcode {
     mask: 0xffff0000,
     bits: 0xbf8c0000,

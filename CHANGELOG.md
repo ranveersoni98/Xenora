@@ -6,6 +6,10 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Added
+
+- Bounded FLAT/GLOBAL memory subset for gfx1030 compute fixtures: `flat_load_dword(x4)`, `flat_store_dword(x4)` and `global_load_dword(x4)`/`global_store_dword(x4)` with the documented aperture contract (input at high address word zero, output at one), compile-time lane-affine alignment, in-range and disjointness proofs, zero-padded input reads, and identical explicit faults in both CPU references and the Metal lowering. Fixture `flat-copy-x4` verified on both CPU interpreters and natively on Apple M1 Max with shader validation enabled.
+
 ### Fixed
 
 - The runtime catalog generation validates again: the kernel32 heap API sets (`api-ms-win-core-heap-l1-1-0` and the obsolete heap set) are registered as kernel32 compatibility targets, and the generated runtime table is regenerated to match the current catalog.

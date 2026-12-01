@@ -180,6 +180,9 @@ const BC_FLOAT_WORDS: usize = 4;
 
 enum ComputeInput<'a> {
     Words(&'a [u32]),
+    /// Flat-memory contract input: the output aperture is four times the
+    /// dispatch width and starts zeroed, matching the CPU references.
+    FlatWords(&'a [u32]),
     Texture(&'a ProtocolObject<dyn MTLTexture>, usize),
     SampledTexture {
         texture: &'a ProtocolObject<dyn MTLTexture>,
@@ -201,7 +204,7 @@ enum ComputeInput<'a> {
 impl ComputeInput<'_> {
     fn len(&self) -> usize {
         match self {
-            Self::Words(words) => words.len(),
+            Self::Words(words) | Self::FlatWords(words) => words.len(),
             Self::Texture(_, pixels) => *pixels,
             Self::SampledTexture { coords, .. } => coords.len() / 2,
             Self::WordsSampled { words, .. } => words.len(),
@@ -1207,6 +1210,24 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             .map(|profile| profile.output)
     }
 
+    /// Run trusted MSL under the flat memory contract: the output aperture is
+    /// four times the dispatch width, zero-initialized before the dispatch,
+    /// matching `xenora_ref`'s flat memory model. The bounds, completion and
+    /// trusted-kernel requirements of [`Self::run_words`] apply.
+    ///
+    /// # Errors
+    ///
+    /// Same error policy as [`Self::run_words`].
+    pub fn run_words_flat(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+    ) -> Result<Vec<u32>, MetalError> {
+        self.run_sized(source, entry, ComputeInput::FlatWords(input), None)
+            .map(|profile| profile.output)
+    }
+
     /// Run trusted MSL that also samples a bound RGBA8 texture and sampler.
     ///
     /// The input words reach `[[buffer(0)]]`, the output `[[buffer(1)]]`, and
@@ -1919,14 +1940,21 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut input_buffer = match input {
-            ComputeInput::Words(words) => Some(pool.acquire(&self.device, words)?),
+            ComputeInput::Words(words) | ComputeInput::FlatWords(words) => {
+                Some(pool.acquire(&self.device, words)?)
+            }
             ComputeInput::SampledTexture { coords, .. } => {
                 Some(pool.acquire(&self.device, coords)?)
             }
             ComputeInput::WordsSampled { words, .. } => Some(pool.acquire(&self.device, words)?),
             ComputeInput::Texture(..) => None,
         };
-        let words = vec![0xA5A5_A5A5; input.len()];
+        let words = if matches!(input, ComputeInput::FlatWords(_)) {
+            vec![0; input.len() * 4]
+        } else {
+            vec![0xA5A5_A5A5; input.len()]
+        };
+        let output_word_count = words.len();
         let output_buffer = match pool.acquire(&self.device, &words) {
             Ok(buffer) => buffer,
             Err(error) => {
@@ -2016,7 +2044,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                     encoder.setSamplerState_atIndex(Some(sampler), 0);
                     encoder.setBuffer_offset_atIndex(Some(fault), 0, 2);
                 }
-                ComputeInput::Words(..) => {}
+                ComputeInput::Words(..) | ComputeInput::FlatWords(..) => {}
             }
             if let Some(buffer) = input_buffer.as_deref() {
                 encoder.setBuffer_offset_atIndex(Some(buffer), 0, 0);
@@ -2027,6 +2055,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         encoder.endEncoding();
         let encode_seconds = encode_start.elapsed().as_secs_f64();
         let (texture, sampler, fault) = match input {
+            ComputeInput::FlatWords(_) => (None, None, None),
             ComputeInput::Texture(texture, _) => (Some(texture.retain()), None, None),
             ComputeInput::SampledTexture {
                 texture, sampler, ..
@@ -2052,7 +2081,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             _sampler: sampler,
             _fault: fault,
             gate: gate.map(Message::retain),
-            word_counts: vec![input.len()],
+            word_counts: vec![output_word_count],
             output_slots: Vec::new(),
         };
         let commit_start = Instant::now();

@@ -7,7 +7,7 @@
 
 use crate::arm64::{
     Arm64Assembler, Condition, SP, X0, X1, X2, X3, X4, X5, X6, X9, X10, X11, X12, X13, X14, X15,
-    X19, X20, X21, X29, X30, XZR,
+    X16, X19, X20, X21, X29, X30, XZR,
 };
 use crate::cpu::{CpuState, ExecutionResult, ExitReason, RFlags, Register};
 use crate::dbt_cache::{
@@ -1602,7 +1602,7 @@ pub fn is_native(insn: &Insn) -> bool {
         || (insn.vex.is_some()
             && !matches!(
                 insn.op,
-                Op::Shlx | Op::Shrx | Op::Sarx | Op::Rorx | Op::Mulx
+                Op::Shlx | Op::Shrx | Op::Sarx | Op::Rorx | Op::Mulx | Op::Pdep | Op::Pext
             ))
     {
         return false;
@@ -1628,6 +1628,9 @@ pub fn is_native(insn: &Insn) -> bool {
         }
         Op::Rorx => wide && insn.vex.is_some() && insn.encoding == Encoding::RegRmImm,
         Op::Mulx => wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm,
+        Op::Pdep | Op::Pext => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
+        }
         Op::Pop => insn.encoding == Encoding::OpReg,
         Op::Mov
         | Op::Movbe
@@ -2424,6 +2427,67 @@ impl Emitter<'_> {
         self.store_reg(insn.reg, insn.size, X11);
     }
 
+    /// Lower PDEP or PEXT with a bounded data-dependent ARM64 bit loop. The
+    /// loop consumes one lowest set mask bit per iteration and stops when the
+    /// width-masked control reaches zero, so a 64-bit form executes at most 64
+    /// iterations. Both inputs are read and width-masked before the one
+    /// destination write, preserving checked-memory faults and aliasing.
+    fn parallel_bit_transfer(&mut self, insn: &Insn, completed: usize) {
+        let source = insn
+            .vex
+            .and_then(|vex| vex.source)
+            .expect("native PDEP/PEXT has a VEX source register");
+        self.load_rm(X9, insn, completed);
+        self.load_reg(
+            X10,
+            RegOperand {
+                index: source,
+                high: false,
+            },
+        );
+        if insn.size == 4 {
+            self.zero_extend(X9, 4);
+            self.zero_extend(X10, 4);
+        }
+        self.asm.mov_reg_64(X13, X9); // remaining mask
+        self.asm.mov_reg_64(X11, XZR); // result
+        // PEXT uses this as the next compressed bit; PDEP uses it as the
+        // constant one in the low-source-bit test. Both start at one.
+        self.asm.movz_64(X12, 1, 0);
+
+        let loop_start = self.asm.current_offset();
+        let exit = self.asm.current_offset();
+        self.asm.cbz_64(X13, 0);
+        // lowest = mask & -mask.
+        self.asm.sub_reg_64(X14, XZR, X13);
+        self.asm.and_reg_64(X14, X13, X14);
+        if insn.op == Op::Pdep {
+            // contribution = lowest & -(source & 1).
+            self.asm.and_reg_64(X15, X10, X12);
+            self.asm.sub_reg_64(X15, XZR, X15);
+            self.asm.and_reg_64(X15, X15, X14);
+            self.asm.orr_reg_64(X11, X11, X15);
+            self.asm.lsr_imm_64(X10, X10, 1);
+        } else {
+            // contribution = outbit & -(source_bit != 0).
+            self.asm.and_reg_64(X15, X10, X14);
+            self.asm.cmp_reg_64(X15, XZR);
+            self.asm.cset_32(X15, Condition::Ne);
+            self.asm.sub_reg_64(X15, XZR, X15);
+            self.asm.and_reg_64(X15, X15, X12);
+            self.asm.orr_reg_64(X11, X11, X15);
+            self.asm.add_reg_64(X12, X12, X12);
+        }
+        // mask &= mask - 1, then repeat while it is nonzero.
+        self.asm.sub_imm_64(X16, X13, 1);
+        self.asm.and_reg_64(X13, X13, X16);
+        let back = loop_start as i32 - self.asm.current_offset() as i32;
+        self.asm.b(back);
+        let end = self.asm.current_offset();
+        self.asm.patch_cbz_64(exit, X13, end as i32 - exit as i32);
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
     /// Lower RORX. AArch64 uses the same operand-width count mask as x86.
     fn rorx(&mut self, insn: &Insn, completed: usize) {
         self.load_rm(X9, insn, completed);
@@ -2574,6 +2638,7 @@ impl Emitter<'_> {
             Op::Shlx | Op::Shrx | Op::Sarx => self.bmi_variable_shift(insn, completed),
             Op::Rorx => self.rorx(insn, completed),
             Op::Mulx => self.mulx(insn, completed),
+            Op::Pdep | Op::Pext => self.parallel_bit_transfer(insn, completed),
             Op::Bsf | Op::Bsr => {
                 // BSF and BSR write the index of the lowest or the highest set
                 // bit of the source into the destination and set the zero flag
@@ -4259,6 +4324,80 @@ mod tests {
         assert_eq!(engine.metrics.interpreter_fallbacks, 0);
         assert_eq!(result.final_state.get(Register::R10), 0x1111_2222_3333_4444);
         assert_eq!(result.final_state.get(Register::R12), 0x5555_6666_7777_8888);
+    }
+
+    #[test]
+    fn pdep_pext_edge_masks_are_native_and_match_the_interpreter() {
+        // pdep ebx, r9d, ecx: low source bits deposit into the sparse mask.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x33, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF);
+            cpu.set(Register::Rcx, 0xAAAA_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xAAAA_AAAA);
+
+        // pext ebx, r9d, ecx compresses the alternating masked bits.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x32, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF);
+            cpu.set(Register::Rcx, 0xAAAA_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xFFFF);
+
+        // pdep rbx, r9, rcx: the low source bit reaches the top mask bit.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0xB3, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1);
+            cpu.set(Register::Rcx, 0x8000_0000_0000_0000);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x8000_0000_0000_0000);
+
+        // pext rbx, r9, rcx: the top masked source bit compresses to bit zero.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0xB2, 0xF5, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x8000_0000_0000_0000);
+            cpu.set(Register::Rcx, 0x8000_0000_0000_0000);
+        });
+        assert_eq!(state.get(Register::Rbx), 1);
+
+        // A zero mask terminates either loop without touching flags or writing
+        // a nonzero destination.
+        for op in [0x33, 0x32] {
+            let state = assert_native_bmi(&[0xC4, 0xE2, op, 0xF5, 0xD9, 0xF4], |cpu, _| {
+                cpu.set(Register::R9, u64::MAX);
+                cpu.set(Register::Rcx, 0);
+                cpu.set(Register::Rbx, 0xFFFF_FFFF);
+            });
+            assert_eq!(state.get(Register::Rbx), 0);
+        }
+    }
+
+    #[test]
+    fn pdep_pext_alias_and_memory_mask_are_native() {
+        // pdep edx, edx, edx. The all-equal source/mask reads happen before the
+        // one destination write.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x6B, 0xF5, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0xF0);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+
+        // pext edx, edx, edx compresses the four set bits to 0xF.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x6A, 0xF5, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0xF0);
+        });
+        assert_eq!(state.get(Register::Rdx), 0xF);
+
+        // pext r10d, r12d, dword [rsi + rdi*4 + 16]. The checked memory mask is
+        // read before the destination write.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x1A, 0xF5, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 0xB);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u32(0x2000, 5).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 1);
     }
 
     #[test]

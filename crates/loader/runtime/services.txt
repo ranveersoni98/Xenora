@@ -4171,7 +4171,7 @@ service kernel32.dll CreateHardLinkA(link: ptr, target: ptr, security: ptr) -> u
 service kernel32.dll CreateSymbolicLinkW(link: ptr, target: ptr, flags: u64) -> u64
     handler create_symbolic_link_w
     status partial
-    fails 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags beyond the directory bits, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires
+    fails 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags outside the directory and unprivileged-create mask 0x3, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires
     ref winbase.h CreateSymbolicLinkW
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_links::a_symbolic_link_stores_the_target_text_as_written
@@ -4179,7 +4179,7 @@ service kernel32.dll CreateSymbolicLinkW(link: ptr, target: ptr, flags: u64) -> 
 service kernel32.dll CreateSymbolicLinkA(link: ptr, target: ptr, flags: u64) -> u64
     handler create_symbolic_link_a
     status partial
-    fails 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags beyond the directory bits, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires
+    fails 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags outside the directory and unprivileged-create mask 0x3, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires
     ref winbase.h CreateSymbolicLinkA
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_links::a_symbolic_link_stores_the_target_text_as_written

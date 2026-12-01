@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 953 |
+| Services with a declared ABI | 956 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 938 |
-| Unique handler implementations | 864 |
+| Generated adapters | 941 |
+| Unique handler implementations | 867 |
 | Implemented | 208 |
-| Partial | 738 |
+| Partial | 741 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 953 |
-| API-set aliases (not services) | 805 |
+| Conformance-tested through guest dispatch | 956 |
+| API-set aliases (not services) | 808 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -972,3 +972,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!CopyFileW` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
 | `kernel32.dll!CopyFileA` | `(source: ptr, target: ptr, fail_if_exists: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented copy errors exactly as documented, the fail-if-exists flag honored |
 | `kernel32.dll!GetTempFileNameA` | `(directory: ptr, prefix: ptr, unique: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented |
+| `ucrtbase.dll!_findfirst64i32` | `(input: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for an invalid pattern; unreadable guest memory can fault, ENOENT for a missing directory or no match, EACCES for an output the guest cannot write, and ENOMEM beyond the snapshot budget, exactly as the CRT error channel documents them |
+| `ucrtbase.dll!_findnext64i32` | `(handle: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for a handle that is not a search, ENOENT when the snapshot is exhausted, and EACCES for an output the guest cannot write, exactly as the CRT error channel documents them |
+| `ucrtbase.dll!_findclose` | `(handle: ptr) -> u64` | partial | with -1 and EBADF for a handle that is not a search, exactly as the CRT error channel documents it |

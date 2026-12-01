@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 953] = [
+pub static SERVICES: [ServiceMetadata; 956] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10499,6 +10499,39 @@ pub static SERVICES: [ServiceMetadata; 953] = [
         reference: "fileapi.h GetTempFileNameA",
         tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
     },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_findfirst64i32",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-filesystem-l1-1-0.dll"],
+        failure: "with -1 and EINVAL for an invalid pattern; unreadable guest memory can fault, ENOENT for a missing directory or no match, EACCES for an output the guest cannot write, and ENOMEM beyond the snapshot budget, exactly as the CRT error channel documents them",
+        reference: "corecrt_io.h _findfirst64i32",
+        tests: &["runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_findnext64i32",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-filesystem-l1-1-0.dll"],
+        failure: "with -1 and EINVAL for a handle that is not a search, ENOENT when the snapshot is exhausted, and EACCES for an output the guest cannot write, exactly as the CRT error channel documents them",
+        reference: "corecrt_io.h _findnext64i32",
+        tests: &["runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_findclose",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-filesystem-l1-1-0.dll"],
+        failure: "with -1 and EBADF for a handle that is not a search, exactly as the CRT error channel documents it",
+        reference: "corecrt_io.h _findclose",
+        tests: &["runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -18917,6 +18950,32 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_temp_file_name_a(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_findfirst64i32", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_findfirst(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_findnext64i32", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_findnext(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_findclose", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_findclose(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

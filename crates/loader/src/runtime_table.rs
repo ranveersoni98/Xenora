@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 975] = [
+pub static SERVICES: [ServiceMetadata; 977] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10744,6 +10744,28 @@ pub static SERVICES: [ServiceMetadata; 975] = [
         reference: "wincon.h ReadConsoleOutputA",
         tests: &["runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateFileW",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "access", kind: "u32" }, Parameter { name: "share", kind: "u32" }, Parameter { name: "security", kind: "u64" }, Parameter { name: "disposition", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "template", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model",
+        reference: "fileapi.h CreateFileW",
+        tests: &["runtime_file_types::create_file_of_the_narrow_width_shares_the_drive", "runtime_file_types::create_file_opens_directories_only_with_backup_semantics", "crt_files::a_file_written_through_win32_is_read_through_a_c_stream", "runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateFileA",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "access", kind: "u32" }, Parameter { name: "share", kind: "u32" }, Parameter { name: "security", kind: "u64" }, Parameter { name: "disposition", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "template", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model",
+        reference: "fileapi.h CreateFileA",
+        tests: &["runtime_file_types::create_file_of_the_narrow_width_shares_the_drive", "crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones", "runtime_overlapped_io::narrow_open_preserves_overlapped_completion"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -19398,6 +19420,34 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::read_console_output_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u32(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_file_w(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateFileA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u32(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_file_a(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

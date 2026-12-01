@@ -15,42 +15,13 @@
 //! the creating process. There are no windows, consoles or standard handles, so
 //! nothing acts on the startup information.
 
-use super::{KERNEL32, ServicesState};
+use super::ServicesState;
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::fmt;
-use std::sync::{Arc, MutexGuard};
-
-/// The API sets Microsoft lists for `GetStartupInfo`, `GetStartupInfoA` and
-/// `GetStartupInfoW` together, without saying which holds which.
-const STARTUP_APIS: [&str; 17] = [
-    "api-ms-win-core-processthreads-l1-1-0.dll",
-    "api-ms-win-core-processthreads-l1-1-1.dll",
-    "api-ms-win-core-processthreads-l1-1-2.dll",
-    "api-ms-win-core-processthreads-l1-1-3.dll",
-    "api-ms-win-core-processthreads-l1-1-4.dll",
-    "api-ms-win-core-processthreads-l1-1-5.dll",
-    "api-ms-win-core-processthreads-l1-1-6.dll",
-    "api-ms-win-core-processthreads-l1-1-7.dll",
-    "api-ms-win-core-processthreads-l1-1-8.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-0.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-2.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-3.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-4.dll",
-    "api-ms-win-core-kernel32-legacy-l1-1-5.dll",
-    "api-ms-win-downlevel-kernel32-l1-1-0.dll",
-    "api-ms-win-downlevel-kernel32-l2-1-0.dll",
-];
-/// The same for `GetCommandLineA` and `GetCommandLineW`.
-const COMMAND_LINE_APIS: [&str; 3] = [
-    "api-ms-win-core-processenvironment-l1-1-0.dll",
-    "api-ms-win-core-processenvironment-l1-2-0.dll",
-    "api-ms-win-downlevel-kernel32-l1-1-0.dll",
-];
-const UCRT: &str = "ucrtbase.dll";
-const UCRT_RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::MutexGuard;
 
 /// Size of `STARTUPINFOA` and `STARTUPINFOW` on x64, by the field order and
 /// types in processthreadsapi.h and natural alignment.
@@ -353,53 +324,65 @@ impl ServicesState {
     }
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for (symbol, encoding) in [
-        ("GetStartupInfoA", Encoding::Narrow),
-        ("GetStartupInfoW", Encoding::Wide),
-    ] {
-        // It returns nothing and documents no failure, so a structure that
-        // cannot be written stops the guest.
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, _, memory| {
-            s.get_startup_info(memory, args.rcx, encoding)
-                .map(|()| 0)
-                .map_err(ExitReason::MemoryFault)
-        });
-        for api_set in STARTUP_APIS {
-            registry.alias(api_set, KERNEL32, symbol);
-        }
-        // Partial: no window, console or handle follows from it.
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
-    for (symbol, encoding) in [
-        ("GetCommandLineA", Encoding::Narrow),
-        ("GetCommandLineW", Encoding::Wide),
-    ] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |_, _, memory| {
-            s.get_command_line(memory, encoding)
-                .map(|line| line.start)
-                .map_err(ExitReason::MemoryFault)
-        });
-        for api_set in COMMAND_LINE_APIS {
-            registry.alias(api_set, KERNEL32, symbol);
-        }
-        // Partial: the process code page is always UTF-8.
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
-    for (symbol, encoding) in [
-        ("_get_narrow_winmain_command_line", Encoding::Narrow),
-        ("_get_wide_winmain_command_line", Encoding::Wide),
-    ] {
-        let s = Arc::clone(state);
-        registry.register_with_status(UCRT, symbol, ServiceStatus::Partial, move |_, _, memory| {
-            s.get_command_line(memory, encoding)
-                .map(|line| line.argument_tail)
-                .map_err(ExitReason::MemoryFault)
-        });
-        registry.alias(UCRT_RUNTIME, UCRT, symbol);
-    }
+use crate::runtime::ServiceContext;
+
+// Catalog handlers — every form delegates to the startup-information state
+// the services state already owns.
+
+/// GetStartupInfoA: the narrow startup structure. It returns nothing and
+/// documents no failure, so a structure that cannot be written stops the
+/// guest.
+pub fn get_startup_info_a(context: &mut ServiceContext<'_>, output: u64) -> Result<(), ExitReason> {
+    context
+        .state
+        .get_startup_info(context.memory, output, Encoding::Narrow)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// GetStartupInfoW: the wide form.
+pub fn get_startup_info_w(context: &mut ServiceContext<'_>, output: u64) -> Result<(), ExitReason> {
+    context
+        .state
+        .get_startup_info(context.memory, output, Encoding::Wide)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// GetCommandLineA: the narrow command line. The process code page is
+/// always UTF-8.
+pub fn get_command_line_a(context: &mut ServiceContext<'_>) -> Result<u64, ExitReason> {
+    context
+        .state
+        .get_command_line(context.memory, Encoding::Narrow)
+        .map(|line| line.start)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// GetCommandLineW: the wide form.
+pub fn get_command_line_w(context: &mut ServiceContext<'_>) -> Result<u64, ExitReason> {
+    context
+        .state
+        .get_command_line(context.memory, Encoding::Wide)
+        .map(|line| line.start)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// _get_narrow_winmain_command_line: the argument tail of the narrow
+/// command line, as the CRT's winmain startup consumes it.
+pub fn get_narrow_winmain(context: &mut ServiceContext<'_>) -> Result<u64, ExitReason> {
+    context
+        .state
+        .get_command_line(context.memory, Encoding::Narrow)
+        .map(|line| line.argument_tail)
+        .map_err(ExitReason::MemoryFault)
+}
+
+/// _get_wide_winmain_command_line: the wide form.
+pub fn get_wide_winmain(context: &mut ServiceContext<'_>) -> Result<u64, ExitReason> {
+    context
+        .state
+        .get_command_line(context.memory, Encoding::Wide)
+        .map(|line| line.argument_tail)
+        .map_err(ExitReason::MemoryFault)
 }
 
 #[cfg(test)]

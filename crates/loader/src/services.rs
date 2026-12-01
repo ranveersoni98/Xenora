@@ -836,7 +836,7 @@ impl ServicesState {
     /// one machine clock. The environment and the current directory copy at
     /// spawn time, as they do on Windows; either process changing its own
     /// afterwards does not move the other's.
-    pub(crate) fn child_for_spawn(self: &Arc<Self>) -> Arc<Self> {
+    pub(crate) fn child_for_spawn(&self) -> Arc<Self> {
         // The machine-wide filesystem and object table is the parent's own:
         // files the parent wrote are visible to the child and vice versa.
         Arc::new(ServicesState {
@@ -1165,7 +1165,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_stl::register(registry, &state);
     msvc_thread::register(registry, &state);
     msvc_mutex::register(registry, &state);
-    msvc_yarn::register(registry);
     msvc_condition::register(registry, &state);
     msvc_thread_create::register(registry, &state);
     msvc_xnotify::register(registry, &state);
@@ -1175,13 +1174,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
-    msvc_ostream_insert::register(registry);
-    crt_probe_strings::register(registry);
     msvc_streambuf::register(registry, locale_state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
-    xnetworking::register(registry);
 
     let s = state.clone();
     registry.register(KERNEL32, "GetThreadId", move |args, cpu, mem| {
@@ -1310,17 +1306,14 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     files::register(registry, &state);
     console::register(registry, &state);
     graphics::register(registry, &state);
-    crt::register(registry);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
     crt::register_errno(registry);
     crt::register_conversions(registry);
-    crt_float::register(registry);
     crt::register_conio(registry);
-    crt::register_spawn(registry, &state);
+
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
-    crt_fpenv::register(registry);
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
     environment::register(registry, &state);
@@ -1666,7 +1659,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     platform_fixture::register(registry, &state);
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
-    startup_info::register(registry, &state);
     process::register(registry, &state);
     threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
@@ -1676,11 +1668,72 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    /// AreFileApisANSI answers the selected file API mode.
+    pub fn are_file_apis_ansi(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::files::are_file_apis_ansi_typed(context.state)
+    }
+
+    /// SetFileApisToANSI selects the ANSI mode.
+    pub fn set_file_apis_to_ansi(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::files::set_file_apis_to_ansi_typed(context.state)
+    }
+
+    /// SetFileApisToOEM selects the OEM mode.
+    pub fn set_file_apis_to_oem(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::files::set_file_apis_to_oem_typed(context.state)
+    }
+
+    /// IsDBCSLeadByteEx answers false: no double-byte codepage exists here.
+    pub fn is_dbcs_lead_byte_ex(
+        context: &mut ServiceContext<'_>,
+        _test_char: u64,
+        _codepage: u64,
+    ) -> Outcome<u64> {
+        let _ = context;
+        super::files::is_dbcs_lead_byte_ex_typed()
+    }
+
+    /// LocalFileTimeToFileTime is the bounded UTC identity.
+    pub fn local_filetime_to_filetime(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::local_filetime_to_filetime_typed(
+            context.state,
+            context.memory,
+            teb,
+            input,
+            output,
+        )
+    }
+
+    /// GetFileType answers the documented type of the handle.
+    pub fn get_file_type(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_type_typed(context.state, teb, handle)
+    }
+
+    // The probe string and conversion services; `crt_probe_strings.rs`
+    // documents the secure-copy and tokenizing contracts.
+    pub use super::crt_probe_strings::{
+        atoll_s, strcat_s_s, strcpy_s_s, strncpy_s_s, strtof_s, strtok_s_s, wcscat_s_s, wcsicoll_s,
+        wcsncpy_s,
+    };
     use super::*;
     use crate::runtime::{Float32, Float64, OutPtr, ServiceContext};
     use crate::softfloat::{Control, F32, F64, square_root};
 
     type Outcome<T> = Result<T, ExitReason>;
+
+    // The startup-information forms live in `services/startup_info.rs` next
+    // to the command-line storage they expose.
+    pub(crate) use super::startup_info::{
+        get_command_line_a, get_command_line_w, get_narrow_winmain, get_startup_info_a,
+        get_startup_info_w, get_wide_winmain,
+    };
 
     // The COM base surface lives in `services/com.rs` so its state and its
     // handlers stay together; the generated adapters still reach them here.
@@ -1826,6 +1879,25 @@ pub(crate) mod handlers {
         )
     }
 
+    /// __std_smf_hypot3: the three-argument double-precision norm.
+    pub fn std_smf_hypot3(
+        context: &mut ServiceContext<'_>,
+        x: Float64,
+        y: Float64,
+        z: Float64,
+    ) -> Outcome<Float64> {
+        super::crt_math::hypot3(context, x, y, z)
+    }
+
+    /// __std_smf_hypot3f: the three-argument single-precision norm.
+    pub fn std_smf_hypot3f(
+        context: &mut ServiceContext<'_>,
+        x: Float32,
+        y: Float32,
+        z: Float32,
+    ) -> Outcome<Float32> {
+        super::crt_math::hypot3f(context, x, y, z)
+    }
     /// operator<< for a boolean value.
     pub fn ostream_insert_bool(
         context: &mut ServiceContext<'_>,
@@ -2022,6 +2094,18 @@ pub(crate) mod handlers {
     /// _Mtx_getconcrtcs: the critical-section storage address inside the object.
     pub fn mtx_getconcrtcs(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
         super::msvc_mutex::mtx_getconcrtcs_typed(context.memory, mtx)
+    }
+
+    /// WerRegisterFile: bounded fail-safe success; no host WER integration
+    /// exists, so registration is accepted and forgotten exactly as the
+    /// handwritten service documented.
+    pub fn wer_register_file(
+        _context: &mut ServiceContext<'_>,
+        _file: u64,
+        _kind: u32,
+        _flags: u32,
+    ) -> Outcome<i32> {
+        Ok(0)
     }
 
     /// istream extraction operator, Ptr output form.
@@ -2452,128 +2536,77 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
-    /// CreateConsoleScreenBuffer answers a fresh grid.
-    pub fn create_console_screen_buffer(
+    /// _Thrd_start: launch the guest thread with the documented handoff.
+    pub fn thrd_start(
         context: &mut ServiceContext<'_>,
-        access: u64,
-        share: u64,
-        security: u64,
-        flags: u64,
-        reserved: u64,
+        out: u64,
+        function: u64,
+        argument: u64,
     ) -> Outcome<u64> {
-        let teb = context.teb;
-        let _ = (access, share);
-        super::console::create_console_screen_buffer_typed(
+        super::msvc_thread::thrd_start_typed(
             context.state,
             context.memory,
-            teb,
-            security,
-            flags,
-            reserved,
+            context.teb,
+            out,
+            function,
+            argument,
         )
     }
 
-    /// GetConsoleScreenBufferInfo packs the grid facts.
-    pub fn get_console_screen_buffer_info(
-        context: &mut ServiceContext<'_>,
-        handle: u64,
-        output: u64,
-    ) -> Outcome<u64> {
-        let teb = context.teb;
-        super::console::get_console_screen_buffer_info_typed(
+    /// _Thrd_join: wait for the thread and collect its exit code.
+    pub fn thrd_join(context: &mut ServiceContext<'_>, descriptor: u64, out: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_join_typed(
             context.state,
             context.memory,
-            teb,
-            handle,
-            output,
+            context.teb,
+            descriptor,
+            out,
         )
     }
 
-    /// SetConsoleCursorPosition moves the cursor inside the grid.
-    pub fn set_console_cursor_position(
-        context: &mut ServiceContext<'_>,
-        handle: u64,
-        position: u64,
-    ) -> Outcome<u64> {
-        let teb = context.teb;
-        super::console::set_console_cursor_position_typed(context.state, teb, handle, position)
+    /// _Thrd_detach: close the waitable handle without joining.
+    pub fn thrd_detach(context: &mut ServiceContext<'_>, descriptor: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_detach_typed(context.state, context.memory, descriptor)
     }
 
-    /// SetConsoleTextAttribute stores the attribute.
-    pub fn set_console_text_attribute(
-        context: &mut ServiceContext<'_>,
-        handle: u64,
-        attribute: u64,
-    ) -> Outcome<u64> {
-        let teb = context.teb;
-        super::console::set_console_text_attribute_typed(context.state, teb, handle, attribute)
+    /// _Thrd_exit: record the exit code and unwind the guest thread.
+    pub fn thrd_exit(context: &mut ServiceContext<'_>, code: u32) -> Outcome<u64> {
+        super::msvc_thread::thrd_exit_typed(context.state, context.teb, code)
     }
 
-    /// SetConsoleScreenBufferSize reshapes the grid.
-    pub fn set_console_screen_buffer_size(
-        context: &mut ServiceContext<'_>,
-        handle: u64,
-        size: u64,
-    ) -> Outcome<u64> {
-        let teb = context.teb;
-        super::console::set_console_screen_buffer_size_typed(context.state, teb, handle, size)
+    /// _Thrd_equal: the documented thread-identity comparison.
+    pub fn thrd_equal(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_equal_typed(context.memory, left, right)
     }
 
-    /// SetConsoleActiveScreenBuffer remembers the active grid.
-    pub fn set_console_active_screen_buffer(
-        context: &mut ServiceContext<'_>,
-        handle: u64,
-    ) -> Outcome<u64> {
-        let teb = context.teb;
-        super::console::set_console_active_screen_buffer_typed(context.state, teb, handle)
+    /// _Thrd_current: write the calling thread's descriptor.
+    pub fn thrd_current(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_current_typed(context.state, context.memory, context.teb, out)
     }
 
-    /// FillConsoleOutputCharacterA and W fill cells with one character.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fill_console_output_character(
-        context: &mut ServiceContext<'_>,
-        handle: u64,
-        value: u64,
-        count: u64,
-        position: u64,
-        output: u64,
-    ) -> Outcome<u64> {
-        let teb = context.teb;
-        super::console::fill_console_output_typed(
-            context.state,
-            context.memory,
-            teb,
-            handle,
-            value,
-            count,
-            position,
-            output,
-            false,
-        )
+    /// _Thrd_id: the calling thread's identifier.
+    pub fn thrd_id(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_id_typed(context.state, context.teb)
     }
 
-    /// FillConsoleOutputAttribute fills cells with one attribute.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fill_console_output_attribute(
-        context: &mut ServiceContext<'_>,
-        handle: u64,
-        value: u64,
-        count: u64,
-        position: u64,
-        output: u64,
-    ) -> Outcome<u64> {
-        let teb = context.teb;
-        super::console::fill_console_output_typed(
-            context.state,
-            context.memory,
-            teb,
-            handle,
-            value,
-            count,
-            position,
-            output,
-            true,
-        )
+    /// _Thrd_yield: offer the turn when another thread is ready.
+    pub fn thrd_yield(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_yield_typed(context.state, context.teb)
+    }
+
+    /// _Thrd_sleep: park the calling thread for the requested duration.
+    pub fn thrd_sleep(context: &mut ServiceContext<'_>, duration: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_sleep_typed(context.state, context.memory, context.teb, duration)
+    }
+
+    /// _Thrd_abort: terminate the process with the documented abort status.
+    pub fn thrd_abort(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_abort_typed(context.state)
+    }
+
+    /// _Thrd_hardware_concurrency: the documented processor-count answer.
+    pub fn thrd_hardware_concurrency(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_hardware_concurrency_typed(context.state)
     }
 
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
@@ -2626,25 +2659,6 @@ pub(crate) mod handlers {
         )
     }
 
-    /// LocaleNameToLCID: the locale identifier of the wide-string name, or the
-    /// one modeled user-default locale when the name is null.
-    pub fn locale_name_to_lcid(
-        context: &mut ServiceContext<'_>,
-        name: u64,
-        _flags: u32,
-    ) -> Outcome<u32> {
-        super::sysinfo::locale_name_to_lcid_service(context.memory, name)
-    }
-
-    /// GetUserDefaultGeoName: the two-letter geo name of the modeled region.
-    pub fn get_user_default_geo_name(
-        context: &mut ServiceContext<'_>,
-        buffer: u64,
-        count: i32,
-    ) -> Outcome<i32> {
-        super::sysinfo::get_user_default_geo_name(context.memory, buffer, count)
-    }
-
     /// WaitOnAddress: TRUE once the address no longer holds the compared
     /// value; FALSE with the last error when the wait expires or never starts.
     pub fn wait_on_address(
@@ -2675,6 +2689,66 @@ pub(crate) mod handlers {
     pub fn wake_by_address_all(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
         super::synch::wake_by_address(context.state, address, true);
         Ok(())
+    }
+
+    /// `_spawnve`: run the program's own image synchronously as the child,
+    /// narrow command line. Returns the child status or -1 with `errno`.
+    pub fn spawnve(
+        context: &mut ServiceContext<'_>,
+        mode: i32,
+        path: u64,
+        argv: u64,
+        envp: u64,
+    ) -> Outcome<u64> {
+        super::crt::spawnve(
+            context.state,
+            context.memory,
+            context.teb,
+            mode,
+            path,
+            argv,
+            envp,
+            false,
+        )
+    }
+
+    /// `_wspawnve`: the wide-character spelling of the same contract.
+    pub fn wspawnve(
+        context: &mut ServiceContext<'_>,
+        mode: i32,
+        path: u64,
+        argv: u64,
+        envp: u64,
+    ) -> Outcome<u64> {
+        super::crt::spawnve(
+            context.state,
+            context.memory,
+            context.teb,
+            mode,
+            path,
+            argv,
+            envp,
+            true,
+        )
+    }
+
+    /// LocaleNameToLCID: the locale identifier of the wide-string name, or the
+    /// one modeled user-default locale when the name is null.
+    pub fn locale_name_to_lcid(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        _flags: u32,
+    ) -> Outcome<u32> {
+        super::sysinfo::locale_name_to_lcid_service(context.memory, name)
+    }
+
+    /// GetUserDefaultGeoName: the two-letter geo name of the modeled region.
+    pub fn get_user_default_geo_name(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        count: i32,
+    ) -> Outcome<i32> {
+        super::sysinfo::get_user_default_geo_name(context.memory, buffer, count)
     }
 
     // Data-export providers for the legacy CRT variables a msvcrt.dll-linked
@@ -5804,4 +5878,1613 @@ pub(crate) mod handlers {
         nextafterf, nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf,
         sinh, tan, tanf, tanh, tgamma, trunc,
     };
+
+    pub fn release_srw_lock_shared(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::release_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Shared,
+        )
+    }
+
+    pub fn try_acquire_srw_lock_exclusive(
+        context: &mut ServiceContext<'_>,
+        lock: u64,
+    ) -> Outcome<u32> {
+        Ok(u32::from(super::synch::try_acquire_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Exclusive,
+        )?))
+    }
+
+    pub fn acquire_srw_lock_exclusive(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::acquire_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Exclusive,
+        )
+        .map(|_| ())
+    }
+
+    pub fn initialize_srw_lock(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::initialize_srw(context.state, context.memory, lock)
+    }
+
+    pub fn acquire_srw_lock_shared(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::acquire_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Shared,
+        )
+        .map(|_| ())
+    }
+
+    pub fn try_acquire_srw_lock_shared(
+        context: &mut ServiceContext<'_>,
+        lock: u64,
+    ) -> Outcome<u32> {
+        Ok(u32::from(super::synch::try_acquire_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Shared,
+        )?))
+    }
+
+    pub fn release_srw_lock_exclusive(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {
+        super::synch::release_srw(
+            context.state,
+            context.memory,
+            lock,
+            context.teb,
+            super::synch::SrwMode::Exclusive,
+        )
+    }
+
+    pub fn delete_critical_section(context: &mut ServiceContext<'_>, section: u64) -> Outcome<()> {
+        super::synch::delete_critical_section(context.state, section)
+    }
+
+    pub fn initialize_critical_section_ex(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+        spin: u32,
+        flags: u32,
+    ) -> Outcome<u32> {
+        super::synch::initialize_critical_section_ex(
+            context.state,
+            context.memory,
+            context.teb,
+            section,
+            spin,
+            flags,
+        )
+    }
+
+    pub fn enter_critical_section(context: &mut ServiceContext<'_>, section: u64) -> Outcome<()> {
+        super::synch::enter_critical_section(context.state, context.memory, context.teb, section)
+    }
+
+    pub fn initialize_critical_section(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+    ) -> Outcome<()> {
+        super::synch::initialize_critical_section(context.state, context.memory, section)
+    }
+
+    pub fn leave_critical_section(context: &mut ServiceContext<'_>, section: u64) -> Outcome<()> {
+        super::synch::leave_critical_section(context.state, context.memory, context.teb, section)
+    }
+
+    pub fn try_enter_critical_section(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+    ) -> Outcome<u32> {
+        super::synch::try_enter_critical_section(
+            context.state,
+            context.memory,
+            context.teb,
+            section,
+        )
+    }
+
+    pub fn initialize_critical_section_and_spin_count(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+        spin: u32,
+    ) -> Outcome<u32> {
+        super::synch::initialize_critical_section_and_spin_count(
+            context.state,
+            context.memory,
+            context.teb,
+            section,
+            spin,
+        )
+    }
+
+    pub fn set_critical_section_spin_count(
+        context: &mut ServiceContext<'_>,
+        section: u64,
+        spin: u32,
+    ) -> Outcome<u32> {
+        super::synch::set_critical_section_spin_count(context.state, context.memory, section, spin)
+    }
+
+    pub fn wait_for_single_object(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        timeout: u32,
+    ) -> Outcome<u32> {
+        super::events::wait_for_single(
+            context.state,
+            context.memory,
+            context.teb,
+            handle,
+            timeout,
+            0,
+            false,
+        )
+    }
+
+    pub fn signal_and_wait(
+        context: &mut ServiceContext<'_>,
+        signal: u64,
+        wait: u64,
+        timeout: u32,
+        alertable: u32,
+    ) -> Outcome<u32> {
+        super::events::signal_object_and_wait(
+            context.state,
+            context.teb,
+            signal,
+            wait,
+            timeout,
+            alertable,
+        )
+    }
+
+    pub fn wait_for_multiple_objects_ex(
+        context: &mut ServiceContext<'_>,
+        count: u32,
+        address: u64,
+        all: u32,
+        timeout: u32,
+        alertable: u32,
+    ) -> Outcome<u32> {
+        super::events::wait_for_multiple(
+            context.state,
+            context.memory,
+            context.teb,
+            count,
+            address,
+            all,
+            timeout,
+            alertable,
+            true,
+        )
+    }
+
+    pub fn wait_for_single_object_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        timeout: u32,
+        alertable: u32,
+    ) -> Outcome<u32> {
+        super::events::wait_for_single(
+            context.state,
+            context.memory,
+            context.teb,
+            handle,
+            timeout,
+            alertable,
+            true,
+        )
+    }
+
+    pub fn wait_for_multiple_objects(
+        context: &mut ServiceContext<'_>,
+        count: u32,
+        address: u64,
+        all: u32,
+        timeout: u32,
+    ) -> Outcome<u32> {
+        super::events::wait_for_multiple(
+            context.state,
+            context.memory,
+            context.teb,
+            count,
+            address,
+            all,
+            timeout,
+            0,
+            false,
+        )
+    }
+
+    pub fn yarn_copy_ctor_wide(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source_object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_copy_ctor_wide_typed(context.memory, object, source_object)
+    }
+
+    pub fn yarn_pointer_assign_wide(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_pointer_assign_wide_typed(context.memory, object, source)
+    }
+
+    pub fn yarn_dtor_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_dtor_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_default_ctor_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_default_ctor_narrow_typed(context.memory, object)
+    }
+
+    pub fn yarn_pointer_ctor_wide(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_pointer_ctor_wide_typed(context.memory, object, source)
+    }
+
+    pub fn yarn_copy_assign_wide(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source_object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_copy_assign_wide_typed(context.memory, object, source_object)
+    }
+
+    pub fn yarn_tidy_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_tidy_narrow_typed(context.memory, object)
+    }
+
+    pub fn yarn_tidy_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_tidy_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_pointer_ctor_narrow(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_pointer_ctor_narrow_typed(context.memory, object, source)
+    }
+
+    pub fn yarn_pointer_assign_narrow(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_pointer_assign_narrow_typed(context.memory, object, source)
+    }
+
+    pub fn yarn_empty_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_empty_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_dtor_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_dtor_narrow_typed(context.memory, object)
+    }
+
+    pub fn yarn_c_str_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_c_str_narrow_typed(context.memory, object)
+    }
+
+    pub fn yarn_c_str_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_c_str_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_copy_assign_narrow(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source_object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_copy_assign_narrow_typed(context.memory, object, source_object)
+    }
+
+    pub fn yarn_copy_ctor_narrow(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        source_object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_yarn::yarn_copy_ctor_narrow_typed(context.memory, object, source_object)
+    }
+
+    pub fn yarn_default_ctor_wide(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_default_ctor_wide_typed(context.memory, object)
+    }
+
+    pub fn yarn_empty_narrow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_yarn::yarn_empty_narrow_typed(context.memory, object)
+    }
+
+    pub fn basic_ios_clear(context: &mut ServiceContext<'_>, ios: u64, bits: u32) -> Outcome<u64> {
+        super::msvc_stl::basic_ios_clear_typed(context.memory, ios, bits)
+    }
+
+    pub fn ios_fail(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_fail_typed(context.memory, ios)
+    }
+
+    pub fn ios_exceptions_set(
+        context: &mut ServiceContext<'_>,
+        ios: u64,
+        mask: u32,
+    ) -> Outcome<u64> {
+        super::msvc_stl::ios_exceptions_set_typed(context.memory, ios, mask)
+    }
+
+    pub fn ios_base_clear(context: &mut ServiceContext<'_>, ios: u64, bits: u32) -> Outcome<u64> {
+        super::msvc_stl::ios_base_clear_typed(context.memory, ios, bits)
+    }
+
+    pub fn ios_good(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_good_typed(context.memory, ios)
+    }
+
+    pub fn basic_ios_setstate(
+        context: &mut ServiceContext<'_>,
+        ios: u64,
+        bits: u32,
+    ) -> Outcome<u64> {
+        super::msvc_stl::basic_ios_setstate_typed(context.memory, ios, bits)
+    }
+
+    pub fn ios_exceptions_get(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_exceptions_get_typed(context.memory, ios)
+    }
+
+    pub fn ios_bad(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_bad_typed(context.memory, ios)
+    }
+
+    pub fn ios_rdstate(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_rdstate_typed(context.memory, ios)
+    }
+
+    pub fn ios_base_setstate(
+        context: &mut ServiceContext<'_>,
+        ios: u64,
+        bits: u32,
+    ) -> Outcome<u64> {
+        super::msvc_stl::ios_base_setstate_typed(context.memory, ios, bits)
+    }
+
+    pub fn ios_eof(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
+        super::msvc_stl::ios_eof_typed(context.memory, ios)
+    }
+
+    pub fn facet_incref(context: &mut ServiceContext<'_>, facet: u64) -> Outcome<u64> {
+        super::msvc_stl::facet_incref_typed(context.memory, facet)
+    }
+
+    pub fn facet_decref(context: &mut ServiceContext<'_>, facet: u64) -> Outcome<u64> {
+        super::msvc_stl::facet_decref_typed(context.memory, facet)
+    }
+
+    pub fn ctype_do_widen(
+        _context: &mut ServiceContext<'_>,
+        _facet: u64,
+        narrow: u64,
+    ) -> Outcome<u64> {
+        super::msvc_stl::ctype_do_widen_typed(narrow)
+    }
+
+    pub fn sb_wide_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_ctor_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_showmanyc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_showmanyc_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_narrow_getloc(
+        context: &mut ServiceContext<'_>,
+        result: u64,
+        object: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_narrow_getloc_typed(context.state, context.memory, result, object)
+    }
+
+    pub fn sb_overflow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_overflow_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_setbuf(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_setbuf_typed(context.state, context.memory, object, buffer, count)
+    }
+
+    pub fn sb_pptr(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pptr_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_dtor_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_lock(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_lock_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_epptr(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_epptr_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_showmanyc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_showmanyc_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_eback(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_eback_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_imbue(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_imbue_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_gninc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gninc_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_xsgetn(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_xsgetn_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_gptr(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gptr_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_seekpos(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        result: u64,
+        a: u64,
+        b: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_seekpos_typed(context.state, context.memory, object, result, a, b)
+    }
+
+    pub fn sb_pninc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pninc_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_sync(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_sync_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_gnpreinc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gnpreinc_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_gnavail(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gnavail_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_unlock(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_unlock_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_gbump(context: &mut ServiceContext<'_>, object: u64, offset: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gbump_typed(context.state, context.memory, object, offset)
+    }
+
+    pub fn sb_setp3(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        first: u64,
+        next: u64,
+        last: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_setp3_typed(
+            context.state,
+            context.memory,
+            object,
+            first,
+            next,
+            last,
+        )
+    }
+
+    pub fn sb_gndec(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_gndec_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_lock(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_lock_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_pninc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_pninc_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_egptr(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_egptr_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_unlock(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_unlock_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_uflow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_uflow_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_init_fields(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        gf: u64,
+        gn: u64,
+        gc: u64,
+        pf: u64,
+        pn: u64,
+        pc: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_init_fields_typed(
+            context.state,
+            context.memory,
+            object,
+            gf,
+            gn,
+            gc,
+            pf,
+            pn,
+            pc,
+        )
+    }
+
+    pub fn sb_wide_xsputn(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_xsputn_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+            count,
+        )
+    }
+
+    pub fn sb_pbase(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pbase_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_pbackfail(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pbackfail_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_imbue(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_imbue_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_seekoff(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        result: u64,
+        a: u64,
+        b: u64,
+        c: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_seekoff_typed(
+            context.state,
+            context.memory,
+            object,
+            result,
+            a,
+            b,
+            c,
+        )
+    }
+
+    pub fn sb_setp2(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        first: u64,
+        last: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_setp2_typed(context.state, context.memory, object, first, last)
+    }
+
+    pub fn sb_setg(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        first: u64,
+        next: u64,
+        last: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_setg_typed(
+            context.state,
+            context.memory,
+            object,
+            first,
+            next,
+            last,
+        )
+    }
+
+    pub fn sb_init(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_init_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_pbump(context: &mut ServiceContext<'_>, object: u64, offset: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pbump_typed(context.state, context.memory, object, offset)
+    }
+
+    pub fn sb_underflow(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_underflow_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_pnavail(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_pnavail_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_setbuf(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_setbuf_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+            count,
+        )
+    }
+
+    pub fn sb_wide_sputc(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_sputc_typed(context.state, context.memory, object)
+    }
+
+    pub fn sb_wide_sync(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_streambuf::sb_wide_sync_typed(context.state, context.memory, object)
+    }
+
+    pub fn crt_strnlen(context: &mut ServiceContext<'_>, text: u64, bound: u64) -> Outcome<u64> {
+        super::crt::crt_strnlen(context.memory, text, bound)
+    }
+
+    pub fn crt_wcscmp(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_wcscmp(context.memory, left, right)
+    }
+
+    pub fn crt_wcsncmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        bound: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_wcsncmp(context.memory, left, right, bound)
+    }
+
+    pub fn crt_memmove(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memcpy(context.memory, dest, source, count)
+    }
+
+    pub fn crt_memcpy(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memcpy(context.memory, dest, source, count)
+    }
+
+    pub fn crt_memset(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        value: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memset(context.memory, dest, value, count)
+    }
+
+    pub fn crt_strlen(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_strlen(context.memory, text)
+    }
+
+    pub fn crt_strncmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        bound: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strncmp(context.memory, left, right, bound)
+    }
+
+    pub fn crt_memcmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memcmp(context.memory, left, right, count)
+    }
+
+    pub fn crt_strcmp(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_strcmp(context.memory, left, right)
+    }
+
+    pub fn crt_wcslen(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_wcslen(context.memory, text)
+    }
+
+    pub fn crt_wcsnlen(context: &mut ServiceContext<'_>, text: u64, bound: u64) -> Outcome<u64> {
+        super::crt::crt_wcsnlen(context.memory, text, bound)
+    }
+
+    pub fn crt_realloc(context: &mut ServiceContext<'_>, address: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_realloc(context.memory, teb, address, size)
+    }
+
+    pub fn crt_calloc(context: &mut ServiceContext<'_>, count: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_calloc(context.memory, teb, count, size)
+    }
+
+    pub fn crt_free(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
+        super::crt::crt_free(context.memory, address)
+    }
+
+    pub fn crt_malloc(context: &mut ServiceContext<'_>, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_malloc(context.memory, teb, size)
+    }
+
+    pub fn query_unbiased_interrupt_time(
+        context: &mut ServiceContext<'_>,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::sysinfo::query_unbiased_interrupt_time_typed(context.state, context.memory, out)
+    }
+
+    pub fn system_time_to_filetime(
+        context: &mut ServiceContext<'_>,
+        system_time: u64,
+        filetime: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::system_time_to_filetime_typed(
+            context.state,
+            context.memory,
+            teb,
+            system_time,
+            filetime,
+        )
+    }
+
+    pub fn filetime_to_system_time(
+        context: &mut ServiceContext<'_>,
+        filetime: u64,
+        system_time: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::filetime_to_system_time_typed(
+            context.state,
+            context.memory,
+            teb,
+            filetime,
+            system_time,
+        )
+    }
+
+    pub fn get_computer_name_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_computer_name_a_typed(context.state, context.memory, teb, buffer, size)
+    }
+
+    pub fn global_memory_status_ex(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::global_memory_status_ex_typed(context.state, context.memory, teb, address)
+    }
+
+    pub fn get_version_ex_a(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_version_ex_a_typed(context.state, context.memory, teb, address)
+    }
+
+    pub fn get_logical_processor_information(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_logical_processor_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            size,
+        )
+    }
+
+    pub fn get_system_info(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        super::sysinfo::get_system_info_typed(context.state, context.memory, out)
+    }
+
+    pub fn get_active_processor_count(
+        _context: &mut ServiceContext<'_>,
+        group: u32,
+    ) -> Outcome<u64> {
+        super::sysinfo::get_active_processor_count_typed(u64::from(group))
+    }
+
+    pub fn get_system_time_precise_as_file_time(
+        context: &mut ServiceContext<'_>,
+        out: u64,
+    ) -> Outcome<u64> {
+        super::sysinfo::get_system_time_precise_as_file_time_typed(
+            context.state,
+            context.memory,
+            out,
+        )
+    }
+
+    pub fn get_system_time(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        super::sysinfo::get_system_time_typed(context.state, context.memory, out)
+    }
+
+    pub fn get_current_processor_number(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::sysinfo::get_current_processor_number_typed()
+    }
+
+    pub fn get_logical_processor_information_ex(
+        context: &mut ServiceContext<'_>,
+        relation: u32,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_logical_processor_information_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            u64::from(relation),
+            buffer,
+            size,
+        )
+    }
+
+    pub fn get_process_affinity_mask(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        process_mask: u64,
+        system_mask: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_process_affinity_mask_typed(
+            context.state,
+            context.memory,
+            teb,
+            process,
+            process_mask,
+            system_mask,
+        )
+    }
+
+    pub fn is_processor_feature_present(
+        _context: &mut ServiceContext<'_>,
+        feature: u32,
+    ) -> Outcome<u64> {
+        super::sysinfo::is_processor_feature_present_typed(u64::from(feature))
+    }
+
+    pub fn set_thread_affinity_mask(
+        context: &mut ServiceContext<'_>,
+        _thread: u64,
+        mask: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::set_thread_affinity_mask_typed(context.state, teb, mask)
+    }
+
+    pub fn get_windows_directory_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u32,
+    ) -> Outcome<u64> {
+        super::sysinfo::get_windows_directory_typed(
+            context.memory,
+            buffer,
+            u64::from(capacity),
+            "c:\\windows",
+        )
+    }
+
+    pub fn get_computer_name_w(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_computer_name_w_typed(context.state, context.memory, teb, buffer, size)
+    }
+
+    pub fn get_system_directory_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u32,
+    ) -> Outcome<u64> {
+        super::sysinfo::get_windows_directory_typed(
+            context.memory,
+            buffer,
+            u64::from(capacity),
+            "c:\\windows\\system32",
+        )
+    }
+
+    pub fn get_version_ex_w(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::get_version_ex_w_typed(context.state, context.memory, teb, address)
+    }
+
+    pub fn create_event_ex(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_event_ex_typed(context.state, teb, attributes, name, flags, access)
+    }
+
+    pub fn set_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::set_or_reset_event_typed(context.state, teb, handle, true)
+    }
+
+    pub fn create_event(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        manual_reset: u64,
+        signaled: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_event_typed(
+            context.state,
+            teb,
+            attributes,
+            manual_reset,
+            signaled,
+            name,
+        )
+    }
+
+    pub fn reset_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::set_or_reset_event_typed(context.state, teb, handle, false)
+    }
+
+    pub fn release_mutex(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::release_mutex_typed(context.state, teb, handle)
+    }
+
+    pub fn create_mutex_ex_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_ex_typed(context.state, teb, attributes, name, flags, access)
+    }
+
+    pub fn create_mutex_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        initial_owner: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_typed(context.state, teb, attributes, initial_owner, name)
+    }
+
+    pub fn create_mutex_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        initial_owner: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_typed(context.state, teb, attributes, initial_owner, name)
+    }
+
+    pub fn create_mutex_ex_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_mutex_ex_typed(context.state, teb, attributes, name, flags, access)
+    }
+
+    pub fn get_disk_free_space_ex(
+        context: &mut ServiceContext<'_>,
+        _root: u64,
+        free_to_user: u64,
+        total: u64,
+        total_free: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            free_to_user,
+            total,
+            total_free,
+        )
+    }
+
+    pub fn set_handle_information(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        _mask: u64,
+        _flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_handle_information_typed(context.state, teb, handle)
+    }
+
+    pub fn get_logical_drives(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let _ = context;
+        super::files::get_logical_drives_typed()
+    }
+
+    pub fn get_drive_type(context: &mut ServiceContext<'_>, _root: u64) -> Outcome<u64> {
+        let _ = context;
+        super::files::get_drive_type_typed()
+    }
+
+    pub fn get_file_size(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        high_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_size_typed(context.state, context.memory, teb, handle, high_out)
+    }
+
+    pub fn flush_file_buffers(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::flush_file_buffers_typed(context.state, teb, handle)
+    }
+
+    pub fn get_file_size_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_size_ex_typed(context.state, context.memory, teb, handle, output)
+    }
+
+    pub fn get_file_time(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        creation_out: u64,
+        access_out: u64,
+        write_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_time_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            creation_out,
+            access_out,
+            write_out,
+        )
+    }
+
+    pub fn set_file_attributes_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        attributes: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_attributes_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            attributes,
+            false,
+        )
+    }
+
+    pub fn get_file_attributes_w(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_attributes_typed(context.state, context.memory, teb, path, false)
+    }
+
+    pub fn get_file_attributes_a(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_attributes_typed(context.state, context.memory, teb, path, true)
+    }
+
+    pub fn get_file_attributes_ex_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        class: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_attributes_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            class,
+            output,
+            false,
+        )
+    }
+
+    pub fn set_file_attributes_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        attributes: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_attributes_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            attributes,
+            true,
+        )
+    }
+
+    pub fn get_file_attributes_ex_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        class: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_attributes_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            class,
+            output,
+            true,
+        )
+    }
+
+    pub fn find_volume_close(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_close_typed(context.state, teb, handle)
+    }
+
+    pub fn find_close(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_close_typed(context.state, teb, handle)
+    }
+
+    pub fn set_file_time(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        creation: u64,
+        access: u64,
+        write: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_time_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            creation,
+            access,
+            write,
+        )
+    }
+
+    pub fn set_system_time(context: &mut ServiceContext<'_>, _time: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_system_time_typed(context.state, teb)
+    }
+
+    pub fn move_file_ex_w(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            flags,
+            false,
+        )
+    }
+
+    pub fn move_file_ex_a(
+        context: &mut ServiceContext<'_>,
+        source: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            source,
+            target,
+            flags,
+            true,
+        )
+    }
+
+    pub fn remove_directory_w(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::remove_directory_typed(context.state, context.memory, teb, path, false)
+    }
+
+    pub fn move_file_a(context: &mut ServiceContext<'_>, source: u64, target: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_typed(context.state, context.memory, teb, source, target, true)
+    }
+
+    pub fn create_directory_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_directory_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            security,
+            false,
+        )
+    }
+
+    pub fn delete_file_w(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::delete_file_typed(context.state, context.memory, teb, path)
+    }
+
+    pub fn move_file_w(context: &mut ServiceContext<'_>, source: u64, target: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::move_file_typed(context.state, context.memory, teb, source, target, false)
+    }
+
+    pub fn create_directory_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_directory_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            security,
+            true,
+        )
+    }
+
+    pub fn remove_directory_a(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::remove_directory_typed(context.state, context.memory, teb, path, true)
+    }
+
+    pub fn unlock_file(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        offset_low: u64,
+        offset_high: u64,
+        length_low: u64,
+        length_high: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::lock_file_plain_typed(
+            context.state,
+            teb,
+            handle,
+            offset_low,
+            offset_high,
+            length_low,
+            length_high,
+            true,
+        )
+    }
+
+    pub fn lock_file(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        offset_low: u64,
+        offset_high: u64,
+        length_low: u64,
+        length_high: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::lock_file_plain_typed(
+            context.state,
+            teb,
+            handle,
+            offset_low,
+            offset_high,
+            length_low,
+            length_high,
+            false,
+        )
+    }
+
+    pub fn lock_file_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        _reserved: u64,
+        length_low: u64,
+        length_high: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::lock_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            flags,
+            length_low,
+            length_high,
+            overlapped,
+        )
+    }
+
+    pub fn unlock_file_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        _reserved: u64,
+        length_low: u64,
+        length_high: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::unlock_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            length_low,
+            length_high,
+            overlapped,
+        )
+    }
+
+    pub fn peek_named_pipe(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        buffer: u64,
+        buffer_size: u64,
+        copied_out: u64,
+        total_out: u64,
+        left_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::peek_named_pipe_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            buffer,
+            buffer_size,
+            copied_out,
+            total_out,
+            left_out,
+        )
+    }
+
+    pub fn set_file_pointer(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        low: u64,
+        high_ptr: u64,
+        method: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_pointer_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            low,
+            high_ptr,
+            method,
+        )
+    }
+
+    pub fn set_file_pointer_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        distance: u64,
+        output: u64,
+        method: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_pointer_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            distance,
+            output,
+            method,
+        )
+    }
+
+    pub fn set_end_of_file(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_end_of_file_typed(context.state, teb, handle)
+    }
+
+    pub fn set_console_cursor_position(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        position: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_cursor_position_typed(context.state, teb, handle, position)
+    }
+
+    pub fn set_console_active_screen_buffer(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_active_screen_buffer_typed(context.state, teb, handle)
+    }
+
+    pub fn get_console_screen_buffer_info(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::get_console_screen_buffer_info_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    pub fn fill_console_output_attribute(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        value: u64,
+        count: u64,
+        position: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::fill_console_output_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            value,
+            count,
+            position,
+            output,
+            true,
+        )
+    }
+
+    pub fn set_console_text_attribute(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        attribute: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_text_attribute_typed(context.state, teb, handle, attribute)
+    }
+
+    pub fn set_console_screen_buffer_size(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::set_console_screen_buffer_size_typed(context.state, teb, handle, size)
+    }
+
+    pub fn fill_console_output_character(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        value: u64,
+        count: u64,
+        position: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::fill_console_output_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            value,
+            count,
+            position,
+            output,
+            false,
+        )
+    }
+
+    pub fn create_console_screen_buffer(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        share: u64,
+        security: u64,
+        flags: u64,
+        reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (access, share);
+        super::console::create_console_screen_buffer_typed(
+            context.state,
+            context.memory,
+            teb,
+            security,
+            flags,
+            reserved,
+        )
+    }
 }

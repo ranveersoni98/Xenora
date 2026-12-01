@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 452 |
+| Services with a declared ABI | 456 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 437 |
-| Unique handler implementations | 393 |
+| Generated adapters | 441 |
+| Unique handler implementations | 397 |
 | Implemented | 141 |
-| Partial | 311 |
+| Partial | 315 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 452 |
-| API-set aliases (not services) | 399 |
+| Conformance-tested through guest dispatch | 456 |
+| API-set aliases (not services) | 403 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -471,3 +471,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_findfirst64i32` | `(input: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for an unreadable pattern, ENOENT for a missing directory or no match, EACCES for an output the guest cannot write, and ENOMEM beyond the snapshot budget, exactly as the CRT error channel documents them |
 | `ucrtbase.dll!_findnext64i32` | `(handle: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for a handle that is not a search, ENOENT when the snapshot is exhausted, and EACCES for an output the guest cannot write, exactly as the CRT error channel documents them |
 | `ucrtbase.dll!_findclose` | `(handle: ptr) -> u64` | partial | with -1 and EBADF for a handle that is not a search, exactly as the CRT error channel documents it |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+import argparse
+import os
+import random
+import struct
+import sys
+
+from decimal import Decimal, localcontext
+
+random.seed(660)
+
+
+def generate_random_float32_in_range(low, high):
+    """Generate a random float32 value within the given integer range."""
+    sign_bit = random.randint(0, 1) << 31
+    exponent_and_mantissa = random.randint(low, high) << 23
+    remaining_mantissa = random.randint(0, (1 << 23) - 1)
+    combined = sign_bit | exponent_and_mantissa | remaining_mantissa
+    return struct.unpack('<f', struct.pack('<I', combined))[0]
+
+
+def write_division_inputs(count, input_bin_path, expected_txt_path):
+    """Generate division arithmetic inputs and decimal-expected output."""
+    anchors = [(1.0, 1.0), (-1.0, 1.0), (1.5, 0.5)]
+    with open(input_bin_path, 'wb') as bin_file, open(expected_txt_path, 'w') as txt_file:
+        for i in range(count):
+            if i < 3:
+                a, b = anchors[i]
+            else:
+                a = generate_random_float32_in_range(115, 139)
+                b = generate_random_float32_in_range(115, 139)
+            bin_file.write(struct.pack('<ff', a, b))
+            with localcontext() as ctx:
+                ctx.prec = 80
+                result = Decimal.from_float(a) / Decimal.from_float(b)
+                txt_file.write(f"{result}\n")
+
+
+def write_power_inputs(count, input_bin_path, expected_txt_path):
+    """Generate power arithmetic inputs and decimal-expected output."""
+    anchors = [(1.0, 0.0), (2.0, 2.0), (0.5, -2.0)]
+    with open(input_bin_path, 'wb') as bin_file, open(expected_txt_path, 'w') as txt_file:
+        for i in range(count):
+            if i < 3:
+                base, exp = anchors[i]
+            else:
+                base = struct.unpack(
+                    '<f',
+                    struct.pack('<f', random.uniform(0.25, 4.0))
+                )[0]
+                exp = struct.unpack(
+                    '<f',
+                    struct.pack('<f', random.uniform(-4, 4))
+                )[0]
+            a, b = base, exp
+            bin_file.write(struct.pack('<ff', a, b))
+            with localcontext() as ctx:
+                ctx.prec = 80
+                result = Decimal.from_float(a) ** Decimal.from_float(b)
+                txt_file.write(f"{result}\n")
+
+
+def validate_cli_arguments(count, input_bin, expected_txt):
+    """Validate command-line arguments for the corpus generator."""
+    if not (1 <= count <= 65536):
+        print("Error: COUNT must be between 1 and 65536", file=sys.stderr)
+        sys.exit(1)
+    if input_bin == expected_txt:
+        print("Error: INPUT_BIN and EXPECTED_TXT must be different paths", file=sys.stderr)
+        sys.exit(1)
+    try:
+        if os.path.exists(input_bin) and os.path.exists(expected_txt):
+            if os.path.samefile(input_bin, expected_txt):
+                print("Error: INPUT_BIN and EXPECTED_TXT must be different paths", file=sys.stderr)
+                sys.exit(1)
+    except OSError:
+        pass
+    if os.path.realpath(input_bin) == os.path.realpath(expected_txt):
+        print("Error: INPUT_BIN and EXPECTED_TXT must be different paths", file=sys.stderr)
+        sys.exit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Generate arithmetic input corpus')
+    parser.add_argument('mode', choices=['divide', 'pow'],
+                        help='Arithmetic operation mode: divide or pow')
+    parser.add_argument('count', type=int,
+                        help='Number of input entries (1 to 65536)')
+    parser.add_argument('input_bin', help='Path to binary input file')
+    parser.add_argument('expected_txt', help='Path to expected text output file')
+    args = parser.parse_args()
+
+    validate_cli_arguments(args.count, args.input_bin, args.expected_txt)
+
+    if args.mode == 'divide':
+        write_division_inputs(args.count, args.input_bin, args.expected_txt)
+    elif args.mode == 'pow':
+        write_power_inputs(args.count, args.input_bin, args.expected_txt)
+
+
+if __name__ == '__main__':
+    main()

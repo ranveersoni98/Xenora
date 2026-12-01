@@ -76,6 +76,38 @@ cargo build --release -p xenora-benchmarks
 MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 ./target/release/xenora-bench --reps 7
 ```
 
+## Metal binary32 intrinsic precision probes
+
+On Apple Silicon with Xcode and Python 3.11 or later, run the four intrinsic
+variants with 4,096 cases each.
+
+```sh
+sh benchmarks/metal_intrinsics/run-precision.sh 4096
+```
+
+The script compiles each Metal source in a separate process with the same host
+math settings and enables Metal API and shader validation. Both variants of an
+operation read the same little-endian binary32 input pairs. The Python generator
+computes the expected value independently with 80-digit decimal arithmetic.
+The analyzer divides each absolute error by the binary32 spacing in the binade
+of the expected result's magnitude and reports it in units in the last place
+(ULP). The script prints the directory under `artifacts/` containing the
+corpora, raw GPU outputs, logs and per-kernel JSON reports.
+
+The following precision measurements were recorded on an Apple M1 Max with
+Metal API and shader validation enabled. They are evidence class A for this
+device and these synthetic inputs.
+
+| Kernel | Largest observed error (ULP) | Cases above 1 ULP |
+| --- | ---: | ---: |
+| Safe division | 0.499889 | 0 |
+| `fast::divide` | 1.741412 | 174 |
+| `precise::pow` | 2.502769 | 1,147 |
+| `exp2(y * log2(x))` using precise functions | 7.361828 | 1,561 |
+
+Use the benchmark protocol above for throughput measurements. The precision
+run keeps validation enabled and uses the launcher only to capture results.
+
 ## Startup distributions
 
 `xenora-bench startup` measures what it costs to get one fixture result from

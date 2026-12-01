@@ -485,6 +485,10 @@ exact revision and known limitations.
   Local translated-service evidence only; no Windows, Xbox hardware, game
   execution or independent-acceptance claim is made (#2041).
 
+- `docs/diagnostics/import-audit/frozen-gap-classification.md` classifies the
+  frozen probe's unresolved imports as already bound, public contracts still
+  missing, or proprietary and unsupported, so offline registry coverage is not
+  presented as guest execution or hardware evidence.
 - Exact static imports for the five existing bounded Universal CRT string
   handlers now resolve through `api-ms-win-crt-string-l1-1-0.dll`, and
   `lstrcmpW` also resolves through the obsolete core-string API-set spelling

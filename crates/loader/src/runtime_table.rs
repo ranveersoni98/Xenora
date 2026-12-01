@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 718] = [
+pub static SERVICES: [ServiceMetadata; 725] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4680,48 +4680,356 @@ pub static SERVICES: [ServiceMetadata; 718] = [
         tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
     },
     ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "OpenProcess",
-        parameters: &[Parameter { name: "access", kind: "u64" }, Parameter { name: "inherit", kind: "u64" }, Parameter { name: "pid", kind: "u64" }],
-        result: "u64",
+        library: "xinput1_3.dll",
+        symbol: "XInputGetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
+        result: "u32",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
-        failure: "0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented",
-        reference: "processthreadsapi.h OpenProcess",
-        tests: &["runtime_snapshot::open_process_and_read_process_memory_see_the_one_process"],
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or output",
+        reference: "xinput.h XInputGetState",
+        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
     },
     ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "ReadProcessMemory",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }, Parameter { name: "dest", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "read_out", kind: "ptr" }],
-        result: "u64",
+        library: "xinput1_4.dll",
+        symbol: "XInputGetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
+        result: "u32",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented",
-        reference: "memoryapi.h ReadProcessMemory",
-        tests: &["runtime_snapshot::open_process_and_read_process_memory_see_the_one_process"],
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or output",
+        reference: "xinput.h XInputGetState",
+        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
     },
     ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "IsWow64Process",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        library: "xinput9_1_0.dll",
+        symbol: "XInputGetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or output",
+        reference: "xinput.h XInputGetState",
+        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or output",
+        reference: "xinput.h XInputGetState",
+        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputSetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or input",
+        reference: "xinput.h XInputSetState",
+        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputSetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or input",
+        reference: "xinput.h XInputSetState",
+        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
+    },
+    ServiceMetadata {
+        library: "xinput9_1_0.dll",
+        symbol: "XInputSetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or input",
+        reference: "xinput.h XInputSetState",
+        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputSetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or input",
+        reference: "xinput.h XInputSetState",
+        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputGetCapabilities",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad flags or output",
+        reference: "xinput.h XInputGetCapabilities",
+        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputGetCapabilities",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad flags or output",
+        reference: "xinput.h XInputGetCapabilities",
+        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
+    },
+    ServiceMetadata {
+        library: "xinput9_1_0.dll",
+        symbol: "XInputGetCapabilities",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad flags or output",
+        reference: "xinput.h XInputGetCapabilities",
+        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetCapabilities",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad flags or output",
+        reference: "xinput.h XInputGetCapabilities",
+        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputEnable",
+        parameters: &[Parameter { name: "enable", kind: "bool32" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never; disabled input reads the documented neutral state",
+        reference: "xinput.h XInputEnable",
+        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputEnable",
+        parameters: &[Parameter { name: "enable", kind: "bool32" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never; disabled input reads the documented neutral state",
+        reference: "xinput.h XInputEnable",
+        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputEnable",
+        parameters: &[Parameter { name: "enable", kind: "bool32" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never; disabled input reads the documented neutral state",
+        reference: "xinput.h XInputEnable",
+        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputGetKeystroke",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
+        reference: "xinput.h XInputGetKeystroke",
+        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputGetKeystroke",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
+        reference: "xinput.h XInputGetKeystroke",
+        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetKeystroke",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
+        reference: "xinput.h XInputGetKeystroke",
+        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputGetBatteryInformation",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
+        reference: "xinput.h XInputGetBatteryInformation",
+        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputGetBatteryInformation",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
+        reference: "xinput.h XInputGetBatteryInformation",
+        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetBatteryInformation",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
+        reference: "xinput.h XInputGetBatteryInformation",
+        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputGetAudioDeviceIds",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_buffer", kind: "ptr" }, Parameter { name: "render_count", kind: "ptr" }, Parameter { name: "capture_buffer", kind: "ptr" }, Parameter { name: "capture_count", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists",
+        reference: "xinput.h XInputGetAudioDeviceIds",
+        tests: &["xinput_services::audio_device_ids_report_the_documented_no_headset_result"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetAudioDeviceIds",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_buffer", kind: "ptr" }, Parameter { name: "render_count", kind: "ptr" }, Parameter { name: "capture_buffer", kind: "ptr" }, Parameter { name: "capture_count", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists",
+        reference: "xinput.h XInputGetAudioDeviceIds",
+        tests: &["xinput_services::audio_device_ids_report_the_documented_no_headset_result"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputGetDSoundAudioDeviceGuids",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_guid", kind: "out<16>" }, Parameter { name: "capture_guid", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result",
+        reference: "xinput.h XInputGetDSoundAudioDeviceGuids",
+        tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
+    },
+    ServiceMetadata {
+        library: "xinput9_1_0.dll",
+        symbol: "XInputGetDSoundAudioDeviceGuids",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_guid", kind: "out<16>" }, Parameter { name: "capture_guid", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result",
+        reference: "xinput.h XInputGetDSoundAudioDeviceGuids",
+        tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "OpenProcessToken",
+        parameters: &[Parameter { name: "process", kind: "ptr" }, Parameter { name: "access", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout",
-        reference: "processthreadsapi.h IsWow64Process",
-        tests: &["runtime_snapshot::nothing_runs_under_wow64"],
+        failure: "0 with ERROR_INVALID_HANDLE for anything but the current-process pseudo-handle, because there is exactly one process",
+        reference: "processthreadsapi.h OpenProcessToken",
+        tests: &["guest_token_user_layout::token_user_reports_a_complete_amd64_header_and_sid"],
     },
     ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "GetProcessTimes",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "creation_out", kind: "ptr" }, Parameter { name: "exit_out", kind: "ptr" }, Parameter { name: "kernel_out", kind: "ptr" }, Parameter { name: "user_out", kind: "ptr" }],
+        library: "advapi32.dll",
+        symbol: "DuplicateToken",
+        parameters: &[Parameter { name: "token", kind: "ptr" }, Parameter { name: "access", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented",
-        reference: "processthreadsapi.h GetProcessTimes",
-        tests: &["runtime_snapshot::the_process_times_of_the_one_process"],
+        failure: "0 with ERROR_INVALID_HANDLE for a token other than the machine's one exactly as documented",
+        reference: "securitybaseapi.h DuplicateToken",
+        tests: &["advapi_token_family::duplicate_and_membership_answer_the_one_identity"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "GetTokenInformation",
+        parameters: &[Parameter { name: "token", kind: "ptr" }, Parameter { name: "class", kind: "u64" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "return_length", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign token, ERROR_INVALID_PARAMETER for a class other than TokenUser and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size written first exactly as documented",
+        reference: "securitybaseapi.h GetTokenInformation",
+        tests: &["guest_token_user_layout::token_user_reports_a_complete_amd64_header_and_sid"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EqualSid",
+        parameters: &[Parameter { name: "left", kind: "ptr" }, Parameter { name: "right", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: a malformed SID on either side answers 0 rather than failing",
+        reference: "securitybaseapi.h EqualSid",
+        tests: &["advapi_token_family::equal_sid_compares_byte_for_byte"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "AccessCheck",
+        parameters: &[Parameter { name: "descriptor", kind: "ptr" }, Parameter { name: "token", kind: "ptr" }, Parameter { name: "desired", kind: "u64" }, Parameter { name: "mapping", kind: "ptr" }, Parameter { name: "privilege_set", kind: "ptr" }, Parameter { name: "privilege_length", kind: "ptr" }, Parameter { name: "granted_out", kind: "ptr" }, Parameter { name: "status_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null structural pointer, ERROR_INVALID_HANDLE for a token other than the machine's one and ERROR_INSUFFICIENT_BUFFER for a short privilege set with the required size written first, exactly as documented",
+        reference: "securitybaseapi.h AccessCheck",
+        tests: &["advapi_token_family::access_check_grants_through_the_generic_mapping"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "CheckTokenMembership",
+        parameters: &[Parameter { name: "token", kind: "ptr" }, Parameter { name: "sid", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a token other than null or the machine's one and ERROR_INVALID_PARAMETER for a null SID or output, exactly as documented",
+        reference: "securitybaseapi.h CheckTokenMembership",
+        tests: &["advapi_token_family::duplicate_and_membership_answer_the_one_identity"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "SetTokenInformation",
+        parameters: &[Parameter { name: "token", kind: "ptr" }, Parameter { name: "class", kind: "u64" }, Parameter { name: "info", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign token and ERROR_NOT_SUPPORTED always: reprogramming the machine's one fixed identity is honestly refused rather than silently accepted",
+        reference: "securitybaseapi.h SetTokenInformation",
+        tests: &["advapi_token_family::set_token_information_is_honestly_unsupported"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -4768,279 +5076,48 @@ pub static SERVICES: [ServiceMetadata; 718] = [
         tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
     },
     ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
-        result: "u32",
+        library: "kernel32.dll",
+        symbol: "OpenProcess",
+        parameters: &[Parameter { name: "access", kind: "u64" }, Parameter { name: "inherit", kind: "u64" }, Parameter { name: "pid", kind: "u64" }],
+        result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or output",
-        reference: "xinput.h XInputGetState",
-        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented",
+        reference: "processthreadsapi.h OpenProcess",
+        tests: &["runtime_snapshot::open_process_and_read_process_memory_see_the_one_process"],
     },
     ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
-        result: "u32",
+        library: "kernel32.dll",
+        symbol: "ReadProcessMemory",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }, Parameter { name: "dest", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "read_out", kind: "ptr" }],
+        result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or output",
-        reference: "xinput.h XInputGetState",
-        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented",
+        reference: "memoryapi.h ReadProcessMemory",
+        tests: &["runtime_snapshot::open_process_and_read_process_memory_see_the_one_process"],
     },
     ServiceMetadata {
-        library: "xinput9_1_0.dll",
-        symbol: "XInputGetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
-        result: "u32",
+        library: "kernel32.dll",
+        symbol: "IsWow64Process",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or output",
-        reference: "xinput.h XInputGetState",
-        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
+        failure: "0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout",
+        reference: "processthreadsapi.h IsWow64Process",
+        tests: &["runtime_snapshot::nothing_runs_under_wow64"],
     },
     ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
-        result: "u32",
+        library: "kernel32.dll",
+        symbol: "GetProcessTimes",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "creation_out", kind: "ptr" }, Parameter { name: "exit_out", kind: "ptr" }, Parameter { name: "kernel_out", kind: "ptr" }, Parameter { name: "user_out", kind: "ptr" }],
+        result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or output",
-        reference: "xinput.h XInputGetState",
-        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputSetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or input",
-        reference: "xinput.h XInputSetState",
-        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputSetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or input",
-        reference: "xinput.h XInputSetState",
-        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
-    },
-    ServiceMetadata {
-        library: "xinput9_1_0.dll",
-        symbol: "XInputSetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or input",
-        reference: "xinput.h XInputSetState",
-        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputSetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or input",
-        reference: "xinput.h XInputSetState",
-        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetCapabilities",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad flags or output",
-        reference: "xinput.h XInputGetCapabilities",
-        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetCapabilities",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad flags or output",
-        reference: "xinput.h XInputGetCapabilities",
-        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
-    },
-    ServiceMetadata {
-        library: "xinput9_1_0.dll",
-        symbol: "XInputGetCapabilities",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad flags or output",
-        reference: "xinput.h XInputGetCapabilities",
-        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetCapabilities",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad flags or output",
-        reference: "xinput.h XInputGetCapabilities",
-        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputEnable",
-        parameters: &[Parameter { name: "enable", kind: "bool32" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never; disabled input reads the documented neutral state",
-        reference: "xinput.h XInputEnable",
-        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputEnable",
-        parameters: &[Parameter { name: "enable", kind: "bool32" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never; disabled input reads the documented neutral state",
-        reference: "xinput.h XInputEnable",
-        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputEnable",
-        parameters: &[Parameter { name: "enable", kind: "bool32" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never; disabled input reads the documented neutral state",
-        reference: "xinput.h XInputEnable",
-        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetKeystroke",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
-        reference: "xinput.h XInputGetKeystroke",
-        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetKeystroke",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
-        reference: "xinput.h XInputGetKeystroke",
-        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetKeystroke",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
-        reference: "xinput.h XInputGetKeystroke",
-        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetBatteryInformation",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
-        reference: "xinput.h XInputGetBatteryInformation",
-        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetBatteryInformation",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
-        reference: "xinput.h XInputGetBatteryInformation",
-        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetBatteryInformation",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
-        reference: "xinput.h XInputGetBatteryInformation",
-        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetAudioDeviceIds",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_buffer", kind: "ptr" }, Parameter { name: "render_count", kind: "ptr" }, Parameter { name: "capture_buffer", kind: "ptr" }, Parameter { name: "capture_count", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists",
-        reference: "xinput.h XInputGetAudioDeviceIds",
-        tests: &["xinput_services::audio_device_ids_report_the_documented_no_headset_result"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetAudioDeviceIds",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_buffer", kind: "ptr" }, Parameter { name: "render_count", kind: "ptr" }, Parameter { name: "capture_buffer", kind: "ptr" }, Parameter { name: "capture_count", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists",
-        reference: "xinput.h XInputGetAudioDeviceIds",
-        tests: &["xinput_services::audio_device_ids_report_the_documented_no_headset_result"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetDSoundAudioDeviceGuids",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_guid", kind: "out<16>" }, Parameter { name: "capture_guid", kind: "out<16>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result",
-        reference: "xinput.h XInputGetDSoundAudioDeviceGuids",
-        tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
-    },
-    ServiceMetadata {
-        library: "xinput9_1_0.dll",
-        symbol: "XInputGetDSoundAudioDeviceGuids",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_guid", kind: "out<16>" }, Parameter { name: "capture_guid", kind: "out<16>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result",
-        reference: "xinput.h XInputGetDSoundAudioDeviceGuids",
-        tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented",
+        reference: "processthreadsapi.h GetProcessTimes",
+        tests: &["runtime_snapshot::the_process_times_of_the_one_process"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -11532,85 +11609,6 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "OpenProcess", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::open_process(&mut context, a0, a1, a2)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "ReadProcessMemory", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let a3 = call.u64(3)?;
-        let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::read_process_memory(&mut context, a0, a1, a2, a3, a4)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "IsWow64Process", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::is_wow64_process(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetProcessTimes", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let a3 = call.u64(3)?;
-        let a4 = call.u64(4)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_process_times(&mut context, a0, a1, a2, a3, a4)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("ucrtbase.dll", "nexttowardf", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.f32(0)?;
-        let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: crate::runtime::Float32 = handlers::nexttowardf(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WaitOnAddress", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let a3 = call.u32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: bool = handlers::wait_on_address(&mut context, a0, a1, a2, a3)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WakeByAddressSingle", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::wake_by_address_single(&mut context, a0)?;
-        Ok(0)
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WakeByAddressAll", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::wake_by_address_all(&mut context, a0)?;
-        Ok(0)
-    });
-    let s = state.clone();
     registry.register_with_status("xinput1_3.dll", "XInputGetState", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
@@ -11848,6 +11846,162 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.out::<16>(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::xinput_get_dsound_audio_device_guids(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "OpenProcessToken", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::open_process_token(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "DuplicateToken", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::duplicate_token(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "GetTokenInformation", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_token_information(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EqualSid", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::equal_sid(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "AccessCheck", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::access_check(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "CheckTokenMembership", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::check_token_membership(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "SetTokenInformation", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_token_information(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "nexttowardf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let a1 = call.f64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::nexttowardf(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WaitOnAddress", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::wait_on_address(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WakeByAddressSingle", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::wake_by_address_single(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WakeByAddressAll", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::wake_by_address_all(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "OpenProcess", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::open_process(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadProcessMemory", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_process_memory(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "IsWow64Process", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::is_wow64_process(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetProcessTimes", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_process_times(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

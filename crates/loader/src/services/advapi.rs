@@ -1106,3 +1106,211 @@ fn access_check_grants_the_one_identity_and_validates_exactly() {
     ];
     assert_eq!(call(&mut memory, &null_sd), 0);
 }
+
+pub(super) fn check_token_membership_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    token: u64,
+    sid: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    if token != 0 && token != MACHINE_TOKEN {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if sid == 0 || output == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut bytes = vec![0u8; MACHINE_SID.len()];
+    memory
+        .read_bytes(sid, &mut bytes)
+        .map_err(ExitReason::MemoryFault)?;
+    let member = u32::from(bytes[..] == MACHINE_SID[..]);
+    memory
+        .write_u32(output, member)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn set_token_information_typed(
+    state: &ServicesState,
+    teb: u64,
+    token: u64,
+) -> Result<u64, ExitReason> {
+    if token != MACHINE_TOKEN {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+pub(super) fn equal_sid_typed(
+    memory: &mut crate::memory::GuestMemory,
+    left: u64,
+    right: u64,
+) -> Result<u64, ExitReason> {
+    let read_sid = |address: u64| -> Option<Vec<u8>> {
+        let revision = memory.read_u8(address).ok()?;
+        let count = memory.read_u8(address + 1).ok()? as u64;
+        if revision != 1 || count > 15 {
+            return None;
+        }
+        let length = 8 + count * 4;
+        let mut bytes = vec![0; length as usize];
+        memory.read_bytes(address, &mut bytes).ok()?;
+        Some(bytes)
+    };
+    let (Some(left), Some(right)) = (read_sid(left), read_sid(right)) else {
+        return Ok(0);
+    };
+    Ok(u64::from(left == right))
+}
+
+pub(super) fn access_check_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    descriptor: u64,
+    token: u64,
+    desired: u64,
+    mapping: u64,
+    privilege_set: u64,
+    privilege_length: u64,
+    granted_out: u64,
+    status_out: u64,
+) -> Result<u64, ExitReason> {
+    if descriptor == 0
+        || mapping == 0
+        || privilege_length == 0
+        || granted_out == 0
+        || status_out == 0
+    {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if token != MACHINE_TOKEN {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    memory
+        .read_u32(descriptor)
+        .map_err(ExitReason::MemoryFault)?;
+    let length = memory
+        .read_u32(privilege_length)
+        .map_err(ExitReason::MemoryFault)?;
+    if privilege_set != 0 && length < 8 {
+        memory
+            .write_u32(privilege_length, 8)
+            .map_err(ExitReason::MemoryFault)?;
+        return state.fail(teb, ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    if privilege_set != 0 {
+        memory
+            .write_u32(privilege_set, 0)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u32(privilege_set + 4, 0)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u32(privilege_length, 8)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    let generic_read = memory.read_u32(mapping).map_err(ExitReason::MemoryFault)?;
+    let generic_write = memory
+        .read_u32(mapping + 4)
+        .map_err(ExitReason::MemoryFault)?;
+    let generic_execute = memory
+        .read_u32(mapping + 8)
+        .map_err(ExitReason::MemoryFault)?;
+    let generic_all = memory
+        .read_u32(mapping + 12)
+        .map_err(ExitReason::MemoryFault)?;
+    let mut granted = desired as u32 & !0xF000_0000;
+    if desired as u32 & 0x8000_0000 != 0 {
+        granted |= generic_read;
+    }
+    if desired as u32 & 0x4000_0000 != 0 {
+        granted |= generic_write;
+    }
+    if desired as u32 & 0x2000_0000 != 0 {
+        granted |= generic_execute;
+    }
+    if desired as u32 & 0x1000_0000 != 0 {
+        granted |= generic_all;
+    }
+    memory
+        .write_u32(granted_out, granted)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(status_out, 1)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn open_process_token_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    process: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    if process != u64::MAX {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    memory
+        .write_u64(output, MACHINE_TOKEN)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn duplicate_token_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    token: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    if token != MACHINE_TOKEN {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    memory
+        .write_u64(output, MACHINE_TOKEN)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+pub(super) fn get_token_information_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    token: u64,
+    class: u64,
+    output: u64,
+    length: u64,
+    return_length: u64,
+) -> Result<u64, ExitReason> {
+    if token != MACHINE_TOKEN {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if class != 1 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    const HEADER_SIZE: usize = 16;
+    const RECORD_SIZE: usize = HEADER_SIZE + MACHINE_SID.len();
+    let short = (length as u32) < RECORD_SIZE as u32;
+    if !short {
+        memory
+            .check_write(output, RECORD_SIZE)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    memory
+        .write_u32(return_length, RECORD_SIZE as u32)
+        .map_err(ExitReason::MemoryFault)?;
+    if short {
+        return state.fail(teb, ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    let mut record = [0; RECORD_SIZE];
+    record[..8].copy_from_slice(&(output + HEADER_SIZE as u64).to_le_bytes());
+    record[HEADER_SIZE..].copy_from_slice(&MACHINE_SID);
+    memory
+        .write_bytes(output, &record)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}

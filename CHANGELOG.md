@@ -8,6 +8,13 @@ exact revision and known limitations.
 
 ### Added
 
+- Added bounded PE32+ resource inspection for original EXE and DLL files,
+  including named and numeric identifiers, language leaves, counted strings,
+  version metadata and identity-only manifests. Original multilingual
+  fixtures exercise parsing and native ARM64 DBT payload readback from a
+  mapped EXE and rebased provisioned DLL. Local tests pass. Independent
+  acceptance and guest Win32 integration remain pending (#2371, #2372).
+
 - Add bounded FLAT/GLOBAL dword and dwordx4 compute memory forms with separate input and output apertures, static alignment and lane-disjoint bounds checks, and a synthetic copy fixture.
 
 - `kernel32.dll` now generates the copy and temporary-name services from the typed runtime-service catalog: `CopyFileW`, `CopyFileA` and `GetTempFileNameA`. The contracts are unchanged: the copy honors the fail-if-exists flag through the shared drive helper, and the temporary name materializes the empty file it reserves with the lowercased three-byte prefix, the guest-or-allocated unique number and the documented refusal ordering. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.

@@ -1666,7 +1666,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     platform_fixture::register(registry, &state);
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
-    startup_info::register(registry, &state);
     process::register(registry, &state);
     threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
@@ -1681,6 +1680,13 @@ pub(crate) mod handlers {
     use crate::softfloat::{Control, F32, F64, square_root};
 
     type Outcome<T> = Result<T, ExitReason>;
+
+    // The startup-information forms live in `services/startup_info.rs` next
+    // to the command-line storage they expose.
+    pub(crate) use super::startup_info::{
+        get_command_line_a, get_command_line_w, get_narrow_winmain, get_startup_info_a,
+        get_startup_info_w, get_wide_winmain,
+    };
 
     // The COM base surface lives in `services/com.rs` so its state and its
     // handlers stay together; the generated adapters still reach them here.

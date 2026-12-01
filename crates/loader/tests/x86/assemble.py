@@ -129,6 +129,9 @@ def cases():
                     f"{op} {reg(10, bits)}, {reg(12, bits)}, {mem(bits)}",
                     f"{op} {reg(2, bits)}, {reg(2, bits)}, {reg(2, bits)}",
                     f"{op} {reg(3, bits)}, {reg(9, bits)}, {reg(15, bits)}"]
+    for bits in (16, 32, 64):
+        out += [f"movbe {reg(3, bits)}, {mem(bits)}", f"movbe {reg(10, bits)}, {mem(bits)}",
+                f"movbe {mem(bits)}, {reg(2, bits)}"]
     for bits in (8, 16, 32, 64):
         out += [f"mov {reg(3, bits)}, {reg(9, bits)}", f"mov {reg(10, bits)}, {mem(bits)}",
                 f"mov {mem(bits)}, {reg(2, bits)}", f"mov {reg(14, bits)}, 0x5a",
@@ -161,11 +164,12 @@ def cases():
     out += ["mov ah, bl", "mov dl, ch", "mov bh, 0x21", "xchg ah, bl", "mov sil, dil",
             "movabs r15, 0x8877665544332211", "mov rcx, -2", "bswap ebx", "bswap r9",
             "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo", "clc", "stc", "cmc", "lahf", "sahf",
-            "nop", "cpuid", "rdtsc", "nop dword ptr [rax + 8]", "pause", "lfence", "mfence", "sfence", "fninit",
+            "nop", "endbr32", "endbr64", "cpuid", "rdtsc", "rdtscp", "nop dword ptr [rax + 8]", "pause", "lfence", "mfence", "sfence", "fninit",
             *[f"{name} {mem(8)}" for name in ("prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2")],
             f"movnti {mem(32)}, ebx", f"movnti {mem(64)}, rbx",
             f"movnti {mem(32)}, r9d", f"movnti {mem(64)}, r14", "push r9", "push rbx", "push -5", "push 0x12345678",
-            f"push {mem(64)}", "pop rbx", "pop r12", f"pop {mem(64)}", "leave"]
+            f"push {mem(64)}", "pop rbx", "pop r12", f"pop {mem(64)}", "leave",
+            "pushfq", "popfq"]
     # The accumulator short form of XCHG: 91..97, and 90 with REX.B.
     for index in range(1, 16):
         bits = (16, 32, 64)[index % 3]

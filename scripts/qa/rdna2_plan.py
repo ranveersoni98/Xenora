@@ -174,9 +174,9 @@ def _declared_ops(registry: dict[str, Any]) -> set[str]:
 
 def _batch_for(family: str, family_rule_names: list[str], ops: set[str]) -> tuple[str, int, str]:
     """Return (batch_id, priority_rank, status). Lower rank is higher priority."""
-    if family_rule_names and ops:
+    if len(family_rule_names) == 1 and ops:
         return f"batch-{family.lower()}-reuse-primitives", 0, "reuse-primitives"
-    if family_rule_names:
+    if len(family_rule_names) == 1:
         return f"batch-{family.lower()}-needs-primitives", 1, "needs-primitives"
     return f"batch-{family.lower()}-needs-operand-rules", 2, "needs-operand-rules"
 
@@ -245,6 +245,10 @@ def classify_unsupported(
         missing_rules = []
         if not family_rule_names:
             missing_rules.append(f"no operand_rules for family {family}")
+        elif len(family_rule_names) > 1:
+            missing_rules.append(
+                f"ambiguous operand_rules for family {family}: {', '.join(sorted(family_rule_names))}"
+            )
         widths = sorted(family_widths.get(family, []))
         types = sorted(family_types.get(family, []))
         layout = family_rule_names[0] if len(family_rule_names) == 1 else None

@@ -155,6 +155,16 @@ fn truncate(value: u128, bits: u32) -> u128 {
     value % (1u128 << bits)
 }
 
+/// Reverse the bytes of the low `bits`, following MOVBE's memory ordering.
+fn reverse_bytes(value: u128, bits: u32) -> u128 {
+    let bytes = bits / 8;
+    let mut out = 0u128;
+    for index in 0..bytes {
+        out += ((value >> (8 * index)) & 0xFF) << (8 * (bytes - 1 - index));
+    }
+    out
+}
+
 fn bit(value: u128, index: u32) -> bool {
     (value / (1u128 << index)) % 2 == 1
 }
@@ -360,6 +370,12 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
         return Outcome::Done(none);
     }
     match name {
+        "movbe" => {
+            let bits = bits_of(places[0]);
+            let value = reverse_bytes(read(m, places[1], bits), bits);
+            write(m, places[0], value);
+            Outcome::Done(none)
+        }
         "add" | "adc" | "sub" | "sbb" | "cmp" => {
             let (a, b) = (read(m, places[0], bits), read(m, places[1], bits));
             let carry = m.flags.cf && matches!(name, "adc" | "sbb");
@@ -1032,8 +1048,8 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
         // The fences order memory accesses and compute nothing. PREFETCHh is a
         // cache hint: an implementation may ignore it, and Xenora accesses no
         // memory for it, so its architectural result is no change at all.
-        "nop" | "pause" | "lfence" | "mfence" | "sfence" | "prefetchnta" | "prefetcht0"
-        | "prefetcht1" | "prefetcht2" => Outcome::Done(none),
+        "nop" | "endbr32" | "endbr64" | "pause" | "lfence" | "mfence" | "sfence"
+        | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2" => Outcome::Done(none),
         "fninit" => {
             // Intel SDM Vol. 2A, "FINIT/FNINIT", Operation: FPUControlWord :=
             // 037FH, FPUStatusWord := 0, FPUTagWord := FFFFH. Nothing else here
@@ -1045,17 +1061,17 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             // Xenora's guest CPUID contract, restated: leaf 0 reports basic
             // leaf 7 and the vendor "Xenora guest"; leaf 1 reports TSC (EDX
             // bit 4), CX8 (EDX bit 8), CMOV (EDX bit 15), CMPXCHG16B (ECX bit
-            // 13) and POPCNT (ECX bit 23); leaf 7 subleaf 0 reports only the
-            // complete BMI1 family (EBX bit 3), with EAX zero as the highest
+            // 13), MOVBE (ECX bit 22) and POPCNT (ECX bit 23); leaf 7 subleaf
+            // 0 reports the complete BMI1 and BMI2 families (EBX bits 3 and 8), with EAX zero as the highest
             // subleaf; leaves 2 through 6 are zero; LAHF/SAHF, LZCNT and long
-            // mode appear in leaf 0x8000_0001.
+            // mode and RDTSCP appear in leaf 0x8000_0001.
             let word = |text: &[u8; 4]| u32::from_le_bytes(*text);
             let values = match m.gpr[RAX] as u32 {
                 0 => [7, word(b"Xeno"), word(b"uest"), word(b"ra g")],
-                1 => [0, 0, 1 << 13 | 1 << 23, 1 << 4 | 1 << 8 | 1 << 15],
-                7 if m.gpr[RCX] as u32 == 0 => [0, 1 << 3, 0, 0],
+                1 => [0, 0, 1 << 13 | 1 << 22 | 1 << 23, 1 << 4 | 1 << 8 | 1 << 15],
+                7 if m.gpr[RCX] as u32 == 0 => [0, (1 << 3) | (1 << 8), 0, 0],
                 0x8000_0000 => [0x8000_0001, 0, 0, 0],
-                0x8000_0001 => [0, 0, 1 | 1 << 5, 1 << 29],
+                0x8000_0001 => [0, 0, 1 | 1 << 5, 1 << 27 | 1 << 29],
                 _ => [0; 4],
             };
             // EAX, EBX, ECX and EDX, each zero-extended.
@@ -1064,13 +1080,18 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             }
             Outcome::Done(none)
         }
-        "rdtsc" => {
-            // Intel SDM Vol. 2B, "RDTSC": EDX takes the high-order 32 bits of
-            // the counter and EAX the low-order 32, and the high-order 32 bits
-            // of RAX and RDX are cleared. Xenora's counter then counts this
-            // read, modulo 2^64.
+        "rdtsc" | "rdtscp" => {
+            // Intel SDM Vol. 2B, "RDTSC" and "RDTSCP": EDX takes the
+            // high-order 32 bits of the counter and EAX the low-order 32, and
+            // the high-order 32 bits of RAX and RDX are cleared. Xenora's
+            // counter then counts this read, modulo 2^64.
             m.gpr[0] = m.tsc % (1 << 32);
             m.gpr[2] = m.tsc / (1 << 32);
+            if name == "rdtscp" {
+                // RDTSCP also returns IA32_TSC_AUX in ECX. Xenora's documented
+                // contract fixes that synthetic value to zero, so the write clears RCX.
+                m.gpr[1] = 0;
+            }
             m.tsc = m.tsc.wrapping_add(1);
             Outcome::Done(none)
         }
@@ -1083,6 +1104,36 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             m.gpr[4] += 8;
             let value = u128::from(m.top);
             write(m, places[0], value);
+            Outcome::Done(none)
+        }
+        // SDM Vol. 2B PUSHF/PUSHFD/PUSHFQ and POPF/POPFD/POPFQ: RFLAGS bits
+        // CF 0, PF 2, AF 4, ZF 6, SF 7 and OF 11. Bit 1 is reserved and reads
+        // as one. DF (bit 10) is not compared by this harness and starts clear,
+        // so PUSHFQ stores it as zero; `pushfq_and_popfq_run_on_the_dbt_shared_semantics`
+        // in `src/dbt.rs` covers it. The other bits of a popped word are ignored.
+        "pushfq" => {
+            let f = m.flags;
+            m.pushed = 1 << 1
+                | u64::from(f.cf)
+                | u64::from(f.pf) << 2
+                | u64::from(f.af) << 4
+                | u64::from(f.zf) << 6
+                | u64::from(f.sf) << 7
+                | u64::from(f.of) << 11;
+            m.gpr[4] -= 8;
+            Outcome::Done(none)
+        }
+        "popfq" => {
+            m.gpr[4] += 8;
+            let word = m.top;
+            m.flags = Flags {
+                cf: word & 1 != 0,
+                pf: word & 1 << 2 != 0,
+                af: word & 1 << 4 != 0,
+                zf: word & 1 << 6 != 0,
+                sf: word & 1 << 7 != 0,
+                of: word & 1 << 11 != 0,
+            };
             Outcome::Done(none)
         }
         "leave" => {
@@ -1243,7 +1294,7 @@ fn every_fixture_instruction_matches_the_reference_in_both_engines() {
                 "{text} from {cpu:x?}"
             );
             assert_eq!(bytes(&dbt_memory), bytes(&memory), "{text}");
-            // Only RDTSC moves the counter, also when an instruction faults.
+            // Only RDTSC/RDTSCP moves the counter, also when an instruction faults.
             for (engine, counter) in [
                 ("interpreter", memory.time_stamp_counter()),
                 ("DBT", dbt_memory.time_stamp_counter()),
@@ -2361,8 +2412,6 @@ fn crc32_reads_exactly_its_source_and_changes_only_its_destination() {
 #[test]
 fn crc32_neighbours_are_rejected() {
     let rejected: &[&[u8]] = &[
-        &[0x0F, 0x38, 0xF0, 0x03],             // movbe eax, [rbx]
-        &[0x66, 0x0F, 0x38, 0xF1, 0x03],       // movbe [rbx], ax
         &[0xF3, 0x0F, 0x38, 0xF1, 0xC1],       // F3 selects no such form
         &[0xF2, 0xF3, 0x0F, 0x38, 0xF1, 0xC1], // both repeat prefixes
         &[0xF0, 0xF2, 0x0F, 0x38, 0xF1, 0x03], // LOCK

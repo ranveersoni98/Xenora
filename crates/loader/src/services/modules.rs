@@ -159,6 +159,12 @@ pub(crate) struct DynamicModuleRegistration {
     /// TLS callbacks and its `DllMain`, captured at load time. `None` for a
     /// module without detach initializers.
     pub detach: Option<DetachInit>,
+    /// Bases of the other members of this module's load batch, in
+    /// registration order, recorded only on the batch root. The closure is
+    /// batch-private because sharing a resident dependency across independent
+    /// roots is refused before mutation, so the root's unload cascades
+    /// through exactly this list in reverse order.
+    pub batch_members: Vec<u64>,
 }
 
 /// Guest entry points one dynamic module runs when it unloads, in load-order
@@ -226,6 +232,7 @@ struct DynamicModule {
     size: u32,
     exports: Option<ExportTable>,
     detach: Option<DetachInit>,
+    batch_members: Vec<u64>,
 }
 
 /// Register a prepared guest image in the process module catalog. This is the
@@ -262,21 +269,6 @@ impl References {
             *count = next;
         }
         next.is_some()
-    }
-
-    /// Remove the process-resident pin of one handle, keeping any count.
-    fn unpin(&mut self, handle: u64) {
-        self.pinned.remove(&handle);
-    }
-
-    /// Retract the reference a failed dynamic attach never published. The
-    /// image stays mapped and catalogued — memory is never reclaimed — but
-    /// with neither a count nor a pin it is invisible to `GetModuleHandle`
-    /// and `GetProcAddress`, matching the loaded-ness a failed `DllMain`
-    /// attach would leave on Windows.
-    fn retract(&mut self, handle: u64) {
-        self.counts.remove(&handle);
-        self.pinned.remove(&handle);
     }
 }
 
@@ -409,13 +401,21 @@ impl Modules {
     /// This is a deliberate process-resident deviation rather than emulation
     /// of Windows loader reference-count teardown.
     #[allow(dead_code)] // Reached through the crate-internal registration hook for #923.
-    fn register_dynamic(
+    /// Every registration check that does not require mutating the catalog.
+    /// The LoadLibrary integration runs this for a whole batch before the
+    /// memory transaction, so a registration failure can never leave prepared
+    /// memory behind; execution is single-threaded and cooperative, so the
+    /// validation stays exact through the registration itself.
+    fn validate_dynamic_registration(
         &self,
-        registration: DynamicModuleRegistration,
-    ) -> Result<u64, DynamicModuleRegistrationError> {
-        let name = registration.name;
-        if let Err(reason) = validate_file_name(&name) {
-            return Err(DynamicModuleRegistrationError::InvalidName { name, reason });
+        registration: &DynamicModuleRegistration,
+    ) -> Result<(), DynamicModuleRegistrationError> {
+        let name = &registration.name;
+        if let Err(reason) = validate_file_name(name) {
+            return Err(DynamicModuleRegistrationError::InvalidName {
+                name: name.clone(),
+                reason,
+            });
         }
         let canonical_name = name.to_ascii_lowercase();
         let base = registration.base;
@@ -430,22 +430,24 @@ impl Modules {
             return Err(DynamicModuleRegistrationError::BaseCollision { base });
         }
         if self.names.contains_key(&canonical_name) {
-            return Err(DynamicModuleRegistrationError::NameCollision { name });
+            return Err(DynamicModuleRegistrationError::NameCollision { name: name.clone() });
         }
         if let Some(table) = &registration.exports {
             for entry in &table.entries {
                 if let ExportTarget::ExportRva(rva) = entry.target
                     && rva >= size
                 {
-                    return Err(DynamicModuleRegistrationError::ExportOutsideImage { name, rva });
+                    return Err(DynamicModuleRegistrationError::ExportOutsideImage {
+                        name: name.clone(),
+                        rva,
+                    });
                 }
             }
         }
 
-        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
-        let mut references = self.references.lock().expect("module references");
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
         if dynamic.by_name.contains_key(&canonical_name) {
-            return Err(DynamicModuleRegistrationError::NameCollision { name });
+            return Err(DynamicModuleRegistrationError::NameCollision { name: name.clone() });
         }
         let overlaps = dynamic.modules.iter().any(|module| {
             let existing_end = module.base + u64::from(module.size);
@@ -454,43 +456,64 @@ impl Modules {
         if overlaps || dynamic.by_base.contains_key(&base) {
             return Err(DynamicModuleRegistrationError::BaseCollision { base });
         }
+        Ok(())
+    }
 
+    /// Validate a whole batch of registrations, including collisions between
+    /// the batch's own members, before any memory mutation.
+    pub(crate) fn validate_dynamic_batch(
+        &self,
+        registrations: &[DynamicModuleRegistration],
+    ) -> Result<(), DynamicModuleRegistrationError> {
+        for registration in registrations {
+            self.validate_dynamic_registration(registration)?;
+        }
+        for (index, registration) in registrations.iter().enumerate() {
+            let canonical = registration.name.to_ascii_lowercase();
+            for other in &registrations[index + 1..] {
+                if other.name.to_ascii_lowercase() == canonical {
+                    return Err(DynamicModuleRegistrationError::NameCollision {
+                        name: registration.name.clone(),
+                    });
+                }
+                let end = registration.base + u64::from(registration.size);
+                let other_end = other.base + u64::from(other.size);
+                if registration.base < other_end && other.base < end {
+                    return Err(DynamicModuleRegistrationError::BaseCollision {
+                        base: registration.base,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn register_dynamic(
+        &self,
+        registration: DynamicModuleRegistration,
+    ) -> Result<u64, DynamicModuleRegistrationError> {
+        self.validate_dynamic_registration(&registration)?;
+        let canonical_name = registration.name.to_ascii_lowercase();
+        let base = registration.base;
+        let size = registration.size;
+
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        let mut references = self.references.lock().expect("module references");
         let index = dynamic.modules.len();
         dynamic.by_name.insert(canonical_name.clone(), index);
         dynamic.by_base.insert(base, index);
         dynamic.modules.push(DynamicModule {
-            name,
+            name: registration.name,
             base,
             size,
             exports: registration.exports,
             detach: registration.detach,
+            batch_members: registration.batch_members,
         });
+        // One count is the batch's own reference, matching Windows per-load
+        // counting; batch modules are no longer pinned process-resident.
         references.counts.insert(base, 1);
-        references.pinned.insert(base);
         Ok(base)
-    }
-
-    /// Undo the reference publication of [`Modules::register_dynamic`] for a
-    /// module batch whose initialization failed. The catalog entries stay —
-    /// the memory is process-resident — so a later load of the same name
-    /// fails its registration collision check rather than double-mapping.
-    pub(crate) fn retract_dynamic_reference(&self, base: u64) {
-        self.references
-            .lock()
-            .expect("module references")
-            .retract(base);
-    }
-
-    /// Remove the process-resident pin of a freshly registered module. The
-    /// LoadLibrary integration unpins exactly the root the guest receives:
-    /// dependency modules keep their pin in this iteration because reference
-    /// tracking across a batch is not yet implemented, so they stay resident
-    /// for the process lifetime rather than dangling inside a consumer.
-    pub(crate) fn unpin_dynamic_reference(&self, base: u64) {
-        self.references
-            .lock()
-            .expect("module references")
-            .unpin(base);
     }
 
     /// Whether a base belongs to the dynamic catalog.
@@ -502,10 +525,17 @@ impl Modules {
             .contains_key(&base)
     }
 
-    /// Remove one dynamic module from the catalog, returning its logical
-    /// name. The name becomes available for a fresh load again. The caller
-    /// releases the image memory in the same service invocation, so no guest
-    /// observation can separate the two.
+    /// Batch members recorded on a batch root, in registration order.
+    pub(crate) fn batch_members(&self, base: u64) -> Vec<u64> {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        dynamic
+            .by_base
+            .get(&base)
+            .and_then(|index| dynamic.modules.get(*index))
+            .map(|module| module.batch_members.clone())
+            .unwrap_or_default()
+    }
+
     /// Detach initializers of one dynamic module, when it registered any.
     pub(crate) fn detach_init(&self, base: u64) -> Option<DetachInit> {
         let dynamic = self.dynamic.lock().expect("dynamic module catalog");
@@ -513,6 +543,42 @@ impl Modules {
         dynamic.modules.get(index)?.detach.clone()
     }
 
+    /// Drop every reference-counting trace of one module: its load count and
+    /// any process-resident pin. Used by teardown paths that remove the
+    /// catalog entry — leaving either behind would leak invisible entries
+    /// keyed by a base a later unrelated load can reuse.
+    pub(crate) fn clean_references(&self, base: u64) {
+        let mut references = self.references.lock().expect("module references");
+        references.counts.remove(&base);
+        references.pinned.remove(&base);
+    }
+
+    /// Add one reference of a live module, mirroring what an already loaded
+    /// `LoadLibrary` does. Crate-internal: the cascade test uses it to model
+    /// a dependency the guest separately loaded.
+    #[allow(dead_code)] // Test-only modeling seam until resident sharing loads count.
+    pub(crate) fn increment_count(&self, base: u64) -> bool {
+        let mut references = self.references.lock().expect("module references");
+        references.add(base)
+    }
+
+    /// Drop one reference of a live module and report the remaining count.
+    /// Used by the unload cascade, which owns the only batch reference.
+    pub(crate) fn decrement_count(&self, base: u64) -> Option<u32> {
+        let mut references = self.references.lock().expect("module references");
+        let count = references.counts.get_mut(&base)?;
+        *count -= 1;
+        let remaining = *count;
+        if remaining == 0 {
+            references.counts.remove(&base);
+        }
+        Some(remaining)
+    }
+
+    /// Remove one dynamic module from the catalog, returning its logical
+    /// name. The name becomes available for a fresh load again. The caller
+    /// releases the image memory in the same service invocation, so no guest
+    /// observation can separate the two.
     pub(crate) fn remove_dynamic(&self, base: u64) -> Option<String> {
         let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
         let index = dynamic.by_base.get(&base).copied()?;
@@ -846,7 +912,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 let keys = modules.runtime_keys.as_ref().expect("runtime service keys");
                 let preparation =
                     match crate::module_runtime::prepare_runtime_module_load(
-                        &store, &canonical, keys, tls_base, memory,
+                        &store, &canonical, keys, modules, tls_base, memory,
                     ) {
                         Ok(preparation) => preparation,
                         Err(error) => {
@@ -895,11 +961,30 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         init.tls_callbacks.push(call.entry);
                     }
                 }
+                let all_bases: Vec<u64> = preparation
+                    .registrations
+                    .iter()
+                    .map(|(_, base, _, _)| *base)
+                    .collect();
                 for (name, base, size, exports) in preparation.registrations {
                     let detach = detach_inits
                         .get(&base)
                         .filter(|init| init.dll_main != 0)
                         .cloned();
+                    // The root records the batch membership in registration
+                    // order — dependency-first — so its unload cascades in a
+                    // valid reverse topological order. The closure is
+                    // batch-private because resident-dependency sharing is
+                    // refused before mutation.
+                    let batch_members = if base == preparation.root_handle {
+                        all_bases
+                            .iter()
+                            .copied()
+                            .filter(|member| *member != base)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     if modules
                         .register_dynamic(crate::services::modules::DynamicModuleRegistration {
                             name,
@@ -907,17 +992,21 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             size,
                             exports,
                             detach,
+                            batch_members,
                         })
                         .is_err()
                     {
                         return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
                     }
                 }
-                // Exactly the root the guest receives is unpinned: it unloads
-                // when its count reaches zero. Dependency modules keep their
-                // process-resident pin until inter-module reference tracking
-                // exists.
-                modules.unpin_dynamic_reference(preparation.root_handle);
+                // Static TLS replication publishes with the catalog: workers
+                // created afterwards initialize correct storage for the
+                // runtime-loaded modules through the shared template list.
+                state.append_static_tls_templates(preparation.tls_templates.clone());
+                // Batch modules carry no process-resident pin: one count is
+                // the batch's own reference, so the root unloads when the
+                // guest's count reaches zero and the cascade then drops the
+                // batch reference of every member in reverse order.
                 let mut calls: std::collections::VecDeque<_> = preparation.initializers.into();
                 match calls.pop_front() {
                     None => Ok(CallbackStart::Return(preparation.root_handle)),
@@ -928,7 +1017,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             pending_dll_main: first.dll_main,
                             state: Arc::clone(&load_state),
                             catalog: catalog_handle,
+                            tls_templates: state.static_tls_templates_shared(),
                             bases,
+                            initialized: Vec::new(),
+                            in_flight: first.args[0],
+                            unwinding: false,
                         };
                         Ok(CallbackStart::Call {
                             task: Box::new(task),
@@ -1010,9 +1103,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             // A dynamic module whose last reference is gone unloads for real.
             // Its detach sequence runs first — TLS callbacks, then DllMain,
             // each with the detach reason — and the teardown happens only
-            // when the sequence completes. Dependency modules keep their
-            // process-resident pin, so only an explicitly unpinned root can
-            // reach this path.
+            // when the sequence completes. Batch members carry no pin: the
+            // cascade drops their batch references as the walk reaches them.
             let mut calls: std::collections::VecDeque<crate::module_runtime::InitializerCall> =
                 std::collections::VecDeque::new();
             if let Some(init) = modules.detach_init(args.rcx) {
@@ -1031,18 +1123,83 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     });
                 }
             }
+            let cascade = modules.batch_members(args.rcx);
             match calls.pop_front() {
                 None => {
-                    // No detach initializers: the teardown is immediate.
+                    // The root has no detach initializers: its teardown is
+                    // immediate. Withdraw its static TLS templates and walk
+                    // batch members in reverse topological order, dropping one
+                    // batch reference per member. Members reaching zero without
+                    // detach initializers tear down synchronously — unobservable,
+                    // since no guest code runs; the first zeroed member that
+                    // bears detach initializers takes over as the callback
+                    // task, and the members after it keep their counts for
+                    // the task's own cascade walk.
+                    release_state.remove_static_tls_templates_for(args.rcx);
                     let _name = modules.remove_dynamic(args.rcx);
                     memory.release_module_image(args.rcx);
-                    Ok(crate::imports::CallbackStart::Return(1))
+                    let mut remaining = cascade;
+                    let mut task_base = None;
+                    let mut queue: std::collections::VecDeque<
+                        crate::module_runtime::InitializerCall,
+                    > = std::collections::VecDeque::new();
+                    while let Some(member) = remaining.pop() {
+                        if modules.decrement_count(member) != Some(0) {
+                            continue;
+                        }
+                        let init = modules.detach_init(member);
+                        let has_detach = init.as_ref().is_some_and(|init| {
+                            init.dll_main != 0 || !init.tls_callbacks.is_empty()
+                        });
+                        if !has_detach {
+                            release_state.remove_static_tls_templates_for(member);
+                            let _name = modules.remove_dynamic(member);
+                            memory.release_module_image(member);
+                            continue;
+                        }
+                        let init = init.expect("detach initializers present");
+                        for callback in &init.tls_callbacks {
+                            queue.push_back(crate::module_runtime::InitializerCall {
+                                entry: *callback,
+                                args: [member, 0, 0, 0],
+                                dll_main: false,
+                            });
+                        }
+                        if init.dll_main != 0 {
+                            queue.push_back(crate::module_runtime::InitializerCall {
+                                entry: init.dll_main,
+                                args: [member, 0, 0, 0],
+                                dll_main: true,
+                            });
+                        }
+                        task_base = Some(member);
+                        break;
+                    }
+                    match (task_base, queue.pop_front()) {
+                        (Some(base), Some(first)) => {
+                            let task = crate::module_runtime::RuntimeUnloadTask {
+                                calls: queue,
+                                base,
+                                catalog: catalog_handle,
+                                tls_templates: release_state.static_tls_templates_shared(),
+                                cascade: remaining,
+                            };
+                            Ok(crate::imports::CallbackStart::Call {
+                                task: Box::new(task),
+                                entry: first.entry,
+                                args: first.args,
+                            })
+                        }
+                        _ => Ok(crate::imports::CallbackStart::Return(1)),
+                    }
                 }
                 Some(first) => {
                     let task = crate::module_runtime::RuntimeUnloadTask {
                         calls,
                         base: args.rcx,
                         catalog: catalog_handle,
+                        tls_templates: release_state.static_tls_templates_shared(),
+                        cascade,
                     };
                     Ok(crate::imports::CallbackStart::Call {
                         task: Box::new(task),
@@ -1199,6 +1356,41 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_tls_templates_enter_and_leave_the_replication_list() {
+        let state = crate::services::ServicesState::new(Arc::new(MockClock::new(0)));
+        let package_template = crate::module_tls::StaticTlsTemplate {
+            tls_index: 0,
+            template_start: 0x1800,
+            template_len: 4,
+            total_size: 8,
+            owner_base: 0,
+        };
+        state.set_static_tls_templates(vec![package_template]);
+        let runtime_template = crate::module_tls::StaticTlsTemplate {
+            tls_index: 1,
+            template_start: 0x2800,
+            template_len: 4,
+            total_size: 8,
+            owner_base: 0x180_0000_0000,
+        };
+        state.append_static_tls_templates(vec![runtime_template]);
+        // Both templates replicate: a worker created now initializes the
+        // runtime module's static TLS as well as the package's.
+        let templates = state.static_tls_templates();
+        assert_eq!(templates.len(), 2);
+        assert!(templates.iter().any(|t| t.owner_base == 0x180_0000_0000));
+        // Unloading the module withdraws exactly its own templates; the
+        // initial package template (owner zero) is process-permanent.
+        state.remove_static_tls_templates_for(0x180_0000_0000);
+        let templates = state.static_tls_templates();
+        assert_eq!(templates.len(), 1);
+        assert!(templates.iter().all(|t| t.owner_base == 0));
+        // Removing a zero owner is a no-op by construction.
+        state.remove_static_tls_templates_for(0);
+        assert_eq!(state.static_tls_templates().len(), 1);
+    }
+
     use super::*;
     use crate::cpu::{CpuState, Register};
     use crate::imports::Win64Args;
@@ -1461,6 +1653,8 @@ mod tests {
                     exports: Some(provider_exports),
 
                     detach: None,
+
+                    batch_members: Vec::new(),
                 },
             )
             .unwrap(),
@@ -1476,6 +1670,8 @@ mod tests {
                     exports: Some(forwarder_exports),
 
                     detach: None,
+
+                    batch_members: Vec::new(),
                 },
             )
             .unwrap(),
@@ -1674,12 +1870,14 @@ mod tests {
         assert_eq!(&name[..12], b"Provider.dll");
         assert_eq!(name[12], 0);
 
-        // Xenora has no unloading yet: freeing the loader-owned reference does
-        // not make the pinned process-resident image disappear.
+        // Dynamic batch modules are no longer pinned: the registration count
+        // is the batch's own reference, so freeing it reaches zero and the
+        // module unloads — GetModuleHandle then fails, and a second free is
+        // an invalid handle.
         assert_eq!(free_library_service(&registry, &mut memory, provider), 1);
         assert_eq!(
             call_service(&registry, &mut memory, "GetModuleHandleA", 0x30000, 0, 0),
-            PROVIDER_BASE
+            0
         );
         assert_eq!(free_library_service(&registry, &mut memory, provider), 0);
     }
@@ -1705,6 +1903,8 @@ mod tests {
             exports,
 
             detach: None,
+
+            batch_members: Vec::new(),
         };
         register_dynamic_module(
             &registry,
@@ -1792,6 +1992,8 @@ mod tests {
                     exports: Some(exports),
 
                     detach: None,
+
+                    batch_members: Vec::new(),
                 },
             )
             .unwrap();
@@ -1910,7 +2112,7 @@ mod tests {
     }
 
     #[test]
-    fn retracted_dynamic_reference_hides_a_failed_attach() {
+    fn unwound_dynamic_module_leaves_no_catalog_or_memory_state() {
         let mut registry = ImportRegistry::new();
         registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
         register_standard_services(
@@ -1929,18 +2131,80 @@ mod tests {
                 exports: None,
 
                 detach: None,
+
+                batch_members: Vec::new(),
             })
             .expect("fresh registration");
-        let memory = GuestMemory::new();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .reserve_module_image_span(base, base + 0x1000)
+            .unwrap();
         {
             let catalog = modules.get().expect("built-in module catalog");
             let references = catalog.references.lock().expect("module references");
             assert!(references.is_loaded(&memory, base));
         }
+        // The failed-attach unwind path: catalog removal, then memory release.
         let catalog = modules.get().expect("built-in module catalog");
-        catalog.retract_dynamic_reference(base);
+        assert_eq!(
+            catalog.remove_dynamic(base).as_deref(),
+            Some("synthetic_failed.dll")
+        );
+        assert!(memory.release_module_image(base));
+        // The name no longer resolves anywhere, and the memory is gone.
+        assert!(
+            catalog
+                .handle_for_normalized("synthetic_failed.dll")
+                .is_none()
+        );
+        assert!(memory.read_u64(base).is_err());
+        // The name can register again: the batch is fully unwound.
+        assert!(
+            catalog
+                .register_dynamic(crate::services::modules::DynamicModuleRegistration {
+                    name: "synthetic_failed.dll".to_owned(),
+                    base,
+                    size: 0x1000,
+                    exports: None,
+                    detach: None,
+                    batch_members: Vec::new(),
+                })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn clean_references_drops_count_and_pin() {
+        let mut registry = ImportRegistry::new();
+        registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+        let modules = registry.module_catalog.clone();
+        let base = 0x180_0000_0000u64;
+        modules
+            .register_dynamic_module(crate::services::modules::DynamicModuleRegistration {
+                name: "synthetic_clean.dll".to_owned(),
+                base,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+                batch_members: Vec::new(),
+            })
+            .expect("fresh registration");
+        let catalog = modules.get().expect("built-in module catalog");
+        {
+            let references = catalog.references.lock().expect("module references");
+            assert!(references.counts.contains_key(&base));
+        }
+        catalog.clean_references(base);
         let references = catalog.references.lock().expect("module references");
-        assert!(!references.is_loaded(&memory, base));
+        assert!(!references.counts.contains_key(&base));
+        assert!(!references.pinned.contains(&base));
     }
 
     #[test]

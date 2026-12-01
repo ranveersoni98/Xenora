@@ -140,25 +140,6 @@ pub(super) fn register_math_primitives(registry: &mut ImportRegistry) {
         );
         registry.alias(MATH_API, UCRT, symbol);
     }
-    registry.register_with_status(
-        MATH_API,
-        "nexttowardf",
-        ServiceStatus::Partial,
-        |args, cpu, memory| {
-            let call = Call::new(args, cpu, memory);
-            let from = call.f32(0)?;
-            // Microsoft x64 represents long double as binary64. Narrowing this
-            // direction before the comparison can turn a real step into equality.
-            let toward = value64(call.f64(1)?);
-            let next = next_after32(memory, cpu.gs_base, value32(from), toward)?;
-            let answer = if next.is_nan() && !value32(from).is_nan() {
-                Float32((toward as f32).to_bits() | QUIET32)
-            } else {
-                result32(&[from], next)
-            };
-            Ok(answer.place(cpu))
-        },
-    );
 }
 
 /// Host functions the Rust standard library does not offer on a stable
@@ -323,6 +304,25 @@ pub fn nextafterf(context: &mut ServiceContext<'_>, x: Float32, y: Float32) -> O
         f64::from(value32(y)),
     )?;
     Ok(result32(&[x, y], next))
+}
+
+/// `nexttowardf`: the binary32 neighbour toward the binary64 direction.
+/// Microsoft x64 represents long double as binary64. Narrowing the direction
+/// before the comparison can turn a real step into equality, so the step is
+/// taken against the wide value; a direction that itself is not representable
+/// quiets into the answer exactly as the manual implementation documented.
+pub fn nexttowardf(
+    context: &mut ServiceContext<'_>,
+    from: Float32,
+    toward: Float64,
+) -> Outcome<Float32> {
+    let toward = value64(toward);
+    let next = next_after32(context.memory, context.teb, value32(from), toward)?;
+    Ok(if next.is_nan() && !value32(from).is_nan() {
+        Float32((toward as f32).to_bits() | QUIET32)
+    } else {
+        result32(&[from], next)
+    })
 }
 
 // Host library: correct to within an ulp or so, not to the last place.

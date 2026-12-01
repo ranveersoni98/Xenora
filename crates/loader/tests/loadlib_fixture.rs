@@ -111,6 +111,7 @@ fn consumer_imports_loader_services_and_provider_exports_evidence() {
     assert_eq!(
         export_names(&exports(PROVIDER, &provider)),
         [
+            "XenoraLibArm",
             "XenoraLibDetach",
             "XenoraLibInit",
             "XenoraLibTls",
@@ -135,6 +136,7 @@ fn control_images_have_their_negative_export_shapes() {
     assert_eq!(
         export_names(&exports(ATTACH_FAIL, &fail)),
         [
+            "XenoraLibArm",
             "XenoraLibDetach",
             "XenoraLibInit",
             "XenoraLibTls",

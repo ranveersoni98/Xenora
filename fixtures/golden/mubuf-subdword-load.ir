@@ -1,0 +1,8 @@
+0000: t0 = load.u8 input[index]
+0010: t1 = load.s8 input[index]
+0020: t2 = load.u16 input[index]
+0030: t3 = load.s16 input[index]
+0040: t4 = add.u32 t0, t1
+0044: t5 = add.u32 t4, t2
+0048: t6 = add.u32 t5, t3
+004c: store.u8 output[index], t6

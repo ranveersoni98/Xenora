@@ -874,6 +874,7 @@ struct ContentView: View {
 
 struct XenoraApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var hud = HudSettings.shared
     let model = FrameModel()
     let loop = FrameLoopModel()
@@ -889,12 +890,21 @@ struct XenoraApp: App {
                 CommandGroup(after: .newItem) {
                     Button("Open Executable…") { InspectionModel.shared.requestImport() }
                         .keyboardShortcut("o")
+                    Button("Open Guest Presentation") {
+                        openWindow(id: LiveGuestDisplayView.windowID)
+                    }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
                 }
                 CommandGroup(after: .toolbar) {
                     Toggle("Show Metal HUD", isOn: $hud.enabled)
                         .keyboardShortcut("h", modifiers: [.command, .shift])
                 }
             }
+
+        Window("Guest Presentation", id: LiveGuestDisplayView.windowID) {
+            LiveGuestDisplayView()
+        }
+        .defaultSize(width: 900, height: 720)
     }
 }
 

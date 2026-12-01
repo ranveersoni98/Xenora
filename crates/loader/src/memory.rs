@@ -215,7 +215,7 @@ pub struct GuestMemory {
     /// The filter `SetUnhandledExceptionFilter` stored, or 0 for none. One
     /// filter serves every guest thread of the process.
     pub(crate) unhandled_filter: u64,
-    /// The guest time-stamp counter: the value the next RDTSC reads. One
+    /// The guest time-stamp counter: the value the next RDTSC/RDTSCP reads. One
     /// counter serves every guest thread of the process. It lives here, not in
     /// `CpuState`, because exception dispatch restores earlier register
     /// snapshots, which would move a per-register counter backward.
@@ -228,9 +228,9 @@ impl GuestMemory {
         Self::default()
     }
 
-    /// The value the next RDTSC reads. It is 0 when the address space is
-    /// created. Only RDTSC and [`GuestMemory::advance_time_stamp_counter_to`]
-    /// change it; no host timer is read.
+    /// The value the next RDTSC/RDTSCP reads. It is 0 when the address space is
+    /// created. Only those instructions and
+    /// [`GuestMemory::advance_time_stamp_counter_to`] change it; no host timer is read.
     pub fn time_stamp_counter(&self) -> u64 {
         self.time_stamp_counter
     }
@@ -241,7 +241,7 @@ impl GuestMemory {
         self.time_stamp_counter = self.time_stamp_counter.max(value);
     }
 
-    /// The counter for one RDTSC, which then advances it by one, modulo 2^64.
+    /// The counter for one RDTSC/RDTSCP, which then advances it by one, modulo 2^64.
     pub(crate) fn read_time_stamp_counter(&mut self) -> u64 {
         let value = self.time_stamp_counter;
         self.time_stamp_counter = value.wrapping_add(1);
@@ -1005,10 +1005,14 @@ impl GuestMemory {
             if region.base > cursor {
                 break;
             }
+            // The permission kind is the last word of the required string:
+            // callers pass either the bare kind or a descriptive spelling
+            // like "condition write", which keeps the failure evidence
+            // precise without losing the permission check itself.
             let permitted = match required {
                 None => true,
-                Some("read") => region.permissions.read,
-                Some("write") => region.permissions.write,
+                Some(text) if text.ends_with("read") => region.permissions.read,
+                Some(text) if text.ends_with("write") => region.permissions.write,
                 Some(_) => region.permissions.execute,
             };
             if let (false, Some(required)) = (permitted, required) {
@@ -2786,10 +2790,14 @@ mod region_lookup_differential_tests {
             if region.base > cursor {
                 break;
             }
+            // The permission kind is the last word of the required string:
+            // callers pass either the bare kind or a descriptive spelling
+            // like "condition write", which keeps the failure evidence
+            // precise without losing the permission check itself.
             let permitted = match required {
                 None => true,
-                Some("read") => region.permissions.read,
-                Some("write") => region.permissions.write,
+                Some(text) if text.ends_with("read") => region.permissions.read,
+                Some(text) if text.ends_with("write") => region.permissions.write,
                 Some(_) => region.permissions.execute,
             };
             if let (false, Some(required)) = (permitted, required) {

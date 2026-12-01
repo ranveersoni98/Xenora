@@ -19,6 +19,16 @@ pub enum FilterMode {
 pub enum AddressMode {
     /// Clamp coordinates to the edge of the texture (`[0.0, 1.0]`).
     ClampToEdge,
+    /// Wrap coordinates around the texture: the texel index repeats with the
+    /// period of the texture size.
+    Wrap,
+    /// Mirror coordinates around the texture edges: the texel index repeats
+    /// with the period of twice the texture size, reflected at the edges.
+    Mirror,
+    /// Mirror coordinates once around zero and then clamp: the absolute value
+    /// of the coordinate selects the texel, and coordinates past the far edge
+    /// clamp to the last texel.
+    MirrorOnce,
 }
 
 /// Errors returned when constructing or validating a sampler descriptor.

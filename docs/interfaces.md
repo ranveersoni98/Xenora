@@ -2964,6 +2964,50 @@ the runtime owner's lane. The XTRE fixture uses valid guest pointers and does
 not mask that defect. No Xbox startup, hardware execution, authenticated SDK
 material, commercial title, independent acceptance or game compatibility is
 claimed.
+### Native cross-queue shared-event timelines (#2182)
+
+`NativeCompute::new_timeline_scheduler` creates an original `MetalTimeline`
+with separate compute, render and copy/upload command queues on the same native
+Metal device. Each queue owns one `MTLSharedEvent`. Successful submissions
+signal monotonically increasing nonzero values beginning at one; a submission
+may wait on as many as eight dependency values already issued by the same
+scheduler. The scheduler serializes reservation and commit order within each
+queue and also makes each command wait for the preceding value on its own
+shared event, so a later scalar signal cannot falsely satisfy a wait for
+earlier overlapping work, while different queues may still progress
+concurrently. At most sixteen committed or
+reserved command buffers may be incomplete. Foreign scheduler
+dependencies, zero or reserved values, excess dependencies and exceeding the
+in-flight bound are explicit validation errors.
+
+The encode callback receives a normal retained-reference `MTLCommandBuffer`,
+encodes its own trusted commands and must not commit it. Xenora encodes the
+requested event waits before the callback and the queue-timeline signal after
+it, then performs the single commit. Metal therefore retains command resources
+until execution completes; dropping a source buffer after submission is valid.
+The callback is trusted low-level Metal encoding, not a guest command language,
+shader compiler, resource-state model or display-composition contract.
+
+`MetalTimelineSubmission` exposes the queue and monotonic value and produces a
+dependency token for later submissions. `wait` uses a bounded one-second host
+wait. `wait_timeout` accepts a shorter explicit budget, is retryable after a
+timeout, and collects a terminal result exactly once. Collected results include
+queue, value, host round-trip time, wait time and an optional Metal GPU timestamp
+span when the runtime publishes usable timestamps. These are correctness-gated
+hooks for controlled benchmarks, not benchmark results or evidence of display
+presentation. Completed-value queries read the shared events directly. Dropping
+a token before completion does not cancel GPU work; the entry is abandoned and
+retired when terminal, bounding resource lifetime without hiding errors from a
+caller that still owns a token.
+
+The native tests use trusted authored integer kernels, a buffer copy and a small
+RGBA8 render target. They check an asynchronous compute -> copy/upload -> render
+-> compute chain by exact CPU readback, retryable timeout behavior, validation
+failures, the sixteen-command bound, retained-resource lifetime, and concurrent
+cross-queue stress retirement under Metal API/GPU validation. They are synthetic
+local verification only. They do not implement Xbox graphics fences, guest
+presentation, a command-list scheduler, game execution, independent acceptance
+or a performance claim.
 ## Apple Silicon UMA zero-copy buffers (`xenora_metal::uma`)
 
 `UmaSharedBuffer` wraps 16 KiB VM-page-aligned host memory directly as a

@@ -279,7 +279,11 @@ impl MetalError {
         )
     }
 
-    pub(crate) fn new(operation: &'static str, detail: impl Into<String>) -> Self {
+    /// Create an error at a named operation. Public so trusted command encoders
+    /// supplied to the timeline scheduler can report their own validation or
+    /// encoder-creation failures without panicking.
+    #[must_use]
+    pub fn new(operation: &'static str, detail: impl Into<String>) -> Self {
         Self {
             operation,
             detail: detail.into(),
@@ -2435,14 +2439,14 @@ fn wait_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), Me
     check_command_status(command, command.status())
 }
 
-fn is_terminal(status: MTLCommandBufferStatus) -> bool {
+pub(crate) fn is_terminal(status: MTLCommandBufferStatus) -> bool {
     matches!(
         status,
         MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
     )
 }
 
-fn check_command_status(
+pub(crate) fn check_command_status(
     command: &ProtocolObject<dyn MTLCommandBuffer>,
     status: MTLCommandBufferStatus,
 ) -> Result<(), MetalError> {

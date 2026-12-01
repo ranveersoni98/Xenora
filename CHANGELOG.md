@@ -271,7 +271,6 @@ exact revision and known limitations.
   rejections are included; native Metal readback matched all 44 cases in 34
   fourteen forms are recorded as decoded, lowered and LLVM three-way checked,
   with independent acceptance still pending (#2160).
-- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - A research-only RDNA 2 preparation pack for `v_dot2_f32_f16`, `v_cmpx_eq_u32`, `v_fma_f32`, `image_load`, basic DS access, multi-word MUBUF, bounded loops and DPP lane controls: original llvm-mc syntax fixtures, exact arithmetic and lane tables, open semantic questions, and trusted-MSL probes. No decoder, compiler, reference-execution or independent-acceptance support is claimed for these forms (#526, #190, #188, #1898).
 - The MSVCP140_2 special-math-function surface (`__std_smf_hypot3` and `__std_smf_hypot3f`) moved into the typed runtime-service catalog as implemented-status entries, the scaled three-argument norm traveling through the typed floating-point ABI exactly as before — the first catalog surface for the msvcp140_2 module.
 
@@ -284,6 +283,18 @@ exact revision and known limitations.
 
 - Implemented the six remaining RDNA 2 SOPC forms (`s_bitcmp0_b32`, `s_bitcmp1_b32`, `s_bitcmp0_b64`, `s_bitcmp1_b64`, `s_cmp_eq_u64`, `s_cmp_lg_u64`) for normal general SGPRs and even SGPR pairs across `xenora-isa`, `xenora-decoder`, `xenora-shader`, `xenora-ref`, the independent validation interpreter, LLVM three-way checks, and native Metal readback (#2112).
 
+- Native ARM64 macOS now has an original bounded cross-queue timeline scheduler
+  in `xenora-metal`. Independent compute, render and copy/upload queues use one
+  `MTLSharedEvent` timeline per queue, monotonic dependency values, at most
+  eight waits per command buffer and at most sixteen incomplete submissions.
+  Normal retained-reference command buffers preserve resource lifetime, host
+  waits have explicit retryable timeouts, collected completions expose
+  correctness-gated host and optional GPU timing hooks, and abandoned work is
+  retired after terminal GPU status. Native validation tests cover exact
+  compute-copy-render-compute readback, resource lifetime, failure cases,
+  concurrent cross-queue stress and bounded retirement; this is a low-level
+  scheduling primitive, not guest graphics or a benchmark result (#2182).
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - The compute and graphics MSL emitters now append only the binary16 helper
   blocks an operation needs instead of a monolithic preamble: classification
   and rounding, arithmetic, packed templates, conversions and integer-to-half

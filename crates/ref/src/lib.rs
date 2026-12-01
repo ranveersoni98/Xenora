@@ -120,6 +120,20 @@ pub enum Op {
         resource: u8,
         width: BufferStoreWidth,
     },
+    /// FLAT or GLOBAL read of `dwords` consecutive dwords through the per-lane
+    /// 64-bit address pair `addr` into consecutive VGPRs from `data`.
+    FlatLoad {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
+    /// FLAT or GLOBAL write of `dwords` consecutive dwords through the
+    /// per-lane 64-bit address pair `addr` from consecutive VGPRs.
+    FlatStore {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
     WaitRead,
     WaitWrite,
     /// SMEM `S_BUFFER_LOAD_DWORD`, `_X2` and `_X4` into consecutive SGPRs.
@@ -2504,13 +2518,61 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
     {
         return Err(error(code.len(), "missing s_endpgm"));
     }
+    let uses_flat = program
+        .iter()
+        .any(|instruction| matches!(instruction.op, Op::FlatLoad { .. } | Op::FlatStore { .. }));
+    let uses_mubuf = program
+        .iter()
+        .any(|instruction| matches!(instruction.op, Op::Load { .. } | Op::Store { .. }));
+    if uses_flat && uses_mubuf {
+        return Err(error(0, "flat and buffer vector memory cannot be mixed"));
+    }
+    if program
+        .iter()
+        .filter(|instruction| matches!(instruction.op, Op::FlatStore { .. }))
+        .count()
+        > 1
+    {
+        return Err(error(0, "multiple flat store instructions"));
+    }
     // Waves are consecutive groups of 32 dispatch indices; a final partial
     // wave has absent lanes, which contribute 0 to compare masks.
+    let mut flat = FlatState::new(uses_flat, input.len());
     let mut output = Vec::with_capacity(input.len());
-    for wave in input.chunks(32) {
-        output.extend(execute_wave(&program, wave, input)?);
+    for (wave_index, wave) in input.chunks(32).enumerate() {
+        output.extend(execute_wave(
+            &program,
+            wave,
+            input,
+            wave_index * 32,
+            &mut flat,
+        )?);
     }
-    Ok(output)
+    if uses_flat {
+        Ok(flat.memory)
+    } else {
+        Ok(output)
+    }
+}
+
+/// Shared output aperture for programs using FLAT/GLOBAL memory: `4 * grid`
+/// zero-initialized words plus the overwrite audit vector. Inactive and empty
+/// for lane-indexed MUBUF programs.
+struct FlatState {
+    active: bool,
+    memory: Vec<u32>,
+    written: Vec<bool>,
+}
+
+impl FlatState {
+    fn new(active: bool, grid: usize) -> Self {
+        let words = if active { 4 * grid } else { 0 };
+        Self {
+            active,
+            memory: vec![0; words],
+            written: vec![false; words],
+        }
+    }
 }
 
 fn error(offset: usize, detail: &'static str) -> ReferenceError {
@@ -2687,6 +2749,44 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         resource,
                         width: BufferStoreWidth::Dword,
                     },
+                };
+                (op, 8)
+            }
+            // FLAT/GLOBAL loads and stores (guide 13.1.x): zero immediate
+            // offset, null SADDR 0x7d, no cache-control or LDS bits. SEG=0 is
+            // flat and SEG=2 global; both share the synthetic flat space.
+            [
+                0,
+                0x00 | 0x80,
+                opcode @ (0x30 | 0x38 | 0x70 | 0x78),
+                0xdc,
+                addr,
+                data,
+                0x7d,
+                vdst,
+                ..,
+            ] => {
+                let load = matches!(opcode, 0x30 | 0x38);
+                let dwords = if matches!(opcode, 0x38 | 0x78) { 4 } else { 1 };
+                if load && *data != 0 || !load && *vdst != 0 {
+                    return Err(error(offset, "malformed flat memory operands"));
+                }
+                let data = if load { *vdst } else { *data };
+                if usize::from(data) + dwords > 256 || *addr == u8::MAX {
+                    return Err(error(offset, "flat register range exceeds the file"));
+                }
+                let op = if load {
+                    Op::FlatLoad {
+                        data,
+                        addr: *addr,
+                        dwords: dwords as u8,
+                    }
+                } else {
+                    Op::FlatStore {
+                        data,
+                        addr: *addr,
+                        dwords: dwords as u8,
+                    }
                 };
                 (op, 8)
             }
@@ -3887,9 +3987,18 @@ fn execute_wave(
     program: &[DecodedInstruction],
     input: &[u32],
     buffer: &[u32],
+    wave_start: usize,
+    flat: &mut FlatState,
 ) -> Result<Vec<u32>, ReferenceError> {
     let lanes = input.len();
     let mut registers = vec![[None::<u32>; 256]; lanes];
+    // In the flat memory contract v0 holds the immutable global dispatch lane
+    // index and is readable; the lane-indexed contract keeps it reserved.
+    if flat.active {
+        for (lane, lane_registers) in registers.iter_mut().enumerate() {
+            lane_registers[0] = Some((wave_start + lane) as u32);
+        }
+    }
     let mut scalars = [None; 128];
     let mut exec = u32::MAX;
     scalars[EXEC_LO] = Some(exec);
@@ -3901,7 +4010,10 @@ fn execute_wave(
     // Whether VCC_LO was last written by a compare with nonzero EXEC.
     let mut lane_derived_vcc = false;
     let mut target = 0;
-    let mut pending_read = None;
+    // Captured per-lane writes of one outstanding vector-memory read, as
+    // (lane, register, value). Input memory is immutable, so values captured
+    // at issue equal values at the completing wait.
+    let mut pending_read: Option<Vec<(usize, u8, u32)>> = None;
     // Destinations of scalar loads without a completed wait, and their values.
     let mut pending_scalars: Vec<(usize, u32)> = Vec::new();
     let mut pending_write = vec![None; lanes];
@@ -3928,10 +4040,14 @@ fn execute_wave(
             loaded[destination] = runtime;
         }
         let read = |lane: usize, register: u8| {
-            if register == 0 {
+            if register == 0 && !flat.active {
                 return Err(error(offset, "v0 is reserved for the resource index"));
             }
-            if pending_read.is_some_and(|(pending, _)| pending == register) {
+            if pending_read.as_ref().is_some_and(|writes| {
+                writes
+                    .iter()
+                    .any(|(write_lane, dst, _)| *write_lane == lane && *dst == register)
+            }) {
                 return Err(error(offset, "VGPR read before load wait"));
             }
             registers[lane][usize::from(register)]
@@ -3968,14 +4084,15 @@ fn execute_wave(
                         read_scalar(Source::Register(src))?;
                     }
                 }
-                Op::Load { .. } | Op::Store { .. } => {
+                Op::Load { .. } | Op::Store { .. } | Op::FlatLoad { .. } | Op::FlatStore { .. } => {
                     return Err(error(offset, "vector memory requires full Wave32 EXEC"));
                 }
                 _ => {}
             }
         }
         // Per-lane results of a vector ALU instruction, applied after all lanes read.
-        let mut results: Vec<Option<(u8, u32)>> = vec![None; lanes];
+        // Vector memory waits can complete several destination registers per lane.
+        let mut results: Vec<Vec<(u8, u32)>> = vec![Vec::new(); lanes];
         match op {
             Op::Load {
                 data: dst, width, ..
@@ -3986,7 +4103,86 @@ fn execute_wave(
                         "invalid load destination or overlapping load",
                     ));
                 }
-                pending_read = Some((dst, width));
+                pending_read = Some(
+                    input
+                        .iter()
+                        .enumerate()
+                        .map(|(lane, &word)| (lane, dst, load_subword(width, word)))
+                        .collect(),
+                );
+            }
+            Op::FlatLoad {
+                data: dst,
+                addr,
+                dwords,
+            } => {
+                if dst == 0 || pending_read.is_some() {
+                    return Err(error(
+                        offset,
+                        "invalid load destination or overlapping load",
+                    ));
+                }
+                let width_bytes = u32::from(dwords) * 4;
+                let aperture_words = buffer.len() * 4;
+                let mut writes = Vec::new();
+                for lane in 0..lanes {
+                    let low = read(lane, addr)?;
+                    let high = read(lane, addr + 1)?;
+                    if high != 0 {
+                        return Err(error(offset, "flat load outside the input aperture"));
+                    }
+                    if low % width_bytes != 0 {
+                        return Err(error(offset, "misaligned flat address"));
+                    }
+                    let word = u64::from(low / 4);
+                    for component in 0..u64::from(dwords) {
+                        let slot = word + component;
+                        if slot >= aperture_words as u64 {
+                            return Err(error(offset, "flat address outside the aperture"));
+                        }
+                        let value = buffer.get(slot as usize).copied().unwrap_or(0);
+                        writes.push((lane, dst + component as u8, value));
+                    }
+                }
+                pending_read = Some(writes);
+            }
+            Op::FlatStore {
+                data: src,
+                addr,
+                dwords,
+            } => {
+                let width_bytes = u32::from(dwords) * 4;
+                for (lane, lane_pending) in pending_write.iter_mut().enumerate() {
+                    let low = read(lane, addr)?;
+                    let high = read(lane, addr + 1)?;
+                    if high != 1 {
+                        return Err(error(offset, "flat store outside the output aperture"));
+                    }
+                    if low % width_bytes != 0 {
+                        return Err(error(offset, "misaligned flat address"));
+                    }
+                    let word = u64::from(low / 4);
+                    let mut values = Vec::new();
+                    for component in 0..dwords {
+                        values.push(read(lane, src + component)?);
+                    }
+                    for (component, value) in values.into_iter().enumerate() {
+                        let slot = word + component as u64;
+                        if slot >= flat.memory.len() as u64 {
+                            return Err(error(offset, "flat address outside the aperture"));
+                        }
+                        let slot = slot as usize;
+                        if flat.written[slot] {
+                            return Err(error(offset, "overlapping flat output writes"));
+                        }
+                        flat.written[slot] = true;
+                        flat.memory[slot] = value;
+                    }
+                    if lane_pending.is_some() {
+                        return Err(error(offset, "multiple writes to the output"));
+                    }
+                    *lane_pending = Some(0);
+                }
             }
             Op::Store {
                 data: src, width, ..
@@ -4000,9 +4196,9 @@ fn execute_wave(
                 }
             }
             Op::WaitRead => {
-                if let Some((dst, width)) = pending_read.take() {
-                    for (lane, &word) in input.iter().enumerate() {
-                        results[lane] = Some((dst, load_subword(width, word)));
+                if let Some(writes) = pending_read.take() {
+                    for (lane, dst, value) in writes {
+                        results[lane].push((dst, value));
                     }
                 }
             }
@@ -4046,30 +4242,32 @@ fn execute_wave(
                     }
                 }
             }
+            // Flat stores apply to shared memory at issue; the wait only
+            // completes the transfer accounting above.
             Op::Move(dst, source) => {
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = match source {
                         Source::Register(src) => read(lane, src)?,
                         Source::Immediate(value) => value,
                     };
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::Add(dst, lhs, rhs) => {
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = read(lane, lhs)?.wrapping_add(read(lane, rhs)?);
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::MoveScalar(dst, src) => {
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
-                    results[lane] = Some((dst, read_scalar(Source::Register(src))?));
+                    results[lane].push((dst, read_scalar(Source::Register(src))?));
                 }
             }
             Op::Vector(operator, dst, lhs, rhs) => {
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = vector_alu(operator, read(lane, lhs)?, read(lane, rhs)?);
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::VectorIntegerTernary(kind, dst, src0, src1, src2) => {
@@ -4080,7 +4278,7 @@ fn execute_wave(
                 }
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = kind.apply(read(lane, src0)?, read(lane, src1)?, read(lane, src2)?);
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::VectorInteger(kind, dst, src0, src1) => {
@@ -4119,7 +4317,7 @@ fn execute_wave(
                     } else {
                         kind.apply(s0, s1)
                     };
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
                 // Guide 3.9: only executing lanes can contribute a carry.
                 if kind.writes_vcc() {
@@ -4151,7 +4349,7 @@ fn execute_wave(
                     let value = kind.apply(s0, read(lane, src1)?).ok_or_else(|| {
                         error(offset, "binary32 operand or result outside domain")
                     })?;
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::VectorF16(kind, dst, src0, src1) => {
@@ -4185,7 +4383,7 @@ fn execute_wave(
                         kind.apply((s0 & 0xffff) as u16, second)
                     }
                     .ok_or_else(|| error(offset, "binary16 operand or result outside domain"))?;
-                    results[lane] = Some((dst, u32::from(value)));
+                    results[lane].push((dst, u32::from(value)));
                 }
             }
             Op::VectorF16Vop3(kind, dst, src0, src1) => {
@@ -4208,7 +4406,7 @@ fn execute_wave(
                         kind.apply(first, second)
                     }
                     .ok_or_else(|| error(offset, "binary16 operand or result outside domain"))?;
-                    results[lane] = Some((dst, u32::from(value)));
+                    results[lane].push((dst, u32::from(value)));
                 }
             }
             Op::VectorF16TernaryVop3(kind, dst, src0, src1, src2) => {
@@ -4256,7 +4454,7 @@ fn execute_wave(
                         }
                     }
                     .ok_or_else(|| error(offset, "binary16 operand or result outside domain"))?;
-                    results[lane] = Some((dst, u32::from(value)));
+                    results[lane].push((dst, u32::from(value)));
                 }
             }
             Op::VectorPackF16Vop3(dst, src0, src1) => {
@@ -4268,7 +4466,7 @@ fn execute_wave(
                     };
                     let first = read_source(src0)? & 0xffff;
                     let second = read_source(src1)? & 0xffff;
-                    results[lane] = Some((dst, first | (second << 16)));
+                    results[lane].push((dst, first | (second << 16)));
                 }
             }
             Op::VectorLdexpF16Vop3(dst, src0, src1) => {
@@ -4283,7 +4481,7 @@ fn execute_wave(
                         (read_source(src1)? & 0xffff) as u16,
                     )
                     .ok_or_else(|| error(offset, "binary16 NaN operand outside domain"))?;
-                    results[lane] = Some((dst, u32::from(value)));
+                    results[lane].push((dst, u32::from(value)));
                 }
             }
             Op::VectorFloatVop3(kind, dst, src0, src1, abs, neg) => {
@@ -4323,7 +4521,7 @@ fn execute_wave(
                     let value = kind.apply(left, right).ok_or_else(|| {
                         error(offset, "binary32 operand or result outside domain")
                     })?;
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::VectorTernaryVop3(dst, src0, src1, src2, abs, neg) => {
@@ -4364,7 +4562,7 @@ fn execute_wave(
                     let third = modify(read_source(src2)?, 2);
                     let value = f32_median(first, second, third)
                         .ok_or_else(|| error(offset, "binary32 operand outside median domain"))?;
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::Packed(kind, dst, src0, src1, select) => {
@@ -4377,7 +4575,7 @@ fn execute_wave(
                 }
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = kind.apply(read(lane, src0)?, read(lane, src1)?, select);
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::PackedMad(kind, dst, src0, src1, src2, select) => {
@@ -4397,7 +4595,7 @@ fn execute_wave(
                         kind == PackedAlu::MultiplyAddI16,
                         select,
                     );
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::PackedDot(kind, dst, src0, src1, src2) => {
@@ -4411,7 +4609,7 @@ fn execute_wave(
                 }
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let value = kind.apply(read(lane, src0)?, read(lane, src1)?, read(lane, src2)?);
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::PackedF16(kind, dst, src0, src1, low_neg, high_neg, select) => {
@@ -4434,7 +4632,7 @@ fn execute_wave(
                         .ok_or_else(|| {
                             error(offset, "binary16 operand or result outside domain")
                         })?;
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::PackedF16Fma(dst, src0, src1, src2, low_neg, high_neg, select) => {
@@ -4456,7 +4654,7 @@ fn execute_wave(
                         select,
                     )
                     .ok_or_else(|| error(offset, "binary16 operand or result outside domain"))?;
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             Op::VectorUnary(kind, dst, src0) => {
@@ -4481,7 +4679,7 @@ fn execute_wave(
                     let value = kind
                         .apply(s0)
                         .ok_or_else(|| error(offset, "binary32 input outside rounding domain"))?;
-                    results[lane] = Some((dst, value));
+                    results[lane].push((dst, value));
                 }
             }
             // Guide 12.8: tmp = D; D = S0; S0 = tmp, in each active lane.
@@ -4496,7 +4694,11 @@ fn execute_wave(
                     swapped.push((lane, read(lane, dst)?, read(lane, src0)?));
                 }
                 if !swapped.is_empty()
-                    && pending_read.is_some_and(|(pending, _)| pending == dst || pending == src0)
+                    && pending_read.as_ref().is_some_and(|writes| {
+                        writes
+                            .iter()
+                            .any(|(_, register, _)| *register == dst || *register == src0)
+                    })
                 {
                     return Err(error(offset, "write to immutable or pending VGPR"));
                 }
@@ -4947,6 +5149,9 @@ fn execute_wave(
                 {
                     return Err(error(offset, "outstanding transfer at termination"));
                 }
+                if flat.active {
+                    return Ok(Vec::new());
+                }
                 return output
                     .iter()
                     .map(|value| {
@@ -5021,16 +5226,24 @@ fn execute_wave(
                     }
                 }
                 for (lane, dst, value) in writes {
-                    if dst == 0 || pending_read.is_some_and(|(pending, _)| pending == dst) {
+                    if dst == 0
+                        || pending_read.as_ref().is_some_and(|writes| {
+                            writes.iter().any(|(_, register, _)| *register == dst)
+                        })
+                    {
                         return Err(error(offset, "write to immutable or pending VGPR"));
                     }
                     registers[lane][usize::from(dst)] = Some(value);
                 }
             }
         }
-        for (lane, result) in results.into_iter().enumerate() {
-            if let Some((dst, value)) = result {
-                if dst == 0 || pending_read.is_some_and(|(pending, _)| pending == dst) {
+        for (lane, writes) in results.into_iter().enumerate() {
+            for (dst, value) in writes {
+                if dst == 0
+                    || pending_read.as_ref().is_some_and(|writes| {
+                        writes.iter().any(|(_, register, _)| *register == dst)
+                    })
+                {
                     return Err(error(offset, "write to immutable or pending VGPR"));
                 }
                 registers[lane][usize::from(dst)] = Some(value);

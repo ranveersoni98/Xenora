@@ -2318,7 +2318,8 @@ the compute path implements (the bitwise complement, bit reverse, bit scans,
 binary32 rounding to an integral value, the binary32/integer and half-precision
 conversions) and the VOP2 integer and bitwise operations. Both stages also
 accept the declared default-field VOP3 `_e64` encodings of the 32-bit rounding,
-bitwise and integer-to-binary32 conversion forms. These forms lower through
+bitwise, integer-to-binary32 and binary16 conversion forms, binary16 rounding,
+fract and frexp, and FLR/RPI binary32-to-integer conversions. These forms lower through
 the same expression builders as the compute path with values kept in dword SSA
 slots and reinterpreted with `as_type`. Both stages also support the
 default-field packed binary16 forms `V_PK_ADD_F16`, `V_PK_MUL_F16`,
@@ -2559,6 +2560,19 @@ including across a render-target bind. A list that sets no rectangle is not
 clipped at all. That is a deliberate deviation from D3D12, which requires a
 rectangle to be set before a draw. No guest export sets a rectangle yet, so
 the command list API is the only way to set one.
+
+### Explicit render-target clears
+
+A command list can clear a render target explicitly, in command order, the
+way `ClearRenderTargetView` with no rectangles does. The clear fills every
+texel of the target when the command is reached; the scissor rectangle and
+the viewport do not limit it, and the draws recorded after it compose over
+the cleared texels.
+
+| Command | Effect |
+| --- | --- |
+| `cmd_set_render_targets` | Binds the colour target and sets the colour that the bind clears it with. |
+| `cmd_clear_render_target` | Fills every texel of `target` with `color` when the command is reached in the list. A clear of the target that is currently bound also replaces the frame the execution reports, so a list that only clears still shows the cleared colour; a clear of a texture that is not bound changes only that texture, and a later `cmd_set_render_targets` starts a new cleared frame as it does today. The target must be a nonempty, single-subresource `R8G8B8A8_UNORM` 2D texture on the list’s device. Unsupported targets record nothing. The command checks `RENDER_TARGET` state at execution, after any preceding barriers. An unknown target is refused with `GraphicsError::InvalidResourceHandle`. Rectangles, depth and stencil clears and float colours are not supported. A texture a recording list names in a clear cannot be destroyed while the list records, as for every resource a recording list references. The command has no guest export, so it is reachable only through the command list API. |
 
 ## Bounded GPU workload resource budget
 

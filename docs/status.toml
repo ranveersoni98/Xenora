@@ -2571,6 +2571,54 @@ decoded = true
 llvm = "three-way blocked by the decoder test harness on main"
 
 [[instruction]]
+form = "v_cvt_flr_i32_f32"
+encoding = "VOP1, Wave32; VGPR VDST and one binary32 SRC0 (VGPR, normal SGPR, vcc_lo or literal); D.i32 = floor(S0.f32) with saturation and NaN to zero (guide 12.8, printed page 138)"
+representation = "`7e041b01`"
+lowering = "per-thread floor rounding followed by the exact saturating integer conversion"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_cvt_rpi_i32_f32"
+encoding = "VOP1, Wave32; VGPR VDST and one binary32 SRC0 (VGPR, normal SGPR, vcc_lo or literal); D.i32 = ceil(S0.f32) with saturation and NaN to zero (guide 12.8, printed page 138)"
+representation = "`7e041901`"
+lowering = "per-thread round-toward-positive-infinity followed by the exact saturating integer conversion"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_cvt_flr_i32_f32_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary32 SRC0 with default modifier fields; D.i32 = floor(S0.f32) with saturation and NaN to zero (guide 12.8 page 138, 12.12 page 167)"
+representation = "`d58d0002 02010101`"
+lowering = "per-thread floor rounding followed by the exact saturating integer conversion"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_cvt_rpi_i32_f32_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary32 SRC0 with default modifier fields; D.i32 = ceil(S0.f32) with saturation and NaN to zero (guide 12.8 page 138, 12.12 page 167)"
+representation = "`d58c0002 02010101`"
+lowering = "per-thread round-toward-positive-infinity followed by the exact saturating integer conversion"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
 form = "v_cvt_f32_f16_e64"
 encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 SRC0 with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f32 = flt16_to_flt32(S0.f16) with denormals created (guide 12.8 page 138, 12.12 page 167)"
 representation = "`d58b0002 02010101`"

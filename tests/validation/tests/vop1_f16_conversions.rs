@@ -559,7 +559,7 @@ fn unsupported_half_conversion_encodings_are_refused() {
         }
     }
     // Unsupported VOP1 opcodes.
-    for op in [3u32, 4, 9, 12, 13, 15, 16, 21, 25] {
+    for op in [3u32, 4, 9, 15, 16, 21, 25, 26, 27] {
         reject(
             format!("unsupported VOP1 opcode {op}"),
             vop1(op, 2, vgpr(1)),

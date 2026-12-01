@@ -221,6 +221,10 @@ pub enum Operation {
     ConvertF32ToU32,
     /// Binary32 to signed 32-bit integer with truncation and saturation;
     ConvertF32ToI32,
+    /// Binary32 to signed 32-bit integer after rounding toward +infinity.
+    ConvertRpiF32ToI32,
+    /// Binary32 to signed 32-bit integer after rounding toward -infinity.
+    ConvertFlrF32ToI32,
     /// Signed low nibble of S0 to binary32 through the guide's exact table.
     ConvertI4ToF32,
     /// Binary16 rounding toward zero to an integral value (guide 12.8).
@@ -305,6 +309,10 @@ pub enum VectorUnary {
     /// Convert binary32 bits to a 32-bit signed integer with truncation and
     /// saturation and the guide's NaN-to-zero rule.
     ConvertF32ToI32,
+    /// Convert binary32 bits to i32 after rounding toward +infinity.
+    ConvertRpiF32ToI32,
+    /// Convert binary32 bits to i32 after rounding toward -infinity.
+    ConvertFlrF32ToI32,
     /// Convert the signed low nibble of S0 to binary32 through the exact
     /// offset table.
     ConvertI4ToF32,

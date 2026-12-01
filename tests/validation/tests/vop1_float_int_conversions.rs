@@ -19,9 +19,11 @@ mod independent_ref;
 use harness::{Case, words};
 use xenora_shader::{Architecture, compile};
 
-const FORMS: [(u32, &str); 3] = [
+const FORMS: [(u32, &str); 5] = [
     (7, "v_cvt_u32_f32"),
     (8, "v_cvt_i32_f32"),
+    (12, "v_cvt_rpi_i32_f32"),
+    (13, "v_cvt_flr_i32_f32"),
     (14, "v_cvt_off_f32_i4"),
 ];
 
@@ -67,15 +69,35 @@ fn i4_expected(nibble: u32) -> u32 {
 /// Truncating binary32 to 32-bit integer with saturation and NaN to zero. The
 /// input is widened to binary64 exactly, so `trunc` and the clamp are exact.
 fn int_expected(bits: u32, signed: bool) -> u32 {
+    int_expected_mode(bits, signed, 0)
+}
+
+/// Floor/ceil/truncating binary32 to 32-bit integer with saturation and NaN
+/// to zero, using an exact binary64 intermediate.
+fn int_expected_mode(bits: u32, signed: bool, mode: u8) -> u32 {
     let value = f64::from(f32::from_bits(bits));
     if value.is_nan() {
         return 0;
     }
+    let rounded = match mode {
+        1 => value.floor(),
+        2 => value.ceil(),
+        _ => value.trunc(),
+    };
     if signed {
-        value.trunc().clamp(-2147483648.0, 2147483647.0) as i32 as u32
+        rounded.clamp(-2147483648.0, 2147483647.0) as i32 as u32
     } else {
-        value.trunc().clamp(0.0, 4294967295.0) as u32
+        rounded.clamp(0.0, 4294967295.0) as u32
     }
+}
+
+/// VOP3 unary encoding: VDST 7:0 and OP 25:16 in the first word; the VGPR
+/// source and inline-zero unused fields in the second.
+fn vop3_unary(op: u32, dst: u32, source: u32) -> [u32; 2] {
+    [
+        0xd400_0000 | (op << 16) | dst,
+        source | (128 << 9) | (128 << 18),
+    ]
 }
 
 fn case(
@@ -150,7 +172,12 @@ fn all_cases() -> Vec<Case> {
             }
             continue;
         }
-        let signed = op == 8;
+        let signed = matches!(op, 8 | 12 | 13);
+        let mode = match op {
+            13 => 1,
+            12 => 2,
+            _ => 0,
+        };
         // Sixteen bounded sweeps of the binary32 pattern space.
         for block in 0..16u32 {
             let input: Vec<u32> = (0..4096u32)
@@ -158,7 +185,7 @@ fn all_cases() -> Vec<Case> {
                 .collect();
             let expected: Vec<u32> = input
                 .iter()
-                .map(|&bits| int_expected(bits, signed))
+                .map(|&bits| int_expected_mode(bits, signed, mode))
                 .collect();
             cases.push(case(
                 name,
@@ -193,7 +220,30 @@ fn all_cases() -> Vec<Case> {
                 &[],
                 &vop1_literal(op, 2, *bits),
                 vec![0; 4],
-                vec![int_expected(*bits, signed); 4],
+                vec![int_expected_mode(*bits, signed, mode); 4],
+            ));
+        }
+    }
+    // VOP3 encodings of the floor and round-toward-positive-infinity forms.
+    for (op3, name, mode) in [
+        (397u32, "v_cvt_flr_i32_f32_vop3", 1u8),
+        (396, "v_cvt_rpi_i32_f32_vop3", 2),
+    ] {
+        for block in 0..16u32 {
+            let input: Vec<u32> = (0..4096u32)
+                .map(|lane| pattern(block * 4096 + lane))
+                .collect();
+            let expected: Vec<u32> = input
+                .iter()
+                .map(|&bits| int_expected_mode(bits, true, mode))
+                .collect();
+            cases.push(case(
+                name,
+                format!("{name} pattern sweep {block}"),
+                &[],
+                &vop3_unary(op3, 2, vgpr(1)),
+                input,
+                expected,
             ));
         }
     }
@@ -234,7 +284,7 @@ fn check_cpu_interpreters(cases: &[Case]) {
 #[test]
 fn float_integer_conversions_match_the_exact_model_on_both_cpu_interpreters() {
     let cases = all_cases();
-    assert_eq!(cases.len(), 2 * 16 + 2 * 13 + 3);
+    assert_eq!(cases.len(), 4 * 16 + 4 * 13 + 3 + 2 * 16);
     check_cpu_interpreters(&cases);
     eprintln!(
         "vop1_float_int_conversions: {} CPU cases per interpreter",
@@ -294,7 +344,7 @@ fn unsupported_float_integer_conversion_encodings_are_refused() {
             );
         }
     }
-    for op in [0u32, 2, 3, 4, 9, 12, 13, 15, 16, 21, 25] {
+    for op in [0u32, 2, 3, 4, 9, 15, 16, 21, 25, 26, 27] {
         reject(
             format!("unsupported VOP1 opcode {op}"),
             vop1(op, 2, vgpr(1)),

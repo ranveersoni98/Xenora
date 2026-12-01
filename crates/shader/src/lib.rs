@@ -502,9 +502,9 @@ impl Op {
                     BufferLoadWidth::S16 => format!(
                         "((({word} & 0x8000u) != 0u) ? (({word} & 0xffffu) | 0xffff0000u) : ({word} & 0xffffu))"
                     ),
-                    BufferLoadWidth::Dword | BufferLoadWidth::Dwordx2 | BufferLoadWidth::Dwordx4 => {
-                        word
-                    }
+                    BufferLoadWidth::Dword
+                    | BufferLoadWidth::Dwordx2
+                    | BufferLoadWidth::Dwordx4 => word,
                 }
             }
             Self::LaneIndex => index.to_string(),
@@ -3045,18 +3045,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         .iter()
         .any(|instruction| match instruction.instruction {
             Instruction::BufferLoad { index, width, .. } => {
-                index != 0
-                    || matches!(
-                        width,
-                        BufferLoadWidth::Dwordx2 | BufferLoadWidth::Dwordx4
-                    )
+                index != 0 || matches!(width, BufferLoadWidth::Dwordx2 | BufferLoadWidth::Dwordx4)
             }
             Instruction::BufferStore { index, width, .. } => {
-                index != 0
-                    || matches!(
-                        width,
-                        BufferStoreWidth::Dwordx2 | BufferStoreWidth::Dwordx4
-                    )
+                index != 0 || matches!(width, BufferStoreWidth::Dwordx2 | BufferStoreWidth::Dwordx4)
             }
             Instruction::BufferAtomicAdd { .. } | Instruction::BufferAtomicCmpSwap { .. } => true,
             _ => false,
@@ -3108,10 +3100,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 width,
                 ..
             } if {
-                let narrowed = matches!(
-                    width,
-                    BufferStoreWidth::Byte | BufferStoreWidth::Short
-                );
+                let narrowed = matches!(width, BufferStoreWidth::Byte | BufferStoreWidth::Short);
                 resource != 4 || (narrowed && index != 0)
             } =>
             {
@@ -3409,9 +3398,11 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 for component in 0..dwords {
                     let slot = usize::from(data) + usize::from(component);
                     if slot == 0
-                        || pending_load.as_ref().is_some_and(|pending: &Vec<(usize, Value)>| {
-                            pending.iter().any(|(register, _)| *register == slot)
-                        })
+                        || pending_load
+                            .as_ref()
+                            .is_some_and(|pending: &Vec<(usize, Value)>| {
+                                pending.iter().any(|(register, _)| *register == slot)
+                            })
                     {
                         return Err(error(
                             "load writes the index register or replaces a pending load",

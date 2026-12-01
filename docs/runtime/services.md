@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 462 |
+| Services with a declared ABI | 468 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 447 |
-| Unique handler implementations | 401 |
+| Generated adapters | 453 |
+| Unique handler implementations | 407 |
 | Implemented | 141 |
-| Partial | 318 |
+| Partial | 324 |
 | Stub | 3 |
-| Conformance-tested through guest dispatch | 462 |
-| API-set aliases (not services) | 409 |
+| Conformance-tested through guest dispatch | 468 |
+| API-set aliases (not services) | 451 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -481,3 +481,9 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
+| `kernel32.dll!GetStartupInfoW` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
+| `kernel32.dll!GetCommandLineA` | `() -> ptr` | partial | never; the process code page is always UTF-8 |
+| `kernel32.dll!GetCommandLineW` | `() -> ptr` | partial | never |
+| `ucrtbase.dll!_get_narrow_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the narrow command line, as the CRT winmain startup consumes it |
+| `ucrtbase.dll!_get_wide_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the wide command line |

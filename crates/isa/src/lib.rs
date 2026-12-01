@@ -14,6 +14,7 @@ pub mod semantics;
 
 mod rdna2_meta;
 
+#[rustfmt::skip]
 mod semantics_gen;
 
 pub use rdna2::{

@@ -90,8 +90,12 @@ and alpha 1.0 through, producing the expected 0/255/64/255 pixels.
 
 ## Limits
 
-Wave32 only. SDWA and DPP, Wave64, the 64-bit conversions, the normalized and
-rounding float-to-integer forms (`V_CVT_RPI_I32_F32`, `V_CVT_FLR_I32_F32`) and
-the exception-flag behavior of the CLAMP bit are outside this batch; the
-translator does not model floating-point exception flags. No Xbox hardware,
+The declared VOP1 and default-field VOP3 encodings of `V_CVT_RPI_I32_F32`
+(round to nearest with ties toward positive infinity) and `V_CVT_FLR_I32_F32`
+(round toward negative infinity) share the bounded signed 32-bit saturation
+and NaN-to-zero conversion policy described above.
+
+Wave32 only. SDWA, DPP, Wave64, the 64-bit and normalized conversions and the
+exception-flag behavior of the CLAMP bit remain outside the bounded model.
+The translator does not model floating-point exception flags. No Xbox hardware,
 commercial game or independent-acceptance claim is made.

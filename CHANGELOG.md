@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Added
 
+- `kernel32.dll` now generates the copy and temporary-name services from the typed runtime-service catalog: `CopyFileW`, `CopyFileA` and `GetTempFileNameA`. The contracts are unchanged: the copy honors the fail-if-exists flag through the shared drive helper, and the temporary name materializes the empty file it reserves with the lowercased three-byte prefix, the guest-or-allocated unique number and the documented refusal ordering. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
+- The kernel32 yield service `SwitchToThread` now generates from the typed runtime-service catalog alongside the rest of the thread query family, with `crates/loader/tests/runtime_thread_queries.rs` witnessing the one-thread case (`#2142`).
+
 - The kernel32 file-mapping and virtual-query services `CreateFileMappingA/W`, `MapViewOfFile/Ex`, `FlushViewOfFile`, `UnmapViewOfFile` and `VirtualQueryEx` now generate from the typed runtime-service catalog while preserving `PAGE_WRITECOPY`/`FILE_MAP_COPY` view semantics (`#2141`).
 
 - The kernel32 error-reporting tail `UnhandledExceptionFilter` now generates from the typed runtime-service catalog alongside `WerRegisterFile`, preserving the fail-safe zero of a machine with no host unhandled-filter or error-reporting integration (`#2140`).
@@ -49,6 +53,14 @@ exact revision and known limitations.
 - The spawned-child collection services `_cwait` and `waitpid` moved into the typed runtime-service catalog, with new end-to-end coverage: the guest spawn fixture now exercises `_P_NOWAIT` plus `_cwait` collection exactly once, and a direct dispatch test proves the POSIX argument order of `waitpid` binds the same machine state (#1972).
 
 - The process-exit and initializer-table services (`_cexit`, `exit`, `_initterm`, `_initterm_e`) along with `FlsFree` and the search/sort callbacks (`qsort`, `qsort_s`, `bsearch`, `bsearch_s`) are generated in the typed runtime-service catalog (#1991).
+
+- `V_CVT_FLR_I32_F32` and `V_CVT_RPI_I32_F32` now have VOP1 and VOP3
+  implementations. FLR rounds down and RPI rounds to nearest with ties toward
+  positive infinity before the bounded saturating i32 conversion. The CPU and
+  native Metal regression cases include half ties and large exact inputs. The
+  local suite passed 153 cases in each CPU reference and 153 native Metal
+  cases in 120 programs on Apple M1 Max (class A readback). Independent
+  acceptance remains pending (#2344).
 
 - `RtlVirtualUnwind` now fills the optional x64 `KNONVOLATILE_CONTEXT_POINTERS` slots for nonvolatile integer and XMM registers actually restored during virtual unwinding, including prolog, chained metadata and recognized epilog pops. Slots for registers not restored remain caller-owned; machine-frame unwinding does not invent nonvolatile pointers (#2312).
 
@@ -94,6 +106,16 @@ exact revision and known limitations.
   and `V_RNDNE_F32` `_e64` and expects 255/0/255/255 pixels (#2334). The native
   timeline test harness also constructs its errors through their public fields,
   restoring compilation of the shared native GPU test target.
+
+- The VOP3 `_e64` encodings of six binary16 conversions and seven binary16
+  rounding, fract and frexp operations now reuse the VOP1 kernels through the
+  bounded VGPR-only unary path in the compiler and both CPU references. The
+  translated graphics stages admit these encodings, and new compute and pixel
+  fixtures exercise the conversion and rounding paths. Local CPU suites and
+  native Metal readback passed on Apple M1 Max (204 conversion and 285
+  rounding cases, class A readback). The 17 added forms pass the focused
+  LLVM three-way fixture comparison. Independent acceptance remains pending
+  (#2336).
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 

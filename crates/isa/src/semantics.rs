@@ -23,7 +23,6 @@ pub const SCHEMA: u32 = 1;
 /// any other name, and each primitive has one implementation in `primitive.rs`.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-
 pub enum Operation {
     /// Integer addition.
     Add,
@@ -253,6 +252,7 @@ pub enum Operation {
 
 /// binary32 rounding to an integral value and integer to binary32 conversion.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorUnary {
     /// Bitwise complement.
     Not,
@@ -338,6 +338,7 @@ pub enum VectorUnary {
 
 /// operation and signedness, never through its opcode.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorBinary {
     /// Wrapping `a + b`.
     Add,
@@ -467,6 +468,7 @@ impl VectorBinary {
 
 /// Per-lane operation with three inputs and one result.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorTernary {
     /// Binary32 median under the guide 12.12 V_MED3_F32 pseudocode.
     Med3F32,
@@ -530,6 +532,7 @@ pub enum VectorTernary {
 
 /// S1 the shifted value, because the guide pseudocode is `D = S1 op S0`.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorPacked {
     /// Unsigned 16-bit addition of each half.
     AddU16,
@@ -643,6 +646,7 @@ impl VectorPacked {
 
 /// How the operands are interpreted. `Bitwise` exactly when the operation is logical.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Signedness {
     /// Unsigned integers.
     Unsigned,
@@ -656,6 +660,7 @@ pub enum Signedness {
 
 /// Per-lane VOP2 operation selected by the semantic registry.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorLowering {
     /// Two explicit operands, with no implicit lane input.
     Binary(VectorBinary),
@@ -665,6 +670,7 @@ pub enum VectorLowering {
 
 /// VOP2 primitives with an implicit per-lane VCC input.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorVcc {
     /// Choose S1 when the VCC bit is set, otherwise S0.
     Select,
@@ -676,6 +682,7 @@ pub enum VectorVcc {
 
 /// Implicit condition or carry input.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CarryIn {
     /// No implicit condition or carry input.
     None,
@@ -687,6 +694,7 @@ pub enum CarryIn {
 
 /// What a form writes to SCC.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SccEffect {
     /// SCC is not written.
     Unchanged,
@@ -706,6 +714,7 @@ pub enum SccEffect {
 
 /// Where a form writes its lane mask, if any.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaskEffect {
     /// Not written.
     Unchanged,
@@ -726,6 +735,7 @@ pub enum MaskEffect {
 
 /// Wave-size restriction.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wave {
     /// Behaviour does not depend on the wave size.
     Any,
@@ -735,6 +745,7 @@ pub enum Wave {
 
 /// Shared operand rule. The decoder implements each rule once.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperandRule {
     /// SOP2: SDST is s0-s105; SSRC0/SSRC1 are s0-s105, inline integers -16..64
     /// or one literal word. Everything else is rejected as unsupported.
@@ -891,6 +902,7 @@ pub enum OperandRule {
 
 /// Evidence a form needs before it counts as verified.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Evidence {
     /// `crates/ref` lockstep reference.
     Reference,
@@ -904,6 +916,7 @@ pub enum Evidence {
 
 /// Public document a [`SpecRef`] points at.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Document {
     /// AMD RDNA 2 ISA reference guide (PDF).
     Guide,

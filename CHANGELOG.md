@@ -6,13 +6,40 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Fixed
+
+- The runtime catalog generation validates again: the kernel32 heap API sets (`api-ms-win-core-heap-l1-1-0` and the obsolete heap set) are registered as kernel32 compatibility targets, and the generated runtime table is regenerated to match the current catalog.
+
+- Repaired the 2026-12-01 merge-batch corruption in `xenora-shader` (#2275): the valid pre-batch base carried no SOPC bit-test or 64-bit compare lowering because the merge resolution had dropped it, and the vop3p golden files were born corrupt in their originating branch. The reconstruction restores the `ScalarBitTest` and `ScalarTest64Eq` IR operations with their lowering, emission and mapping arms from the surviving fragments, regenerates the goldens against the intact `.ir` pins, and passes the full compiler suite (94/94) including the SOPC fixture battery.
+
 ### Added
 
-- A freestanding BMI acceptance guest now executes exact 32- and 64-bit vectors for ANDN, BEXTR, BLSI, BLSMSK, BLSR, TZCNT, LZCNT, MULX, PDEP, PEXT, RORX, SARX, SHLX and SHRX through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance are unchanged (#2255).
+- Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
+
+### Added
+- Microsoft x64 EH3 now handles a bounded ordinary class exception object caught by const reference: simple non-inherited class metadata is accepted, the catch binds the original exception object, and its destructor runs after the catch funclet before execution continues. Catch-by-value, copy constructors, inherited/virtual-base shapes, rethrow and nested C++ exceptions remain explicit refusals (#2072).
+- Paging-file-backed mappings now keep exact `FILE_MAP_COPY` view writes private across flush and unmap instead of writing them through to the shared backing. `PAGE_WRITECOPY` objects refuse write-access views in this model, and the snapshot approximation plus offset/placed-view refusals remain explicit (#2280).
+- Bounded manual I/O completion ports now implement `CreateIoCompletionPort` for unassociated ports, FIFO `PostQueuedCompletionStatus` packets, and `GetQueuedCompletionStatus` output validation, timeouts and scheduler-backed blocking. File-handle association and overlapped file completion remain explicit refusals (#2285).
+- The ARM64 dynamic binary translator now lowers scalar BMI2 SHLX, SHRX, SARX and RORX directly instead of calling the interpreter for every VEX instruction. The lowering covers decoded 32- and 64-bit register and checked memory sources, preserves operand-width count masks, zero-extension and destination/source aliasing, and is pinned by native/interpreter differential tests that require zero interpreter fallbacks (#2293).
+### Fixed
+
+- Repaired the 2026-12-01 merge-batch corruption in `xenora-isa` and `xenora-decoder` (#2265): interleaved conflict resolutions had duplicated or shadowed validator statements, eaten enum derives, shredded import blocks and unclosed decode blocks, so neither crate compiled. The semantic validator is regenerated consistent (284 forms), and both crates compile and pass their test suites again. The binary16 MSL helper corruption in `xenora-shader` is documented in the issue for the f16 PR owners.
+
+### Added
+- An original freestanding message-passing litmus guest now stress-tests ordinary payload accesses ordered by locked publication and acknowledgement flags across four threads and 64 rounds at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2278).
+- An original freestanding single-producer/single-consumer ring-buffer litmus guest now stress-tests ordinary payload accesses ordered by locked head and tail publications across 1,024 messages at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2289).
+- An original freestanding bounded multi-producer/multi-consumer ring-buffer litmus guest now stress-tests ordinary payload accesses ordered by per-cell sequence publication and locked position claims across 1,024 messages at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2291).
+
+- A freestanding AES-NI/PCLMULQDQ acceptance guest now executes exact AES round, final-round, inverse, inverse-final, inverse-mix and key-generation vectors plus representative carry-less qword-selector products through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance are unchanged (#2272).
+- A freestanding BMI acceptance guest now executes exact 32- and 64-bit vectors for ANDN, BEXTR, BZHI, BLSI, BLSMSK, BLSR, TZCNT, LZCNT, MULX, PDEP, PEXT, RORX, SARX, SHLX and SHRX through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance are unchanged (#2255).
+- `RtlVirtualUnwind` now has hand-derived regression coverage for near/far XMM saves and primary-before-chained unwind ordering, isolating two x64 metadata shapes that the compiled exception fixtures do not cover directly (#2264).
+- A freestanding compiled guest now exercises CRC32 byte/word/dword/qword forms, PCMPGTQ and representative SSE4.2 string compare index forms through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance remain unchanged (#2261).
+- A freestanding compiled guest now exercises exact 128-bit FMA3 addition/subtraction/sign variants and both F16C conversion directions through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance remain unchanged (#2258).
 
 - Bounded RDNA 2 2D texture swizzle addressing and linear detiling in `xenora-texture::tiling` (#2154): `SwizzleMode` (`Linear`, `Micro256BS`, `Block4KBS`, `Block64KBS`, `Block64KBZ`), `ElementLayout` (`1`/`2`/`4`/`8`/`16` bytes, including BC formats), `TiledSurfaceLayout`, `detile_to_linear`, and `tile_from_linear`, with explicit refusal of non-zero `pipe_bank_xor`, zero/overflowing layouts, out-of-bounds element access, and mismatched byte lengths.
 - Bounded RDNA 2 tiled BC mip-chain/array composition and Metal compute detiling (#2180): `TiledBcTextureLayout` covers independently tiled BC1-BC7 subresources, while `NativeCompute::detile_tiled_bc` copies logical 8/16-byte blocks on the GPU without tile-padding leakage and `upload_tiled_bc` populates matching native compressed mip chains and texture arrays. The bounds, synthetic layout model and non-zero-copy upload path are documented in `docs/interfaces.md`.
 - A freestanding locked-read-modify-write guest fixture now stresses byte/word/dword/qword increments, locked OR/AND/XOR bit state, XCHG spin-lock exclusion and CMPXCHG retries through four contending scheduler threads at multiple deterministic quanta. The evidence remains limited to Xenora's one-host-thread interleaving model (#2253).
+- A freestanding XADD guest fixture now stresses byte/word/dword/qword locked fetch-add operations with variable addends and exact returned-value totals through four contending scheduler threads at multiple deterministic quanta. The evidence remains limited to Xenora's one-host-thread interleaving model (#2268).
 
 - Bounded Apple Silicon UMA zero-copy buffers in `xenora-metal::uma` (#2163): `UmaSharedBuffer`, `APPLE_VM_PAGE_SIZE` (`16 KiB`), `MAX_UMA_BUFFER_BYTES` (`64 MiB`), `NativeCompute::allocate_uma_buffer`, `NativeCompute::allocate_uma_exact_pages`, and synchronous `NativeCompute::dispatch_uma_words` backed by `newBufferWithBytesNoCopy:length:options:deallocator:`.
 
@@ -190,6 +217,22 @@ exact revision and known limitations.
 
 ### Changed
 - Moved the startup-information and command-line services (`GetStartupInfoA/W`, `GetCommandLineA/W`, `_get_narrow_winmain_command_line`, `_get_wide_winmain_command_line`) into the runtime catalog, extending the validated kernel32 API-set list with the documented processthreads l1-1-3 through l1-1-7, kernel32-legacy and downlevel versions the handwritten registry already aliased.
+- Moved the XTaskQueue handle-lifecycle services (`XTaskQueueCreate`, `XTaskQueueDuplicateHandle`, `XTaskQueueCloseHandle`, `XTaskQueueGetPort`, `XTaskQueueCreateComposite` and the current-process queue pair) into the runtime catalog, with a new witness pinning the process-queue slot; the submission, termination and dispatch services stay handwritten because they reach the thread machinery and task-wait contracts.
+
+- The kernel32 `DeviceIoControl` service now generates from the runtime catalog alongside the other file services, preserving the documented contract exactly: device drivers need devices the machine does not have, so every control code fails honestly except the one the file system itself answers — `FSCTL_GET_REPARSE_POINT` on a reparse-opened handle serializes the symlink exactly as the `IO_REPARSE_TAG_SYMLINK` buffer of Windows lays it out, the entire readlink chain of a mingw guest. Verified locally against the synthetic fixtures of `runtime_file_types`.
+- The kernel32 process-query services `OpenProcess`, `ReadProcessMemory`, `IsWow64Process` and `GetProcessTimes` now generate from the runtime catalog alongside the other process services, preserving the documented contracts exactly: opening the one process or a spawned child behind a fresh handle, the exact bounded copy of the guest memory itself, the zero answer of a machine that is x64 throughout, and the clock's now for creation, kernel and user with no exit time while the process lives. Verified locally against the synthetic fixtures of `runtime_snapshot`.
+- The kernel32 thread-query services `GetProcessIdOfThread`, `GetCurrentThreadStackLimits`, `GetThreadGroupAffinity` and `SetThreadGroupAffinity` now generate from the runtime catalog alongside the other thread services, preserving the documented contracts exactly: the one owning process behind the query rights, the calling thread's stack bounds read from its own TEB, and the one processor group whose mask validates exactly — a restriction to fewer processors refused rather than ignored, since it has no meaning when guest threads take turns on one host thread. The `api-ms-win-core-processtopology-l1-1-0` aliases move with them, and the API set joins the validated list. Verified locally against the synthetic fixtures of `guest_thread_process_id`, `guest_thread_group_affinity` and `process_lifecycle`.
+- The kernel32 file-position and pipe-peek services `SetFilePointer`, `SetFilePointerEx`, `SetEndOfFile` and `PeekNamedPipe` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: the split signed distance and high-word round trip of `SetFilePointer`, the full signed distance and position copy-out of `SetFilePointerEx`, position-sized truncation and zero-filled growth within the drive budget of `SetEndOfFile`, and the take-nothing peek of `PeekNamedPipe` whose empty pipe answers broken in the synchronous process world. Verified locally against the synthetic fixtures of `crt_files`, `runtime_x15` and `runtime_pipes`.
+
+- The kernel32 console screen-buffer services `CreateConsoleScreenBuffer`, `GetConsoleScreenBufferInfo`, `SetConsoleCursorPosition`, `SetConsoleTextAttribute`, `SetConsoleScreenBufferSize`, `SetConsoleActiveScreenBuffer`, `FillConsoleOutputCharacterA/W` and `FillConsoleOutputAttribute` now generate from the runtime catalog alongside the other console services, preserving the documented contracts exactly: fresh grids of the default shape, the exact info pack, cursor and attribute writes inside the grid, zero-dimension rejection on resize, and fills that walk the grid staying inside it while answering the cells filled. The `api-ms-win-core-console-l2-1-0` aliases move with them, and the API set joins the validated list. Verified locally against the synthetic fixtures of `runtime_console_buffer` and `guest_console_ansi_cell`.
+
+- The kernel32 console input and codepage services `GetNumberOfConsoleInputEvents`, `PeekConsoleInputA/W`, `ReadConsoleInputA/W`, `SetConsoleCP`, `SetConsoleOutputCP`, `SetConsoleCtrlHandler` and `GenerateConsoleCtrlEvent` now generate from the runtime catalog, preserving the honest contracts of a machine with no keyboard: the input buffer stays empty so counting and peeking it are exact, reading it fails with `ERROR_NOT_SUPPORTED` rather than deadlocking the one executor, the code pages accept only UTF-8 coherently with the capture, control handlers validate without ever firing, and generating a control event is honestly unsupported. The always-failing reads classify as stubs in the coverage inventory, the honest label for a service that never succeeds. Verified locally against the synthetic fixtures of `runtime_console_input`.
+- Moved the CRT memory-scan, environment and entropy services of statically linked guests (`memchr`, `strchr`, `getenv`, `_putenv`, `getenv_s`, `rand_s`) into the runtime catalog, including their API-set and msvcrt aliases; the in-file witnesses now exercise the standard registration path, and `rand_s` gained a guest-level entropy witness.
+
+- The XNetworking connectivity-hint and statistics queries of `xgameruntime.dll` now generate from the runtime catalog, preserving the bounded machine's answers exactly: an initialized loopback facility with no connectivity level, unknown cost and the IANA software-loopback interface type — never Internet evidence — honestly zeroed statistics counters, the exact machine-limit configuration zero, and the fixed loopback preferred UDP multiplayer port. The in-module unit coverage moved to the synthetic fixtures of `runtime_xnetworking`, written before the move.
+- The kernel32 error-mode and debug services `SetErrorMode`, `IsDebuggerPresent` and `OutputDebugStringA/W` now generate from the runtime catalog alongside the other error services, preserving the documented contracts exactly: the error mode exchanging and remembering faithfully so programs that propagate it behave coherently, the false answer of a machine no debugger is ever attached to, and debug output going nowhere exactly as the documentation says it does without one — the text still probed so a bad pointer faults the way it would with a debugger attached. The debug trio carries the implemented status it honestly earns. Verified locally against the synthetic fixtures of `runtime_errors`.
+
+- The pointer encoding pair `EncodePointer` and `DecodePointer` now generates from the runtime catalog, preserving the contract exactly: a deterministic synthetic cookie derived from the guest process id, exactly invertible inside one process without claiming Windows cookie compatibility. Verified locally against the synthetic fixtures of `runtime_services`.
 
 
 - The `ReadFile` and `WriteFile` services now generate from the runtime catalog over one shared typed transfer core, preserving the contracts exactly: the overlapped form is unsupported, pipes answer their buffered bytes with the deferred-writer trigger firing in the handwritten order, the standard input handle reads the captured input, the NUL device discards writes and ends reads, and file positions advance by the transferred count. `ServiceContext` now also carries the shared ownership of the services state — additive infrastructure the deferred pipe writer trigger needs, and the plumbing further migrations with captured-state triggers will build on. Verified locally against the synthetic fixtures of `crt_files` and `runtime_file_types`.
@@ -202,6 +245,17 @@ exact revision and known limitations.
   catalog, with new direct-invocation witness coverage written first. The
   dead `strtok` static fallback is gone: the registration always passed the
   caller-owned context the CRT documents. Guest-visible behavior is unchanged.
+
+- Moved the legacy CRT search, stream-array, clock and identity services —
+  `wcsrchr`, `__iob_func`, both `_time64` forms, `_mkgmtime64`, `_tzset`
+  and `_getpid` — from handwritten registrations into the typed
+  runtime-service catalog. Guest-visible behavior is unchanged; the secure
+  time conversions stay handwritten because they are callback tasks, as do
+  `rand`/`srand` and `_umask` with their captured state.
+- Moved the process-local platform fixture services — the lifecycle pair,
+  settings, capabilities, the bounded save slots and the profile selection
+  with its change queue, fifteen services — from handwritten registrations
+  into the typed runtime-service catalog. Guest-visible behavior is unchanged.
 
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
@@ -218,11 +272,36 @@ exact revision and known limitations.
   null-block inheritance (#1823).
 
 ### Added
+- `advapi32.dll` now generates `GetSecurityInfo` from the typed runtime-service catalog, completing the library's handwritten registration surface: the owner and group answers allocate the fixed machine SID from the process heap exactly as documented, the ACL and full-descriptor shapes keep their honest refusal, and the service keeps answering the error code itself rather than zero on failure. **New witness coverage written first**: `advapi_security_info.rs` pins the invalid-parameter, refusal and allocation contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+- `kernel32.dll` now generates the semaphore surface from the typed runtime-service catalog: both `CreateSemaphore` forms, both extended forms with their documented API-set forwarders including the ANSI set, both `OpenSemaphore` forms and `ReleaseSemaphore`. The process-scoped named-semaphore identity now rides on a weak self-reference the one registration path populates, so the cataloged creations keep the exact sharing semantics: a name colliding with a live semaphore shares its count and records `ERROR_ALREADY_EXISTS`, a spawned child does not find the parent's names. The documented validation and `ERROR_TOO_MANY_POSTS` contracts are unchanged. The compiled sharing, extended-counts and open-by-name guests pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+- Added `NativeCompute::render_graphics_pass`, a bounded native Metal render
+  primitive for the upcoming guest constant-buffer/multi-target ABI: trusted
+  MSL can use stage-visible constant buffers, one through four simultaneous
+  RGBA8 or RGBA16Float targets, optional stored Depth32Float and up to 16
+  triangle draws at dimensions up to 1920×1080. Exact target-byte and depth
+  readback is verified locally on Apple Silicon with Metal validation. The
+  guest ABI, descriptor model, upload/readback ring and PE fixture are not yet
+  exposed or claimed (#2179).
+
+- `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+- `advapi32.dll` now generates the security-token surface from the typed runtime-service catalog: `OpenProcessToken`, `DuplicateToken`, `GetTokenInformation`, `EqualSid`, `AccessCheck`, `CheckTokenMembership` and the honestly-refused `SetTokenInformation`, completing `register_tokens`. The fixed-identity answers are unchanged: one user, one logon session, one token, duplication yielding the same identity, the TokenUser record with its self-referencing header, byte-exact SID comparison, and the access grant that is machine truth on a machine without privilege separation. **New witness coverage written first**: `advapi_token_family.rs` pins the duplication, comparison, membership, access-check and refusal contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
+- `advapi32.dll` now generates the SAFER level surface from the typed runtime-service catalog: `SaferCreateLevel`, `SaferComputeTokenFromLevel` and `SaferCloseLevel`. The level handles move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child; the documented scope, level, flags and reserved-parameter validation is unchanged, and a valid level still computes the machine's one token, which is what restriction truthfully computes to on a machine without privilege separation. **New witness coverage written first**: `advapi_safer_levels.rs` pins the lifecycle and validation contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
+- `kernel32.dll` now generates the byte-range lock services from the typed runtime-service catalog: `LockFile`, `UnlockFile`, `LockFileEx` and `UnlockFileEx`. The contracts are unchanged: the handle validation tells write-less files and non-files apart, the plain forms take the offset and length in their register halves always exclusive, and the extended forms read the offset from the overlapped structure with the exclusive-lock flag honored. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+- `kernel32.dll` now generates the file-mutation services from the typed runtime-service catalog: `CreateDirectoryA`, `CreateDirectoryW`, `RemoveDirectoryA`, `RemoveDirectoryW`, `MoveFileA`, `MoveFileW`, `MoveFileExA`, `MoveFileExW` and `DeleteFileW`. The contracts are unchanged: creation refuses the security descriptor the machine does not model, renames keep their documented error ordering and the replace-existing flag semantics, and deletion tells directories, missing parents, sharing violations and absent files apart exactly as documented. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+- `kernel32.dll` now generates the file-time writing and search cleanup services from the typed runtime-service catalog: `SetFileTime`, `SetSystemTime`, `FindClose` and `FindVolumeClose`. The contracts are unchanged: the time setter replaces the tracked slots for each non-null FILETIME pointer exactly as Windows does, the system clock keeps its honest refusal, and the search closes release only true search handles. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+- `kernel32.dll` now generates the file-attribute services from the typed runtime-service catalog: `GetFileAttributesW`, `GetFileAttributesA`, `GetFileAttributesExW`, `GetFileAttributesExA`, `SetFileAttributesW` and `SetFileAttributesA`, with their api-ms-win-core-file API-set aliases. The contracts are unchanged: the attribute bits are the truth of the object with the reparse point answering itself, the extended form packs the tracked FILETIMEs and the high-low size split at the documented offsets, and the setter accepts only the normal and archive bits for a path the machine knows. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+- `kernel32.dll` now generates the file-metadata queries from the typed runtime-service catalog: `GetFileSize`, `GetFileSizeEx`, `GetFileTime` and `FlushFileBuffers`. The contracts are unchanged: the size answers split across the low-word return and the high-word output with the documented 0xFFFFFFFF failure value, the times are the tracked ones defaulting to the Unix epoch rather than an invented time, and the flush validates the writable file on a memory drive where a write has nowhere further to go. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+- `kernel32.dll` now generates the drive shape and handle-information services from the typed runtime-service catalog: `GetLogicalDrives`, `GetDriveTypeA`, `GetDriveTypeW`, `GetDiskFreeSpaceExA`, `GetDiskFreeSpaceExW` and `SetHandleInformation`. The contracts are unchanged: the one fixed disk answers its bitmask and type as constants, the memory drive's one-gigabyte counts write into whichever outputs the caller supplied with the documented noaccess and invalid-parameter ordering, and the handle-information call accepts flags it has no child process to honor for while refusing unknown handles. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 - `kernel32.dll` now generates the mutex surface from the typed runtime-service catalog: both `CreateMutex` forms, both extended forms with their documented API-set forwarders, and `ReleaseMutex`. The machine models no named mutexes, so names and security attributes are honestly unsupported in either form exactly as before; the ownership, recursion and abandoned-release semantics are unchanged. The compiled recursion/exclusivity guests and the narrow-form validation witness pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 - `kernel32.dll` now generates the unnamed event surface from the typed runtime-service catalog: both `CreateEvent` forms, both `CreateEventEx` forms with their three API-set forwarders each, and the `SetEvent`/`ResetEvent` pair. The documented not-supported failures for names and security attributes, the invalid-parameter flag validation, the modify-state access check and the waiter-waking signal are unchanged. The compiled event-rights, signaling and multiple-wait guests pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 - The MSVCP facet reference-counting pair (`_Incref`/`_Decref`) and the narrow ctype `do_widen` moved into the typed runtime-service catalog as partial-status entries, the shared-lock count arithmetic and the identity widening moving verbatim.
 
-- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+- `kernel32.dll` now generates the file-API mode and type queries from the typed runtime-service catalog: `AreFileApisANSI`, `SetFileApisToANSI`, `SetFileApisToOEM`, `IsDBCSLeadByteEx`, `LocalFileTimeToFileTime` and `GetFileType`, with their api-ms-win-core-file API-set aliases. The contracts are unchanged: the recorded narrow-path mode round-trips, false is the correct DBCS answer for every byte because no double-byte codepage exists here, the local-time conversion is the bounded UTC identity, and the type query distinguishes disks, consoles, pipes and unknown handles exactly as documented. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
 - The MSVCP stream-state and exception-mask surface (the `rdstate`/`good`/`eof`/`fail`/`bad` queries, the `clear`/`setstate` mutations across both object families, and the `exceptions` mask accessors) moved into the typed runtime-service catalog as partial-status entries, the bit machinery and buffer mirroring moving verbatim.
 - The MSVCP Yarn string-helper surface moved into the typed runtime-service catalog as partial-status entries: the constructor, assignment, destruction and accessor families across the narrow and wide element specializations, the owned-copy semantics moving verbatim. The typed catalog now admits mangled C++ export names as valid symbols.
 - Added 1,024 runtime SOPC cases covering every bit index, ignored upper index bits and every single-bit difference in 64-bit comparisons. Both CPU interpreters and local Metal readback passed (#2112).
@@ -320,6 +399,9 @@ exact revision and known limitations.
 - `ucrtbase.dll` now generates the CRT heap allocation family from the typed runtime-service catalog: `malloc`, `calloc`, `realloc` and `free`, each resolving through the heap API set and the legacy `msvcrt.dll` spelling. The zero-length clamp, the overflowing-product refusal, the null-address and zero-size `realloc` forms and the ENOMEM reporting through the thread errno are unchanged. `_expand` stays handwritten as a callback task behind the invalid-parameter machine. The thread-isolation unit test now resolves through the full standard registry and confirms the cataloged allocation failure lands in the same TEB-derived errno slot the handwritten accessors read. The compiled allocation and resize IAT guests, the legacy-import guest and the full x15 suite pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
 - `kernel32.dll` now generates the machine and processor query surface from the typed runtime-service catalog: the system-information pair, `GlobalMemoryStatusEx`, the system-time trio, the installation directory pair, both `GetVersionEx` forms, both computer-name forms, the processor-number, processor-count, affinity-mask and processor-feature queries and both logical-processor topology queries. The documented buffer-size, invalid-parameter, invalid-handle and insufficient-buffer failures, the simulated single-processor Windows 10 machine answers and the API-set forwarders are unchanged, and `api-ms-win-core-version-l1-1-0.dll` joins the validated kernel32 API sets. The compiled machine-description, topology, memory-status, processor-feature and calendar guests pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
+- `ucrtbase.dll` now generates the CRT string utility family from the typed runtime-service catalog: `strrchr`, `_strlwr`, `_strupr`, `_strrev`, the C-locale collation `strcoll`, `wcscoll`, `strxfrm`, `wcsxfrm`, the Annex K copies `memcpy_s` and `memmove_s`, the integer formatting family `_itoa`, `_ltoa`, `_i64toa`, `_ultoa`, `_ui64toa`, `_itoa_s`, the copies and concatenations `strcpy`, `strncpy`, `strcat`, `strncat`, the search family `strstr`, `strcspn`, `strspn`, `strpbrk`, the tokenizer `strtok` and the case-folded comparisons `_stricmp`, `_strnicmp` — 27 services with their string, convert, private API-set and legacy `msvcrt.dll` aliases. The `strtok` scan position is the documented CRT-instance-shared state and now lives in the service state rather than a registration closure. A new compiled guest covers the copy and concatenation forms — zero-padding, termination and the destination answer — which no witness previously exercised. The six existing utility guests, the legacy-alias search and tokenizing guest and the wide collation guests all pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+- `kernel32.dll` now generates the public heap surface from the typed runtime-service catalog: `GetProcessHeap`, the `HeapAlloc`/`HeapReAlloc`/`HeapSize`/`HeapValidate`/`HeapFree` operations, `HeapCreate`/`HeapDestroy` private heaps, the constant `HeapCompact` and the legacy `GlobalAlloc`/`GlobalFree` fixed-block compatibility path. The hidden backing heap of the movable local-memory machinery now lives in the shared services state, so the cataloged public services and the handwritten local services keep refusing each other's handles exactly as before; the documented flag validations and `ERROR_INVALID_HANDLE`/`ERROR_NOT_SUPPORTED`/`ERROR_INVALID_ADDRESS`/`ERROR_NOT_ENOUGH_MEMORY` failures are unchanged, and the two heap API sets join the validated kernel32 forwarders. The seven compiled heap guests and the movable-handle isolation test pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - The compute and graphics MSL emitters now append only the binary16 helper
   blocks an operation needs instead of a monolithic preamble: classification
@@ -393,70 +475,8 @@ exact revision and known limitations.
   status and coverage tables list the new forms. Independent acceptance remains
   pending (#2201).
 
-- The VOP3P packed forms now transport the `OP_SEL`/`OP_SEL_HI` half-selection
-  fields for the fourteen integer and five binary16 forms: each result half
-  reads the low or high 16-bit operand bits of each source as the encoding
-  selects, on both the integer and binary16 lowerings and both CPU references.
-  The unused SRC2 selection bits of two-source forms are ignored and
-  canonicalized. `CLAMP` is now accepted where the guide gives it a meaning:
-  the integer add, subtract and multiply-add forms saturate each selected half
-  to its signed or unsigned 16-bit range, and the binary16 forms clamp to
-  [0.0, 1.0] through the guide MIN/MAX rules; the other packed integer forms
-  still refuse it. The test matrices grow to 96 integer and 56 binary16 CPU
-  cases per interpreter with selection/clamp rejection cases, and a fourth
-  fixture exercises the fields in the LLVM three-way comparison, now 1,836
-  comparisons across 241 forms. Native Metal readback matched all cases on an
-  Apple M1 Max with API and shader validation enabled; independent acceptance
-  remains pending (#2185 follow-up).
-
-- The VOP3P family now includes the five packed FP16 forms `V_PK_FMA_F16`,
-  `V_PK_ADD_F16`, `V_PK_MUL_F16`, `V_PK_MIN_F16` and `V_PK_MAX_F16` (guide
-  12.10, printed pages 164-165), including the per-half NEG and NEG_HI source
-  modifiers. The decoder transports the negate masks only for these forms and
-  keeps refusing them on the integer forms. The compiler lowers each form to
-  integer-only MSL that unpacks each half, forms the exact result in 64-bit
-  integers and rounds once to binary16 on the pinned round-to-nearest-even and
-  allow-denormals modes (guide 6.4), so no Metal floating-point mode can change
-  the result. The production reference and the independent interpreter
-  evaluate exact binary16 models with different structures; NaN operands and
-  NaN results are refused by both. A fixture with negate modifiers, tracked
-  IR/MSL goldens, 31 known-answer cases per CPU interpreter, 38 controlled
-  rejections, six run-time domain refusals and 31 native Metal readbacks in 31
-  programs on an Apple M1 Max with API and shader validation enabled are
-  included. The five forms are recorded as decoded, lowered and LLVM
-  three-way checked (1,814 comparisons across 241 forms), with independent
-  acceptance still pending (#2185).
-
-- The VOP3P integer family now includes the six dot-product forms
-  `V_DOT2_I32_I16`, `V_DOT2_U32_U16`, `V_DOT4_I32_I8`, `V_DOT4_U32_U8`,
-  `V_DOT8_I32_I4` and `V_DOT8_U32_U4` (guide 12.10, printed pages 164-165).
-  Each form decodes with three VGPR sources and the default element-wise
-  encoding, lowers through a typed IR operation to integer-only MSL helper
-  kernels (masked lane extraction, unsigned sign extension, wrapping 32-bit
-  accumulation), and is evaluated by the production and independent CPU
-  references with different accumulation structures. A fixture, tracked
-  IR/MSL goldens, 30 known-answer cases per CPU interpreter and 39 controlled
-  rejections are included; native Metal readback matched all 30 cases in 30
-  programs on an Apple M1 Max with API and shader validation enabled. The
-  six forms are recorded as decoded, lowered and LLVM three-way checked, with
-  independent acceptance still pending (#2173).
-
-- The first VOP3P batch implements fourteen packed 16-bit integer forms end to
-  end: `V_PK_ADD_I16`/`U16`, `V_PK_SUB_I16`/`U16`, `V_PK_MIN_I16`/`U16`,
-  `V_PK_MAX_I16`/`U16`, `V_PK_MUL_LO_U16`, `V_PK_MAD_I16`/`U16`,
-  `V_PK_LSHLREV_B16`, `V_PK_LSHRREV_B16` and `V_PK_ASHRREV_I16`. The semantic
-  registry declares the family, the decoder accepts the default element-wise
-  VOP3P encoding with two VGPR sources (three for the multiply-add forms) and
-  refuses half swaps, CLAMP, NEG and non-VGPR sources, and the compiler lowers
-  each form to per-half MSL on explicit `ushort`/`uint` operations. The
-  production reference and the independent interpreter evaluate the guide
-  12.10 pseudocode with separate implementations. A fixture, tracked IR and
-  MSL goldens, 44 known-answer cases per CPU interpreter and 54 checked
-  rejections are included; native Metal readback matched all 44 cases in 34
-  programs on an Apple M1 Max with API and shader validation enabled. The
-  fourteen forms are recorded as decoded, lowered and LLVM three-way checked,
-  with independent acceptance still pending (#2160).
 - A freestanding tagged-counter guest fixture now stresses locked CMPXCHG16B through four contending scheduler threads at multiple deterministic quanta, validating exact 128-bit count/tag pairing and final totals. The evidence remains limited to Xenora's one-host-thread interleaving model (#2224).
+- RDTSCP now decodes and executes in both CPU engines using the documented deterministic guest time-stamp counter, returning zero for the fixed TSC_AUX contract and reporting its CPUID feature bit; no host timer, frequency, writable MSR or hardware comparison is implied (#2194).
 
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 

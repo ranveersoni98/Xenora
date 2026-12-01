@@ -5,7 +5,6 @@ use xenora_shader::{Architecture, CompileError, CompileOptions, compile, compile
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
 
 #[test]
-
 fn compiles_original_fixture() {
     let result = compile(Architecture::Gfx1030, FIXTURE).unwrap();
     assert_eq!(result.ir, include_str!("../../../fixtures/golden/add.ir"));
@@ -15,6 +14,7 @@ fn compiles_original_fixture() {
     );
 }
 
+#[test]
 fn vop3_compare_to_vcc_lo_drives_a_runtime_vccz_branch() {
     let code: Vec<_> = [
         0x7e02_0281u32, // v_mov_b32_e32 v1, 1
@@ -40,6 +40,7 @@ fn vop3_compare_to_vcc_lo_drives_a_runtime_vccz_branch() {
     assert!(shader.msl.contains("lane_index >= grid"));
 }
 
+#[test]
 fn vop3_compare_to_s4_rejects_later_scalar_reads() {
     for (setup, offset) in [
         (&[0x7e02_0281u32, 0x7e04_0282][..], 16), // Initialize both VGPRs.
@@ -72,6 +73,7 @@ fn vop3_compare_to_s4_rejects_later_scalar_reads() {
     }
 }
 
+#[test]
 fn vop3_compare_mask_cannot_be_read_as_a_buffer_descriptor() {
     let code: Vec<_> = [
         0x7e02_0281u32, // v_mov_b32_e32 v1, 1
@@ -92,6 +94,7 @@ fn vop3_compare_mask_cannot_be_read_as_a_buffer_descriptor() {
     ));
 }
 
+#[test]
 fn vop3_compare_to_normal_sgpr_preserves_vcc_and_can_be_overwritten() {
     let code: Vec<_> = [
         0x7e02_0281u32, // v_mov_b32_e32 v1, 1
@@ -115,6 +118,7 @@ fn vop3_compare_to_normal_sgpr_preserves_vcc_and_can_be_overwritten() {
     );
 }
 
+#[test]
 fn load_wait_is_required_before_using_loaded_data() {
     let mut code = FIXTURE.to_vec();
     code.drain(8..12);
@@ -124,6 +128,7 @@ fn load_wait_is_required_before_using_loaded_data() {
     ));
 }
 
+#[test]
 fn store_wait_is_required_before_termination() {
     let mut code = FIXTURE.to_vec();
     code.drain(36..40);
@@ -133,6 +138,7 @@ fn store_wait_is_required_before_termination() {
     ));
 }
 
+#[test]
 fn rejects_unaligned_length_before_decoding() {
     assert!(matches!(
         compile(Architecture::Gfx1030, &FIXTURE[..FIXTURE.len() - 1]),
@@ -141,17 +147,212 @@ fn rejects_unaligned_length_before_decoding() {
 }
 
 const BRANCH: &[u8] = include_bytes!("../../../fixtures/rdna2/bitwise-branch.bin");
-
 const FLOAT: &[u8] = include_bytes!("../../../fixtures/rdna2/float-exact.bin");
-
 const VOP3P: &[u8] = include_bytes!("../../../fixtures/rdna2/vop3p-integer.bin");
-
 const VOP3P_DOT: &[u8] = include_bytes!("../../../fixtures/rdna2/vop3p-dot.bin");
-
 const VOP3P_F16: &[u8] = include_bytes!("../../../fixtures/rdna2/vop3p-f16.bin");
-
 const VOP3P_SELECT: &[u8] = include_bytes!("../../../fixtures/rdna2/vop3p-select.bin");
+const VOP1_F16_CONVERSIONS: &[u8] =
+    include_bytes!("../../../fixtures/rdna2/vop1-f16-conversions.bin");
+const VOP1_INT_CONVERSIONS: &[u8] =
+    include_bytes!("../../../fixtures/rdna2/vop1-int-conversions.bin");
+const VOP1_HALF_ROUNDING: &[u8] = include_bytes!("../../../fixtures/rdna2/vop1-half-rounding.bin");
+const VOP1_F32_FRACT_FREXP: &[u8] =
+    include_bytes!("../../../fixtures/rdna2/vop1-f32-fract-frexp.bin");
+const VOP2_F16: &[u8] = include_bytes!("../../../fixtures/rdna2/vop2-f16.bin");
+const VOP2_PKRTZ: &[u8] = include_bytes!("../../../fixtures/rdna2/vop2-pkrtz.bin");
+const VOP3_F16: &[u8] = include_bytes!("../../../fixtures/rdna2/vop3-f16.bin");
 
+#[test]
+fn compiles_the_vop3_f16_arithmetic_forms() {
+    let result = compile(Architecture::Gfx1030, VOP3_F16).unwrap();
+    assert_eq!(
+        result.ir,
+        include_str!("../../../fixtures/golden/vop3-f16.ir")
+    );
+    assert_eq!(
+        result.msl,
+        include_str!("../../../fixtures/golden/vop3-f16.metal")
+    );
+    for snippet in [
+        "add.f16", "sub.f16", "mul.f16", "fmac.f16", "min.f16", "max.f16",
+    ] {
+        assert!(result.ir.contains(snippet), "missing IR mnemonic {snippet}");
+    }
+}
+
+#[test]
+fn compiles_the_vop2_packed_rtz_conversion() {
+    let result = compile(Architecture::Gfx1030, VOP2_PKRTZ).unwrap();
+    assert_eq!(
+        result.ir,
+        include_str!("../../../fixtures/golden/vop2-pkrtz.ir")
+    );
+    assert_eq!(
+        result.msl,
+        include_str!("../../../fixtures/golden/vop2-pkrtz.metal")
+    );
+    assert!(result.ir.contains("cvt.pkrtz.f16.f32"));
+    assert!(result.msl.contains("xenora_pkrtz_f16"));
+    assert!(result.msl.contains("xenora_f32_to_f16_rtz"));
+}
+
+#[test]
+fn compiles_the_vop2_f16_arithmetic_forms() {
+    let result = compile(Architecture::Gfx1030, VOP2_F16).unwrap();
+    assert_eq!(
+        result.ir,
+        include_str!("../../../fixtures/golden/vop2-f16.ir")
+    );
+    assert_eq!(
+        result.msl,
+        include_str!("../../../fixtures/golden/vop2-f16.metal")
+    );
+    for snippet in [
+        "add.f16", "sub.f16", "mul.f16", "min.f16", "max.f16", "fmac.f16",
+    ] {
+        assert!(result.ir.contains(snippet), "missing IR mnemonic {snippet}");
+    }
+    for helper in [
+        "xenora_f16_add",
+        "xenora_f16_mul",
+        "xenora_f16_min",
+        "xenora_f16_max",
+        "xenora_f16_fma",
+    ] {
+        assert!(result.msl.contains(helper), "missing helper {helper}");
+    }
+}
+
+#[test]
+fn compiles_the_vop1_f32_fract_and_frexp_forms() {
+    let result = compile(Architecture::Gfx1030, VOP1_F32_FRACT_FREXP).unwrap();
+    assert_eq!(
+        result.ir,
+        include_str!("../../../fixtures/golden/vop1-f32-fract-frexp.ir")
+    );
+    assert_eq!(
+        result.msl,
+        include_str!("../../../fixtures/golden/vop1-f32-fract-frexp.metal")
+    );
+    for snippet in ["fract.f32", "frexp.mant.f32", "frexp.exp.i32.f32"] {
+        assert!(result.ir.contains(snippet), "missing IR mnemonic {snippet}");
+    }
+    for helper in [
+        "xenora_f32_fract",
+        "xenora_f32_frexp_mant",
+        "xenora_f32_frexp_exp",
+        "xenora_f32_from_parts",
+    ] {
+        assert!(result.msl.contains(helper), "missing helper {helper}");
+    }
+}
+
+#[test]
+fn compiles_the_vop1_half_rounding_and_packing_forms() {
+    let result = compile(Architecture::Gfx1030, VOP1_HALF_ROUNDING).unwrap();
+    assert_eq!(
+        result.ir,
+        include_str!("../../../fixtures/golden/vop1-half-rounding.ir")
+    );
+    assert_eq!(
+        result.msl,
+        include_str!("../../../fixtures/golden/vop1-half-rounding.metal")
+    );
+    for snippet in [
+        "trunc.f16",
+        "floor.f16",
+        "ceil.f16",
+        "rndne.f16",
+        "sat.pk.u8.i16",
+        "fract.f16",
+        "frexp.mant.f16",
+        "frexp.exp.i16.f16",
+    ] {
+        assert!(result.ir.contains(snippet), "missing IR mnemonic {snippet}");
+    }
+    // The rounding kernels are integer-only and the packed saturation is an
+    // inline expression, so no host float conversion or dense helper block is
+    // needed.
+    for helper in [
+        "xenora_f16_integral",
+        "xenora_f16_fract",
+        "xenora_f16_frexp_mant",
+        "xenora_f16_frexp_exp",
+    ] {
+        assert!(result.msl.contains(helper), "missing helper {helper}");
+    }
+    assert!(result.msl.contains("as_type<short>"));
+}
+
+#[test]
+fn compiles_the_vop1_binary32_integer_conversions() {
+    let result = compile(Architecture::Gfx1030, VOP1_INT_CONVERSIONS).unwrap();
+    assert_eq!(
+        result.ir,
+        include_str!("../../../fixtures/golden/vop1-int-conversions.ir")
+    );
+    assert_eq!(
+        result.msl,
+        include_str!("../../../fixtures/golden/vop1-int-conversions.metal")
+    );
+    for snippet in ["cvt.u32.f32", "cvt.i32.f32", "cvt.f32.i4"] {
+        assert!(result.ir.contains(snippet), "missing IR mnemonic {snippet}");
+    }
+    for helper in ["xenora_f32_to_u32", "xenora_f32_to_i32", "xenora_i4_to_f32"] {
+        assert!(result.msl.contains(helper), "missing helper {helper}");
+    }
+}
+
+#[test]
+fn compiles_the_vop1_half_conversions() {
+    let result = compile(Architecture::Gfx1030, VOP1_F16_CONVERSIONS).unwrap();
+    assert_eq!(
+        result.ir,
+        include_str!("../../../fixtures/golden/vop1-f16-conversions.ir")
+    );
+    assert_eq!(
+        result.msl,
+        include_str!("../../../fixtures/golden/vop1-f16-conversions.metal")
+    );
+    for snippet in [
+        "cvt.f16.f32",
+        "cvt.f32.f16",
+        "cvt.f16.u16",
+        "cvt.f16.i16",
+        "cvt.u16.f16",
+        "cvt.i16.f16",
+    ] {
+        assert!(result.ir.contains(snippet), "missing IR mnemonic {snippet}");
+    }
+    // The conversion kernels are integer-only: no host float conversion is
+    // emitted for the binary16 forms.
+    for helper in [
+        "xenora_f32_to_f16",
+        "xenora_f16_to_f32",
+        "xenora_u16_to_f16",
+        "xenora_i16_to_f16",
+        "xenora_f16_to_u16",
+        "xenora_f16_to_i16",
+    ] {
+        assert!(result.msl.contains(helper), "missing helper {helper}");
+    }
+    // Helper blocks are emitted per need: a shader that only converts does not
+    // carry the packed arithmetic or the packed templates.
+    for absent in ["xenora_f16_add", "xenora_pk_f16_add", "xenora_pk_f16_fma"] {
+        assert!(
+            !result.msl.contains(absent),
+            "conversion-only shader unexpectedly carries {absent}"
+        );
+    }
+    assert!(
+        result.msl.len() < 9_000,
+        "conversion-only MSL grew to {} bytes",
+        result.msl.len()
+    );
+}
+
+#[test]
 fn compiles_the_packed_selection_and_clamp_fields() {
     let result = compile(Architecture::Gfx1030, VOP3P_SELECT).unwrap();
     assert_eq!(
@@ -182,6 +383,7 @@ fn compiles_the_packed_selection_and_clamp_fields() {
     assert!(result.msl.contains(">> 16u"));
 }
 
+#[test]
 fn compiles_the_packed_f16_forms_with_integer_binary16_kernels() {
     let result = compile(Architecture::Gfx1030, VOP3P_F16).unwrap();
     assert_eq!(
@@ -214,6 +416,7 @@ fn compiles_the_packed_f16_forms_with_integer_binary16_kernels() {
     assert!(!result.msl.contains("float "), "no float arithmetic");
 }
 
+#[test]
 fn compiles_the_packed_dot_products_with_integer_msl_kernels() {
     let result = compile(Architecture::Gfx1030, VOP3P_DOT).unwrap();
     assert_eq!(
@@ -254,6 +457,7 @@ fn compiles_the_packed_dot_products_with_integer_msl_kernels() {
     );
 }
 
+#[test]
 fn compiles_the_packed_integer_forms_with_per_half_msl() {
     let result = compile(Architecture::Gfx1030, VOP3P).unwrap();
     assert_eq!(
@@ -289,6 +493,7 @@ fn compiles_the_packed_integer_forms_with_per_half_msl() {
     assert!(result.msl.contains(">> 16u) & 0xfu"));
 }
 
+#[test]
 fn uniform_branch_selects_each_known_path() {
     let taken = compile(Architecture::Gfx1030, BRANCH).unwrap();
     assert_eq!(
@@ -308,6 +513,7 @@ fn uniform_branch_selects_each_known_path() {
     assert!(fallthrough.ir.contains("const.u32 0x00000000"));
 }
 
+#[test]
 fn rejects_branch_into_a_literal_word() {
     let mut invalid = BRANCH.to_vec();
     invalid[20] = 3; // Branch to byte 36, inside the literal move at byte 32.
@@ -317,6 +523,7 @@ fn rejects_branch_into_a_literal_word() {
     ));
 }
 
+#[test]
 fn compiles_only_proven_exact_float_operations() {
     let result = compile(Architecture::Gfx1030, FLOAT).unwrap();
     assert_eq!(
@@ -338,6 +545,7 @@ fn compiles_only_proven_exact_float_operations() {
     assert!(compile(Architecture::Gfx1030, &invalid).is_ok());
 }
 
+#[test]
 fn enforces_the_fixture_size_limit_before_decoding() {
     assert!(matches!(
         compile(Architecture::Gfx1030, &[]),
@@ -357,6 +565,7 @@ fn enforces_the_fixture_size_limit_before_decoding() {
     ));
 }
 
+#[test]
 fn preserves_the_decoder_diagnostic_and_error_source() {
     let error = compile(Architecture::Gfx1030, &[0xff; 4]).unwrap_err();
     let expected = "gfx1030 decode at byte 0x0: unsupported opcode in 0xffffffff";
@@ -367,6 +576,7 @@ fn preserves_the_decoder_diagnostic_and_error_source() {
     );
 }
 
+#[test]
 fn rejects_register_moves_into_index_and_outstanding_load_destinations() {
     for (offset, instruction) in [
         (12, [0x01, 0x03, 0x00, 0x7e]), // v_mov_b32_e32 v0, v1
@@ -391,6 +601,7 @@ fn rejects_register_moves_into_index_and_outstanding_load_destinations() {
     }
 }
 
+#[test]
 fn refuses_to_terminate_with_an_outstanding_load() {
     let mut code = FIXTURE.to_vec();
     // Add a second input load after the completed store. An output exists,
@@ -405,6 +616,7 @@ fn refuses_to_terminate_with_an_outstanding_load() {
     ));
 }
 
+#[test]
 fn protects_reserved_scalar_resource_registers() {
     let mut code = FIXTURE.to_vec();
     code.splice(..0, 0xbe87_0380u32.to_le_bytes()); // s_mov_b32 s7, 0
@@ -419,6 +631,7 @@ fn protects_reserved_scalar_resource_registers() {
     assert!(compile(Architecture::Gfx1030, &code).is_ok());
 }
 
+#[test]
 fn proves_a_float_product_using_multiplication() {
     let mut code: Vec<_> = [
         0x7e02_02ffu32, // v_mov_b32_e32 v1, 0x4e800000 (2^30)
@@ -442,6 +655,7 @@ fn proves_a_float_product_using_multiplication() {
     );
 }
 
+#[test]
 fn rejects_load_into_index_or_before_waiting_on_previous_load() {
     let mut code = FIXTURE.to_vec();
     code[5] = 0; // Load into reserved v0.
@@ -457,6 +671,7 @@ fn rejects_load_into_index_or_before_waiting_on_previous_load() {
     ));
 }
 
+#[test]
 fn checks_fixture_layout_and_bindings_even_in_skipped_code() {
     for (prefix, expected_offset, expected_reason) in [
         (
@@ -501,6 +716,7 @@ fn checks_fixture_layout_and_bindings_even_in_skipped_code() {
     assert!(compiled.msl.contains("output[index] = t3;"));
 }
 
+#[test]
 fn scalar_alu_results_reach_the_kernel_as_constants() {
     let code = include_bytes!("../../../fixtures/rdna2/scalar-alu.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -514,6 +730,7 @@ fn scalar_alu_results_reach_the_kernel_as_constants() {
     );
 }
 
+#[test]
 fn scalar_logic_results_reach_the_kernel_as_constants() {
     let code = include_bytes!("../../../fixtures/rdna2/scalar-logic.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -527,6 +744,7 @@ fn scalar_logic_results_reach_the_kernel_as_constants() {
     );
 }
 
+#[test]
 fn scalar_compare_results_resolve_every_branch() {
     let code = include_bytes!("../../../fixtures/rdna2/scalar-compare.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -540,6 +758,7 @@ fn scalar_compare_results_resolve_every_branch() {
     );
 }
 
+#[test]
 fn scalar_immediate_results_resolve_every_branch() {
     let code = include_bytes!("../../../fixtures/rdna2/scalar-immediate.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -553,6 +772,7 @@ fn scalar_immediate_results_resolve_every_branch() {
     );
 }
 
+#[test]
 fn scalar_unary_results_reach_the_kernel_as_constants() {
     let code = include_bytes!("../../../fixtures/rdna2/scalar-unary.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -566,6 +786,7 @@ fn scalar_unary_results_reach_the_kernel_as_constants() {
     );
 }
 
+#[test]
 fn scalar_arith_results_reach_the_kernel_as_constants() {
     let code = include_bytes!("../../../fixtures/rdna2/scalar-arith.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -579,6 +800,7 @@ fn scalar_arith_results_reach_the_kernel_as_constants() {
     );
 }
 
+#[test]
 fn vector_integer_forms_lower_to_per_lane_templates() {
     let code = include_bytes!("../../../fixtures/rdna2/vector-integer.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -592,6 +814,7 @@ fn vector_integer_forms_lower_to_per_lane_templates() {
     );
 }
 
+#[test]
 fn vop3_integer_forms_lower_to_per_lane_templates() {
     let code = include_bytes!("../../../fixtures/rdna2/vop3-integer.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -605,6 +828,77 @@ fn vop3_integer_forms_lower_to_per_lane_templates() {
     );
 }
 
+#[test]
+fn vop3_float_arithmetic_forms_lower_to_bit_exact_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-float-arithmetic.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-float-arithmetic.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-float-arithmetic.metal")
+    );
+}
+
+#[test]
+fn vop3_unary_conversion_forms_lower_to_per_lane_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-unary-conversion.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-unary-conversion.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-unary-conversion.metal")
+    );
+}
+
+#[test]
+fn vop3_unary_integer_forms_lower_to_per_lane_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-unary-integer.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-unary-integer.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-unary-integer.metal")
+    );
+}
+
+#[test]
+fn vop3_unary_rounding_forms_lower_to_bit_exact_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-unary-rounding.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-unary-rounding.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-unary-rounding.metal")
+    );
+}
+
+#[test]
+fn vop3_integer_ternary_forms_lower_to_per_lane_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-int-ternary.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-int-ternary.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-int-ternary.metal")
+    );
+}
+
+#[test]
 fn vector_f_and_t_compares_lower_to_operand_free_wave_masks() {
     let code = include_bytes!("../../../fixtures/rdna2/vector-compare-ft.bin");
     let result = compile(Architecture::Gfx1030, code).unwrap();
@@ -618,6 +912,7 @@ fn vector_f_and_t_compares_lower_to_operand_free_wave_masks() {
     );
 }
 
+#[test]
 fn vector_compares_lower_to_per_thread_wave_masks_and_selects() {
     let code = include_bytes!("../../../fixtures/rdna2/vector-compare.bin");
     let result = compile(Architecture::Gfx1030, code).unwrap();
@@ -631,6 +926,7 @@ fn vector_compares_lower_to_per_thread_wave_masks_and_selects() {
     );
 }
 
+#[test]
 fn vop3_compare_forms_lower_to_wave_masks() {
     let code = include_bytes!("../../../fixtures/rdna2/vop3-compare.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -644,6 +940,69 @@ fn vop3_compare_forms_lower_to_wave_masks() {
     );
 }
 
+#[test]
+fn vop3_compare64_fixture_matches_ir_and_msl_goldens() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-compare64.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-compare64.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-compare64.metal")
+    );
+}
+
+#[test]
+fn mubuf_subdword_fixtures_match_ir_and_msl_goldens() {
+    for (code, ir, metal) in [
+        (
+            include_bytes!("../../../fixtures/rdna2/mubuf-subdword-load.bin").as_slice(),
+            include_str!("../../../fixtures/golden/mubuf-subdword-load.ir"),
+            include_str!("../../../fixtures/golden/mubuf-subdword-load.metal"),
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/mubuf-subdword-store.bin").as_slice(),
+            include_str!("../../../fixtures/golden/mubuf-subdword-store.ir"),
+            include_str!("../../../fixtures/golden/mubuf-subdword-store.metal"),
+        ),
+    ] {
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        assert_eq!(compiled.ir, ir);
+        assert_eq!(compiled.msl, metal);
+    }
+}
+
+#[test]
+fn vop3_compare_const_fixture_matches_ir_and_msl_goldens() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-compare-const.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-compare-const.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-compare-const.metal")
+    );
+}
+
+#[test]
+fn vop3_carry_fixture_matches_ir_and_msl_goldens() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-carry.bin");
+    let result = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        result.ir,
+        include_str!("../../../fixtures/golden/vop3-carry.ir")
+    );
+    assert_eq!(
+        result.msl,
+        include_str!("../../../fixtures/golden/vop3-carry.metal")
+    );
+}
+
+#[test]
 fn vector_vcc_fixture_matches_ir_and_msl_goldens() {
     let code = include_bytes!("../../../fixtures/rdna2/vector-vcc.bin");
     let result = compile(Architecture::Gfx1030, code).unwrap();
@@ -657,6 +1016,7 @@ fn vector_vcc_fixture_matches_ir_and_msl_goldens() {
     );
 }
 
+#[test]
 fn vop1_integer_fixture_lowers_unary_and_masked_swap() {
     let code = include_bytes!("../../../fixtures/rdna2/vector-unary.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -670,6 +1030,7 @@ fn vop1_integer_fixture_lowers_unary_and_masked_swap() {
     );
 }
 
+#[test]
 fn vop1_float_rounding_fixture_lowers_to_integer_bit_operations() {
     let code = include_bytes!("../../../fixtures/rdna2/vector-round.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -685,6 +1046,7 @@ fn vop1_float_rounding_fixture_lowers_to_integer_bit_operations() {
     assert!(!compiled.msl.contains("as_type") && !compiled.msl.contains("float"));
 }
 
+#[test]
 fn vopc_f32_fixture_compares_binary32_bits_without_float_operations() {
     let code = include_bytes!("../../../fixtures/rdna2/vector-compare-f32.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -701,6 +1063,7 @@ fn vopc_f32_fixture_compares_binary32_bits_without_float_operations() {
     assert!(!compiled.msl.contains("as_type<float>") && !compiled.msl.contains("isnan"));
 }
 
+#[test]
 fn vop1_int_to_f32_fixture_lowers_to_integer_bit_operations() {
     let code = include_bytes!("../../../fixtures/rdna2/vector-convert.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();
@@ -717,19 +1080,13 @@ fn vop1_int_to_f32_fixture_lowers_to_integer_bit_operations() {
 }
 
 // --- Opt-in constant folding: hand-computed known-answer fixtures -------------
-
 // Instruction words are built by hand to match the existing RDNA2 fixture shape
-
 // (load, wait, mov literals, op, store). Expected constants are derived from the
-
 // RDNA2 guide / MSL templates in lib.rs, then checked against fold-on IR. Fold-off
-
 // (and default compile) must leave the op mnemonic in the IR.
 
 /// The three synthetic binding ABI descriptor loads of the image-sample
-
 /// fixtures: s[8:11] from offset 0x0, s[12:15] from 0x10, s[16:19] from 0x20.
-
 const IMAGE_SAMPLE_LOADS: [u32; 6] = [
     0xf428_0200,
     0xfa00_0000,
@@ -757,6 +1114,7 @@ fn image_sample_program(loads: &[u32], extra: &[u32]) -> Vec<u8> {
     words(&program)
 }
 
+#[test]
 fn compiles_image_sample_with_the_three_descriptor_loads() {
     compile(
         Architecture::Gfx1030,
@@ -765,6 +1123,7 @@ fn compiles_image_sample_with_the_three_descriptor_loads() {
     .expect("the synthetic descriptor loads satisfy the binding contract");
 }
 
+#[test]
 fn refuses_image_sample_without_descriptor_loads() {
     let error = compile(Architecture::Gfx1030, &image_sample_program(&[], &[])).unwrap_err();
     assert!(
@@ -780,6 +1139,7 @@ fn refuses_image_sample_without_descriptor_loads() {
     );
 }
 
+#[test]
 fn refuses_image_sample_with_a_descriptor_load_at_the_wrong_offset() {
     let mut loads = IMAGE_SAMPLE_LOADS;
     loads[3] = 0xfa00_0000; // s[12:15] from offset 0x0 instead of 0x10
@@ -793,6 +1153,7 @@ fn refuses_image_sample_with_a_descriptor_load_at_the_wrong_offset() {
     );
 }
 
+#[test]
 fn refuses_image_sample_with_a_narrow_descriptor_load() {
     let mut loads = IMAGE_SAMPLE_LOADS;
     loads[4] = 0xf424_0400; // dwordx2 into s[16:17] instead of dwordx4
@@ -806,6 +1167,7 @@ fn refuses_image_sample_with_a_narrow_descriptor_load() {
     );
 }
 
+#[test]
 fn refuses_image_sample_after_a_later_descriptor_write() {
     // s_mov_b32 s8, 0 after the completed descriptor loads.
     let error = compile(
@@ -823,11 +1185,8 @@ fn refuses_image_sample_after_a_later_descriptor_write() {
 }
 
 /// The six assembled MIMG image-sample fixtures. Each writes a different DMASK
-
 /// component or an explicit LOD, so the compiled IR and MSL name the form, the
-
 /// sampled channels and the level.
-
 const IMAGE_SAMPLE_FIXTURES: [(&[u8], &str, &str, u32); 6] = [
     (
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmask1.bin"),
@@ -868,9 +1227,7 @@ const IMAGE_SAMPLE_FIXTURES: [(&[u8], &str, &str, u32); 6] = [
 ];
 
 /// The channel each DMASK-selected component selects in the generated MSL, in
-
 /// the order the components are written.
-
 fn sampled_channels(msl: &str) -> String {
     msl.lines()
         .filter(|line| line.contains("tex0.sample("))
@@ -882,7 +1239,6 @@ fn sampled_channels(msl: &str) -> String {
 }
 
 /// The MSL operand of the sample's `level(...)` argument.
-
 fn sample_level_operand(msl: &str) -> String {
     let line = msl
         .lines()
@@ -897,11 +1253,9 @@ fn sample_level_operand(msl: &str) -> String {
 }
 
 /// The DMASK bit order is R, G, B, A (guide Table 41, printed page 69), so a
-
 /// masked sample reads exactly those channels of the texel, in that order, and
-
 /// an explicit LOD reaches the level the fixture asks for.
-
+#[test]
 fn image_sample_lowers_to_the_documented_channels_and_level() {
     for (fixture, form, channels, level) in IMAGE_SAMPLE_FIXTURES {
         let compiled = compile(Architecture::Gfx1030, fixture).expect("compile the fixture");
@@ -928,9 +1282,7 @@ fn image_sample_lowers_to_the_documented_channels_and_level() {
 }
 
 /// The image-sample program with an initialised destination and a partial EXEC
-
 /// mask: the masked lanes sample and the rest keep the prior destination value.
-
 fn image_sample_program_with_exec(mask: u32) -> Vec<u8> {
     let mut program: Vec<u32> = (0..12).map(|index| 0xbe88_0380 + (index << 16)).collect();
     program.extend_from_slice(&IMAGE_SAMPLE_LOADS);
@@ -952,9 +1304,8 @@ fn image_sample_program_with_exec(mask: u32) -> Vec<u8> {
 }
 
 /// A partially active image sample writes only the lanes the EXEC mask selects
-
 /// and leaves the other lanes with the value their destination already held.
-
+#[test]
 fn image_sample_under_a_partial_exec_keeps_the_prior_destination() {
     let compiled = compile(Architecture::Gfx1030, &image_sample_program_with_exec(5))
         .expect("compile a partially active image sample");
@@ -973,11 +1324,9 @@ fn image_sample_under_a_partial_exec_keeps_the_prior_destination() {
 }
 
 /// Every translated sample checks its domain before the result is used: finite
-
 /// coordinates always, a whole mip level for an explicit LOD, and only in the
-
 /// lanes EXEC selects. A failing lane sets the `[[buffer(2)]]` fault word.
-
+#[test]
 fn image_samples_guard_their_runtime_domain() {
     for (fixture, form, _, _) in IMAGE_SAMPLE_FIXTURES {
         let compiled = compile(Architecture::Gfx1030, fixture).expect("compile image sample");
@@ -2014,132 +2363,16 @@ fn cse_does_not_change_an_inexact_float_add() {
     }
 }
 
-const VOP1_F16_CONVERSIONS: &[u8] =
-    include_bytes!("../../../fixtures/rdna2/vop1-f16-conversions.bin");
-
-const VOP1_INT_CONVERSIONS: &[u8] =
-    include_bytes!("../../../fixtures/rdna2/vop1-int-conversions.bin");
-
-const VOP1_HALF_ROUNDING: &[u8] = include_bytes!("../../../fixtures/rdna2/vop1-half-rounding.bin");
-
-const VOP1_F32_FRACT_FREXP: &[u8] =
-    include_bytes!("../../../fixtures/rdna2/vop1-f32-fract-frexp.bin");
-
-const VOP2_F16: &[u8] = include_bytes!("../../../fixtures/rdna2/vop2-f16.bin");
-
-const VOP2_PKRTZ: &[u8] = include_bytes!("../../../fixtures/rdna2/vop2-pkrtz.bin");
-
-const VOP3_F16: &[u8] = include_bytes!("../../../fixtures/rdna2/vop3-f16.bin");
-
-fn compiles_the_vop3_f16_arithmetic_forms() {
-    let result = compile(Architecture::Gfx1030, VOP3_F16).unwrap();
-    assert_eq!(
-        result.ir,
-        include_str!("../../../fixtures/golden/vop3-f16.ir")
-    );
-        result.msl,
-        include_str!("../../../fixtures/golden/vop3-f16.metal")
-    for snippet in [
-        "add.f16", "sub.f16", "mul.f16", "fmac.f16", "min.f16", "max.f16",
-    ] {
-        assert!(result.ir.contains(snippet), "missing IR mnemonic {snippet}");
-    }
-
-fn compiles_the_vop2_packed_rtz_conversion() {
-    let result = compile(Architecture::Gfx1030, VOP2_PKRTZ).unwrap();
-        include_str!("../../../fixtures/golden/vop2-pkrtz.ir")
-        include_str!("../../../fixtures/golden/vop2-pkrtz.metal")
-    assert!(result.ir.contains("cvt.pkrtz.f16.f32"));
-    assert!(result.msl.contains("xenora_pkrtz_f16"));
-    assert!(result.msl.contains("xenora_f32_to_f16_rtz"));
-
-fn compiles_the_vop2_f16_arithmetic_forms() {
-    let result = compile(Architecture::Gfx1030, VOP2_F16).unwrap();
-        include_str!("../../../fixtures/golden/vop2-f16.ir")
-        include_str!("../../../fixtures/golden/vop2-f16.metal")
-        "add.f16", "sub.f16", "mul.f16", "min.f16", "max.f16", "fmac.f16",
-    for helper in [
-        "xenora_f16_add",
-        "xenora_f16_mul",
-        "xenora_f16_min",
-        "xenora_f16_max",
-        "xenora_f16_fma",
-        assert!(result.msl.contains(helper), "missing helper {helper}");
-
-fn compiles_the_vop1_f32_fract_and_frexp_forms() {
-    let result = compile(Architecture::Gfx1030, VOP1_F32_FRACT_FREXP).unwrap();
-        include_str!("../../../fixtures/golden/vop1-f32-fract-frexp.ir")
-        include_str!("../../../fixtures/golden/vop1-f32-fract-frexp.metal")
-    for snippet in ["fract.f32", "frexp.mant.f32", "frexp.exp.i32.f32"] {
-        "xenora_f32_fract",
-        "xenora_f32_frexp_mant",
-        "xenora_f32_frexp_exp",
-        "xenora_f32_from_parts",
-
-fn compiles_the_vop1_half_rounding_and_packing_forms() {
-    let result = compile(Architecture::Gfx1030, VOP1_HALF_ROUNDING).unwrap();
-        include_str!("../../../fixtures/golden/vop1-half-rounding.ir")
-        include_str!("../../../fixtures/golden/vop1-half-rounding.metal")
-        "trunc.f16",
-        "floor.f16",
-        "ceil.f16",
-        "rndne.f16",
-        "sat.pk.u8.i16",
-        "fract.f16",
-        "frexp.mant.f16",
-        "frexp.exp.i16.f16",
-    // The rounding kernels are integer-only and the packed saturation is an
-    // inline expression, so no host float conversion or dense helper block is
-    // needed.
-        "xenora_f16_integral",
-        "xenora_f16_fract",
-        "xenora_f16_frexp_mant",
-        "xenora_f16_frexp_exp",
-    assert!(result.msl.contains("as_type<short>"));
-
-fn compiles_the_vop1_binary32_integer_conversions() {
-    let result = compile(Architecture::Gfx1030, VOP1_INT_CONVERSIONS).unwrap();
-        include_str!("../../../fixtures/golden/vop1-int-conversions.ir")
-        include_str!("../../../fixtures/golden/vop1-int-conversions.metal")
-    for snippet in ["cvt.u32.f32", "cvt.i32.f32", "cvt.f32.i4"] {
-    for helper in ["xenora_f32_to_u32", "xenora_f32_to_i32", "xenora_i4_to_f32"] {
-
-fn compiles_the_vop1_half_conversions() {
-    let result = compile(Architecture::Gfx1030, VOP1_F16_CONVERSIONS).unwrap();
-        include_str!("../../../fixtures/golden/vop1-f16-conversions.ir")
-        include_str!("../../../fixtures/golden/vop1-f16-conversions.metal")
-        "cvt.f16.f32",
-        "cvt.f32.f16",
-        "cvt.f16.u16",
-        "cvt.f16.i16",
-        "cvt.u16.f16",
-        "cvt.i16.f16",
-    // The conversion kernels are integer-only: no host float conversion is
-    // emitted for the binary16 forms.
-        "xenora_f32_to_f16",
-        "xenora_f16_to_f32",
-        "xenora_u16_to_f16",
-        "xenora_i16_to_f16",
-        "xenora_f16_to_u16",
-        "xenora_f16_to_i16",
-    // Helper blocks are emitted per need: a shader that only converts does not
-    // carry the packed arithmetic or the packed templates.
-    for absent in ["xenora_f16_add", "xenora_pk_f16_add", "xenora_pk_f16_fma"] {
-        assert!(
-            !result.msl.contains(absent),
-            "conversion-only shader unexpectedly carries {absent}"
-        result.msl.len() < 9_000,
-        "conversion-only MSL grew to {} bytes",
-        result.msl.len()
-
 #[test]
 fn sopc_bit_tests_and_wide_compares_lower_resolved_and_runtime_paths() {
     for fixture in [
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b32.bin").as_slice(),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b64.bin").as_slice(),
         include_bytes!("../../../fixtures/rdna2/sopc-wide-compare.bin").as_slice(),
+    ] {
         let compiled = compile(Architecture::Gfx1030, fixture).unwrap();
         assert!(compiled.msl.contains("0x00000001u"), "{}", compiled.msl);
+    }
 
     let runtime_program = |sopc_word: u32| {
         words(&[
@@ -2169,126 +2402,4 @@ fn sopc_bit_tests_and_wide_compares_lower_resolved_and_runtime_paths() {
     let cmp64 = compile(Architecture::Gfx1030, &runtime_program(0xbf12_0a08)).unwrap();
     assert!(cmp64.ir.contains("test.uniform Equal.u64"), "{}", cmp64.ir);
     assert!(cmp64.msl.contains("&&"), "{}", cmp64.msl);
-
-fn vop3_float_arithmetic_forms_lower_to_bit_exact_templates() {
-    let code = include_bytes!("../../../fixtures/rdna2/vop3-float-arithmetic.bin");
-    let compiled = compile(Architecture::Gfx1030, code).unwrap();
-    assert_eq!(
-        compiled.ir,
-        include_str!("../../../fixtures/golden/vop3-float-arithmetic.ir")
-    );
-    assert_eq!(
-        compiled.msl,
-        include_str!("../../../fixtures/golden/vop3-float-arithmetic.metal")
-    );
-}
-
-fn vop3_unary_conversion_forms_lower_to_per_lane_templates() {
-    let code = include_bytes!("../../../fixtures/rdna2/vop3-unary-conversion.bin");
-    let compiled = compile(Architecture::Gfx1030, code).unwrap();
-    assert_eq!(
-        compiled.ir,
-        include_str!("../../../fixtures/golden/vop3-unary-conversion.ir")
-    );
-    assert_eq!(
-        compiled.msl,
-        include_str!("../../../fixtures/golden/vop3-unary-conversion.metal")
-    );
-}
-
-fn vop3_unary_integer_forms_lower_to_per_lane_templates() {
-    let code = include_bytes!("../../../fixtures/rdna2/vop3-unary-integer.bin");
-    let compiled = compile(Architecture::Gfx1030, code).unwrap();
-    assert_eq!(
-        compiled.ir,
-        include_str!("../../../fixtures/golden/vop3-unary-integer.ir")
-    );
-    assert_eq!(
-        compiled.msl,
-        include_str!("../../../fixtures/golden/vop3-unary-integer.metal")
-    );
-}
-
-fn vop3_unary_rounding_forms_lower_to_bit_exact_templates() {
-    let code = include_bytes!("../../../fixtures/rdna2/vop3-unary-rounding.bin");
-    let compiled = compile(Architecture::Gfx1030, code).unwrap();
-    assert_eq!(
-        compiled.ir,
-        include_str!("../../../fixtures/golden/vop3-unary-rounding.ir")
-    );
-    assert_eq!(
-        compiled.msl,
-        include_str!("../../../fixtures/golden/vop3-unary-rounding.metal")
-    );
-}
-
-fn vop3_integer_ternary_forms_lower_to_per_lane_templates() {
-    let code = include_bytes!("../../../fixtures/rdna2/vop3-int-ternary.bin");
-    let compiled = compile(Architecture::Gfx1030, code).unwrap();
-    assert_eq!(
-        compiled.ir,
-        include_str!("../../../fixtures/golden/vop3-int-ternary.ir")
-    );
-    assert_eq!(
-        compiled.msl,
-        include_str!("../../../fixtures/golden/vop3-int-ternary.metal")
-    );
-}
-
-fn vop3_compare64_fixture_matches_ir_and_msl_goldens() {
-    let code = include_bytes!("../../../fixtures/rdna2/vop3-compare64.bin");
-    let compiled = compile(Architecture::Gfx1030, code).unwrap();
-    assert_eq!(
-        compiled.ir,
-        include_str!("../../../fixtures/golden/vop3-compare64.ir")
-    );
-    assert_eq!(
-        compiled.msl,
-        include_str!("../../../fixtures/golden/vop3-compare64.metal")
-    );
-}
-
-fn mubuf_subdword_fixtures_match_ir_and_msl_goldens() {
-    for (code, ir, metal) in [
-        (
-            include_bytes!("../../../fixtures/rdna2/mubuf-subdword-load.bin").as_slice(),
-            include_str!("../../../fixtures/golden/mubuf-subdword-load.ir"),
-            include_str!("../../../fixtures/golden/mubuf-subdword-load.metal"),
-        ),
-        (
-            include_bytes!("../../../fixtures/rdna2/mubuf-subdword-store.bin").as_slice(),
-            include_str!("../../../fixtures/golden/mubuf-subdword-store.ir"),
-            include_str!("../../../fixtures/golden/mubuf-subdword-store.metal"),
-        ),
-    ] {
-        let compiled = compile(Architecture::Gfx1030, code).unwrap();
-        assert_eq!(compiled.ir, ir);
-        assert_eq!(compiled.msl, metal);
-    }
-}
-
-fn vop3_compare_const_fixture_matches_ir_and_msl_goldens() {
-    let code = include_bytes!("../../../fixtures/rdna2/vop3-compare-const.bin");
-    let compiled = compile(Architecture::Gfx1030, code).unwrap();
-    assert_eq!(
-        compiled.ir,
-        include_str!("../../../fixtures/golden/vop3-compare-const.ir")
-    );
-    assert_eq!(
-        compiled.msl,
-        include_str!("../../../fixtures/golden/vop3-compare-const.metal")
-    );
-}
-
-fn vop3_carry_fixture_matches_ir_and_msl_goldens() {
-    let code = include_bytes!("../../../fixtures/rdna2/vop3-carry.bin");
-    let result = compile(Architecture::Gfx1030, code).unwrap();
-    assert_eq!(
-        result.ir,
-        include_str!("../../../fixtures/golden/vop3-carry.ir")
-    );
-    assert_eq!(
-        result.msl,
-        include_str!("../../../fixtures/golden/vop3-carry.metal")
-    );
 }

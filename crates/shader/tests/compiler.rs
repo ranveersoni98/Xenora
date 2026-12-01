@@ -2362,3 +2362,44 @@ fn cse_does_not_change_an_inexact_float_add() {
         }
     }
 }
+
+#[test]
+fn sopc_bit_tests_and_wide_compares_lower_resolved_and_runtime_paths() {
+    for fixture in [
+        include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b32.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b64.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/sopc-wide-compare.bin").as_slice(),
+    ] {
+        let compiled = compile(Architecture::Gfx1030, fixture).unwrap();
+        assert!(compiled.msl.contains("0x00000001u"), "{}", compiled.msl);
+    }
+
+    let runtime_program = |sopc_word: u32| {
+        words(&[
+            0xbe88_0380, // s_mov_b32 s8, 0
+            0xbe89_0380, // s_mov_b32 s9, 0
+            0xbe8a_0380, // s_mov_b32 s10, 0
+            0xbe8b_0380, // s_mov_b32 s11, 0
+            0xf428_0200,
+            0xfa00_0000, // s_buffer_load_dwordx4 s[8:11], s[0:3], 0x0
+            0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+            sopc_word,
+            0x7e04_0280, // v2 = 0
+            0xbf84_0001, // s_cbranch_scc0 +1
+            0x7e04_0281, // v2 = 1
+            0xe070_2000,
+            0x8001_0200, // buffer_store_dword v2, v0, s[4:7], 0 idxen
+            0xbbfd_0000, // s_waitcnt_vscnt null, 0
+            0xbf81_0000, // s_endpgm
+        ])
+    };
+    let b32 = compile(Architecture::Gfx1030, &runtime_program(0xbf0c_0a08)).unwrap();
+    assert!(b32.ir.contains("bittest.uniform.0"), "{}", b32.ir);
+    assert!(b32.msl.contains("& 31u)) & 1u) == 0u"), "{}", b32.msl);
+    let b64 = compile(Architecture::Gfx1030, &runtime_program(0xbf0f_0a08)).unwrap();
+    assert!(b64.ir.contains("bittest.uniform.1"), "{}", b64.ir);
+    assert!(b64.msl.contains("& 32u)"), "{}", b64.msl);
+    let cmp64 = compile(Architecture::Gfx1030, &runtime_program(0xbf12_0a08)).unwrap();
+    assert!(cmp64.ir.contains("test.uniform Equal.u64"), "{}", cmp64.ir);
+    assert!(cmp64.msl.contains("&&"), "{}", cmp64.msl);
+}

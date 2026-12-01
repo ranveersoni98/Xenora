@@ -26,7 +26,7 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | SMEM | 14 | 3 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |
 | SOP1 | 65 | 24 | 24 | 24 | 24 | 24 | 1 | 1 | 11 |
 | SOP2 | 51 | 33 | 33 | 33 | 33 | 33 | 0 | 0 | 12 |
-| SOPC | 18 | 12 | 12 | 12 | 12 | 12 | 1 | 1 | 7 |
+| SOPC | 18 | 18 | 18 | 18 | 18 | 18 | 1 | 1 | 9 |
 | SOPK | 27 | 17 | 16 | 17 | 17 | 17 | 1 | 1 | 5 |
 | SOPP | 36 | 6 | 6 | 6 | 6 | 6 | 4 | 4 | 0 |
 | VINTRP | 3 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
@@ -36,6 +36,8 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 0 | 0 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 0 | 0 | 10 |
+| **Total** | 1465 | 231 | 240 | 250 | 247 | 247 | 20 | 20 | 91 |
+| **Total** | 1465 | 291 | 300 | 310 | 307 | 307 | 20 | 20 | 103 |
 | **Total** | 1465 | 386 | 389 | 405 | 402 | 402 | 20 | 20 | 114 |
 
 ## Unsupported operand variants
@@ -50,6 +52,9 @@ The table counts distinct variant names per family across registry operand rules
 | SOP1 | `sop1_sgpr` | `dst_exec`, `dst_m0`, `dst_null`, `dst_ttmp`, `dst_vcc`, `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |
 | SOP2 | `sop2_sgpr` | `dst_exec`, `dst_m0`, `dst_null`, `dst_ttmp`, `dst_vcc`, `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc`, `two_literals` |
 | SOPC | `sopc_scalar` | `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc`, `two_literals` |
+| SOPC | `sopc_sgpr` | `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |
+| SOPC | `sopc_sgpr_pair` | `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |
+| SOPC | `sopc_sgpr_pair_bit` | `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |
 | SOPK | `sopk_compare` | `dst_exec`, `dst_m0`, `dst_null`, `dst_ttmp`, `dst_vcc` |
 | SOPK | `sopk_sgpr` | `dst_exec`, `dst_m0`, `dst_null`, `dst_ttmp`, `dst_vcc` |
 | SOPP | `sopp_branch` | None listed |

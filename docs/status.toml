@@ -1228,6 +1228,78 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "s_bitcmp0_b32"
+encoding = "SOPC; normal SGPR sources (s0-s105); SCC = (S0[S1[4:0]] == 0)"
+representation = "`BF0C0A08`"
+lowering = "resolved or MSL runtime SCC"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "s_bitcmp1_b32"
+encoding = "SOPC; normal SGPR sources (s0-s105); SCC = (S0[S1[4:0]] == 1)"
+representation = "`BF0D0A08`"
+lowering = "resolved or MSL runtime SCC"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "s_bitcmp0_b64"
+encoding = "SOPC; even normal SGPR pair SSRC0 (s[0:1]-s[104:105]) and normal SGPR SSRC1 (s0-s105); SCC = (S0[S1[5:0]] == 0)"
+representation = "`BF0E0A08`"
+lowering = "resolved or MSL runtime SCC"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "s_bitcmp1_b64"
+encoding = "SOPC; even normal SGPR pair SSRC0 (s[0:1]-s[104:105]) and normal SGPR SSRC1 (s0-s105); SCC = (S0[S1[5:0]] == 1)"
+representation = "`BF0F0A08`"
+lowering = "resolved or MSL runtime SCC"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "s_cmp_eq_u64"
+encoding = "SOPC; even normal SGPR pairs (s[0:1]-s[104:105]); SCC = (S0 == S1)"
+representation = "`BF120A08`"
+lowering = "resolved or MSL runtime SCC"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "s_cmp_lg_u64"
+encoding = "SOPC; even normal SGPR pairs (s[0:1]-s[104:105]); SCC = (S0 != S1)"
+representation = "`BF130A08`"
+lowering = "resolved or MSL runtime SCC"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "s_add_u32"
 encoding = "SOP2, normal SGPR destination; normal SGPR, inline integer or literal sources with at most one literal; SCC = carry-out"
 representation = "`80088308`"

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 885] = [
+pub static SERVICES: [ServiceMetadata; 890] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -9751,6 +9751,61 @@ pub static SERVICES: [ServiceMetadata; 885] = [
         reference: "conio.h _getche",
         tests: &["crt_conio::console_keys_bind_and_stop_the_guest_when_called"],
     },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "rand",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: the legacy CRT's recurrence always advances",
+        reference: "stdlib.h rand; Microsoft Learn, rand — the documented recurrence",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "srand",
+        parameters: &[Parameter { name: "seed", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: seeding cannot fail",
+        reference: "stdlib.h srand",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "rand",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll"],
+        failure: "never: the recurrence always advances; each thread starts at seed 1",
+        reference: "stdlib.h rand; Microsoft Learn, rand — the documented recurrence",
+        tests: &["runtime_ucrt_utility_time::original_guest_checks_ucrt_rng_state_per_thread_and_crt"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "srand",
+        parameters: &[Parameter { name: "seed", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll"],
+        failure: "never: seeding cannot fail",
+        reference: "stdlib.h srand",
+        tests: &["runtime_ucrt_utility_time::original_guest_checks_ucrt_rng_state_per_thread_and_crt"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_umask",
+        parameters: &[Parameter { name: "mask", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never: the mask is state without effect today, which is what makes this partial",
+        reference: "io.h _umask",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -17521,6 +17576,44 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::crt_getche(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "rand", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rand_legacy(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "srand", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::srand_legacy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "rand", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rand_ucrt(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "srand", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::srand_ucrt(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_umask", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::umask(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

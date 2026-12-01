@@ -11386,13 +11386,6 @@
         "library": "msvcrt.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "_umask"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "_vscprintf"
       },
       {
@@ -11414,21 +11407,7 @@
         "library": "msvcrt.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "rand"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "sprintf"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "srand"
       },
       {
         "kind": "name",
@@ -18858,9 +18837,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_umask"
     },
     {
@@ -18978,9 +18957,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "rand"
     },
     {
@@ -18998,9 +18977,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "srand"
     },
     {
@@ -21738,7 +21717,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "rand"
@@ -21938,7 +21917,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "srand"
@@ -25320,16 +25299,16 @@
     "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 307,
-    "implicit_status_services": 41,
+    "implemented": 306,
+    "implicit_status_services": 38,
     "libraries": 31,
-    "manual_services": 492,
+    "manual_services": 487,
     "ordinal_aliases": 35,
-    "partial": 1067,
+    "partial": 1068,
     "structural_consistency_findings": 4,
     "stub": 3,
-    "typed_registry_entries": 885,
-    "typed_services": 885,
+    "typed_registry_entries": 890,
+    "typed_services": 890,
     "wanted_imports": null,
     "wanted_missing": null
   },

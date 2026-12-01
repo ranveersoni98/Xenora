@@ -8,6 +8,12 @@ exact revision and known limitations.
 
 ### Added
 
+- Added native Metal framebuffer checks for all 15 texture component masks
+  with packed outputs that overlap coordinates at v255, including dependent
+  samples on a 2×2 texture that detect stale X or Y coordinates (#2151).
+
+- Wave32 pixel shaders can sample any nonempty subset of RGBA with `image_sample_lz`. The compiler emits one Metal sample per instruction and packs selected channels into consecutive registers. Disassembly also handles valid results ending at v255 without overflowing (#2151).
+
 - Native render coverage now pins the translated graphics maximum paths:
   `translated_vop3_max_pixel_shader` computes max2 = 0.5 through `V_MAX_F16`
   `_e64` and max3 = 1.0 through `V_MAX3_F16`, checking 128 and 255 pixels. All

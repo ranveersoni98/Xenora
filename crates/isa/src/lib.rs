@@ -900,7 +900,7 @@ impl fmt::Display for Instruction {
                 let destination = if components == 1 {
                     format!("v{dst}")
                 } else {
-                    format!("v[{dst}:{}]", dst + components as u8 - 1)
+                    format!("v[{dst}:{}]", usize::from(dst) + components - 1)
                 };
                 let last_coord = coord
                     + if matches!(self, Self::ImageSampleL { .. }) {

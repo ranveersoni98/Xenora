@@ -2526,7 +2526,8 @@ one instance of three vertices with start instance 0, starting at any vertex. Ze
 instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
 `PIXEL_SHADER_RESOURCE`. The software reference draws at most 4096 pixels. Each vertex record holds a float4 position
 at byte 0 and a float4 texture coordinate at byte 16, with a stride of at
-least 32. Textured indexed draws are unsupported.
+least 32. A textured indexed draw uses the resolved index and base vertex
+for both position and texture coordinate and renders every complete triangle.
 
 The native backend receives a `TexturedDraw` with the bound level and must
 bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` arguments of
@@ -2628,8 +2629,10 @@ that every backend performs every check in the same place.
   `DrawInstanced` is a triangle list that starts at `startVertex`, reads every
   vertex at the bound vertex buffer view's stride (at least 16 bytes) and
   draws each complete triangle in order, discarding a trailing partial
-  triangle. A textured `DrawInstanced` accepts three vertices and
-  `DrawIndexedInstanced` accepts three indices. A flat draw accepts any
+  triangle. A textured `DrawInstanced` accepts three vertices.
+  `DrawIndexedInstanced` draws complete triangles from the start index,
+  applying the signed base vertex, and discards a trailing partial triangle.
+  A flat non-indexed draw accepts any
   instance count. Each positive count draws the image of one instance, since
   the flat pipeline has no per-instance input or instance-dependent shader
   behavior. The host command API accepts any `startInstance` for a flat draw;
@@ -2639,9 +2642,12 @@ that every backend performs every check in the same place.
   draws with zero instances draw nothing. Before the first flat triangle,
   the complete vertices must fit in a buffer on the command list and queue
   device and contain readable, finite `float4` positions. A flat draw
-  refuses a vertex buffer also bound as its render target. The indexed path
-  skips zero index or instance counts only after rejecting an instance count
-  above one or a nonzero start instance. Each
+  refuses a vertex buffer also bound as its render target. Indexed draws
+  preflight the complete index and vertex ranges and finite position and
+  texture-coordinate inputs, and refuse a target aliased with an input.
+  Indexed draws with fewer than three indices or zero instances draw
+  nothing after rejecting an instance count above one or nonzero start
+  instance. Each
   vertex holds a `float4` position plus, for a textured draw, a `float4`
   texture coordinate; sampling is point filtering with clamp addressing.
   Render targets are `R8G8B8A8_UNORM`;

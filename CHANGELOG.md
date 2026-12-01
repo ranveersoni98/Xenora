@@ -8,6 +8,137 @@ exact revision and known limitations.
 
 ### Added
 
+- Native render coverage now pins the translated graphics maximum paths:
+  `translated_vop3_max_pixel_shader` computes max2 = 0.5 through `V_MAX_F16`
+  `_e64` and max3 = 1.0 through `V_MAX3_F16`, checking 128 and 255 pixels. All
+  28 translated graphics tests pass on the local Apple M1 Max with API and
+  shader validation (#2244).
+
+- The translated graphics stages now accept `V_PACK_B32_F16` (785) in both
+  vertex and pixel stages through a pack-specific mask/shift emit. A new pixel
+  fixture packs f16(0.25) and f16(0.5) and exports both halves (64 and 128);
+  all 27 translated graphics tests pass on the local Apple M1 Max with API and
+  shader validation (#2243).
+
+- `V_MED3_F16` (855) now works end to end: the median of three binary16 values
+  is computed as the maximum of the two non-maximum values through the exact
+  min/max kernels, with a dedicated MSL helper. The compute and translated
+  graphics paths both accept it; a new pixel fixture computes
+  med3(0.25, 1.0, 0.5) = 0.5 and checks 128/128/128/255 pixels. The f16 suite is
+  220 CPU cases per interpreter and 220 native Metal cases in 164 programs; the
+  three-way comparison is 1,985 comparisons across 282 forms (#2242).
+
+- The translated graphics stages now accept the three-source `V_MIN3_F16`
+  (849) and `V_MAX3_F16` (852) in both vertex and pixel stages, chaining the
+  exact binary16 minimum/maximum helpers. A new pixel fixture computes
+  min(0.25, 1.0, 0.5) with `V_MIN3_F16` and checks 64/64/64/255 pixels; all 25
+  translated graphics tests pass on the local Apple M1 Max with API and shader
+  validation (#2241).
+
+- The three-source `V_MIN3_F16` (849) and `V_MAX3_F16` (852) forms now work end
+  to end: nested exact binary16 minimum/maximum with the guide signed-zero
+  rules and a zero-extended result. The graphics stages keep refusing them
+  explicitly. The fixture, three-way comparison (1,983 comparisons across 281
+  forms) and f16 suite (212 CPU cases per interpreter, 212 native Metal cases
+  in 156 programs) cover them. Independent acceptance remains pending (#2240).
+
+- The translated graphics stages now accept `V_LDEXP_F16` (315) in both
+  vertex and pixel stages, routing it through the shared binary16 expression
+  and emitting the dedicated ldexp helper block only when the operation is
+  present. The pixel helper block now starts before the output declaration so
+  Metal accepts its floating-point pragmas. A new pixel fixture scales an
+  interpolated 0.25 by `2^1` and checks 128/128/128/255 pixels; all 24
+  translated graphics tests pass on the local Apple M1 Max with API and shader
+  validation (#2239).
+
+- `V_LDEXP_F16` (315) now works end to end: SRC0 scales by `2^S1` with SRC1's
+  low half read as a signed 16-bit exponent, normalising exactly, overflowing
+  to infinity and rounding to nearest-even only on subnormal underflow. The
+  fixture, three-way comparison (1,979 comparisons across 279 forms) and f16
+  suite (196 CPU cases per interpreter, 196 native Metal cases in 140
+  programs) cover it. Independent acceptance remains pending (#2238).
+
+- The translated graphics stages now accept the three-source `V_FMA_F16` (843)
+  in both vertex and pixel stages, reusing the existing fused binary16 node and
+  helper inclusion. A new pixel fixture computes 0.25 * 0.5 + 0.5 with the
+  three-source encoding and checks 159/159/159/255 pixels; all 23 translated
+  graphics tests pass on the local Apple M1 Max with API and shader validation.
+  Independent acceptance remains pending (#2236).
+
+- `V_PACK_B32_F16` (785) now works end to end: a VOP3 bitwise pack of the two
+  source low halves into one dword with default modifier fields, without any
+  conversion or rounding. The f16 suite is 184 CPU cases per interpreter and
+  184 native Metal cases in 128 programs; the three-way comparison is 1,976
+  comparisons across 278 forms. Independent acceptance remains pending
+  (#2237).
+- The VOP3 `V_MAX_F16` (313) and `V_MIN_F16` (314) encodings now work end to
+  end with default modifier fields, completing the two-source VOP3 binary16
+  arithmetic set. The f16 suite is 176 CPU cases per interpreter and 176 native
+  Metal cases in 120 programs; the three-way comparison is 1,974 comparisons
+  across 277 forms. Independent acceptance remains pending (#2235).
+- The three-source `V_FMA_F16` VOP3 form (843) now works end to end: SRC0 and
+  SRC1 multiply with SRC2 as the addend on the low binary16 halves, round once
+  with denormals allowed and zero-extend the result. The fixture, three-way
+  comparison (1,970 comparisons across 275 forms) and f16 suite (160 CPU cases
+  per interpreter, 160 native Metal cases in 120 programs) cover it.
+  Independent acceptance remains pending (#2234).
+
+- The translated graphics stages now accept the VOP3 `_e64` binary16
+  arithmetic encodings (add, subtract, reversed subtract, multiply and the
+  fused accumulate) in both vertex and pixel stages, reusing the compute
+  lowering, dword SSA slots and MSL helper inclusion. A new pixel fixture
+  computes 0.25 * 0.5 + 0.5 with `V_FMAC_F16` `_e64` and checks
+  159/159/159/255 pixels; all 22 translated graphics tests pass on the local
+  Apple M1 Max with API and shader validation. Independent acceptance remains
+  pending (#2233).
+
+- `V_FMAC_F16` in its VOP3 `_e64` encoding (310) now works end to end: the old
+  destination is read as the fused addend, multiplied by the narrowed SRC0 and
+  SRC1 halves with one round-to-nearest-even step, and the result is
+  zero-extended. The fixture, three-way comparison (1,966 comparisons across
+  274 forms) and f16 suite (152 CPU cases per interpreter, 152 native Metal
+  cases in 112 programs) cover it. Independent acceptance remains pending
+  (#2232).
+
+- The VOP3 `_e64` encodings of `V_ADD_F16` (306), `V_SUB_F16` (307),
+  `V_SUBREV_F16` (308) and `V_MUL_F16` (309) now work end to end with default
+  modifier fields and the narrowed VOP3 source domain, lowering through the
+  same exact binary16 kernels and zero-extending the result. The reversed form's
+  sources are swapped once in the decoder so the lifting keeps a single operand
+  order while the assembly keeps the encoded order. A new fixture and three-way
+  comparison cover the encodings (1,963 comparisons across 273 forms); the f16
+  suite grows to 144 CPU cases per interpreter and 144 native Metal cases in
+  112 programs. Independent acceptance remains pending (#2231).
+
+- The translated graphics stages now accept non-default `OP_SEL`,
+  `OP_SEL_HI`, `CLAMP` and per-half NEG/NEG_HI fields for the packed binary16
+  and packed integer forms (the dot products keep the default-field rule).
+  The decoded fields flow through the compute expression builders and helper
+  arguments; a new pixel render test selects the high halves of two binary16
+  constants, computes 1.0 * 0.5 = 0.5 and checks 128/128/128/255 pixels. All 21
+  translated graphics tests pass on the local Apple M1 Max with API and shader
+  validation. Independent acceptance remains pending (#2230).
+
+- `V_CVT_PKRTZ_F16_F32` now works end to end on Wave32: both binary32 sources
+  convert to packed binary16 with round-toward-zero regardless of the hardware
+  mode, creating binary16 subnormals, truncating the 65520 midpoint to 65504
+  and overflowing values at or above 65536 to infinity. Both CPU references
+  keep independent integer kernels; the new suite runs 21 CPU cases per
+  interpreter with 20 controlled rejections and the NaN refusals, and 21 native
+  Metal programs on an Apple M1 Max. The fixture and three-way comparison grow
+  to 1,950 comparisons across 269 forms. Independent acceptance remains
+  pending (#2228).
+
+- `V_FMAC_F16` now works end to end on Wave32: the old destination value is
+  read as the fused addend, multiplied by S0 and S1's low binary16 halves and
+  rounded once. The translated vertex and pixel stages also accept the VOP2
+  binary16 arithmetic forms including the fused accumulate form; a new native
+  render test rounds 0.25 to binary16, computes 0.25 * 0.5 + 0.5 with
+  `V_FMAC_F16` and checks 159/159/159/255 pixels. The f16 suite grows to 112
+  CPU cases per interpreter and 112 native Metal programs, and the fixture and
+  three-way comparison grow to 1,940 comparisons across 268 forms. Independent
+  acceptance remains pending (#2227).
+
 - Move the XInput controller-state services to the runtime catalog. The named
   state, vibration, capabilities, enable, keystroke, battery and audio-device
   boundaries across the four XInput library surfaces are generated entries,
@@ -17,7 +148,11 @@ exact revision and known limitations.
   numbering, enable-neutrality, guide-bit hiding, vibration sequencing,
   capabilities shape, charge-evidence bands and no-headset results.
 
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+
 ### Changed
+- Moved the startup-information and command-line services (`GetStartupInfoA/W`, `GetCommandLineA/W`, `_get_narrow_winmain_command_line`, `_get_wide_winmain_command_line`) into the runtime catalog, extending the validated kernel32 API-set list with the documented processthreads l1-1-3 through l1-1-7, kernel32-legacy and downlevel versions the handwritten registry already aliased.
+
 
 - The kernel32 file information queries `GetFileInformationByHandle` and `GetCompressedFileSizeA` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: the attributes, size, link count and times of an open file answer in the fixed layout the pages document — creation, access and write at offsets 4, 12 and 20 — and nothing on the drive is compressed, so the compressed size is the size and the high word is always zero. Verified locally against the synthetic fixtures of `runtime_file_types` and `crt_files`.
 
@@ -38,9 +173,141 @@ exact revision and known limitations.
   null-block inheritance (#1823).
 
 
-### Added
-- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
+- The compute and graphics MSL emitters now append only the binary16 helper
+  blocks an operation needs instead of a monolithic preamble: classification
+  and rounding, arithmetic, packed templates, conversions and integer-to-half
+  conversions are separate dependency groups, shared ones emitted once. On the
+  tracked fixtures this cuts the generated MSL by 55% for a conversion-only
+  shader, 24% for a packed binary16 shader and 2% for the translated f16
+  graphics pipeline; compiler tests pin the absence of unneeded helpers and
+  bound the fixture sizes. Local Metal command-line compile medians were
+  unchanged within noise, so no compile-time speedup is claimed (#2218).
 
+- The translated gfx1030 graphics stages now accept the default-field packed
+  integer forms (`V_PK_ADD`, `V_PK_SUB`, `V_PK_MIN`, `V_PK_MAX`,
+  `V_PK_MUL_LO_U16`, the shifts and multiply-adds) and the six integer dot
+  products. The graphics compiler reuses the compute path's packed expression
+  builders and dot helper kernels, keeps dword SSA slots with `as_type`, and
+  still refuses non-default selection/clamp fields at the instruction offset. A
+  new native render test turns a binary16 0.5 pair plus an integer 1024 pair
+  into 0x3c00 with `V_PK_ADD_I16` and accumulates a `V_DOT2_I32_I16` of packed
+  ones, exporting white. Independent acceptance remains pending (#2217).
+
+- The translated gfx1030 graphics stages now accept the VOP1 unary operations
+  the compute path implements (bitwise complement, bit reverse, bit scans,
+  binary32 rounding, integer/binary32 and half conversions) and the VOP2
+  integer/bitwise operations (add/subtract without carry, bitwise, shifts and
+  24-bit multiplies). The graphics compiler shares the compute expression
+  builders, keeping one semantic implementation and dword SSA slots with
+  `as_type` reinterpretation; binary32 arithmetic stays vertex-only and
+  non-default packed fields still fail at the instruction offset. A new native
+  render test flips a sign bit with XOR and converts an integer constant to
+  binary32 in the pixel stage, matching the expected 0/255/64/255 pixels.
+  Independent acceptance remains pending (#2214).
+
+- The translated gfx1030 vertex and pixel stages now accept the half-precision
+  conversions `V_CVT_F32_F16`, `V_CVT_F16_F32` and `V_CVT_OFF_F32_I4` and the
+  default-field packed forms `V_PK_ADD_F16`, `V_PK_MUL_F16`, `V_PK_MIN_F16`,
+  `V_PK_MAX_F16` and `V_PK_FMA_F16`. They lower through the same integer-only
+  binary16 helpers as the compute path, with values kept in float-typed SSA
+  slots and packed dwords reinterpreted with `as_type`; non-default selection,
+  clamp and negate fields fail at the instruction offset. A new native offscreen
+  render test drives an f16 color pipeline through both stages and checks the
+  packed half math against the exact model (77/77/77/255 in a 4x4 target).
+  Independent acceptance remains pending (#2213).
+
+- The VOP1 binary32/integer conversions now work end to end on Wave32:
+  `V_CVT_U32_F32` and `V_CVT_I32_F32` truncate toward zero, saturate
+  out-of-range values and infinity and convert NaN to zero as the guide states,
+  and `V_CVT_OFF_F32_I4` returns the exact printed 4-bit offset table from
+  -0.5 to +0.4375. All three lower to integer-only MSL helpers, the production
+  reference and the independent interpreter keep their own conversion code, and
+  a new fixture joins the LLVM three-way comparison (1,886 comparisons across
+  250 forms). The validation suite runs 61 CPU cases per interpreter (sixteen
+  binary32 pattern sweeps per integer form plus boundaries and the exhaustive
+  nibble table), 43 controlled rejections, and 61 native Metal readbacks in 61
+  programs on an Apple M1 Max with API and shader validation. Independent
+  acceptance remains pending (#2209).
+
+- The four VOP1 half-precision conversions now work end to end on Wave32:
+  `V_CVT_F32_F16` widens binary16 to binary32 exactly, `V_CVT_F16_F32` rounds
+  binary32 to binary16 once with round-to-nearest-even and allow-denormals
+  (creating subnormals and the IEEE overflow to infinity), and
+  `V_CVT_F16_U16`/`V_CVT_F16_I16` round 16-bit integers through the same kernel.
+  The batch also adds `V_CVT_U16_F16`/`V_CVT_I16_F16`, which truncate toward
+  zero and saturate to the 16-bit integer range with FP16 denormals accepted.
+  All six are integer-only in the compiler and in both CPU references, the
+  16-bit destination is zero-extended as a documented translator contract, and
+  NaN inputs are refused at run time. A new fixture joins the LLVM three-way
+  comparison (1,863 comparisons across 247 forms), exhaustive 16-bit sweeps and
+  boundary cases run on both CPU interpreters and on native Metal (108 cases in
+  108 programs on an Apple M1 Max with API and shader validation), and the
+  status and coverage tables list the new forms. Independent acceptance remains
+  pending (#2201).
+
+- The VOP3P packed forms now transport the `OP_SEL`/`OP_SEL_HI` half-selection
+  fields for the fourteen integer and five binary16 forms: each result half
+  reads the low or high 16-bit operand bits of each source as the encoding
+  selects, on both the integer and binary16 lowerings and both CPU references.
+  The unused SRC2 selection bits of two-source forms are ignored and
+  canonicalized. `CLAMP` is now accepted where the guide gives it a meaning:
+  the integer add, subtract and multiply-add forms saturate each selected half
+  to its signed or unsigned 16-bit range, and the binary16 forms clamp to
+  [0.0, 1.0] through the guide MIN/MAX rules; the other packed integer forms
+  still refuse it. The test matrices grow to 96 integer and 56 binary16 CPU
+  cases per interpreter with selection/clamp rejection cases, and a fourth
+  fixture exercises the fields in the LLVM three-way comparison, now 1,836
+  comparisons across 241 forms. Native Metal readback matched all cases on an
+  Apple M1 Max with API and shader validation enabled; independent acceptance
+  remains pending (#2185 follow-up).
+
+- The VOP3P family now includes the five packed FP16 forms `V_PK_FMA_F16`,
+  `V_PK_ADD_F16`, `V_PK_MUL_F16`, `V_PK_MIN_F16` and `V_PK_MAX_F16` (guide
+  12.10, printed pages 164-165), including the per-half NEG and NEG_HI source
+  modifiers. The decoder transports the negate masks only for these forms and
+  keeps refusing them on the integer forms. The compiler lowers each form to
+  integer-only MSL that unpacks each half, forms the exact result in 64-bit
+  integers and rounds once to binary16 on the pinned round-to-nearest-even and
+  allow-denormals modes (guide 6.4), so no Metal floating-point mode can change
+  the result. The production reference and the independent interpreter
+  evaluate exact binary16 models with different structures; NaN operands and
+  NaN results are refused by both. A fixture with negate modifiers, tracked
+  IR/MSL goldens, 31 known-answer cases per CPU interpreter, 38 controlled
+  rejections, six run-time domain refusals and 31 native Metal readbacks in 31
+  programs on an Apple M1 Max with API and shader validation enabled are
+  included. The five forms are recorded as decoded, lowered and LLVM
+  three-way checked (1,814 comparisons across 241 forms), with independent
+  acceptance still pending (#2185).
+
+- The VOP3P integer family now includes the six dot-product forms
+  `V_DOT2_I32_I16`, `V_DOT2_U32_U16`, `V_DOT4_I32_I8`, `V_DOT4_U32_U8`,
+  `V_DOT8_I32_I4` and `V_DOT8_U32_U4` (guide 12.10, printed pages 164-165).
+  Each form decodes with three VGPR sources and the default element-wise
+  encoding, lowers through a typed IR operation to integer-only MSL helper
+  kernels (masked lane extraction, unsigned sign extension, wrapping 32-bit
+  accumulation), and is evaluated by the production and independent CPU
+  references with different accumulation structures. A fixture, tracked
+  IR/MSL goldens, 30 known-answer cases per CPU interpreter and 39 controlled
+  rejections are included; native Metal readback matched all 30 cases in 30
+  programs on an Apple M1 Max with API and shader validation enabled. The
+  six forms are recorded as decoded, lowered and LLVM three-way checked, with
+  independent acceptance still pending (#2173).
+
+- The first VOP3P batch implements fourteen packed 16-bit integer forms end to
+  end: `V_PK_ADD_I16`/`U16`, `V_PK_SUB_I16`/`U16`, `V_PK_MIN_I16`/`U16`,
+  `V_PK_MAX_I16`/`U16`, `V_PK_MUL_LO_U16`, `V_PK_MAD_I16`/`U16`,
+  `V_PK_LSHLREV_B16`, `V_PK_LSHRREV_B16` and `V_PK_ASHRREV_I16`. The semantic
+  registry declares the family, the decoder accepts the default element-wise
+  VOP3P encoding with two VGPR sources (three for the multiply-add forms) and
+  refuses half swaps, CLAMP, NEG and non-VGPR sources, and the compiler lowers
+  each form to per-half MSL on explicit `ushort`/`uint` operations. The
+  production reference and the independent interpreter evaluate the guide
+  12.10 pseudocode with separate implementations. A fixture, tracked IR and
+  MSL goldens, 44 known-answer cases per CPU interpreter and 54 checked
+  rejections are included; native Metal readback matched all 44 cases in 34
+  programs on an Apple M1 Max with API and shader validation enabled. The
+  fourteen forms are recorded as decoded, lowered and LLVM three-way checked,
+  with independent acceptance still pending (#2160).
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.
@@ -101,6 +368,63 @@ exact revision and known limitations.
 
 
 ### Added
+
+- The VOP2 binary16 arithmetic forms `V_ADD_F16`, `V_SUB_F16`,
+  `V_SUBREV_F16`, `V_MUL_F16`, `V_MIN_F16` and `V_MAX_F16` now work end to end
+  on Wave32: the low binary16 halves of SRC0 and VSRC1 are added, subtracted,
+  multiplied, minimized or maximized with the exact integer kernels and the
+  result is zero-extended into VDST. VSRC1 is a VGPR; SRC0 accepts a VGPR,
+  normal SGPR, vcc_lo or literal and refuses inline constants. Both CPU
+  references keep independent implementations; the f16 validation suite grows
+  to 104 CPU cases per interpreter (including 48 VOP2 cases) and 104 native
+  Metal programs, and the fixture and three-way comparison grow to 1,937
+  comparisons across 267 forms. Independent acceptance remains pending
+  (#2226).
+
+- The translated gfx1030 graphics stages now accept the binary16 rounding,
+  packed saturation, fract and frexp forms and the binary32 fract/frexp forms
+  through the same integer-only helper blocks as the compute path. A new pixel
+  fixture and native render test export `frexp_mant(0.3) = 0.6`, the free
+  exponent of 0.5 (zero), `fract(0.25) = 0.25` and alpha 1.0, matching the
+  expected 153/0/64/255 pixels; all 19 translated graphics tests pass on the
+  local Apple M1 Max with API and shader validation. Independent acceptance
+  remains pending (#2225).
+
+- The VOP1 binary32 forms `V_FRACT_F32`, `V_FREXP_MANT_F32` and
+  `V_FREXP_EXP_I32_F32` now work end to end on Wave32. The fractional part is
+  the exact residual `x - floor(x)` rounded once (negative magnitudes at or
+  below 2^-25 give 1.0), the mantissa normalizes the significand into
+  [0.5, 1) and passes zeros/infinities through, and the free exponent is the
+  normalized exponent as a two's-complement 32-bit value with zero for
+  zero/infinity/NaN. Both CPU references keep independent implementations; the
+  fixture and three-way comparison grow to 1,920 comparisons across 261 forms,
+  and the new suite runs 72 CPU cases per interpreter with 47 controlled
+  rejections and 72 native Metal programs on an Apple M1 Max. Independent
+  acceptance remains pending (#2223).
+
+- The VOP1 binary16 forms `V_FRACT_F16`, `V_FREXP_MANT_F16` and
+  `V_FREXP_EXP_I16_F16` now work end to end on Wave32. The fractional part is
+  the exact residual `x - floor(x)` rounded once (the DX rule, so negative
+  inputs give a positive fraction), the mantissa normalizes the significand
+  into [0.5, 1) and passes zeros/infinities through, and the free exponent is
+  the normalized exponent as low 16 two's-complement bits with zero for
+  zero/infinity/NaN. Both CPU references keep independent implementations; the
+  fixture and three-way comparison grow to 1,910 comparisons across 258 forms,
+  and the rounding suite reaches 173 CPU cases per interpreter with 103
+  controlled rejections and 173 native Metal programs on an Apple M1 Max.
+  Independent acceptance remains pending (#2221).
+
+- The VOP1 binary16 rounding forms `V_TRUNC_F16`, `V_FLOOR_F16`, `V_CEIL_F16`
+  and `V_RNDNE_F16` and the packed saturation `V_SAT_PK_U8_I16` now work end to
+  end on Wave32. The rounding forms evaluate the printed pseudocode with exact
+  integer arithmetic (integral results, sign-preserving zero, guard/half/sticky
+  ties) and the packed form clamps two signed 16-bit lanes to [-128, 127]. Both
+  CPU references keep independent implementations, a new fixture joins the
+  LLVM three-way comparison (1,904 comparisons across 255 forms), and the
+  validation suite runs 101 CPU cases per interpreter (exhaustive binary16
+  sweeps, boundaries, packed words) with 67 controlled rejections and 101
+  native Metal readbacks in 101 programs on an Apple M1 Max. Independent
+  acceptance remains pending (#2219).
 
 - Nested-reentrancy fixture evidence: `fixtures/pe/nestedunload` locks the
   nested `FreeLibrary`-inside-detach ordering guest-side through armed

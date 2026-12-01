@@ -13128,7 +13128,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineA"
@@ -13138,7 +13138,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineW"
@@ -13798,7 +13798,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoA"
@@ -13808,7 +13808,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoW"
@@ -19958,7 +19958,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_narrow_winmain_command_line"
@@ -19988,7 +19988,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_wide_winmain_command_line"
@@ -25673,13 +25673,13 @@
     "implemented": 321,
     "implicit_status_services": 77,
     "libraries": 33,
-    "manual_services": 937,
+    "manual_services": 931,
     "ordinal_aliases": 35,
     "partial": 1071,
     "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 455,
-    "typed_services": 455,
+    "typed_registry_entries": 461,
+    "typed_services": 461,
     "wanted_imports": null,
     "wanted_missing": null
   },

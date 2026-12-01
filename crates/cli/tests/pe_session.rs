@@ -488,6 +488,8 @@ fn check_session_profile(backend: &str, enabled: bool) {
                 "present_to_present_ns",
                 "metal_render_readback_ns",
                 "metal_draws",
+                "metal_gpu_command_ns",
+                "metal_gpu_timed_draws",
             ],
         );
         assert_eq!(profile_number(values[0]), index as u128 + 1);
@@ -500,9 +502,17 @@ fn check_session_profile(backend: &str, enabled: bool) {
         if backend == "metal" {
             assert!(profile_number(values[3]) > 0);
             assert_eq!(profile_number(values[4]), 1);
+            if values[5] == "none" {
+                assert_eq!(profile_number(values[6]), 0);
+            } else {
+                profile_number(values[5]);
+                assert_eq!(profile_number(values[6]), 1);
+            }
         } else {
             assert_eq!(values[3], "none");
             assert_eq!(profile_number(values[4]), 0);
+            assert_eq!(values[5], "none");
+            assert_eq!(profile_number(values[6]), 0);
         }
     }
 

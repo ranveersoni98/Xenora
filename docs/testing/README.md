@@ -146,8 +146,12 @@ any host input idle time and is unavailable for the first frame.
 Metal draw callbacks, including submission, texture setup when applicable,
 completion and readback. `metal_draws` counts those callbacks. Reference
 rendering and frames without a completed native draw have unavailable Metal
-timing. The Metal duration includes host work and does not identify GPU
-command execution time.
+timing. This elapsed callback time includes host work.
+`metal_gpu_command_ns` separately reports the sum of GPU command timestamps
+when all successful native draws in the frame provide them.
+`metal_gpu_timed_draws` records the number of draws with usable timestamps.
+The existing flat-draw backend exposes command timing, while the sampled
+paths and devices without usable timestamps produce an unavailable total.
 
 After clean guest execution, a `session-profile` line reports entry scheduler
 steps and accumulated DBT instructions, with their respective rates per
@@ -166,3 +170,11 @@ with one draw per frame. It recorded 714 entry steps, 674 accumulated DBT
 instructions, 50 dispatcher hits, 89 misses and 41 service-call attempts.
 This is a functional observation on a loaded host, and the values do not
 establish a performance baseline for a real application.
+
+After enabling the optional GPU-command field, a separate validation-enabled
+run of the same two frames reported 97,625 ns and 145,625 ns of GPU command
+time, each with one timed draw out of one completed native draw. The host
+callback durations in that run were 132,841,833 ns and 2,174,667 ns. The
+frame digests remained identical. This is local class A native readback
+and timestamp evidence for those particular draws, with debug build and
+validation overhead. It is a functional check of the diagnostic fields.

@@ -34,6 +34,8 @@ exact revision and known limitations.
 
 - `ucrtbase.dll` now generates the twelve integer parse services from the typed runtime-service catalog: `strtol`, `strtoul`, `wcstol`, `wcstoul`, `strtoll`, `strtoull`, `wcstoll`, `wcstoull` and the legacy underscore spellings `_strtoi64`, `_strtoui64`, `_wcstoi64`, `_wcstoui64`, each resolving through the convert API set and the legacy `msvcrt.dll` spelling (#2074).
 
+- Added seven original compiled PE32+ witnesses for ordinary and 64-bit file I/O, sector-aligned unbuffered reads, recursive directory traversal, high-resolution counter and condition-variable timing, waitable timers, and the multimedia clock (#2357). On upstream `869338b8e`, the ordinary-file, recursive-directory and condition-variable controls exited zero through the native Xenora CLI; the >4 GiB write and unbuffered open reached guest diagnostics 23 and 45, and the two other timer witnesses refused unresolved imports before entry.
+
 - The MSVCP ios lifecycle surface moved into the typed runtime-service catalog as seventeen partial-status entries: the ios_base and basic_ios constructor/destructor pairs, the stream buffer binding and replacement operations, and the istream/iostream constructor-destructor pairs in narrow and wide spellings (#2031).
 
 - The MSVCP atomic-wait deadline arithmetic (`__std_atomic_wait_get_deadline` and `__std_atomic_wait_get_remaining_timeout`) moved into the typed runtime-service catalog as partial-status entries, the uptime conversion and saturating clamp moving verbatim — the first catalog surface for the msvcp140_atomic_wait module (#2022).

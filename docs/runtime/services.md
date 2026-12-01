@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 866 |
+| Services with a declared ABI | 904 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 851 |
-| Unique handler implementations | 778 |
-| Implemented | 196 |
-| Partial | 666 |
+| Generated adapters | 889 |
+| Unique handler implementations | 816 |
+| Implemented | 208 |
+| Partial | 692 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 866 |
-| API-set aliases (not services) | 706 |
+| Conformance-tested through guest dispatch | 904 |
+| API-set aliases (not services) | 757 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -462,6 +462,18 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `ucrtbase.dll!strtol` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the long value, saturated with errno ERANGE on overflow; an invalid radix answers 0 with errno EINVAL; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!strtoul` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the unsigned long value, saturated with errno ERANGE on overflow; a leading minus negates the result as documented; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstol` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtol reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstoul` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtoul reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!strtoll` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the 64-bit long long value, saturated with errno ERANGE on overflow; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!strtoull` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the answer is the 64-bit unsigned long long value; a leading minus negates the result as documented; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstoll` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtoll reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!wcstoull` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the wide form of strtoull reads 16-bit units; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_strtoi64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy spelling of the 64-bit signed parse; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_strtoui64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy spelling of the 64-bit unsigned parse; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_wcstoi64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy wide spelling of the 64-bit signed parse; the end pointer reports the scan stop exactly as documented |
+| `ucrtbase.dll!_wcstoui64` | `(text: ptr, end: ptr, radix: u64) -> u64` | partial | never of its own: the legacy wide spelling of the 64-bit unsigned parse; the end pointer reports the scan stop exactly as documented |
 | `xinput1_3.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput1_4.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput9_1_0.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
@@ -885,3 +897,29 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!InterlockedPushEntrySList` | `(header: ptr, entry: ptr) -> u64` | partial | never of its own: a null or misaligned entry or a full list stops the guest as honestly unsupported |
 | `kernel32.dll!InterlockedPopEntrySList` | `(header: ptr) -> u64` | partial | never of its own: an empty list answers null as documented and a corrupt entry stops the guest as honestly unsupported |
 | `kernel32.dll!InterlockedFlushSList` | `(header: ptr) -> u64` | partial | never of its own: a null or misaligned header is a memory fault exactly as documented |
+| `ucrtbase.dll!_errno` | `() -> u64` | partial | never of its own: the answer is the thread errno address exactly as documented |
+| `ucrtbase.dll!_set_errno` | `(value: u64) -> u64` | partial | never of its own: the value lands in the thread errno exactly as documented |
+| `ucrtbase.dll!_get_errno` | `(out: ptr) -> u64` | partial | EINVAL for a null out pointer and stores EINVAL in the thread errno, exactly as documented |
+| `ucrtbase.dll!_getcwd` | `(buffer: ptr, size: u64) -> u64` | partial | 0 with errno ERANGE when the caller buffer is too small, or ENOMEM when the fresh allocation cannot be satisfied, exactly as documented |
+| `ucrtbase.dll!_chdir` | `(path: ptr) -> u64` | partial | -1 with errno ENOENT for a directory the synthetic drive does not contain, exactly as documented |
+| `msvcrt.dll!_getch` | `() -> u64` | partial | never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever |
+| `msvcrt.dll!_getche` | `() -> u64` | partial | never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever |
+| `msvcrt.dll!rand` | `() -> u64` | implemented | never: the legacy CRT's recurrence always advances |
+| `msvcrt.dll!srand` | `(seed: u64) -> u64` | implemented | never: seeding cannot fail |
+| `ucrtbase.dll!rand` | `() -> u64` | implemented | never: the recurrence always advances; each thread starts at seed 1 |
+| `ucrtbase.dll!srand` | `(seed: u64) -> u64` | implemented | never: seeding cannot fail |
+| `msvcrt.dll!_umask` | `(mask: u64) -> u64` | partial | never: the mask is state without effect today, which is what makes this partial |
+| `ucrtbase.dll!_fdsign` | `(x: f32) -> u64` | implemented | never: extracting a sign bit cannot fail |
+| `ucrtbase.dll!_fdtest` | `(input: ptr) -> u64` | implemented | stops the guest for memory it cannot read |
+| `ucrtbase.dll!_dtest` | `(input: ptr) -> u64` | implemented | stops the guest for memory it cannot read |
+| `ucrtbase.dll!atanf` | `(x: f32) -> f32` | partial | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!cbrtf` | `(x: f32) -> f32` | partial | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!erff` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!exp2f` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!log10f` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!log2f` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!sinhf` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!acosf` | `(x: f32) -> f32` | partial | the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input |
+| `ucrtbase.dll!asinf` | `(x: f32) -> f32` | partial | the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input |
+| `kernel32.dll!Sleep` | `(millis: u32) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |
+| `kernel32.dll!SleepEx` | `(millis: u32, alertable: u64) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |

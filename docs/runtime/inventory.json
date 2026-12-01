@@ -3803,6 +3803,16 @@
     {
       "api_set": true,
       "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "QueryUnbiasedInterruptTime",
+      "kind": "name",
+      "library": "api-ms-win-core-realtime-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "QueryUnbiasedInterruptTime"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
       "canonical_library": "advapi32.dll",
       "canonical_symbol": "RegCloseKey",
       "kind": "name",
@@ -5049,6 +5059,26 @@
       "library": "api-ms-win-core-threadpool-l1-2-0.dll",
       "status": "partial",
       "symbol": "WaitForThreadpoolWorkCallbacks"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FileTimeToSystemTime",
+      "kind": "name",
+      "library": "api-ms-win-core-timezone-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "FileTimeToSystemTime"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SystemTimeToFileTime",
+      "kind": "name",
+      "library": "api-ms-win-core-timezone-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SystemTimeToFileTime"
     },
     {
       "api_set": true,
@@ -9217,7 +9247,7 @@
       "canonical_symbol": "_chdir",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "_chdir"
     },
     {
@@ -9407,7 +9437,7 @@
       "canonical_symbol": "_getcwd",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "_getcwd"
     },
     {
@@ -11386,13 +11416,6 @@
         "library": "msvcrt.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "_umask"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "_vscprintf"
       },
       {
@@ -11414,21 +11437,7 @@
         "library": "msvcrt.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "rand"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "sprintf"
-      },
-      {
-        "kind": "name",
-        "library": "msvcrt.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "srand"
       },
       {
         "kind": "name",
@@ -11450,20 +11459,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "_c_exit"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_chdir"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_getcwd"
       },
       {
         "kind": "name",
@@ -15212,7 +15207,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "Sleep"
@@ -15242,7 +15237,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SleepEx"
@@ -18792,7 +18787,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_getch"
@@ -18802,7 +18797,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_getche"
@@ -18872,9 +18867,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_umask"
     },
     {
@@ -18992,9 +18987,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "rand"
     },
     {
@@ -19012,9 +19007,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "srand"
     },
     {
@@ -19272,9 +19267,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_chdir"
     },
     {
@@ -19392,7 +19387,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_dtest"
@@ -19432,7 +19427,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_errno"
@@ -19482,7 +19477,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_fdsign"
@@ -19492,7 +19487,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_fdtest"
@@ -19612,7 +19607,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_errno"
@@ -19662,9 +19657,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_getcwd"
     },
     {
@@ -20022,7 +20017,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_set_errno"
@@ -20142,7 +20137,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_strtoi64"
@@ -20152,7 +20147,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_strtoui64"
@@ -20292,7 +20287,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_wcstoi64"
@@ -20302,7 +20297,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_wcstoui64"
@@ -20392,7 +20387,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "acosf"
@@ -20432,7 +20427,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "asinf"
@@ -20472,7 +20467,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "atanf"
@@ -20562,7 +20557,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "cbrtf"
@@ -20692,7 +20687,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "erff"
@@ -20732,7 +20727,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "exp2f"
@@ -21392,7 +21387,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "log10f"
@@ -21422,7 +21417,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "log2f"
@@ -21752,7 +21747,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "rand"
@@ -21922,7 +21917,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "sinhf"
@@ -21952,7 +21947,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "srand"
@@ -22202,7 +22197,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strtol"
@@ -22212,7 +22207,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strtoll"
@@ -22222,7 +22217,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strtoul"
@@ -22232,7 +22227,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "strtoull"
@@ -22502,7 +22497,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcstol"
@@ -22512,7 +22507,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcstoll"
@@ -22532,7 +22527,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcstoul"
@@ -22542,7 +22537,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "wcstoull"
@@ -25329,21 +25324,21 @@
     }
   ],
   "summary": {
-    "aliases": 1121,
-    "api_set_aliases": 904,
+    "aliases": 1124,
+    "api_set_aliases": 907,
     "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 309,
-    "implicit_status_services": 43,
+    "implemented": 306,
+    "implicit_status_services": 38,
     "libraries": 31,
-    "manual_services": 511,
+    "manual_services": 473,
     "ordinal_aliases": 35,
-    "partial": 1064,
+    "partial": 1067,
     "structural_consistency_findings": 4,
     "stub": 4,
-    "typed_registry_entries": 866,
-    "typed_services": 866,
+    "typed_registry_entries": 904,
+    "typed_services": 904,
     "wanted_imports": null,
     "wanted_missing": null
   },

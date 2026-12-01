@@ -3287,9 +3287,9 @@ pub static SERVICES: [ServiceMetadata; 992] = [
         result: "i32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-com-l1-1-0.dll", "ole32.dll"],
-        failure: "E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; a synthetic class exists only with explicit fixture registration",
+        failure: "E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; MMDeviceEnumerator supports local activation; a synthetic class exists only with explicit fixture registration",
         reference: "combaseapi.h CoCreateInstance",
-        tests: &["co_create_instance_reports_an_unregistered_class"],
+        tests: &["co_create_instance_reports_an_unregistered_class", "guest_wasapi::guest_wasapi_shared_mode_renders_via_com", "guest_audio_stream::guest_sustains_xaudio2_and_wasapi_for_twenty_four_quanta"],
     },
     ServiceMetadata {
         library: "combase.dll",

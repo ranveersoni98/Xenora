@@ -820,6 +820,71 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
     memory.read_u64(ptr).ok()
 }
 
+// ---- typed file-mode and type-query services, one per catalog handler ----
+
+/// AreFileApisANSI answers the selected file API mode exactly as documented.
+pub(super) fn are_file_apis_ansi_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    Ok(u64::from(state.file_apis_use_ansi()))
+}
+
+/// SetFileApisToANSI selects the ANSI mode exactly as documented.
+pub(super) fn set_file_apis_to_ansi_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    state.set_file_apis_ansi(true);
+    Ok(0)
+}
+
+/// SetFileApisToOEM selects the OEM mode exactly as documented.
+pub(super) fn set_file_apis_to_oem_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    state.set_file_apis_ansi(false);
+    Ok(0)
+}
+
+/// IsDBCSLeadByteEx answers 0: the machine carries no double-byte codepage.
+pub(super) fn is_dbcs_lead_byte_ex_typed() -> Result<u64, ExitReason> {
+    Ok(0)
+}
+
+/// LocalFileTimeToFileTime is the bounded UTC identity: the machine models
+/// no timezone database, so local time is UTC exactly as documented for a
+/// machine in the UTC zone.
+pub(super) fn local_filetime_to_filetime_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    input: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let Some(value) = read_filetime(memory, input) else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    };
+    if output != 0 && memory.write_u64(output, value).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+/// GetFileType answers the documented type of the handle: the console
+/// handles are character devices whether or not a mode was ever queried, a
+/// NUL file is a character device, and a handle the file API does not know
+/// has no type.
+pub(super) fn get_file_type_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    if matches!(handle, 0x101..=0x103) {
+        return Ok(2); // FILE_TYPE_CHAR
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) if is_nul_path(&file.path) => Ok(2), // FILE_TYPE_CHAR
+        Some(GuestObject::File(_)) => Ok(1),                               // FILE_TYPE_DISK
+        Some(GuestObject::Pipe { .. }) => Ok(3),                           // FILE_TYPE_PIPE
+        Some(_) => Ok(0),                                                  // FILE_TYPE_UNKNOWN
+        None => state.fail(teb, ERROR_INVALID_HANDLE, 0),
+    }
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let open = Arc::clone(state);
     registry.register(KERNEL32, "CreateFileW", move |args, cpu, memory| {
@@ -1841,22 +1906,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(1)
     });
 
-    // Record the selected file API mode. Narrow paths use UTF-8 in both modes.
-    let ansi_query = Arc::clone(state);
-    registry.register(KERNEL32, "AreFileApisANSI", move |_, _, _| {
-        Ok(u64::from(ansi_query.file_apis_use_ansi()))
-    });
-    let ansi_set = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileApisToANSI", move |_, _, _| {
-        ansi_set.set_file_apis_ansi(true);
-        Ok(0)
-    });
-    let oem_set = Arc::clone(state);
-    registry.register(KERNEL32, "SetFileApisToOEM", move |_, _, _| {
-        oem_set.set_file_apis_ansi(false);
-        Ok(0)
-    });
-
     // Free space of the confined synthetic volume: the drive's byte budget
     // and the bytes its files hold, in clusters of one 4096-byte sector.
     // The volume is memory-backed, so the budget is the honest capacity.
@@ -2807,28 +2856,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(1)
     });
 
-    let types = Arc::clone(state);
-    registry.register(KERNEL32, "GetFileType", move |args, cpu, _| {
-        // The console handles answer FILE_TYPE_CHAR whether or not a mode was
-        // ever queried, as a real console does.
-        if matches!(args.rcx, 0x101..=0x103) {
-            return Ok(2); // FILE_TYPE_CHAR
-        }
-        let objects = types.objects.lock().expect("guest object state");
-        match objects.handles.get(&args.rcx) {
-            Some(GuestObject::File(file)) if is_nul_path(&file.path) => Ok(2), // FILE_TYPE_CHAR
-            Some(GuestObject::File(_)) => Ok(1),                               // FILE_TYPE_DISK
-            Some(GuestObject::Pipe { .. }) => Ok(3),                           // FILE_TYPE_PIPE
-            Some(_) => {
-                // A handle that is not a file has no type the file API knows.
-                Ok(0) // FILE_TYPE_UNKNOWN
-            }
-            None => types
-                .fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0u32)
-                .map(|_: u32| 0),
-        }
-    });
-
     // GetFileAttributesEx packs the attributes with the times and size.
     // The drive tracks no times: they answer the Unix epoch, a fixed valid
     // time rather than an invented one.
@@ -2911,19 +2938,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         });
     }
 
-    // IsDBCSLeadByteEx: every code page the machine serves - UTF-8 and the
-    // documented Western pages 1252/437 - is either single-byte or UTF-8,
-    // neither of which has DBCS lead bytes. False is the correct answer for
-    // every byte, not a stub.
-    let lead_byte = Arc::clone(state);
-    registry.register(KERNEL32, "IsDBCSLeadByteEx", move |args, cpu, memory| {
-        let _ = memory;
-        let _ = args;
-        let _ = cpu;
-        let _ = &lead_byte;
-        Ok(0)
-    });
-
     // SetFileTime writes the times the drive now tracks: each non-null
     // FILETIME pointer replaces its slot of the file's creation, access and
     // write times, exactly as Windows does. SetSystemTime would move the
@@ -2999,23 +3013,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         let _ = (args, memory);
         set_system_time.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0)
     });
-
-    // LocalFileTimeToFileTime: bounded UTC identity (no timezone DB modeled).
-    let local_ft = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "LocalFileTimeToFileTime",
-        move |args, cpu, memory| {
-            let Some(value) = read_filetime(memory, args.rcx) else {
-                return local_ft.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            };
-            if args.rdx != 0 && memory.write_u64(args.rdx, value).is_err() {
-                return local_ft.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            Ok(1)
-        },
-    );
-    registry.alias(FILE_API, KERNEL32, "LocalFileTimeToFileTime");
 
     // DeviceIoControl needs device drivers the machine does not have -
     // except the one control code the file system itself answers:

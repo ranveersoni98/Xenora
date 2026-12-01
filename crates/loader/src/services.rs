@@ -1669,6 +1669,53 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// AreFileApisANSI answers the selected file API mode.
+    pub fn are_file_apis_ansi(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::files::are_file_apis_ansi_typed(context.state)
+    }
+
+    /// SetFileApisToANSI selects the ANSI mode.
+    pub fn set_file_apis_to_ansi(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::files::set_file_apis_to_ansi_typed(context.state)
+    }
+
+    /// SetFileApisToOEM selects the OEM mode.
+    pub fn set_file_apis_to_oem(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::files::set_file_apis_to_oem_typed(context.state)
+    }
+
+    /// IsDBCSLeadByteEx answers false: no double-byte codepage exists here.
+    pub fn is_dbcs_lead_byte_ex(
+        context: &mut ServiceContext<'_>,
+        _test_char: u64,
+        _codepage: u64,
+    ) -> Outcome<u64> {
+        let _ = context;
+        super::files::is_dbcs_lead_byte_ex_typed()
+    }
+
+    /// LocalFileTimeToFileTime is the bounded UTC identity.
+    pub fn local_filetime_to_filetime(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::local_filetime_to_filetime_typed(
+            context.state,
+            context.memory,
+            teb,
+            input,
+            output,
+        )
+    }
+
+    /// GetFileType answers the documented type of the handle.
+    pub fn get_file_type(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_type_typed(context.state, teb, handle)
+    }
+
     // The probe string and conversion services; `crt_probe_strings.rs`
     // documents the secure-copy and tokenizing contracts.
     pub use super::crt_probe_strings::{

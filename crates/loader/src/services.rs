@@ -1642,28 +1642,40 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         );
     }
 
-    // Bounded reservation-only subset: no physical backing or alias mapping.
-    // Attribute samples are opaque; refuse all unestablished combinations.
+    // Bounded guest reservation and demand-backed commit subsets; no physical-page
+    // aliasing or Metal backing. Refuse unestablished flag combinations.
     registry.register_with_status(
         "xmem.dll",
         "XMemVirtualAlloc",
         ServiceStatus::Partial,
         |a, _, m| {
             let fifth = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
-            if a.rcx != 0
-                || a.r8 as u32 != 0x20402000
-                || !matches!((a.r9 as u32, fifth), (0x21, 4) | (3, 0x801))
-            {
+            eprintln!(
+                "[xmem-alloc] addr={:#x} size={:#x} type={:#x} protect={:#x} attr={:#x}",
+                a.rcx, a.rdx, a.r8, a.r9, fifth
+            );
+
+            if a.rcx != 0 {
                 return Err(ExitReason::IllegalInstruction(0xFE));
             }
-            Ok(m.wave48_reserve_gpu_va(0, a.rdx).unwrap_or(0))
+            match (a.r8 as u32, a.r9 as u32, fifth) {
+                (0x20402000, 0x21, 4) | (0x20402000, 3, 0x801) => {
+                    Ok(m.wave48_reserve_gpu_va(0, a.rdx).unwrap_or(0))
+                }
+                (0x20003000, 0x183, 0x22004) => Ok(m.wave49_commit_gpu_va(a.rdx).unwrap_or(0)),
+                _ => Err(ExitReason::IllegalInstruction(0xFE)),
+            }
         },
     );
     registry.register_with_status(
         "xenora_d3d12_xs_fixture.dll",
         "ReleaseSparseReservation",
         ServiceStatus::Partial,
-        |a, _, m| Ok(u64::from(m.wave48_release_gpu_va(a.rcx))),
+        |a, _, m| {
+            Ok(u64::from(
+                m.wave48_release_gpu_va(a.rcx) || m.wave49_release_gpu_va(a.rcx),
+            ))
+        },
     );
 
     // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)

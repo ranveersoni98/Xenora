@@ -94,6 +94,11 @@ impl Arm64Assembler {
         self.emit(0xd503201f);
     }
 
+    /// DMB ISH (data memory barrier, inner shareable domain)
+    pub fn dmb_ish(&mut self) {
+        self.emit(0xd5033bbf);
+    }
+
     /// BR Xn (Branch to register)
     pub fn br(&mut self, xn: u8) {
         self.emit(0xd61f0000 | ((xn as u32 & 0x1f) << 5));

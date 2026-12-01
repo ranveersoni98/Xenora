@@ -2175,6 +2175,14 @@ service ucrtbase.dll nearbyint(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
 service ucrtbase.dll nextafterf(x: f32, y: f32) -> f32
     handler nextafterf
     status partial
@@ -3315,6 +3323,35 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
+# Address waits documented in synchapi.h: the comparison width is a full
+# SIZE_T register, the millisecond timeout a DWORD. The wait parks the thread
+# in the scheduler when the values still compare equal.
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
 # US region are modeled, as the module documentation bounds the contract.
 
@@ -3589,3 +3626,178 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+service xinput1_3.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+service xinput1_4.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+service xinput9_1_0.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+service xinputuap.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+service xinput1_3.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+service xinput1_4.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+service xinput9_1_0.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+service xinputuap.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+service xinput1_3.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+service xinput1_4.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+service xinput9_1_0.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+service xinputuap.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+service xinput1_3.dll XInputEnable(enable: bool32) -> void
+    handler xinput_enable
+    status partial
+    fails never; disabled input reads the documented neutral state
+    ref xinput.h XInputEnable
+    test xinput_services::disabled_input_reads_neutral_state_with_zero_packet
+
+service xinput1_4.dll XInputEnable(enable: bool32) -> void
+    handler xinput_enable
+    status partial
+    fails never; disabled input reads the documented neutral state
+    ref xinput.h XInputEnable
+    test xinput_services::disabled_input_reads_neutral_state_with_zero_packet
+
+service xinputuap.dll XInputEnable(enable: bool32) -> void
+    handler xinput_enable
+    status partial
+    fails never; disabled input reads the documented neutral state
+    ref xinput.h XInputEnable
+    test xinput_services::disabled_input_reads_neutral_state_with_zero_packet
+
+service xinput1_3.dll XInputGetKeystroke(user_index: u32, reserved: u32, keystroke: out<8>) -> u32
+    handler xinput_get_keystroke
+    status partial
+    fails 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists
+    ref xinput.h XInputGetKeystroke
+    test xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments
+
+service xinput1_4.dll XInputGetKeystroke(user_index: u32, reserved: u32, keystroke: out<8>) -> u32
+    handler xinput_get_keystroke
+    status partial
+    fails 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists
+    ref xinput.h XInputGetKeystroke
+    test xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments
+
+service xinputuap.dll XInputGetKeystroke(user_index: u32, reserved: u32, keystroke: out<8>) -> u32
+    handler xinput_get_keystroke
+    status partial
+    fails 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists
+    ref xinput.h XInputGetKeystroke
+    test xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments
+
+service xinput1_3.dll XInputGetBatteryInformation(user_index: u32, device_type: u32, battery_information: out<2>) -> u32
+    handler xinput_get_battery_information
+    status partial
+    fails 160 for a bad index, device type or output; a disconnected slot is a result, not an error
+    ref xinput.h XInputGetBatteryInformation
+    test xinput_services::battery_information_reports_host_charge_evidence
+
+service xinput1_4.dll XInputGetBatteryInformation(user_index: u32, device_type: u32, battery_information: out<2>) -> u32
+    handler xinput_get_battery_information
+    status partial
+    fails 160 for a bad index, device type or output; a disconnected slot is a result, not an error
+    ref xinput.h XInputGetBatteryInformation
+    test xinput_services::battery_information_reports_host_charge_evidence
+
+service xinputuap.dll XInputGetBatteryInformation(user_index: u32, device_type: u32, battery_information: out<2>) -> u32
+    handler xinput_get_battery_information
+    status partial
+    fails 160 for a bad index, device type or output; a disconnected slot is a result, not an error
+    ref xinput.h XInputGetBatteryInformation
+    test xinput_services::battery_information_reports_host_charge_evidence
+
+service xinput1_4.dll XInputGetAudioDeviceIds(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32
+    handler xinput_get_audio_device_ids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists
+    ref xinput.h XInputGetAudioDeviceIds
+    test xinput_services::audio_device_ids_report_the_documented_no_headset_result
+
+service xinputuap.dll XInputGetAudioDeviceIds(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32
+    handler xinput_get_audio_device_ids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists
+    ref xinput.h XInputGetAudioDeviceIds
+    test xinput_services::audio_device_ids_report_the_documented_no_headset_result
+
+service xinput1_3.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32
+    handler xinput_get_dsound_audio_device_guids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result
+    ref xinput.h XInputGetDSoundAudioDeviceGuids
+    test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
+
+service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32
+    handler xinput_get_dsound_audio_device_guids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result
+    ref xinput.h XInputGetDSoundAudioDeviceGuids
+    test xinput_services::dsound_audio_device_guids_are_null_without_a_headset

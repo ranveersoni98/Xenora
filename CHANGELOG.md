@@ -6,7 +6,20 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Added
+
+- Move the XInput controller-state services to the runtime catalog. The named
+  state, vibration, capabilities, enable, keystroke, battery and audio-device
+  boundaries across the four XInput library surfaces are generated entries,
+  with the per-module export matrix expressed as per-module entries sharing
+  handlers; the undocumented ordinal-100 form stays handwritten. Eleven new
+  direct-invocation integration witnesses pin the connection gating, packet
+  numbering, enable-neutrality, guide-bit hiding, vibration sequencing,
+  capabilities shape, charge-evidence bands and no-headset results.
+
 ### Changed
+
+- The x86 MFENCE, LFENCE and SFENCE forms now lower in the ARM64 DBT to one conservative inner-shareable data memory barrier each instead of using interpreter fallbacks. Guest state is unchanged under the current single-host-thread scheduler; this is preparation for future concurrent execution, not multi-thread TSO validation (#2183).
 
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
@@ -16,9 +29,13 @@ exact revision and known limitations.
   blanket "loader-lock reentrancy unsupported" claim was wrong about
   merged behavior.
 
+- `docs/interfaces.md` now describes the implemented bounded
+  `CreateProcessA/W` re-execution contract instead of the obsolete blanket
+  refusal: deferred child execution, redirected standard handles,
+  `CREATE_UNICODE_ENVIRONMENT`, the 32,768-byte environment-block cap and
+  null-block inheritance (#1823).
 
 ### Added
-
 - Native ARM64 macOS now has an original bounded presentation contract backed
   by `CAMetalLayer`/`CAMetalDrawable` or a CI-safe headless RGBA8 texture ring.
   Frame pacing uses one `MTLSharedEvent` with at most three frames in flight,
@@ -27,6 +44,8 @@ exact revision and known limitations.
   submitted frame numbers. `xenora present` provides headless exact-readback
   and native AppKit window smoke examples using authored synthetic frames only;
   this is not guest presentation or a display-compositor claim (#2181).
+
+- MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
@@ -86,7 +105,6 @@ exact revision and known limitations.
   survival past the first free, full unload at zero
   (`refcount_runtime_fixture` CLI test).
 
-
 ### Added
 
 - Nested-reentrancy fixture evidence: `fixtures/pe/nestedunload` locks the
@@ -94,7 +112,6 @@ exact revision and known limitations.
   probes, and `fixtures/pe/failattach` locks the honest null return and
   non-registration of a nested attach refusal
   (`nested_reentrancy_fixture` CLI tests).
-
 
 ### Added
 - The MSVCP ios format-state surface moved into the typed runtime-service catalog as seven partial-status entries — flags/setf/unsetf mask arithmetic, precision/width replacements and the basic_ios fill character — with new direct-invocation integration conformance covering the documented previous-value contract and the explicit unmapped-object faults.
@@ -106,10 +123,13 @@ exact revision and known limitations.
 
 ### Fixed
 
+- The QA runtime-inventory parser now accepts typed-catalog data-export records and preserves their provider separately from function handlers, restoring the QA/release tooling tests on current `main` (#2148).
 - Strict Clippy passes the stream-buffer pointer service documentation after its catalog migration.
 - The shared hosted Metal adapter used by the CLI and XTRE now installs the translated textured renderer alongside the flat renderer, sampling RGBA8 and BC1 guest textures with their bound point-sampler address modes. Acceptance's `frame/textured` and `frame/textured-indexed32` cases on the hosted adapter are no longer expected to fail with `NativeMetalRequired` (#1613).
 - The static loadlib fixture test now expects the `XenoraLibArm` export that the committed provider and negative-control DLLs already carry. The earlier expectation predated the detach-sequence fixture change and made `cargo test --locked --workspace` fail on current `main`; no runtime behavior, tolerance or gate changed.
 - Strict workspace Clippy is unblocked on current `main`: now-unused module-name constants in the synchronization, condition-variable and thread-exit notification services and the MSVCP insertion/`ios_base::Init` symbol-name tables were removed, fiber-slot allocation no longer borrows an already-borrowed index, and the two typed date/time catalog entry points document and narrowly allow their eight-argument Win64 signature. The runtime inventory was regenerated after the merged condition-variable catalog change. No test, tolerance, gate or runtime behavior changes.
+- The guest-memory resolver now derives the permission kind from the last word of the required-access string: descriptive spellings like "condition write" check write permission instead of falling through to the execute check, repairing the MSVCP condition-variable operations that faulted with spurious permission violations on non-executable heap memory.
+
 - Runtime module service binding now mirrors the startup path: resident dependencies are excluded by canonical name rather than closure position, forwarded and unnormalized service imports resolve through the terminal forwarder target and the graph-normalized spelling, and structurally unbindable import slots refuse the load before mutation instead of being written last-write-wins (#1957).
 - Microsoft x64 mutex services now check every guest field offset, validate the complete 80-byte object before reading or writing it, and reject recursion-count overflow or an unowned zero-count unlock instead of wrapping. `_Mtx_getconcrtcs` validates its object before returning the critical-section address, Microsoft condition-variable calls validate the complete object and check both condition and mutex offsets before use, thread-exit notifications check both guest offsets before use, and `XMemGetWorkingSetStatistics` validates the caller-supplied span before zeroing it. Deterministic robustness cases and unit controls cover all-ones and partially backed pointers; the complete `runtime_robustness` suite, strict Clippy and the audited runtime inventory passed locally. No Windows, Xbox hardware, game execution or independent-acceptance claim is made (#1932).
 - Count-bounded UCRT `strncpy_s` and `wcsncpy` copies now read no farther than their requested source range, so valid guest strings ending at a page boundary do not fault while preserving terminator and UTF-16 padding behavior.
@@ -135,6 +155,9 @@ exact revision and known limitations.
 - The runtime inventory now detects canonical registrations on API-set modules as structural-consistency findings: API sets are forwarders, so a service registered canonically on one is a migration candidate for the canonical host plus a generated alias. The first report lists the eighteen live candidates.
 - `FreeLibrary` unloads dynamically loaded modules whose count reaches zero: exactly the root handle the guest received is unpinned at load time, and its last release removes the module from the kernel32 dynamic catalog, releases the image memory regions together with the retained reservation span and the image's function table, and leaves the name free for a fresh load that initializes a fresh copy. The runtime-load-library boundary consumer verifies the full cycle — double load, first release still loaded, second release invisible, fresh reload re-running attach — through the real guest. Dependency modules of a multi-module batch keep their process-resident pin because inter-module reference tracking is not yet implemented; detach notifications (`DllMain(DLL_PROCESS_DETACH)` and TLS callbacks) remain a documented follow-up (#1946).
 - `kernel32.dll!lstrcmpW` and the public core-string API-set spelling compare bounded UTF-16 strings in code-unit order, with the en-US collation simplification documented explicitly. The datetime API set now binds `GetDateFormatEx` and `GetTimeFormatEx` with real bounded formatting: the documented numeric pictures, flags, quoted literals, backslash escapes and doubled quotes are rendered from the caller's `SYSTEMTIME`, while month and weekday names, unsupported locales, alternate calendars, invalid dates and unsupported fields fail with `ERROR_INVALID_PARAMETER`; sizing calls and short buffers follow the documented return and `ERROR_INSUFFICIENT_BUFFER` behavior. Original translated-guest tests cover exact strings, capacities, flags, quote escapes and refusals. Local Apple Silicon verification only; no Windows, Xbox, game-execution or independent-acceptance claim is made (#459, #1800).
+- The kernel32 synchronization services `WaitOnAddress`, `WakeByAddressSingle` and `WakeByAddressAll` moved from hand-written registration on the synch api-set into the typed runtime-service catalog as canonical kernel32 entries with generated api-set aliases, extending the generated dispatch coverage without behavior change. Regenerating the runtime inventory also corrected drift from merged msvcp140 work.
+- The CRT `nexttowardf` moved from a hand-written registration directly on the math api-set into the typed runtime-service catalog as a canonical ucrtbase entry with a generated alias, matching every other math primitive and proving the float-typed migration path.
+
 - An original Microsoft x64 package verifies function-local static
   initialization under the guest scheduler. One worker waits while the
   initializer throws, then retries with isolated EXE and DLL thread-local
@@ -196,7 +219,6 @@ exact revision and known limitations.
   signed negative exit status bit-for-bit, the notification delivery and
   the failure answers at several scheduler quanta.
 
-
 ### Fixed
 - `LoadLibrary` could not load a second module concurrently and could not load at all after explicit-package startup: the layout planner received overlapping occupied intervals because committed image headers and sections lie inside their retained reservation span by design. Occupied intervals are now coalesced into their union, overlapping and adjacent spans merging, so the planner receives the non-overlapping view it requires. Regression evidence prepares two different provisioned modules into one address space while both stay loaded (#1953).
 
@@ -211,7 +233,6 @@ exact revision and known limitations.
   releasing the mutex one level per registration in insertion order. The
   drain runs automatically when a guest thread exits, which is how the C
   runtime delivers the notifications on Windows.
-
 
 ### Added
 - `msvcp140.dll` binds the eight Microsoft x64 condition-variable exports of the public STL `cond.cpp`: `_Cnd_init` allocates the 72-byte object in the guest heap while `_Cnd_init_in_situ` initializes caller storage, and every wait sleeps on the Win32 cell inside the object while releasing the SRW cell inside the mutex — exactly the primitive layer the compiled library uses, so STL and Win32 waiters share one queue and a Win32 `WakeAllConditionVariable` on the raw cell wakes an STL waiter. `_Cnd_wait` clears and restores the owner and count bookkeeping around the sleep, `_Cnd_timedwait` converts the absolute deadline through the `_Xtime_diff_to_millis2` millisecond rounding and answers `_Timedout` only when the deadline has actually passed, and a wait on a mutex the thread does not own meets the explicit runtime boundary. An original compiled C++ witness verifies heap and in-situ lifetimes, wake-one versus broadcast ordering, Win32 wake interoperability and expired deadlines, with the unowned-wait control guest (#1486).
@@ -228,7 +249,6 @@ exact revision and known limitations.
   original compiled witness exercises the full lifecycle at several
   scheduler quanta.
 
-
 ### Added
 
 - Microsoft STL thread compatibility exports `_Thrd_abort` and
@@ -239,7 +259,6 @@ exact revision and known limitations.
   original compiled witness matches the topology against the GetSystemInfo
   result and exercises the abrupt abort exit from the main thread and from
   a worker thread, verifying the trailing normal exit never runs.
-
 
 ### Added
 - Implement the exact Win64 Universal CRT `_expand` export and its CRT heap API-set alias on the shared process heap: growth never moves the block, refusal when a live neighbour prevents growth answers null with `errno` `ENOMEM` and leaves the allocation untouched, and a null block runs the documented invalid-parameter dispatch — terminating with `STATUS_INVALID_CRUNTIME_PARAMETER` by default or answering null with `errno` `EINVAL` when a returning handler is installed (#1756).
@@ -480,7 +499,6 @@ exact revision and known limitations.
 - The 256-bit form of VPMOVMSKB executes in both engines, concatenating every byte lane's sign bit across both 128-bit halves: the low half answers bits 0-15 of the general register and the high half bits 16-31. Fixtures cover both vector widths against the independent byte-array reference, a deterministic regression separates the halves' bit positions, and the AVX2 CPUID witness moves to the still-refused 256-bit VPBLENDVB. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
 - A machine-readable Operation Ascension campaign tracker under `docs/coordination/ascension-tracker.json`, with validated work-package fields for subsystem, priority, dependencies, owner, state, evidence class, issue, PR, test status and limitations. `scripts/audit/campaign_tracker.py --check` verifies the local schema; `--sync` reconciles PR and issue states through the installed GitHub CLI without changing ownership, evidence or limitations. `docs/README.md` links the tracker and commands. This is planning infrastructure only; it does not mark any implementation independently verified.
 
-
 - VPMASKMOVD and VPMASKMOVQ execute in both engines at 128 and 256 bits: lanes are loaded or stored only when the sign bit of their mask lane is set, masked lanes are never accessed, so fault suppression matches the manual. Validated against an independent byte-array reference in `tests/x86_avx2.rs`, including the memory write-back of masked stores.
 - Decode and execute the SSE3 horizontal and add-subtract float forms HADDPS, HSUBPS, HADDPD, HSUBPD, ADDSUBPS and ADDSUBPD and their AVX forms in both engines, validated against exact rational arithmetic in the independent reference, which composes them lane by lane across positions.
 
@@ -505,9 +523,7 @@ exact revision and known limitations.
 
 - The 256-bit form of VPBLENDVB executes in both engines: each byte lane is selected from the first or second source by the sign bit of the matching lane of the control register the immediate's high nibble names, independently in each 128-bit half. Fixtures cover register and memory sources with several control registers against the independent byte-array reference. The AVX2 CPUID witness moves to the gather instructions, which stay refused. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
 
-
 - VTESTPS and VTESTPD execute in both engines at both vector widths: the sign bit of each 32- or 64-bit lane decides ZF (no lane with both signs set) and CF (every set sign of the second source meets a set sign of the first), with the remaining flags cleared as the SDM orders. Fixtures compare the flags against an independent byte-array reference in both engines, including the all-zero and all-set edge patterns that decide the reductions. Evidence is local testing on Apple Silicon only; no x86 hardware comparison, independent acceptance or game compatibility is claimed.
-
 
 - VMASKMOVPS and VMASKMOVPD execute in both engines at 128 and 256 bits: lanes are loaded or stored only when the sign bit of their mask lane is set, masked lanes are never accessed, so fault suppression matches the manual. Validated against an independent byte-array reference in `tests/x86_avx2.rs`, including the memory write-back of masked stores.
 
@@ -1346,7 +1362,6 @@ remains unsupported.
 - Added an arithmetic-right-shift (ASHR) entry to the synthetic fixture provenance manifest and extended the independent CPU oracle and known-answer suite with explicit checkpoints, a positive-value control, aliasing and malformed-stream coverage for `v_ashrrev_i32_e32`.
 - Added a correctness-gated benchmark harness that records stage timings, power source, and thermal state.
 - Repository contribution guidelines, issue forms, pull request checklist, community expectations and security reporting policy.
-
 
 - Added native ARM64 CI and repository audits for dependency direction, claims, and generated status. Expanded CI to check the standalone guest experiment, synthetic PE fixture bytes, and progress asset consistency.
 

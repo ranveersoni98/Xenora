@@ -59,6 +59,7 @@ fn flag_and_byte_operations_match_llvm() {
             |a| a.bic_reg_32(12, 13, 14),
             0x0a2e01ac,
         ),
+        ("dmb ish", |a| a.dmb_ish(), 0xd5033bbf),
         ("mvn x11, x9", |a| a.mvn_64(11, 9), 0xaa2903eb),
         ("mvn x0, x30", |a| a.mvn_64(0, 30), 0xaa3e03e0),
         (
@@ -66,6 +67,7 @@ fn flag_and_byte_operations_match_llvm() {
             |a| a.ubfx_bit_32(12, 13, 4),
             0x530411ac,
         ),
+        ("rev16 w10, w9", |a| a.rev16_32(10, 9), 0x5ac0052a),
         ("rev x10, x9", |a| a.rev(10, 9, true), 0xdac00d2a),
         ("rev w0, w30", |a| a.rev(0, 30, false), 0x5ac00bc0),
         ("lsr x0, x0, #8", |a| a.lsr_imm_64(0, 0, 8), 0xd348fc00),

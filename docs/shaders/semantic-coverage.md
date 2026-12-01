@@ -21,7 +21,7 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | GLOBAL | 57 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | MIMG | 130 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 |
 | MTBUF | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| MUBUF | 75 | 8 | 0 | 8 | 8 | 8 | 2 | 2 | 0 |
+| MUBUF | 75 | 14 | 0 | 14 | 14 | 14 | 2 | 2 | 0 |
 | SCRATCH | 22 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | SMEM | 14 | 3 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |
 | SOP1 | 65 | 24 | 24 | 24 | 24 | 24 | 1 | 1 | 11 |
@@ -36,7 +36,7 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 0 | 0 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 0 | 0 | 10 |
-| **Total** | 1465 | 416 | 419 | 435 | 432 | 432 | 20 | 20 | 116 |
+| **Total** | 1465 | 422 | 419 | 441 | 438 | 438 | 20 | 20 | 116 |
 
 ## Unsupported operand variants
 
